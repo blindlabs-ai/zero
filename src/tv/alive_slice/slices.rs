@@ -1,6 +1,6 @@
 //! Explicit Alive2 `(value, poison/trap)` RVSDG-to-`QF_BV` encoder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::ir::{ElemTy, Function, Node, NodeId, Op, RegionId};
 use crate::tv::smt2::{
@@ -35,6 +35,7 @@ struct AliveEncodeCtx<'a> {
     tuple_outs: BTreeMap<NodeId, Vec<SymVal>>,
     bounds_preconds: Vec<String>,
     call_sites: Vec<CallSiteRecord>,
+    bool_atoms: HashSet<String>,
 }
 
 impl<'a> AliveEncodeCtx<'a> {
@@ -56,9 +57,32 @@ impl<'a> AliveEncodeCtx<'a> {
         })
     }
 
-    fn record_ub(&self, region_ub: &mut String, cond: &str) {
+    fn define_bool(&mut self, tag: &str, pred: &str) -> String {
+        if pred == "true" || pred == "false" || self.bool_atoms.contains(pred) {
+            return pred.to_owned();
+        }
+        let name = self.builder.define_bv(tag, 1, &smt_ite(pred, "#b1", "#b0"));
+        if name == "#b1" || name == "(_ bv1 1)" {
+            "true".to_owned()
+        } else if name == "#b0" || name == "(_ bv0 1)" {
+            "false".to_owned()
+        } else {
+            let eq = bveq("#b1", &name);
+            self.bool_atoms.insert(eq.clone());
+            eq
+        }
+    }
+
+    fn sym_def(&mut self, tag: &str, val_smt: &str, poison_smt: &str) -> SymVal {
+        let v = self.builder.define_bv(tag, self.bits, val_smt);
+        let p = self.define_bool(&format!("{tag}_p"), poison_smt);
+        self.sym(v, p)
+    }
+
+    fn record_ub(&mut self, tag: &str, region_ub: &mut String, cond: &str) {
         if cond != "false" {
-            *region_ub = smt_or(&[region_ub.clone(), cond.to_owned()]);
+            let combined = smt_or(&[region_ub.clone(), cond.to_owned()]);
+            *region_ub = self.define_bool(tag, &combined);
         }
     }
 
@@ -79,10 +103,19 @@ impl<'a> AliveEncodeCtx<'a> {
             node.ty,
             self.bits,
         );
+        let res = self.sym_def(
+            &format!("{}_n{}", self.prefix, node.id),
+            &val,
+            &raw.poison_smt,
+        );
         if node.checked_overflow {
-            self.record_ub(region_ub, &raw.poison_smt);
+            self.record_ub(
+                &format!("{}_ub{}", self.prefix, node.id),
+                region_ub,
+                &res.poison_smt,
+            );
         }
-        Ok(self.sym(val, raw.poison_smt))
+        Ok(res)
     }
 
     fn encode_buf_mem_op(
@@ -109,7 +142,11 @@ impl<'a> AliveEncodeCtx<'a> {
         let oob = bounds_oob_pred(&si.val_smt, &self.inputs.buf_lens[b_idx], self.bits);
         if let Some(vid) = store_val {
             let sv = self.get_val(vid, nid)?;
-            self.record_ub(region_ub, &smt_or(&[si.poison_smt, sv.poison_smt, oob]));
+            self.record_ub(
+                &format!("{}_ub{nid}", self.prefix),
+                region_ub,
+                &smt_or(&[si.poison_smt, sv.poison_smt, oob]),
+            );
             let stored = cast_at_carrier(&sv.val_smt, decl.elem_ty, self.bits);
             let next_m = arr_store(&self.mems[slot], &si.val_smt, &stored);
             self.mems[slot] = self
@@ -117,7 +154,11 @@ impl<'a> AliveEncodeCtx<'a> {
                 .define_array(&format!("{}_st{nid}_g{slot}", self.prefix), &next_m);
             Ok(self.zero_sym())
         } else {
-            self.record_ub(region_ub, &smt_or(&[si.poison_smt, oob]));
+            self.record_ub(
+                &format!("{}_ub{nid}", self.prefix),
+                region_ub,
+                &smt_or(&[si.poison_smt, oob]),
+            );
             let raw = arr_select(&self.mems[slot], &si.val_smt);
             let elem = cast_at_carrier(&raw, decl.elem_ty, self.bits);
             let loaded =
@@ -157,12 +198,17 @@ impl<'a> AliveEncodeCtx<'a> {
             Op::BoundsCheck { idx, len } => {
                 let (si, sl) = (self.get_val(*idx, nid)?, self.get_val(*len, nid)?);
                 let oob = bounds_oob_pred(&si.val_smt, &sl.val_smt, bits);
-                self.record_ub(region_ub, &smt_or(&[si.poison_smt, sl.poison_smt, oob]));
+                self.record_ub(
+                    &format!("{}_ub{nid}", self.prefix),
+                    region_ub,
+                    &smt_or(&[si.poison_smt, sl.poison_smt, oob]),
+                );
                 Ok(self.sym(si.val_smt, "false".to_owned()))
             }
             Op::SafetyAssert { cond, .. } => {
                 let sc = self.get_val(*cond, nid)?;
                 self.record_ub(
+                    &format!("{}_ub{nid}", self.prefix),
                     region_ub,
                     &smt_or(&[sc.poison_smt, bveq(&sc.val_smt, &bv_u64(0, bits))]),
                 );
@@ -186,7 +232,7 @@ impl<'a> AliveEncodeCtx<'a> {
                     &arg_syms,
                     &mut self.call_sites,
                 )?;
-                self.record_ub(region_ub, &ub);
+                self.record_ub(&format!("{}_ub{nid}", self.prefix), region_ub, &ub);
                 Ok(sv)
             }
             Op::Add(a, b) => self.encode_bin_lattice(node, LatticeBinOp::Add, *a, *b, region_ub),
@@ -200,16 +246,18 @@ impl<'a> AliveEncodeCtx<'a> {
                     Op::BitXor(..) => bvxor(&sa.val_smt, &sb.val_smt),
                     _ => unreachable!(),
                 };
-                Ok(self.sym(
-                    cast_at_carrier(&raw, node.ty, bits),
-                    smt_or(&[sa.poison_smt, sb.poison_smt]),
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &cast_at_carrier(&raw, node.ty, bits),
+                    &smt_or(&[sa.poison_smt, sb.poison_smt]),
                 ))
             }
             Op::BitNot(a) => {
                 let sa = self.get_val(*a, nid)?;
-                Ok(self.sym(
-                    cast_at_carrier(&bvnot(&sa.val_smt), node.ty, bits),
-                    sa.poison_smt,
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &cast_at_carrier(&bvnot(&sa.val_smt), node.ty, bits),
+                    &sa.poison_smt,
                 ))
             }
             Op::Cmp(k, a, b) => {
@@ -223,7 +271,11 @@ impl<'a> AliveEncodeCtx<'a> {
                         &bv_u64(0, bits),
                     )
                 };
-                Ok(self.sym(val, smt_or(&[sa.poison_smt, sb.poison_smt])))
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &val,
+                    &smt_or(&[sa.poison_smt, sb.poison_smt]),
+                ))
             }
             Op::Select { cond, t_val, f_val } => {
                 let (sc, st, sf) = (
@@ -231,14 +283,21 @@ impl<'a> AliveEncodeCtx<'a> {
                     self.get_val(*t_val, nid)?,
                     self.get_val(*f_val, nid)?,
                 );
-                let nz = bvne(&sc.val_smt, &bv_u64(0, bits));
+                let nz = self.define_bool(
+                    &format!("{}_n{nid}_c", self.prefix),
+                    &bvne(&sc.val_smt, &bv_u64(0, bits)),
+                );
                 let val = smt_ite(&nz, &st.val_smt, &sf.val_smt);
                 let p = smt_or(&[sc.poison_smt, smt_ite(&nz, &st.poison_smt, &sf.poison_smt)]);
-                Ok(self.sym(val, p))
+                Ok(self.sym_def(&format!("{}_n{nid}", self.prefix), &val, &p))
             }
             Op::Cast { val, to, .. } => {
                 let sv = self.get_val(*val, nid)?;
-                Ok(self.sym(cast_at_carrier(&sv.val_smt, *to, bits), sv.poison_smt))
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &cast_at_carrier(&sv.val_smt, *to, bits),
+                    &sv.poison_smt,
+                ))
             }
             Op::Broadcast { val, .. } | Op::Shuffle { lhs: val, .. } => self.get_val(*val, nid),
             Op::Neg(a)
@@ -250,7 +309,13 @@ impl<'a> AliveEncodeCtx<'a> {
             | Op::MersenneRem { val: a, .. }
             | Op::NarrowPack { lhs: a, .. } => {
                 let args = [self.get_val(*a, nid)?];
-                encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)
+                let sv = encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)?;
+                *region_ub = self.define_bool(&format!("{}_ub{nid}", self.prefix), region_ub);
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &sv.val_smt,
+                    &sv.poison_smt,
+                ))
             }
             Op::Div(a, b)
             | Op::Rem(a, b)
@@ -260,7 +325,13 @@ impl<'a> AliveEncodeCtx<'a> {
             | Op::Min(a, b)
             | Op::Max(a, b) => {
                 let args = [self.get_val(*a, nid)?, self.get_val(*b, nid)?];
-                encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)
+                let sv = encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)?;
+                *region_ub = self.define_bool(&format!("{}_ub{nid}", self.prefix), region_ub);
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &sv.val_smt,
+                    &sv.poison_smt,
+                ))
             }
             Op::Fma(a, b, c) => {
                 let args = [
@@ -268,7 +339,13 @@ impl<'a> AliveEncodeCtx<'a> {
                     self.get_val(*b, nid)?,
                     self.get_val(*c, nid)?,
                 ];
-                encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)
+                let sv = encode_extended_scalar_op(self.builder, node, &args, bits, region_ub)?;
+                *region_ub = self.define_bool(&format!("{}_ub{nid}", self.prefix), region_ub);
+                Ok(self.sym_def(
+                    &format!("{}_n{nid}", self.prefix),
+                    &sv.val_smt,
+                    &sv.poison_smt,
+                ))
             }
             Op::RegionArg { .. } | Op::Gamma { .. } | Op::Theta { .. } | Op::Project { .. } => {
                 unreachable!("handled in encode_region")
@@ -327,7 +404,8 @@ impl<'a> AliveEncodeCtx<'a> {
             let defined =
                 self.builder
                     .define_bv(&format!("{}_gm{nid}_o{i}", self.prefix), bits, &val_e);
-            merged_outs.push(self.sym(defined, poison_e));
+            let poison_def = self.define_bool(&format!("{}_gm{nid}_p{i}", self.prefix), &poison_e);
+            merged_outs.push(self.sym(defined, poison_def));
         }
         self.tuple_outs.insert(nid, merged_outs);
 
@@ -347,7 +425,10 @@ impl<'a> AliveEncodeCtx<'a> {
             let cond = bveq(&sp.val_smt, &bv_u64(k as u64, bits));
             ub_e = smt_ite(&cond, &br_ubs[k], &ub_e);
         }
-        Ok(smt_or(&[sp.poison_smt, ub_e]))
+        Ok(self.define_bool(
+            &format!("{}_gm{nid}_ub", self.prefix),
+            &smt_or(&[sp.poison_smt, ub_e]),
+        ))
     }
 
     fn encode_theta(
@@ -376,8 +457,16 @@ impl<'a> AliveEncodeCtx<'a> {
             let cont = b_outs
                 .first()
                 .ok_or_else(|| TvError::InvalidIr(format!("Theta {nid} empty body")))?;
-            self.record_ub(&mut theta_ub, &combine_smt_and(&active, &b_ub));
-            self.record_ub(&mut theta_ub, &combine_smt_and(&active, &cont.poison_smt));
+            self.record_ub(
+                &format!("{}_th{nid}_s{step}_ub0", self.prefix),
+                &mut theta_ub,
+                &combine_smt_and(&active, &b_ub),
+            );
+            self.record_ub(
+                &format!("{}_th{nid}_s{step}_ub1", self.prefix),
+                &mut theta_ub,
+                &combine_smt_and(&active, &cont.poison_smt),
+            );
             for slot in 0..pre_mems.len() {
                 let nm = smt_ite(&active, &self.mems[slot], &pre_mems[slot]);
                 self.mems[slot] = self
@@ -392,10 +481,13 @@ impl<'a> AliveEncodeCtx<'a> {
                         bits,
                         &nv,
                     );
-                    cur.poison_smt = smt_ite(&active, &next_v.poison_smt, &cur.poison_smt);
+                    let np = smt_ite(&active, &next_v.poison_smt, &cur.poison_smt);
+                    cur.poison_smt =
+                        self.define_bool(&format!("{}_th{nid}_s{step}_p{i}", self.prefix), &np);
                 }
             }
-            active = combine_smt_and(&active, &bvne(&cont.val_smt, &bv_u64(0, bits)));
+            let next_act = combine_smt_and(&active, &bvne(&cont.val_smt, &bv_u64(0, bits)));
+            active = self.define_bool(&format!("{}_th{nid}_s{step}_act", self.prefix), &next_act);
         }
         self.bounds_preconds.push(smt_not(&active));
         let outs = (0..output_tys.len())
@@ -419,7 +511,7 @@ impl<'a> AliveEncodeCtx<'a> {
                     output_tys,
                 } => {
                     let g_ub = self.encode_gamma(nid, *pred, inputs, branches, output_tys)?;
-                    self.record_ub(&mut region_ub, &g_ub);
+                    self.record_ub(&format!("{}_ub{nid}", self.prefix), &mut region_ub, &g_ub);
                     self.zero_sym()
                 }
                 Op::Theta {
@@ -428,7 +520,7 @@ impl<'a> AliveEncodeCtx<'a> {
                     output_tys,
                 } => {
                     let t_ub = self.encode_theta(nid, inputs, *body, output_tys)?;
-                    self.record_ub(&mut region_ub, &t_ub);
+                    self.record_ub(&format!("{}_ub{nid}", self.prefix), &mut region_ub, &t_ub);
                     self.zero_sym()
                 }
                 Op::Project { owner, index } => self
@@ -474,6 +566,7 @@ pub fn encode_alive_function(
         tuple_outs: BTreeMap::new(),
         bounds_preconds: Vec::new(),
         call_sites: Vec::new(),
+        bool_atoms: HashSet::new(),
     };
     let mut s_idx = 0usize;
     for (idx, &arg_id) in func.regions[func.root_region].arguments.iter().enumerate() {

@@ -3,8 +3,8 @@
 use crate::asm::backend_common::{begin_witness_block, mal_bin, record_witness_insn};
 use crate::asm::isle::{LoweredFunction, SelectedClass};
 use crate::ir::{
-    BlockLoweringWitness, CmpKind, DangerSignal, MachineOp, MachineOperand, NodeId, PhysReg,
-    RegClass,
+    BlockLoweringWitness, CmpKind, DangerSignal, ElemTy, MachineOp, MachineOperand, NodeId,
+    PhysReg, RegClass,
 };
 
 /// Stack-allocated fixed-capacity buffer for a single encoded x86_64 instruction.
@@ -469,10 +469,25 @@ impl X86Builder {
                 abi_idx += 1;
             }
         }
-        for &pr in &lf.scalar_param_regs {
+        let mut norm_gprs = Vec::new();
+        for (s_idx, &pr) in lf.scalar_param_regs.iter().enumerate() {
             if pr.class == RegClass::Gpr {
                 rec(pr, abi_idx);
                 abi_idx += 1;
+                if let Some(&ty) = lf.scalar_param_tys.get(s_idx)
+                    && matches!(
+                        ty,
+                        ElemTy::I8
+                            | ElemTy::U8
+                            | ElemTy::I16
+                            | ElemTy::U16
+                            | ElemTy::I32
+                            | ElemTy::U32
+                            | ElemTy::Bool
+                    )
+                {
+                    norm_gprs.push((pr, ty));
+                }
             } else if pr.class == RegClass::Vec && xmm_idx < 8 {
                 vec_moves.push((map_vec(pr, self.max_vecs), xmm_idx as u8));
                 xmm_idx += 1;
@@ -484,6 +499,16 @@ impl X86Builder {
             let disp = 16i32 + 8 * (i32::from(arg_index) - 6);
             let bytes = Self::encode_mem(&[], &[0x8B], map_gpr(pr), RBP, None, disp, true);
             self.emit_raw_insn(&bytes, MachineOp::StackArgLoad { dst: pr, arg_index }, None);
+        }
+        for (pr, ty) in norm_gprs {
+            let wop = MachineOp::Mov {
+                dst: pr,
+                src: MachineOperand::Reg(pr),
+            };
+            if ty == ElemTy::Bool {
+                self.emit_normalize_elem_ty(map_gpr(pr), ElemTy::U8, wop.clone(), None);
+            }
+            self.emit_normalize_elem_ty(map_gpr(pr), ty, wop, None);
         }
     }
 

@@ -1196,6 +1196,7 @@ pub struct LoweredFunction {
     pub reg_map: RegMap,
     pub blocks: Vec<LoweredBlock>,
     pub scalar_param_regs: Vec<PhysReg>,
+    pub scalar_param_tys: Vec<ElemTy>,
     pub buf_count: usize,
     pub buf_elems: Vec<ElemTy>,
     pub buf_lanes: Vec<u16>,

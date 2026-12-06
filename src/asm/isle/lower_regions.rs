@@ -854,18 +854,15 @@ pub(super) fn build_lowered_function(
     has_theta: bool,
 ) -> LoweredFunction {
     let root = &func.regions[func.root_region];
-    let scalar_param_regs = root
-        .arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &arg_id)| {
-            let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
-                || func.nodes[arg_id].ty.is_mem_token();
-            (!is_buf)
-                .then(|| map.assignments.get(&arg_id).copied())
-                .flatten()
-        })
-        .collect();
+    let (mut scalar_param_regs, mut scalar_param_tys) = (Vec::new(), Vec::new());
+    for (i, &arg_id) in root.arguments.iter().enumerate() {
+        let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
+            || func.nodes[arg_id].ty.is_mem_token();
+        if !is_buf && let Some(&pr) = map.assignments.get(&arg_id) {
+            scalar_param_regs.push(pr);
+            scalar_param_tys.push(func.nodes[arg_id].ty);
+        }
+    }
     LoweredFunction {
         name: func.name.clone(),
         profile,
@@ -873,6 +870,7 @@ pub(super) fn build_lowered_function(
         reg_map: map.clone(),
         blocks,
         scalar_param_regs,
+        scalar_param_tys,
         buf_count: func.bufs.len(),
         buf_elems: func.bufs.iter().map(|b| b.elem_ty).collect(),
         buf_lanes: func.bufs.iter().map(|b| b.lanes).collect(),

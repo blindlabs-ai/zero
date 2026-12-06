@@ -68,12 +68,24 @@ pub(super) fn parse_mir_const_with_consts(
     {
         return Ok(MirOperand::ConstInt(i64::from(ch as u32), ElemTy::U32));
     }
-    if let Some(f_s) = s.strip_suffix("_f32") {
-        let f: f32 = f_s
-            .replace('_', "")
-            .parse()
-            .map_err(|_| FrontendError::new(format!("bad f32 const: {s}")))?;
-        return Ok(MirOperand::ConstF32(f.to_bits()));
+    if let Some(f_s) = s.strip_suffix("_f32").or_else(|| s.strip_suffix("f32")) {
+        if let Ok(f) = f_s.replace('_', "").parse::<f32>() {
+            return Ok(MirOperand::ConstF32(f.to_bits()));
+        }
+        if f_s.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-') {
+            return Err(FrontendError::new(format!("bad f32 const: {s}")));
+        }
+    }
+    if let Some(f_s) = s.strip_suffix("_f64").or_else(|| s.strip_suffix("f64"))
+        && f_s.replace('_', "").parse::<f64>().is_ok()
+    {
+        return if permissive {
+            Ok(MirOperand::ConstOpaque)
+        } else {
+            Err(FrontendError::new(format!(
+                "unsupported f64 MIR constant: {s}"
+            )))
+        };
     }
     if let Some((num_s, ty_s)) = s.rsplit_once('_')
         && let Some(ty) = ElemTy::from_rust_name(ty_s)

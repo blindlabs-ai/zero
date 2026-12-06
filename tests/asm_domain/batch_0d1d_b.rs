@@ -337,6 +337,7 @@ fn law_w8_unseen_synth_and_adversarial_a_b_c() {
             ],
         }],
         scalar_param_regs: vec![],
+        scalar_param_tys: vec![],
         buf_count: 1,
         buf_elems: vec![I64],
         buf_lanes: vec![8],

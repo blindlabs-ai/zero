@@ -371,6 +371,14 @@ pub(super) fn emit_host_effect_call(
     state: &mut LowerState,
 ) -> Result<(), FrontendError> {
     let mut fx_args = Vec::with_capacity(args.len());
+    let method = super::iter::mir_callee_method(callee);
+    let preserve_float_args = (!callee.is_empty() && !callee.contains("::"))
+        || ctx.fn_index.contains_key(callee)
+        || ctx.fn_index.contains_key(method)
+        || ctx
+            .fn_index
+            .keys()
+            .any(|k| super::iter::mir_callee_method(k) == method);
     for a in args {
         if let Ok(buf_id) = resolve_operand_buf(a, state) {
             fx_args.push(ctx.op(region, ElemTy::Ptr, Op::BufPtr(buf_id)));
@@ -386,7 +394,11 @@ pub(super) fn emit_host_effect_call(
                 _ => {
                     let mut nodes = Vec::new();
                     val.collect_nodes(&mut nodes);
-                    for (nid, _) in nodes.into_iter().filter(|(_, ty)| !ty.is_float()).take(2) {
+                    for (nid, _) in nodes
+                        .into_iter()
+                        .filter(|(_, ty)| preserve_float_args || !ty.is_float())
+                        .take(2)
+                    {
                         fx_args.push(nid);
                     }
                 }

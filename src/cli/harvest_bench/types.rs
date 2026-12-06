@@ -11,8 +11,8 @@ use crate::ir::Function;
 /// Default path to the `H_50` blind-holdout SHA-256 hash list.
 pub const DEFAULT_HOLDOUT_SHA256_PATH: &str = "/tmp/zero_top5000/holdout_names.sha256";
 
-/// Default path to the `E_987` retired exclusion crate/name list.
-pub const DEFAULT_EXCLUSIONS_TXT_PATH: &str = "/tmp/holdout26_exclusions.txt";
+/// Default path to the `E_997` retired exclusion crate/name list.
+pub const DEFAULT_EXCLUSIONS_TXT_PATH: &str = "/tmp/holdout28_exclusions.txt";
 
 /// Stratified benchmark bucket based on complexity and control/vector structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -54,9 +54,13 @@ pub enum FailureClass {
     ZeroLocalRegAllocSpill,
     ZeroSimdVectorizeMiss,
     FrontendLoweringGap,
+    PreconditionTimeout,
+    ConstantOutput,
+    Sub64SignedAbiMismatch,
+    ParityMismatch,
 }
 
-const FAILURE_CLASS_NAMES: [&str; 7] = [
+const FAILURE_CLASS_NAMES: [&str; 11] = [
     "Pass",
     "RustcIsaFloor",
     "ZeroAbiPrologueOverhead",
@@ -64,6 +68,10 @@ const FAILURE_CLASS_NAMES: [&str; 7] = [
     "ZeroLocalRegAllocSpill",
     "ZeroSimdVectorizeMiss",
     "FrontendLoweringGap",
+    "PreconditionTimeout",
+    "ConstantOutput",
+    "Sub64SignedAbiMismatch",
+    "ParityMismatch",
 ];
 
 impl FailureClass {
@@ -150,6 +158,22 @@ pub struct HarvestSelectionResult {
     pub count_l: usize,
 }
 
+/// Measured raw output from executing the symmetric C driver.
+#[derive(Clone, Debug)]
+pub struct ExecutedKernelMetrics {
+    pub id: String,
+    pub zero_ns: f64,
+    pub rustc_ns: f64,
+    pub alloc_bytes: usize,
+    pub parity_failures: usize,
+    pub zero_insns: usize,
+    pub rustc_insns: usize,
+    pub rustc_has_ymm: bool,
+    pub timed_out: bool,
+    pub constant_output: bool,
+    pub first_err: String,
+}
+
 /// Measured timing, parity, and taxonomy row for one harvested kernel.
 #[derive(Clone, Debug)]
 pub struct HarvestRow {
@@ -166,6 +190,7 @@ pub struct HarvestRow {
     pub alloc_bytes: usize,
     pub parity_failures: usize,
     pub failure_class: FailureClass,
+    pub detail: String,
 }
 
 /// Full stratified benchmark report and hard-gate verdict.

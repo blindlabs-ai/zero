@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::archive::{EmitArchiveConfig, emit_archive_bundle};
+use super::archive::{
+    EmitArchiveConfig, WholeModuleArchiveConfig, emit_archive_bundle, emit_whole_module_archive,
+};
 use super::audit_fmt::{self, OutputFormat, format_honest_audit};
 use super::offload_tier::audit_crate_offload;
 use crate::asm::ExecSpec;
@@ -66,7 +68,7 @@ enum CliAction {
     SomaExec(PathBuf, OutputFormat, bool),
     ClosedLoopAudit(Option<PathBuf>, OutputFormat),
     AuditSummary(PathBuf, bool),
-    EmitArchive(EmitArchiveConfig),
+    EmitArchive(EmitArchiveConfig, bool),
     ScorecardExt(ScorecardCliAction),
     HarvestExt(HarvestCliAction),
     ReplayExt(ReplayCliAction),
@@ -80,7 +82,7 @@ const USAGE: &str = "Usage:\n  \
  zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv]\n  \
  zero mir <file.rs>\n  \
  zero audit <path> [--json]\n  \
- zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--fn <name>]\n  \
+ zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
  zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
@@ -269,7 +271,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 json,
             ))
         }
-        "emit-archive" => Ok(CliAction::EmitArchive(parse_emit_archive_args(args)?)),
+        "emit-archive" => {
+            let (c, wm) = parse_emit_flags(args)?;
+            Ok(CliAction::EmitArchive(c, wm))
+        }
         "verify" => {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `verify`")?);
             let (mut c, mut fe, mut tv) = (ArgCur(args, 3), FrontendMode::Fast, false);
@@ -856,9 +861,9 @@ pub(super) fn main_entry() -> ExitCode {
             "audit",
             ok(run_audit_summary_cli(&p, j).map(|s| println!("{s}"))),
         ),
-        CliAction::EmitArchive(cfg) => exit_of(
+        CliAction::EmitArchive(cfg, wm) => exit_of(
             "emit-archive",
-            ok(run_emit_archive_cli(&cfg).map(|s| println!("{s}"))),
+            ok(run_emit_mode(&cfg, wm).map(|s| println!("{s}"))),
         ),
         CliAction::ScorecardExt(x) => {
             exit_of("scorecard", ok(run_scorecard_cli_action(x, &ws_root())))
@@ -870,8 +875,13 @@ pub(super) fn main_entry() -> ExitCode {
 
 /// Parses `zero emit-archive` arguments.
 pub fn parse_emit_archive_args(args: &[String]) -> Result<EmitArchiveConfig, String> {
+    parse_emit_flags(args).map(|(c, _)| c)
+}
+
+fn parse_emit_flags(args: &[String]) -> Result<(EmitArchiveConfig, bool), String> {
     let (mut src, mut out_dir, mut lib) = (None, None, "zero_kernels".to_owned());
-    let (mut tv, mut cargo, mut fns, mut c) = (false, false, Vec::new(), ArgCur(args, 2));
+    let (mut tv, mut cargo, mut wm, mut fns, mut c) =
+        (false, false, false, Vec::new(), ArgCur(args, 2));
     while let Some(a) = c.cur() {
         match a {
             "--src" => src = Some(PathBuf::from(c.val(a, "<path>")?)),
@@ -886,20 +896,22 @@ pub fn parse_emit_archive_args(args: &[String]) -> Result<EmitArchiveConfig, Str
             }
             "--tv" => (tv, c.1) = (true, c.1 + 1),
             "--cargo-directives" => (cargo, c.1) = (true, c.1 + 1),
+            "--whole-module" => (wm, c.1) = (true, c.1 + 1),
             o => return Err(format!("unknown flag `{o}`")),
         }
     }
     let src = src.ok_or("emit-archive requires --src <path>")?;
     let out_dir = out_dir.ok_or("emit-archive requires --out <dir>")?;
     super::archive::check_ident(&lib)?;
-    Ok(EmitArchiveConfig {
+    let cfg = EmitArchiveConfig {
         src,
         out_dir,
         lib_name: lib,
         verify_tv: tv,
         cargo_directives: cargo,
         fn_filter: fns,
-    })
+    };
+    Ok((cfg, wm))
 }
 
 /// Runs `zero audit <path>` and formats crisp developer text or structured JSON.
@@ -909,7 +921,15 @@ pub fn run_audit_summary_cli(path: &Path, json: bool) -> Result<String, String> 
 
 /// Runs `zero emit-archive` and returns stdout status lines.
 pub fn run_emit_archive_cli(cfg: &EmitArchiveConfig) -> Result<String, String> {
-    let res = emit_archive_bundle(cfg)?;
+    run_emit_mode(cfg, false)
+}
+
+fn run_emit_mode(cfg: &EmitArchiveConfig, wm: bool) -> Result<String, String> {
+    let res = if wm {
+        emit_whole_module_archive(&WholeModuleArchiveConfig::from_base(cfg.clone()))?.bundle
+    } else {
+        emit_archive_bundle(cfg)?
+    };
     let mut out = String::new();
     if cfg.cargo_directives {
         let abs = fs::canonicalize(&cfg.out_dir).unwrap_or_else(|_| cfg.out_dir.clone());

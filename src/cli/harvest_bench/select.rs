@@ -1,4 +1,4 @@
-//! Stratified pure-kernel corpus harvester with fail-closed `H_50 + E_987` exclusion membrane.
+//! Stratified pure-kernel corpus harvester with fail-closed `H_50 + exclusions` membrane.
 
 #![forbid(unsafe_code)]
 
@@ -12,13 +12,15 @@ use crate::audit::scanner::{load_crate_sources, scan_module_items};
 use crate::cli::bench_h2h::TempDirGuard;
 use crate::cli::h2h_zipf::splitmix64;
 use crate::cli::offload_tier::{
-    compile_and_classify_native_elf, function_has_host_effects, module_consts, parse_scanned_fn,
+    compile_and_classify_native_elf, function_has_host_effects, parse_scanned_fn,
 };
 use crate::cli::verify_x86_bundle_bytes;
+use crate::fe::parse_rust_fn_permissive;
 use crate::ir::closed_loop::function_structural_hash;
 use crate::ir::util::sha256_hex;
 use crate::ir::{BufAccess, Function, Op};
 
+use super::taxonomy::is_supported_harvest_sig;
 use super::types::{HarvestBenchConfig, HarvestSelectionResult, HarvestedKernel, Stratum};
 
 static HARVEST_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -156,7 +158,7 @@ impl ExclusionMembrane {
         }
         if let Some(hit) = self.check_e987_hit(candidate) {
             return Err(format!(
-                "exclusion membrane blocked `{candidate}` (matched E_987 entry `{hit}`)"
+                "exclusion membrane blocked `{candidate}` (matched exclusions entry `{hit}`)"
             ));
         }
         Ok(())
@@ -305,16 +307,25 @@ impl PoolCollector {
             }
             let scan = scan_module_items(&src, true);
             let ls: Vec<&str> = src.lines().collect();
-            let consts = module_consts(&ls, &scan.fns);
+            let consts = super::harvest_module_consts(&src, &ls, &scan.fns);
             for sf in &scan.fns {
                 if self.quotas_saturated() {
                     break;
                 }
-                let Ok(func) = parse_scanned_fn(&src, &ls, &consts, sf, false) else {
+                let st = sf.doc_start_line.saturating_sub(1).min(ls.len());
+                let en = sf.end_line.min(ls.len());
+                let fn_source = ls[st..en].join("\n");
+                if super::has_unresolved_harvest_refs(&fn_source, &sf.short_name) {
+                    self.frontend_lowering_gaps += 1;
+                    continue;
+                }
+                let Ok(func) = parse_scanned_fn(&src, &ls, &consts, sf, false).or_else(|_| {
+                    parse_rust_fn_permissive(&format!("{consts}{fn_source}")).map_err(|e| e.message)
+                }) else {
                     self.frontend_lowering_gaps += 1;
                     continue;
                 };
-                if !is_pure_harvest_ir(&func) {
+                if !is_pure_harvest_ir(&func) || !is_supported_harvest_sig(&fn_source, &func) {
                     self.frontend_lowering_gaps += 1;
                     continue;
                 }
@@ -355,16 +366,6 @@ impl PoolCollector {
                     Stratum::LoopSimd => (self.l_pool.len(), self.target_l),
                 };
                 if cur_len >= target_cap {
-                    continue;
-                }
-                let st = sf.doc_start_line.saturating_sub(1).min(ls.len());
-                let en = sf.end_line.min(ls.len());
-                let fn_source = ls[st..en].join("\n");
-                if fn_source.contains("crate::")
-                    || fn_source.contains("super::")
-                    || fn_source.contains("Self")
-                {
-                    self.frontend_lowering_gaps += 1;
                     continue;
                 }
                 let idx = self.s_pool.len() + self.m_pool.len() + self.l_pool.len();

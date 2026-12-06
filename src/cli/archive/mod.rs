@@ -14,7 +14,7 @@ use crate::cli::scorecard::verify_workspace_lean_digests;
 use crate::cli::{CertifiedArtifact, CertifiedFunctionBundle, verify_x86_bundle_bytes};
 use crate::fe::parse_rust_module;
 use crate::ir::util::sha256_hex;
-use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, ProofTier};
+use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, ProofTier, RegionKind};
 use crate::opt::ir_util::remap_op_ids;
 use crate::tv::rvsdg_bv::encode_function_bv_bounded_with_bounds;
 use crate::tv::smt2::{smt_and, smt_not};
@@ -33,12 +33,17 @@ macro_rules! ensure {
 pub(super) use ensure;
 
 mod ar_codec;
+pub mod whole_module;
 mod wrapper;
 
 pub use super::bin_main::{parse_emit_archive_args, run_audit_summary_cli, run_emit_archive_cli};
 pub use ar_codec::{
     VerifiedArMember, VerifiedArchiveSummary, emit_unix_ar_archive, extract_elf64_global_symbols,
     verify_archive_against_manifest, verify_unix_ar_archive,
+};
+pub use whole_module::{
+    ArchiveEmitReport, WholeModuleArchiveConfig, emit_whole_module_archive,
+    emit_whole_module_archive_from_ir,
 };
 use wrapper::{gen_manifest, gen_wrapper};
 
@@ -67,6 +72,9 @@ pub struct EmittedKernelMeta {
     pub offload_tier: String,
     pub tcb_check_ns: u64,
     pub z3_ms: Option<u64>,
+    pub whole_module: bool,
+    pub calls_eliminated: usize,
+    pub alive_slice_verified: bool,
 }
 
 /// Result returned by [`emit_archive_bundle`].
@@ -87,17 +95,41 @@ pub(super) fn check_ident(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct KernelEntry {
-    meta: EmittedKernelMeta,
-    elf_bytes: Vec<u8>,
-    func: Function,
-    lowered: LoweredFunction,
-    fallback: String,
-    consts: String,
+pub(super) struct KernelEntry {
+    pub(super) meta: EmittedKernelMeta,
+    pub(super) elf_bytes: Vec<u8>,
+    pub(super) func: Function,
+    pub(super) lowered: LoweredFunction,
+    pub(super) fallback: String,
+    pub(super) helper_fallbacks: Vec<String>,
+    pub(super) consts: String,
+}
+
+const ARCHIVE_TV_TIMEOUT_MS: u64 = 2_500;
+const ARCHIVE_TV_U32_TIMEOUT_MS: u32 = 2_500;
+const ARCHIVE_TV_WALL_MS: u64 = 10_000;
+
+fn run_bundle_x86_tv_bounded(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport, String> {
+    let mut work = bundle.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let res = verify_x86_bundle_bytes(&mut work, ARCHIVE_TV_TIMEOUT_MS).map(|rep| (work, rep));
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(std::time::Duration::from_millis(ARCHIVE_TV_WALL_MS)) {
+        Ok(Ok((updated, rep))) => {
+            *bundle = updated;
+            Ok(rep)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!(
+            "Z3 byte-level TV wall budget exceeded ({ARCHIVE_TV_WALL_MS}ms)"
+        )),
+    }
 }
 
 fn verify_bundle_tv(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport, String> {
-    let err = match verify_x86_bundle_bytes(bundle, 15_000) {
+    let err = match run_bundle_x86_tv_bounded(bundle) {
         Ok(rep) => return Ok(rep),
         Err(e) if e.contains("exceeded max_unroll") && !bundle.lowered.has_theta => e,
         Err(e) => return Err(e),
@@ -134,7 +166,8 @@ fn verify_bundle_tv(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport
     b.assert(&smt_not(&smt_and(&eqs)));
     ensure!(
         matches!(
-            b.check_sat().map_err(|e| format!("tv sat: {e}"))?,
+            b.check_sat_with_timeout(ARCHIVE_TV_U32_TIMEOUT_MS)
+                .map_err(|e| format!("tv sat: {e}"))?,
             TvVerdict::ProvenEquivalent
         ),
         "QF_BV unroll equiv failed"
@@ -142,8 +175,9 @@ fn verify_bundle_tv(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport
     let (CertifiedArtifact::X86Object(c) | CertifiedArtifact::X86Exec(c)) = &bundle.artifact else {
         return Err(err);
     };
-    let rep = verify_emitted_kernel_bytes(&t, &c.witness, &c.code_bytes, None, 15_000)
-        .map_err(|e| format!("Z3 TV: {e}"))?;
+    let rep =
+        verify_emitted_kernel_bytes(&t, &c.witness, &c.code_bytes, None, ARCHIVE_TV_TIMEOUT_MS)
+            .map_err(|e| format!("Z3 TV: {e}"))?;
     ensure!(
         matches!(rep.verdict, TvVerdict::ProvenEquivalent),
         "Z3 TV failed"
@@ -243,59 +277,113 @@ fn unroll_const_thetas(func: &Function, max_trip: usize) -> Option<Function> {
     Some(out)
 }
 
-/// Compiles verified kernels into `lib<name>.a`, `<name>.rs`, and `<name>_manifest.json`.
-pub fn emit_archive_bundle(cfg: &EmitArchiveConfig) -> Result<EmitArchiveResult, String> {
-    check_ident(&cfg.lib_name)?;
-    ensure!(cfg.src.exists(), "missing source");
-    verify_workspace_lean_digests(Path::new(env!("CARGO_MANIFEST_DIR")))?;
-    let files = collect_rust_files(&cfg.src, &[], true)?;
-    ensure!(!files.is_empty(), "no Rust files under src");
-    let selected = select_kernels(&files, &cfg.fn_filter)?;
-    ensure!(!selected.is_empty(), "no matching kernels to emit");
-    let mut entries = Vec::with_capacity(selected.len());
-    for (func, fallback, consts) in selected {
-        let (mut b, elf, assess) = compile_and_classify_native_elf(&func)?;
-        let tv = cfg
-            .verify_tv
-            .then(|| verify_bundle_tv(&mut b))
-            .transpose()?;
-        let CertifiedArtifact::X86Object(obj) = b.artifact else {
-            return Err("expected X86Object".into());
-        };
-        let sym = elf.symbols.first().ok_or("missing ELF sym")?.name.clone();
-        let tb = &b.proof.trust_boundary;
-        // Honest proof-tier label: never stamp `bit-exact-qfbv` unless Z3 QF_BV actually proved UNSAT.
-        let proof_tier = match tb.proof_tier {
-            ProofTier::BitExactQFBV => {
-                if tv.is_some() && tb.byte_tv_domain == "z3_qf_bv_emitted_bytes_unsat" {
-                    "bit-exact-qfbv"
-                } else {
-                    "tcb-verified-only"
-                }
+pub(super) fn compile_kernel_entry(
+    func: Function,
+    fallback: String,
+    consts: String,
+    verify_tv: bool,
+    whole_module: bool,
+    calls_eliminated: usize,
+    alive_slice_verified: bool,
+) -> Result<KernelEntry, String> {
+    let (mut b, elf, assess) = compile_and_classify_native_elf(&func)?;
+    let tv = verify_tv.then(|| verify_bundle_tv(&mut b)).transpose()?;
+    let CertifiedArtifact::X86Object(obj) = b.artifact else {
+        return Err("expected X86Object".into());
+    };
+    let sym = elf.symbols.first().ok_or("missing ELF sym")?.name.clone();
+    let tb = &b.proof.trust_boundary;
+    // Honest proof-tier label: never stamp `bit-exact-qfbv` unless Z3 QF_BV actually proved UNSAT.
+    let proof_tier = match tb.proof_tier {
+        ProofTier::BitExactQFBV => {
+            if tv.is_some() && tb.byte_tv_domain == "z3_qf_bv_emitted_bytes_unsat" {
+                "bit-exact-qfbv"
+            } else {
+                "tcb-verified-only"
             }
-            other => other.as_str(),
-        };
-        entries.push(KernelEntry {
-            meta: EmittedKernelMeta {
-                fn_name: func.name.clone(),
-                symbol_name: sym,
-                elf_sha256: sha256_hex(&obj.elf_bytes),
-                code_len: obj.witness.layout.code_len,
-                const_pool_len: obj.witness.layout.const_pool_len,
-                direct_insns: obj.direct_insns,
-                proof_tier: proof_tier.into(),
-                byte_tv_domain: tb.byte_tv_domain.clone(),
-                offload_tier: assess.tier.as_str().into(),
-                tcb_check_ns: b.tcb_check_ns,
-                z3_ms: tv.map(|r| r.z3_ms),
-            },
-            elf_bytes: obj.elf_bytes,
-            func,
-            lowered: b.lowered,
-            fallback,
-            consts,
-        });
+        }
+        other => other.as_str(),
+    };
+    Ok(KernelEntry {
+        meta: EmittedKernelMeta {
+            fn_name: func.name.clone(),
+            symbol_name: sym,
+            elf_sha256: sha256_hex(&obj.elf_bytes),
+            code_len: obj.witness.layout.code_len,
+            const_pool_len: obj.witness.layout.const_pool_len,
+            direct_insns: obj.direct_insns,
+            proof_tier: proof_tier.into(),
+            byte_tv_domain: tb.byte_tv_domain.clone(),
+            offload_tier: assess.tier.as_str().into(),
+            tcb_check_ns: b.tcb_check_ns,
+            z3_ms: tv.map(|r| r.z3_ms),
+            whole_module,
+            calls_eliminated,
+            alive_slice_verified,
+        },
+        elf_bytes: obj.elf_bytes,
+        func,
+        lowered: b.lowered,
+        fallback,
+        helper_fallbacks: Vec::new(),
+        consts,
+    })
+}
+
+pub(super) fn prune_unscheduled_nodes(func: &mut Function) {
+    let mut live = vec![false; func.nodes.len()];
+    for r in &func.regions {
+        for &id in r.arguments.iter().chain(&r.nodes) {
+            if let Some(s) = live.get_mut(id) {
+                *s = true;
+            }
+        }
     }
+    if live.iter().all(|&b| b) {
+        return;
+    }
+    let mut map = vec![None; func.nodes.len()];
+    let mut new_nodes = Vec::with_capacity(func.nodes.len());
+    for (old, node) in func.nodes.iter().enumerate() {
+        if live[old] {
+            let nid = new_nodes.len();
+            map[old] = Some(nid);
+            let mut cloned = node.clone();
+            cloned.id = nid;
+            new_nodes.push(cloned);
+        }
+    }
+    let remap = |id: usize| map.get(id).copied().flatten().unwrap_or(id);
+    for n in &mut new_nodes {
+        let _ = remap_op_ids(&mut n.op, remap);
+    }
+    for r in &mut func.regions {
+        match &mut r.kind {
+            RegionKind::GammaBranch { gamma_node, .. } => *gamma_node = remap(*gamma_node),
+            RegionKind::ThetaBody { theta_node } => *theta_node = remap(*theta_node),
+            RegionKind::Root => {}
+        }
+        for id in r
+            .arguments
+            .iter_mut()
+            .chain(&mut r.nodes)
+            .chain(&mut r.results)
+        {
+            *id = remap(*id);
+        }
+        if !r.proof_guards.is_empty() {
+            r.proof_guards = std::mem::take(&mut r.proof_guards)
+                .into_iter()
+                .filter_map(|(k, v)| Some((map.get(k).copied()??, map.get(v).copied()??)))
+                .collect();
+        }
+    }
+    func.nodes = new_nodes;
+}
+
+pub(super) fn build_verified_ar_bytes(
+    entries: &[KernelEntry],
+) -> Result<(Vec<u8>, String), String> {
     let ms: Vec<_> = entries
         .iter()
         .map(|e| (format!("{}.o", e.meta.symbol_name), &e.elf_bytes[..]))
@@ -303,6 +391,15 @@ pub fn emit_archive_bundle(cfg: &EmitArchiveConfig) -> Result<EmitArchiveResult,
     let refs: Vec<_> = ms.iter().map(|(n, b)| (n.as_str(), *b)).collect();
     let ar_bytes = emit_unix_ar_archive(&refs)?;
     let sha = verify_unix_ar_archive(&ar_bytes)?.archive_sha256;
+    Ok((ar_bytes, sha))
+}
+
+pub(super) fn write_archive_outputs(
+    cfg: &EmitArchiveConfig,
+    ar_bytes: &[u8],
+    sha: String,
+    entries: Vec<KernelEntry>,
+) -> Result<EmitArchiveResult, String> {
     fs::create_dir_all(&cfg.out_dir).map_err(|e| format!("mkdir: {e}"))?;
     let p = |s: &str| cfg.out_dir.join(format!("{}{s}", cfg.lib_name));
     let (ar_p, wr_p, mn_p) = (
@@ -311,7 +408,7 @@ pub fn emit_archive_bundle(cfg: &EmitArchiveConfig) -> Result<EmitArchiveResult,
         p("_manifest.json"),
     );
     let wr = |p: &Path, d: &[u8]| fs::write(p, d).map_err(|e| format!("write: {e}"));
-    wr(&ar_p, &ar_bytes)?;
+    wr(&ar_p, ar_bytes)?;
     wr(&wr_p, gen_wrapper(&cfg.lib_name, &entries)?.as_bytes())?;
     wr(
         &mn_p,
@@ -326,20 +423,56 @@ pub fn emit_archive_bundle(cfg: &EmitArchiveConfig) -> Result<EmitArchiveResult,
     })
 }
 
-fn select_kernels(
+/// Compiles verified kernels into `lib<name>.a`, `<name>.rs`, and `<name>_manifest.json`.
+pub fn emit_archive_bundle(cfg: &EmitArchiveConfig) -> Result<EmitArchiveResult, String> {
+    check_ident(&cfg.lib_name)?;
+    ensure!(cfg.src.exists(), "missing source");
+    verify_workspace_lean_digests(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let files = collect_rust_files(&cfg.src, &[], true)?;
+    ensure!(!files.is_empty(), "no Rust files under src");
+    let (selected, helpers) = select_kernels(&files, &cfg.fn_filter)?;
+    ensure!(!selected.is_empty(), "no matching kernels to emit");
+    let mut entries = Vec::with_capacity(selected.len());
+    for (idx, (func, fallback, consts)) in selected.into_iter().enumerate() {
+        let mut entry =
+            compile_kernel_entry(func, fallback, consts, cfg.verify_tv, false, 0, false)?;
+        if idx == 0 {
+            entry.helper_fallbacks = helpers.clone();
+        }
+        entries.push(entry);
+    }
+    let (ar_bytes, sha) = build_verified_ar_bytes(&entries)?;
+    write_archive_outputs(cfg, &ar_bytes, sha, entries)
+}
+
+pub(super) struct ScannedFnItem {
+    pub(super) sf: ScannedFn,
+    pub(super) fb: String,
+    pub(super) tagged: bool,
+    pub(super) selected: bool,
+}
+
+pub(super) struct ScannedSourceFile {
+    pub(super) src: String,
+    pub(super) consts: String,
+    pub(super) items: Vec<ScannedFnItem>,
+}
+
+pub(super) fn is_zdoc(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("///")
+        .map(str::trim)
+        .is_some_and(|d| d == "@zero" || d.starts_with("@zero ") || d.starts_with("@domain"))
+}
+
+pub(super) fn scan_filtered_sources(
     files: &[PathBuf],
     filter: &[String],
-) -> Result<Vec<(Function, String, String)>, String> {
-    let zdoc = |l: &str| {
-        l.trim()
-            .strip_prefix("///")
-            .map(str::trim)
-            .is_some_and(|d| d == "@zero" || d.starts_with("@zero ") || d.starts_with("@domain"))
-    };
+) -> Result<(Vec<ScannedSourceFile>, Vec<String>, bool), String> {
     let has_tag = |ls: &[&str], sf: &ScannedFn| {
         ls[sf.doc_start_line.saturating_sub(1).min(ls.len())..sf.line.min(ls.len())]
             .iter()
-            .any(|l| zdoc(l))
+            .any(|l| is_zdoc(l))
     };
     let mut parsed = Vec::with_capacity(files.len());
     let mut any_tag = false;
@@ -351,40 +484,95 @@ fn select_kernels(
         parsed.push((src, scan));
     }
     let fset: BTreeSet<&str> = filter.iter().map(String::as_str).collect();
-    let (mut matched, mut seen, mut out) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    let (mut matched, mut seen, mut out, mut candidates) = (
+        BTreeSet::new(),
+        BTreeSet::new(),
+        Vec::with_capacity(parsed.len()),
+        Vec::new(),
+    );
+    let mut needed_src = String::new();
 
     for (src, scan) in parsed {
-        if scan.fns.is_empty() && filter.is_empty() && !any_tag {
-            parse_rust_module(&src).map_err(|e| format!("parse failed: {e}"))?;
-            continue;
-        }
         let ls: Vec<&str> = src.lines().collect();
         let consts = module_consts(&ls, &scan.fns);
-        for sf in &scan.fns {
-            if !fset.is_empty() {
-                if !fset.contains(sf.short_name.as_str()) && !fset.contains(sf.full_name.as_str()) {
-                    continue;
-                }
-                matched.insert(sf.short_name.clone());
-            } else if any_tag && !has_tag(&ls, sf) {
-                continue;
-            }
+        needed_src.push_str(&consts);
+        let mut items = Vec::with_capacity(scan.fns.len());
+        for sf in scan.fns {
             let st = sf.doc_start_line.saturating_sub(1).min(ls.len());
-            ensure!(
-                seen.insert(sf.short_name.clone()),
-                format!("duplicate kernel `{}`", sf.short_name)
-            );
-            let func = parse_scanned_fn(&src, &ls, &consts, sf, scan.fns.len() > 1)?;
             let fb: String = ls[st..sf.end_line.min(ls.len())]
                 .iter()
-                .filter(|l| !zdoc(l))
+                .filter(|l| !is_zdoc(l))
                 .flat_map(|l| [*l, "\n"])
                 .collect();
-            out.push((func, fb, consts.clone()));
+            let tagged = has_tag(&ls, &sf);
+            let selected = if !fset.is_empty() {
+                (fset.contains(sf.short_name.as_str()) || fset.contains(sf.full_name.as_str())) && {
+                    matched.insert(sf.short_name.clone());
+                    true
+                }
+            } else {
+                !any_tag || tagged
+            };
+            if selected {
+                ensure!(
+                    seen.insert(sf.short_name.clone()),
+                    format!("duplicate kernel `{}`", sf.short_name)
+                );
+                needed_src.push_str(&fb);
+            } else if sf.short_name != "main" && !fb.contains("println!") {
+                candidates.push((sf.short_name.clone(), fb.clone()));
+            }
+            items.push(ScannedFnItem {
+                sf,
+                fb,
+                tagged,
+                selected,
+            });
         }
+        out.push(ScannedSourceFile { src, consts, items });
     }
     if let Some(req) = filter.iter().find(|req| !matched.contains(req.as_str())) {
         return Err(format!("requested --fn `{req}` not found"));
     }
-    Ok(out)
+    let mut helpers = Vec::new();
+    let mut used = vec![false; candidates.len()];
+    loop {
+        let mut added = false;
+        for (i, (name, fb)) in candidates.iter().enumerate() {
+            if !used[i] && needed_src.contains(name.as_str()) {
+                used[i] = true;
+                needed_src.push_str(fb);
+                helpers.push(fb.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Ok((out, helpers, any_tag))
+}
+
+fn select_kernels(
+    files: &[PathBuf],
+    filter: &[String],
+) -> Result<(Vec<(Function, String, String)>, Vec<String>), String> {
+    let (scanned, helpers, any_tag) = scan_filtered_sources(files, filter)?;
+    let mut out = Vec::new();
+    for file in scanned {
+        if file.items.is_empty() && filter.is_empty() && !any_tag {
+            parse_rust_module(&file.src).map_err(|e| format!("parse failed: {e}"))?;
+            continue;
+        }
+        let ls: Vec<&str> = file.src.lines().collect();
+        let multi = file.items.len() > 1;
+        for item in file.items {
+            if !item.selected {
+                continue;
+            }
+            let func = parse_scanned_fn(&file.src, &ls, &file.consts, &item.sf, multi)?;
+            out.push((func, item.fb, file.consts.clone()));
+        }
+    }
+    Ok((out, helpers))
 }

@@ -227,6 +227,7 @@ mod v040_asm_iia_killswitch1 {
             primary_class: SelectedClass::Scalar64,
             reg_map,
             blocks,
+            scalar_param_tys: vec![ElemTy::I64; scalar_param_regs.len()],
             scalar_param_regs,
             buf_count,
             buf_elems: vec![ElemTy::I64; buf_count],

@@ -131,8 +131,13 @@ pub(crate) fn check_sat_with_partition(
             }
             TvVerdict::Counterexample(model) => return Ok(TvVerdict::Counterexample(model)),
             TvVerdict::Unknown(_) => {
-                let refined =
-                    build_refined_partition_slices(builder, z3_path, &partition[pos..], &goal)?;
+                let refined = build_refined_partition_slices(
+                    builder,
+                    z3_path,
+                    effective_ms,
+                    &partition[pos..],
+                    &goal,
+                )?;
                 return builder.check_sat_slices_with_z3(z3_path, effective_ms, &refined);
             }
         }
@@ -168,8 +173,9 @@ fn expr_refs_any(expr: &str, targets: &HashSet<String>) -> bool {
         .any(|tok| targets.contains(tok))
 }
 
-fn extract_pure_bv_context(builder: &SmtBuilder) -> PureBvContext {
-    let body = builder.render_body(LEMMA_PROBE_TIMEOUT_MS);
+fn extract_pure_bv_context(builder: &SmtBuilder, timeout_ms: u32) -> PureBvContext {
+    let bounded_ms = timeout_ms.min(LEMMA_PROBE_TIMEOUT_MS);
+    let body = builder.render_body(bounded_ms);
     let mut decls: Vec<(String, String)> = Vec::new();
     let mut decl_map: HashMap<String, usize> = HashMap::new();
     let mut defs: Vec<(String, String)> = Vec::new();
@@ -263,7 +269,8 @@ fn extract_pure_bv_context(builder: &SmtBuilder) -> PureBvContext {
     let mut candidates = ite_cands;
     candidates.extend(input_cands);
 
-    let mut header = format!("(set-logic QF_BV)\n(set-option :timeout {LEMMA_PROBE_TIMEOUT_MS})\n");
+    let bounded_ms = timeout_ms.min(LEMMA_PROBE_TIMEOUT_MS);
+    let mut header = format!("(set-logic QF_BV)\n(set-option :timeout {bounded_ms})\n");
     for (name, sort) in &decls {
         if !depends_on_arr.contains(name) {
             header.push_str(&format!("(declare-const {name} {sort})\n"));
@@ -295,9 +302,15 @@ fn certify_partition_lemmas(
     builder: &SmtBuilder,
     z3_path: Option<&Path>,
     cells: &[String],
+    timeout_ms: u32,
 ) -> Result<Vec<Option<Vec<String>>>, TvError> {
+    if timeout_ms == 0 {
+        return Err(TvError::InvalidIr(
+            "certify_partition_lemmas fail-closed: timeout_ms must be > 0".to_owned(),
+        ));
+    }
     let mut results: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); cells.len()];
-    let ctx = extract_pure_bv_context(builder);
+    let ctx = extract_pure_bv_context(builder, timeout_ms);
     let active: Vec<usize> = cells
         .iter()
         .enumerate()
@@ -325,15 +338,24 @@ fn certify_partition_lemmas(
         .filter(|l| !l.is_empty())
         .collect();
     if st1a.len() != active.len() {
-        return Ok(results);
+        return Err(TvError::Z3Protocol(format!(
+            "certify_partition_lemmas step 1a expected {} statuses, got {} (`{}`)",
+            active.len(),
+            st1a.len(),
+            out1a.trim()
+        )));
     }
 
     let mut sat_indices = Vec::new();
     for (&cell_idx, &status) in active.iter().zip(st1a.iter()) {
-        if status == "unsat" {
-            results[cell_idx] = None;
-        } else if status == "sat" {
-            sat_indices.push(cell_idx);
+        match status {
+            "unsat" => results[cell_idx] = None,
+            "sat" => sat_indices.push(cell_idx),
+            other => {
+                return Err(TvError::Z3Protocol(format!(
+                    "certify_partition_lemmas fail-closed on cell {cell_idx}: `{other}`"
+                )));
+            }
         }
     }
     if sat_indices.is_empty() || ctx.candidates.is_empty() {
@@ -374,7 +396,12 @@ fn certify_partition_lemmas(
         }
     }
     if models.len() != sat_indices.len() {
-        return Ok(results);
+        return Err(TvError::Z3Protocol(format!(
+            "certify_partition_lemmas step 1b expected {} models, got {} (`{}`)",
+            sat_indices.len(),
+            models.len(),
+            out1b.trim()
+        )));
     }
 
     // Step 2: certify each candidate lemma by proving its negation is `unsat`.
@@ -412,13 +439,26 @@ fn certify_partition_lemmas(
         .filter(|l| !l.is_empty())
         .collect();
     if st2.len() != probes.len() {
-        return Ok(results);
+        return Err(TvError::Z3Protocol(format!(
+            "certify_partition_lemmas step 2 expected {} statuses, got {} (`{}`)",
+            probes.len(),
+            st2.len(),
+            out2.trim()
+        )));
     }
     for ((cell_idx, lemma), status) in probes.into_iter().zip(st2.into_iter()) {
-        if status == "unsat"
-            && let Some(vec) = &mut results[cell_idx]
-        {
-            vec.push(lemma);
+        match status {
+            "unsat" => {
+                if let Some(vec) = &mut results[cell_idx] {
+                    vec.push(lemma);
+                }
+            }
+            "sat" => {}
+            other => {
+                return Err(TvError::Z3Protocol(format!(
+                    "certify_partition_lemmas fail-closed on probe for cell {cell_idx}: `{other}`"
+                )));
+            }
         }
     }
     Ok(results)
@@ -427,10 +467,11 @@ fn certify_partition_lemmas(
 fn build_refined_partition_slices(
     builder: &SmtBuilder,
     z3_path: Option<&Path>,
+    timeout_ms: u32,
     cells: &[String],
     goal: &str,
 ) -> Result<Vec<String>, TvError> {
-    let certified = certify_partition_lemmas(builder, z3_path, cells)?;
+    let certified = certify_partition_lemmas(builder, z3_path, cells, timeout_ms)?;
     let mut refined = Vec::new();
     for (cell, maybe_lemmas) in cells.iter().zip(certified.into_iter()) {
         let Some(lemmas) = maybe_lemmas else {
@@ -704,9 +745,13 @@ mod tests {
         let cell_ge5 = bvuge(&n, &bv_u64(5, 64));
         let cell_lt5 = crate::tv::smt2::bvult(&n, &bv_u64(5, 64));
 
-        let certified =
-            certify_partition_lemmas(&builder, None, &[cell_ge5.clone(), cell_lt5.clone()])
-                .expect("certify");
+        let certified = certify_partition_lemmas(
+            &builder,
+            None,
+            &[cell_ge5.clone(), cell_lt5.clone()],
+            LEMMA_PROBE_TIMEOUT_MS,
+        )
+        .expect("certify");
         let lemmas_ge5 = certified[0].as_ref().expect("cell_ge5 is feasible");
         assert!(
             lemmas_ge5.iter().any(|l| l == &bvne(&n, &bv_u64(0, 64))),
@@ -721,7 +766,8 @@ mod tests {
         // whereas under `n == 5` (`m == 5` IS certified), a buggy target `m != 6` MUST stay SAT (`assert_ne!`).
         let cell_eq5 = bveq(&n, &bv_u64(5, 64));
         let certified_eq5 =
-            certify_partition_lemmas(&builder, None, &[cell_eq5.clone()]).expect("certify eq5");
+            certify_partition_lemmas(&builder, None, &[cell_eq5.clone()], LEMMA_PROBE_TIMEOUT_MS)
+                .expect("certify eq5");
         let lemmas_eq5 = certified_eq5[0].as_ref().expect("cell_eq5 is feasible");
         assert!(
             lemmas_eq5.iter().any(|l| l == &bveq(&m, &bv_u64(5, 64))),
@@ -729,13 +775,46 @@ mod tests {
         );
 
         let buggy_goal = bvne(&m, &bv_u64(6, 64));
-        let refined_bug =
-            build_refined_partition_slices(&builder, None, &[cell_ge5, cell_lt5], &buggy_goal)
-                .expect("refined");
+        let refined_bug = build_refined_partition_slices(
+            &builder,
+            None,
+            LEMMA_PROBE_TIMEOUT_MS,
+            &[cell_ge5, cell_lt5],
+            &buggy_goal,
+        )
+        .expect("refined");
         let bug_verdict = builder
             .check_sat_slices_with_z3(None, 4_000, &refined_bug)
             .expect("z3");
         assert_ne!(bug_verdict, TvVerdict::ProvenEquivalent);
         assert!(matches!(bug_verdict, TvVerdict::Counterexample(_)));
+    }
+
+    #[test]
+    fn forced_1ms_z3_timeout_in_certify_partition_lemmas_fails_closed() {
+        use crate::tv::smt2::{bvadd, bvmul, bvor, bvudiv, bvurem};
+
+        let mut builder = SmtBuilder::new();
+        let x = builder.declare_bv("x", 64);
+        let y = builder.declare_bv("y", 64);
+        let yp1 = bvor(&y, &bv_u64(1, 64));
+        let lhs = bvadd(&bvmul(&bvudiv(&x, &yp1), &yp1), &bvurem(&x, &yp1));
+        let hard_cell = bvne(&lhs, &x);
+        let easy_cell = bveq(&x, &bv_u64(7, 64));
+
+        let err_0ms = certify_partition_lemmas(&builder, None, &[easy_cell.clone()], 0);
+        assert!(err_0ms.is_err(), "0ms timeout must fail closed");
+
+        let t0 = Instant::now();
+        let err_1ms = certify_partition_lemmas(&builder, None, &[hard_cell], 1);
+        assert!(
+            err_1ms.is_err(),
+            "forced 1ms Z3 timeout must fail closed with Err, got {err_1ms:?}"
+        );
+        assert!(t0.elapsed().as_secs() < 5, "1ms Z3 timeout must not hang");
+
+        let ok_easy = certify_partition_lemmas(&builder, None, &[easy_cell], 4_000);
+        assert!(ok_easy.is_ok());
+        assert_ne!(err_1ms.is_ok(), ok_easy.is_ok());
     }
 }

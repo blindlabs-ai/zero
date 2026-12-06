@@ -109,6 +109,7 @@ fn law_live_signed_barrett_4block_batches_u8_theta_and_gamma_cycles() {
         buf_readonly: vec![],
         buf_dyn_len: vec![],
         scalar_param_regs: vec![],
+        scalar_param_tys: vec![],
         return_tys: vec![],
         has_theta: false,
         blocks: vec![LoweredBlock {

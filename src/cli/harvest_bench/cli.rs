@@ -54,6 +54,12 @@ pub fn try_parse_harvest_cli(args: &[String]) -> Result<Option<HarvestCliAction>
                     .parse()
                     .map_err(|e| format!("invalid --max-crates `{raw}`: {e}"))?;
             }
+            "--exclusions" => {
+                cfg.exclusions_txt_path = PathBuf::from(next_arg(&mut it, "--exclusions")?);
+            }
+            "--holdout-sha256" => {
+                cfg.holdout_sha256_path = PathBuf::from(next_arg(&mut it, "--holdout-sha256")?);
+            }
             "--tv" => cfg.verify_tv = true,
             "--self-check" => cfg.self_check = true,
             "--inject-1bit-fault" => mutate_1bit = true,

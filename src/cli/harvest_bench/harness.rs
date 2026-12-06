@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,8 +12,8 @@ use crate::asm::LoweredFunction;
 use crate::cli::bench_h2h::{compile_rustc_src_to_staticlib, compile_zero_obj};
 use crate::ir::{BufAccess, ElemTy, Function, Op, RegClass};
 
-use super::taxonomy::disassemble_symbol_stats;
-use super::types::HarvestedKernel;
+use super::taxonomy::parse_harvest_driver_stdout;
+use super::types::{ExecutedKernelMetrics, HarvestedKernel};
 use super::{C_PREAMBLE, parse_orig_sig_types};
 
 const MAX_HARVEST_BUF_ELEMS: usize = 1024;
@@ -152,7 +151,13 @@ fn build_kernel_abi(func: &Function, lf: &LoweredFunction, fn_src: &str) -> Kern
             );
             let (is_mut, tr) = (
                 matches!(b.access, BufAccess::MutNoAlias),
-                b.elem_ty.rust_name(),
+                if oty.contains("usize") {
+                    "usize"
+                } else if oty.contains("isize") {
+                    "isize"
+                } else {
+                    b.elem_ty.rust_name()
+                },
             );
             let expr = if oty.contains(';') {
                 let n = b.known_len().unwrap_or(1);
@@ -338,7 +343,7 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
     }
     let _ = writeln!(
         s,
-        "    size_t perr = 0, abytes = 0; int sdiff = 0; uint64_t fsig = 0;\n    for (int v = 0; v < 10020; v++) {{\n        size_t len = EDGE_LEN[v % 12]; if (len < {}) len = {};",
+        "    size_t perr = 0, abytes = 0; int sdiff = 0, fv = -1; uint64_t fsig = 0, fa0 = 0, fz = 0, fr = 0;\n    for (int v = 0; v < 10020; v++) {{\n        size_t len = EDGE_LEN[v % 12]; if (len < {}) len = {};",
         abi.min_len, abi.min_len
     );
     for &(bid, ty, _, slen) in &bufs {
@@ -401,6 +406,19 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
         s,
         "        atomic_store_explicit(&g_alloc_bytes, 0, memory_order_relaxed); atomic_store_explicit(&g_alloc_armed, 1, memory_order_relaxed);"
     );
+    let first_in = abi
+        .params
+        .iter()
+        .find_map(|p| match p.kind {
+            AbiKind::Scalar { ty: ElemTy::F32 } if !p.c_name.is_empty() => {
+                Some(format!("(uint64_t)f32_b({})", p.c_name))
+            }
+            AbiKind::Scalar { .. } if !p.c_name.is_empty() => {
+                Some(format!("(uint64_t){}", p.c_name))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "0ULL".into());
     match abi.ret_ty {
         None => {
             let _ = writeln!(
@@ -410,7 +428,7 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
             if let Some(&(bid, ty, _, _)) = bufs.iter().find(|b| b.2) {
                 let _ = writeln!(
                     s,
-                    "        if (inj && v == 0 && bl_{bid} > 0) bz_{bid}[0] ^= 1;\n        uint64_t cs = (uint64_t)bz_{bid}[0]; if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;\n        if (memcmp(bz_{bid}, br_{bid}, bl_{bid} * sizeof({})) != 0) perr++;",
+                    "        if (inj && v == 0 && bl_{bid} > 0) bz_{bid}[0] ^= 1;\n        uint64_t cs = (uint64_t)bz_{bid}[0]; if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;\n        if (memcmp(bz_{bid}, br_{bid}, bl_{bid} * sizeof({})) != 0) {{ if (perr == 0) {{ fv = v; fa0 = {first_in}; fz = cs; fr = (uint64_t)br_{bid}[0]; }} perr++; }}",
                     c_ty(ty)
                 );
             }
@@ -422,7 +440,7 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
             );
             let _ = writeln!(
                 s,
-                "        if (inj && v == 0) rz = b_f32(f32_b(rz) ^ 1U);\n        if (!f32_ok(rz, rr)) perr++;\n        uint64_t cs = (uint64_t)f32_b(rz); if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;"
+                "        if (inj && v == 0) rz = b_f32(f32_b(rz) ^ 1U);\n        if (!f32_ok(rz, rr)) {{ if (perr == 0) {{ fv = v; fa0 = {first_in}; fz = (uint64_t)f32_b(rz); fr = (uint64_t)f32_b(rr); }} perr++; }}\n        uint64_t cs = (uint64_t)f32_b(rz); if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;"
             );
         }
         Some(rt) => {
@@ -433,7 +451,7 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
             );
             let _ = writeln!(
                 s,
-                "        if (inj && v == 0) rz = ({rct})(rz ^ 1);\n        if (rz != rr) perr++;\n        uint64_t cs = (uint64_t)rz; if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;"
+                "        if (inj && v == 0) rz = ({rct})(rz ^ 1);\n        if (rz != rr) {{ if (perr == 0) {{ fv = v; fa0 = {first_in}; fz = (uint64_t)rz; fr = (uint64_t)rr; }} perr++; }}\n        uint64_t cs = (uint64_t)rz; if (v == 0) fsig = cs; else if (cs != fsig) sdiff = 1;"
             );
         }
     }
@@ -441,7 +459,7 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
         if is_mut && abi.ret_ty.is_some() {
             let _ = writeln!(
                 s,
-                "        if (memcmp(bz_{bid}, br_{bid}, bl_{bid} * sizeof({})) != 0) perr++;",
+                "        if (memcmp(bz_{bid}, br_{bid}, bl_{bid} * sizeof({})) != 0) {{ if (perr == 0) {{ fv = v; fa0 = {first_in}; fz = (uint64_t)bz_{bid}[0]; fr = (uint64_t)br_{bid}[0]; }} perr++; }}",
                 c_ty(ty)
             );
         }
@@ -474,8 +492,8 @@ fn emit_kernel_c_runner(s: &mut String, k: &HarvestedKernel, abi: &KernelAbi, se
     );
     let _ = writeln!(
         s,
-        "    printf(\"HARV_ROW {} %.4f %.4f %zu %zu %d\\n\", median7(tz), median7(tr), abytes, perr, sdiff);\n}}",
-        k.id
+        "    if (perr > 0) printf(\"HARV_ERR {} %d 0x%016llx 0x%016llx 0x%016llx\\n\", fv, (unsigned long long)fa0, (unsigned long long)fz, (unsigned long long)fr);\n    printf(\"HARV_ROW {} %.4f %.4f %zu %zu %d\\n\", median7(tz), median7(tr), abytes, perr, sdiff);\n}}",
+        k.id, k.id
     );
 }
 
@@ -492,7 +510,11 @@ fn write_driver_c(
     }
     s.push_str("int main(int argc, char **argv) {\n    int inj = (argc > 1 && strcmp(argv[1], \"--inject-1bit-fault\") == 0);\n    volatile fn_probe_t fp_i = probe_id;\n    uint64_t acc = 1, d0 = now_ns();\n    for (uint64_t i = 0; i < 16384ULL; i++) acc ^= probe_id(i);\n    uint64_t d1 = now_ns(), i0 = now_ns();\n    for (uint64_t i = 0; i < 16384ULL; i++) acc ^= (*fp_i)(i);\n    uint64_t i1 = now_ns(); g_sink ^= acc;\n    printf(\"HARV_OVERHEAD %.4f\\n\", ((double)(i1 - i0) - (double)(d1 - d0)) / 16384.0);\n");
     for k in kernels {
-        let _ = writeln!(s, "    run_{}(inj);", k.id);
+        let _ = writeln!(
+            s,
+            "    {{ fflush(stdout); pid_t p = fork(); if (p == 0) {{ alarm(2); run_{}(inj); fflush(stdout); _exit(0); }} else if (p > 0) {{ int st = 0; if (waitpid(p, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) printf(\"HARV_TIMEOUT {} %d\\n\", WIFSIGNALED(st) ? WTERMSIG(st) : -1); }} else {{ run_{}(inj); }} }}",
+            k.id, k.id, k.id
+        );
     }
     s.push_str("    return 0;\n}\n");
     let p = out_dir.join("harvest_call_reg_driver.c");
@@ -513,21 +535,9 @@ pub fn emit_symmetric_call_reg_driver(
     write_driver_c(kernels, &abis, seed, out_dir)
 }
 
-/// Measured raw output from executing the symmetric C driver.
-#[derive(Clone, Debug)]
-pub struct ExecutedKernelMetrics {
-    pub id: String,
-    pub zero_ns: f64,
-    pub rustc_ns: f64,
-    pub alloc_bytes: usize,
-    pub parity_failures: usize,
-    pub zero_insns: usize,
-    pub rustc_insns: usize,
-    pub rustc_has_ymm: bool,
-}
-
-/// Compiles `zero` objects + `rustc -O3` staticlib + symmetric `call reg` C driver and executes it.
-pub fn compile_and_run_symmetric_harness(
+/// Compiles `zero` objects + `rustc -O3` staticlib + symmetric `call reg` C driver and executes
+/// the full campaign with per-kernel 2s watchdog isolation, returning all kernel outcomes.
+pub fn compile_and_run_symmetric_harness_campaign(
     kernels: &[HarvestedKernel],
     seed: u64,
     work_dir: &Path,
@@ -586,46 +596,34 @@ pub fn compile_and_run_symmetric_harness(
         ));
     }
 
-    let (mut ovh, mut rows) = (0.0_f64, BTreeMap::new());
-    for line in String::from_utf8_lossy(&run.stdout).lines() {
-        let p: Vec<&str> = line.split_whitespace().collect();
-        if p.len() == 2 && p[0] == "HARV_OVERHEAD" {
-            ovh = p[1].parse().unwrap_or(0.0);
-        } else if p.len() == 7 && p[0] == "HARV_ROW" {
-            let z: f64 = p[2].parse().map_err(|e| format!("zero_ns: {e}"))?;
-            let r: f64 = p[3].parse().map_err(|e| format!("rustc_ns: {e}"))?;
-            let ab: usize = p[4].parse().map_err(|e| format!("alloc: {e}"))?;
-            let pe: usize = p[5].parse().map_err(|e| format!("parity: {e}"))?;
-            let sd: i32 = p[6].parse().map_err(|e| format!("diff: {e}"))?;
-            rows.insert(p[1].to_owned(), (z, r, ab, pe, sd));
+    parse_harvest_driver_stdout(&run.stdout, kernels, &z_insns, &r_lib)
+}
+
+/// Fail-closed symmetric harness runner requiring 0 timeouts, 0 parity failures, 0 allocs, and sdiff != 0.
+pub fn compile_and_run_symmetric_harness(
+    kernels: &[HarvestedKernel],
+    seed: u64,
+    work_dir: &Path,
+    inject_1bit_fault: bool,
+) -> Result<(f64, Vec<ExecutedKernelMetrics>), String> {
+    let (ovh, metrics) =
+        compile_and_run_symmetric_harness_campaign(kernels, seed, work_dir, inject_1bit_fault)?;
+    for m in &metrics {
+        if m.timed_out {
+            return Err(format!("watchdog timeout on {} ({})", m.id, m.first_err));
+        }
+        if m.parity_failures > 0 {
+            return Err(format!(
+                "parity mismatch on {} ({})",
+                m.id, m.parity_failures
+            ));
+        }
+        if m.alloc_bytes > 0 {
+            return Err(format!("heap allocation on {} ({} B)", m.id, m.alloc_bytes));
+        }
+        if m.constant_output {
+            return Err(format!("constant output across fuzz vectors on {}", m.id));
         }
     }
-    let mut out = Vec::with_capacity(kernels.len());
-    for (i, k) in kernels.iter().enumerate() {
-        let &(zero_ns, rustc_ns, alloc_bytes, parity_failures, sd) = rows
-            .get(&k.id)
-            .ok_or_else(|| format!("missing HARV_ROW {}", k.id))?;
-        if parity_failures > 0 {
-            return Err(format!("parity mismatch on {} ({parity_failures})", k.id));
-        }
-        if alloc_bytes > 0 {
-            return Err(format!("heap allocation on {} ({alloc_bytes} B)", k.id));
-        }
-        if sd == 0 {
-            return Err(format!("constant output across fuzz vectors on {}", k.id));
-        }
-        let (rustc_insns, rustc_has_ymm) =
-            disassemble_symbol_stats(&r_lib, &format!("rustc_{}", k.id));
-        out.push(ExecutedKernelMetrics {
-            id: k.id.clone(),
-            zero_ns,
-            rustc_ns,
-            alloc_bytes,
-            parity_failures,
-            zero_insns: z_insns[i],
-            rustc_insns,
-            rustc_has_ymm,
-        });
-    }
-    Ok((ovh, out))
+    Ok((ovh, metrics))
 }
