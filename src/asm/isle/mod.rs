@@ -5,6 +5,7 @@ mod batch_0d1d;
 mod batch_0d1d_cfg;
 mod batch_0d1d_cyclic;
 mod batch_0d1d_kernels;
+mod batch_0d1d_lcs;
 mod batch_0d1d_scalar;
 mod closed_loop;
 mod cost;

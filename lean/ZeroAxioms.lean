@@ -2499,4 +2499,79 @@ theorem host_io_barrier_not_commute :
   . intro g acc
     cases acc <;> rfl
 
+-- ============================================================================
+-- 18. Pure-DAG Interprocedural SCC Inline Soundness & Knockouts
+-- ============================================================================
+
+def pureCalleeIso {n : Nat} (gNodes : Fin n -> Nat) (cNodes : Nat -> Nat) (phi : Fin n -> Nat) : Prop :=
+  (forall i : Fin n, cNodes (phi i) = gNodes i) /\
+  (forall i j : Fin n, phi i = phi j -> i = j)
+
+def disjointMutBufMap {m : Nat} (isMut : Fin m -> Bool) (bufMap : Fin m -> Nat)
+    (groupOf : Nat -> Nat) : Prop :=
+  forall i j : Fin m, Not (i = j) -> (isMut i = true \/ isMut j = true) ->
+    Not (bufMap i = bufMap j) /\ Not (groupOf (bufMap i) = groupOf (bufMap j))
+
+def bufTok {m : Nat} (isMut : Fin m -> Bool) (bufMap : Fin m -> Nat)
+    (groupOf : Nat -> Nat) (i : Fin m) : MemSliceToken :=
+  MemSliceToken.mk (groupOf (bufMap i)) (if isMut i then .mutNoAlias else .readOnly)
+
+theorem applySliceMem_preserves_unmapped {V : Type} (tok : MemSliceToken) (f : V -> V)
+    (mem : Nat -> V) (u : Nat) (h_ne : Not (u = tok.aliasGroup)) :
+    applySliceMem tok f mem u = mem u := by
+  cases h_acc : tok.access <;> simp [applySliceMem, h_acc]
+  intro h_eq
+  exact False.elim (h_ne h_eq)
+
+theorem pure_dag_inline_sound
+    {n m : Nat} {V : Type}
+    (gNodes : Fin n -> Nat) (cNodes : Nat -> Nat) (phi : Fin n -> Nat)
+    (isMut : Fin m -> Bool) (bufMap : Fin m -> Nat) (groupOf : Nat -> Nat)
+    (h_iso : pureCalleeIso gNodes cNodes phi)
+    (h_buf : disjointMutBufMap isMut bufMap groupOf)
+    (fi fj : V -> V) (mem : Nat -> V)
+    (i j : Fin m) (h_ne : Not (i = j)) (u : Nat)
+    (h_unmapped : Not (u = groupOf (bufMap i)) /\ Not (u = groupOf (bufMap j))) :
+    (forall k : Fin n, cNodes (phi k) = gNodes k) /\
+    applySliceMem (bufTok isMut bufMap groupOf i) fi
+      (applySliceMem (bufTok isMut bufMap groupOf j) fj mem) =
+    applySliceMem (bufTok isMut bufMap groupOf j) fj
+      (applySliceMem (bufTok isMut bufMap groupOf i) fi mem) /\
+    applySliceMem (bufTok isMut bufMap groupOf i) fi
+      (applySliceMem (bufTok isMut bufMap groupOf j) fj mem) u = mem u := by
+  refine And.intro h_iso.1 (And.intro ?_ ?_)
+  . have h_comm : effectsCommute (bufTok isMut bufMap groupOf i)
+        (bufTok isMut bufMap groupOf j) = true := by
+      cases hi : isMut i <;> cases hj : isMut j
+      . simp [bufTok, effectsCommute, hi, hj]
+      . have h_g := (h_buf i j h_ne (Or.inr hj)).2
+        simp [bufTok, effectsCommute, hi, hj, h_g]
+      . have h_g := (h_buf i j h_ne (Or.inl hi)).2
+        simp [bufTok, effectsCommute, hi, hj, h_g]
+      . have h_g := (h_buf i j h_ne (Or.inl hi)).2
+        simp [bufTok, effectsCommute, hi, hj, h_g]
+    exact (disjoint_mem_slice_commute_sound
+      (bufTok isMut bufMap groupOf i) (bufTok isMut bufMap groupOf j) fi fj mem h_comm).1
+  . rw [applySliceMem_preserves_unmapped _ fi _ u h_unmapped.1]
+    exact applySliceMem_preserves_unmapped _ fj mem u h_unmapped.2
+
+theorem mutated_callee_or_aliased_buf_not_sound :
+    Not (pureCalleeIso
+      (fun (i : Fin 2) => if i.val = 0 then 10 else 20)
+      (fun (k : Nat) => if k = 5 then 11 else 20)
+      (fun (i : Fin 2) => i.val + 5)) /\
+    Not (disjointMutBufMap (m := 2) (fun _ => true) (fun _ => 1) (fun x => x)) /\
+    effectsCommute (MemSliceToken.mk 1 .mutNoAlias) (MemSliceToken.mk 1 .mutNoAlias) = false /\
+    Not (readSliceMem (MemSliceToken.mk 1 .mutNoAlias)
+      (applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun _ => (99 : Nat))
+        (applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun _ => 42) (fun _ => 0))) = 42) := by
+  refine And.intro ?_ (And.intro ?_ (And.intro rfl ?_))
+  . intro h_iso
+    have h0 := h_iso.1 (Fin.mk 0 (by decide))
+    simp at h0
+  . intro h_buf
+    have h01 := (h_buf (Fin.mk 0 (by decide)) (Fin.mk 1 (by decide)) (by decide) (Or.inl rfl)).1
+    exact h01 rfl
+  . decide
+
 end ZeroAxioms

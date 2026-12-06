@@ -8,15 +8,17 @@ mod exec;
 #[path = "common/rng.rs"]
 mod rng;
 
+use std::collections::BTreeSet;
+
 use exec::run_live_elf_exec;
 use rng::splitmix64;
 use zero::asm::{
     CompiledX86, ExecSpec, LoweredFunction, LoweredOp, compile_x86_64_exec, compile_x86_64_object,
     select_function, verify_elf64_object,
 };
-use zero::fe::{normalize_counted_loops, parse_rust_fn_permissive};
-use zero::ir::{ArchProfile, ElemTy, MachineOperand, RvsdgModule};
-use zero::opt::{VerifiedOptResult, prove_and_optimize};
+use zero::fe::{normalize_counted_loops, parse_rust_fn_permissive, parse_rust_module};
+use zero::ir::{ArchProfile, ElemTy, MachineOperand, PhysReg, RvsdgModule};
+use zero::opt::{VerifiedOptResult, batch_lift_0d_to_1d, prove_and_optimize};
 use zero::tcb::verify_all;
 
 const PROF: ArchProfile = ArchProfile::X86_64Avx2;
@@ -553,4 +555,207 @@ pub fn soma_leaf_align_scalar(req_bytes: u64) -> u64 {
         let expected = x0.wrapping_add(x1) ^ k2;
         assert_eq!(live, expected, "heavy parity i={i}");
     }
+}
+
+fn is_batch_0d1d_lcs_rotated(lf: &LoweredFunction) -> bool {
+    for blk in &lf.blocks {
+        let has_main_step = blk.instrs.iter().any(|ins| {
+            matches!(
+                ins.op,
+                LoweredOp::Alu {
+                    kind: zero::ir::AluKind::Add,
+                    rhs: MachineOperand::Imm(step),
+                    elem_ty: ElemTy::U64,
+                    ..
+                } if step >= 8
+            )
+        });
+        if !has_main_step {
+            continue;
+        }
+        let mut phases = Vec::new();
+        let mut load_dsts: Vec<PhysReg> = Vec::new();
+        let mut alus = 0usize;
+        let mut stores = 0usize;
+        for ins in &blk.instrs {
+            match ins.op {
+                LoweredOp::Load { dst, vec_lanes, .. } if vec_lanes > 1 => {
+                    load_dsts.push(dst);
+                    phases.push(Phase::Load);
+                }
+                LoweredOp::LoadExtend { dst, lanes, .. } if lanes > 1 => {
+                    load_dsts.push(dst);
+                    phases.push(Phase::Load);
+                }
+                LoweredOp::Alu { .. }
+                | LoweredOp::Fma { .. }
+                | LoweredOp::Unary { .. }
+                | LoweredOp::Cmp { .. }
+                | LoweredOp::Select { .. }
+                | LoweredOp::Cast { .. }
+                | LoweredOp::Shuffle { .. }
+                | LoweredOp::SimdMulI64Lo32 { .. }
+                | LoweredOp::SimdConstMask { .. } => {
+                    if ins.class.is_vec() {
+                        alus += 1;
+                        phases.push(Phase::Alu);
+                    }
+                }
+                LoweredOp::Store { vec_lanes, .. } if vec_lanes > 1 => {
+                    stores += 1;
+                    phases.push(Phase::Store);
+                }
+                LoweredOp::StorePack { lanes, .. } if lanes > 1 => {
+                    stores += 1;
+                    phases.push(Phase::Store);
+                }
+                _ => {}
+            }
+        }
+        if load_dsts.len() >= 2 && alus >= 2 && stores >= 2 {
+            let distinct_dsts: BTreeSet<u8> = load_dsts.iter().map(|r| r.index).collect();
+            let mut transitions = 0usize;
+            for w in phases.windows(2) {
+                if w[0] != w[1] {
+                    transitions += 1;
+                }
+            }
+            return phases.first() == Some(&Phase::Load)
+                && phases.last() == Some(&Phase::Store)
+                && transitions == 2
+                && distinct_dsts.len() == load_dsts.len();
+        }
+    }
+    false
+}
+
+fn verify_soma_batch_live_parity(tag: &str, lf: &LoweredFunction, counts: &[usize]) {
+    for &n_batches in counts {
+        let elems = n_batches.max(1) * 8;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (n_batches as u64);
+        let reqs: Vec<u64> = (0..elems)
+            .map(|_| splitmix64(&mut seed) % 1_099_511_627_776)
+            .collect();
+        let req_bytes: Vec<u8> = reqs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sentinel = 0xA5A5_5A5A_1234_5678u64;
+        let out_bytes: Vec<u8> = (0..elems).flat_map(|_| sentinel.to_le_bytes()).collect();
+        let exe = compile_x86_64_exec(
+            lf,
+            &ExecSpec {
+                buf_inputs: vec![req_bytes, out_bytes],
+                scalar_args: vec![n_batches as i64],
+                primary_out_buf: Some(1),
+                ..ExecSpec::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{tag} exec n_batches={n_batches}: {e:?}"));
+        let got = run_live_elf_exec(tag, &exe.elf_bytes);
+        assert_eq!(got.len(), elems * 8, "{tag} len n_batches={n_batches}");
+        for (k, ch) in got.chunks_exact(8).enumerate() {
+            let live = u64::from_le_bytes(ch.try_into().unwrap());
+            let expected = if n_batches == 0 {
+                sentinel
+            } else {
+                let aligned = (reqs[k] + 4095u64) & (!4095u64);
+                let high_hole = if aligned > 0xC000_0000u64 {
+                    0x4000_0000u64
+                } else {
+                    0u64
+                };
+                aligned + high_hole
+            };
+            assert_eq!(live, expected, "{tag} parity n_batches={n_batches} k={k}");
+        }
+    }
+}
+
+#[test]
+fn law4_batch_0d1d_lcs_disjoint_soma_and_alias_knockout() {
+    let module =
+        parse_rust_module(SOMA_MEMORY_LAYOUT_ALIGN_SRC).expect("parse soma_memory_layout_align");
+    let unbatched = module.functions[0].clone();
+    unbatched.validate().expect("validate unbatched soma");
+    let unbatched_opt = prove_and_optimize(&unbatched, PROF).expect("opt unbatched soma");
+    let lifted = batch_lift_0d_to_1d(&unbatched_opt.optimized.func).expect("batch_lift soma");
+    lifted.validate().expect("validate lifted soma");
+
+    let opt = prove_and_optimize(&lifted, PROF).expect("opt lifted soma");
+    assert_eq!(opt.reg_map.spills, 0, "expected 0 opt spills");
+    assert_eq!(opt.reg_map.hot_spills, 0, "expected 0 opt hot spills");
+    let disjoint_lf = select_function(
+        &opt.optimized.func,
+        Some(&opt.post_fixpoint.witness),
+        Some(&opt.reg_map),
+        PROF,
+    )
+    .expect("select disjoint soma_batch");
+    let disjoint_obj = compile_x86_64_object(&disjoint_lf).expect("obj disjoint soma_batch");
+    verify_elf64_object(&disjoint_obj.elf_bytes).expect("elf disjoint soma_batch");
+    verify_all(
+        &RvsdgModule::single(lifted),
+        &RvsdgModule::single(opt.optimized.func.clone()),
+        &opt.pre_fixpoint.witness,
+        &opt.trace,
+        &disjoint_obj.witness,
+    )
+    .expect("verify_all disjoint soma_batch");
+
+    assert!(disjoint_lf.has_theta, "expected theta loop");
+    assert_eq!(disjoint_lf.reg_map.spills, 0);
+    assert_eq!(disjoint_lf.reg_map.hot_spills, 0);
+    assert_eq!(disjoint_lf.reg_map.frame_bytes, 0);
+    assert!(
+        disjoint_lf.reg_map.callee_saved.is_empty(),
+        "batch soma must emit 0 callee-saved regs"
+    );
+    let disjoint_dis = objdump_code_text("soma_batch_disjoint", &disjoint_obj);
+    assert_eq!(
+        count_callee_saved_pushes(&disjoint_dis),
+        0,
+        "batch soma must emit 0 callee-saved pushes:\n{disjoint_dis}"
+    );
+    assert!(
+        disjoint_obj.direct_insns < 85,
+        "expected soma_batch direct_insns < 85, got {}:\n{disjoint_dis}",
+        disjoint_obj.direct_insns
+    );
+    let disjoint_lcs = is_batch_0d1d_lcs_rotated(&disjoint_lf);
+    assert!(
+        disjoint_lcs,
+        "disjoint batch soma must emit LOAD^k -> ALU^k -> STORE^k with rotated ymm regs"
+    );
+    verify_soma_batch_live_parity(
+        "soma_batch_disjoint",
+        &disjoint_lf,
+        &[0, 1, 2, 3, 7, 8, 16, 33],
+    );
+
+    let mut colliding_fn = opt.optimized.func.clone();
+    let out_alias = colliding_fn.bufs[1].alias_group;
+    colliding_fn.bufs[0].alias_group = out_alias;
+    let colliding_lf = select_function(
+        &colliding_fn,
+        Some(&opt.post_fixpoint.witness),
+        Some(&opt.reg_map),
+        PROF,
+    )
+    .expect("select colliding soma_batch");
+    let colliding_obj = compile_x86_64_object(&colliding_lf).expect("obj colliding soma_batch");
+    verify_elf64_object(&colliding_obj.elf_bytes).expect("elf colliding soma_batch");
+    verify_all(
+        &RvsdgModule::single(colliding_fn.clone()),
+        &RvsdgModule::single(colliding_fn),
+        &opt.post_fixpoint.witness,
+        &zero::ir::RewriteTrace::default(),
+        &colliding_obj.witness,
+    )
+    .expect("verify_all colliding soma_batch");
+
+    let colliding_lcs = is_batch_0d1d_lcs_rotated(&colliding_lf);
+    assert!(
+        !colliding_lcs,
+        "colliding alias_group must fail closed to interleaved emission"
+    );
+    assert_ne!(disjoint_lcs, colliding_lcs);
+    verify_soma_batch_live_parity("soma_batch_colliding", &colliding_lf, &[1, 3, 8, 16]);
 }

@@ -4,7 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adt_pack;
 pub mod aegraph;
+pub mod aegraph_elab;
 pub mod batch_lift;
 pub mod chordal_ra;
 mod cold_spill;
@@ -18,6 +20,7 @@ pub(crate) mod ir_util;
 pub mod leaf_inline;
 pub mod monoid_vec;
 pub mod poc_synth;
+pub mod scc_inline;
 pub mod struct_soa;
 pub mod unroll;
 
@@ -685,7 +688,8 @@ fn remap_side_conditions(
             SideCondition::BarrettValid { .. }
             | SideCondition::MersenneValid { .. }
             | SideCondition::ConstTripCount { .. }
-            | SideCondition::DisjointStackSlot { .. } => {
+            | SideCondition::DisjointStackSlot { .. }
+            | SideCondition::PureCalleeSite { .. } => {
                 mapped.push(sc.clone());
             }
         }
@@ -764,7 +768,9 @@ fn step_provenance_valid(
         AxiomId::BoundsElim | AxiomId::DbmOobDischarge => {
             matches!(before.op, Op::BoundsCheck { .. })
         }
-        AxiomId::HostEffectBarrier => matches!(before.op, Op::HostEffect { .. }),
+        AxiomId::HostEffectBarrier | AxiomId::PureDagInline => {
+            matches!(before.op, Op::HostEffect { .. })
+        }
         AxiomId::DisjointSliceCommute => {
             !before.op.is_pure()
                 && !matches!(before.op, Op::HostEffect { .. } | Op::SafetyAssert { .. })

@@ -1,8 +1,10 @@
 mod alias_slice;
 mod conditions;
+mod inline_check;
 mod specs;
 
 pub use alias_slice::verify_alias_slice_relax;
+pub use inline_check::verify_pure_dag_inline_step;
 
 use std::collections::BTreeMap;
 
@@ -23,7 +25,7 @@ use conditions::{
 /// Exact SHA-256 hex digest of `lean/ZeroAxioms.lean`
 /// verified by Lean 4.36.0 + `lean4checker`.
 pub const ZERO_AXIOMS_SHA256: &str =
-    "1eb7bc7c901a84cca82d0f70fab6fa32100f632369344861d371bf71f9d6929a";
+    "cd3a8dc018c6419e129ebbdc6d8e8698b91af4faae8ba2db1761748870543320";
 
 /// Verifies that `ZeroAxioms.lean` bytes match the locked SHA-256 digest.
 pub fn verify_zero_axioms_digest(lean_bytes: &[u8]) -> Result<(), DangerSignal> {
@@ -166,6 +168,7 @@ fn check_barrett_div_params(
 }
 
 fn verify_step(
+    input_ir: &RvsdgModule,
     in_func: &Function,
     opt_func: &Function,
     state: &ReducedState,
@@ -176,11 +179,12 @@ fn verify_step(
     ensure(a < opt_func.nodes.len(), a, "after_node out of range")?;
     let before = &in_func.nodes[b];
     let after = &opt_func.nodes[a];
-    let allow_flattened_region = matches!(
+    let allow_flattened_region = (matches!(
         step.axiom,
         AxiomId::PureGammaToSelect | AxiomId::SelectBoolIdentity | AxiomId::ConstTripThetaUnroll
     ) && step.region != in_func.root_region
-        && after.region == opt_func.root_region;
+        && after.region == opt_func.root_region)
+        || step.axiom == AxiomId::PureDagInline;
     if before.region != step.region || (after.region != step.region && !allow_flattened_region) {
         return Err(fail_rewrite(
             b,
@@ -789,6 +793,9 @@ fn verify_step(
         AxiomId::DisjointSliceCommute => {
             verify_alias_slice_relax(in_func, opt_func, step)?;
         }
+        AxiomId::PureDagInline => {
+            verify_pure_dag_inline_step(input_ir, in_func, opt_func, step)?;
+        }
         AxiomId::CrtMeet
         | AxiomId::ShiftMask
         | AxiomId::ShiftMaskAlign
@@ -828,7 +835,7 @@ pub fn check_rewrites(
             region_states.insert(step.region, st);
         }
         let state = &region_states[&step.region];
-        verify_step(in_func, opt_func, state, step)?;
+        verify_step(input_ir, in_func, opt_func, state, step)?;
     }
 
     Ok(trace.steps.len())

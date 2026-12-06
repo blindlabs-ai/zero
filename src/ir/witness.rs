@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ir::lattice::{ArchProfile, CmpKind, NodeId, ReducedState, RegionId};
-use crate::ir::rvsdg::{ElemTy, MemSliceToken};
+use crate::ir::rvsdg::{ElemTy, MemSliceToken, Op};
 
 /// Semantic damage signals emitted when verification, allocation, or TCB
 /// checking detects an unprovable safety obligation or tampered artifact.
@@ -271,6 +271,7 @@ pub enum AxiomId {
     IsleBasisRule,
     MulSmallConstShiftAdd,
     DisjointSliceCommute,
+    PureDagInline,
 }
 
 /// Canonical alias for `AxiomId` rewrite rules checked by `zero-tcb`.
@@ -331,6 +332,61 @@ pub enum SideCondition {
         earlier_token: MemSliceToken,
         later_token: MemSliceToken,
     },
+    PureCalleeSite {
+        callee_fid: usize,
+        callee_hash: u64,
+        arg_count: u8,
+        buf_count: u8,
+        mem_in: NodeId,
+        mem_out: NodeId,
+        target_region: RegionId,
+        buf_map: Vec<(u8, u8)>,
+        node_map: Vec<(NodeId, NodeId)>,
+    },
+}
+
+/// Borrowed view of `SideCondition::PureCalleeSite` fields.
+pub struct PureCalleeSiteRef<'a> {
+    pub callee_fid: usize,
+    pub callee_hash: u64,
+    pub arg_count: u8,
+    pub buf_count: u8,
+    pub mem_in: NodeId,
+    pub mem_out: NodeId,
+    pub target_region: RegionId,
+    pub buf_map: &'a [(u8, u8)],
+    pub node_map: &'a [(NodeId, NodeId)],
+}
+
+impl SideCondition {
+    /// Returns a borrowed view if `self` is `PureCalleeSite`.
+    #[must_use]
+    pub fn as_pure_callee_site(&self) -> Option<PureCalleeSiteRef<'_>> {
+        match self {
+            Self::PureCalleeSite {
+                callee_fid,
+                callee_hash,
+                arg_count,
+                buf_count,
+                mem_in,
+                mem_out,
+                target_region,
+                buf_map,
+                node_map,
+            } => Some(PureCalleeSiteRef {
+                callee_fid: *callee_fid,
+                callee_hash: *callee_hash,
+                arg_count: *arg_count,
+                buf_count: *buf_count,
+                mem_in: *mem_in,
+                mem_out: *mem_out,
+                target_region: *target_region,
+                buf_map,
+                node_map,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Single e-graph / ISLE rewrite step recorded for TCB verification.
@@ -683,4 +739,179 @@ pub struct TrustBoundary {
     pub vex_opcode_checked: bool,
     pub host_effect_count: usize,
     pub float_ops_present: bool,
+}
+
+/// Pure, total, exhaustive structural homomorphism remapping node, buffer, and region IDs in `Op`.
+#[must_use]
+pub fn remap_op_struct(
+    op: &Op,
+    phi: &[Option<NodeId>],
+    bmap: &[u8],
+    rm: &BTreeMap<RegionId, RegionId>,
+) -> Option<Op> {
+    let n = |id: NodeId| phi.get(id).copied().flatten();
+    let b = |buf: u8| bmap.get(usize::from(buf)).copied();
+    let r = |reg: RegionId| rm.get(&reg).copied();
+    let ns = |ids: &[NodeId]| ids.iter().map(|&id| n(id)).collect::<Option<Vec<_>>>();
+    let rs = |ids: &[RegionId]| ids.iter().map(|&id| r(id)).collect::<Option<Vec<_>>>();
+    match op {
+        Op::RegionArg { region, index } => Some(Op::RegionArg {
+            region: r(*region)?,
+            index: *index,
+        }),
+        Op::Gamma {
+            pred,
+            inputs,
+            branches,
+            output_tys,
+        } => Some(Op::Gamma {
+            pred: n(*pred)?,
+            inputs: ns(inputs)?,
+            branches: rs(branches)?,
+            output_tys: output_tys.clone(),
+        }),
+        Op::Theta {
+            inputs,
+            body,
+            output_tys,
+        } => Some(Op::Theta {
+            inputs: ns(inputs)?,
+            body: r(*body)?,
+            output_tys: output_tys.clone(),
+        }),
+        Op::Project { owner, index } => Some(Op::Project {
+            owner: n(*owner)?,
+            index: *index,
+        }),
+        Op::ConstInt(x) => Some(Op::ConstInt(*x)),
+        Op::ConstF32(x) => Some(Op::ConstF32(*x)),
+        Op::MemInit => Some(Op::MemInit),
+        Op::BufPtr(buf) => Some(Op::BufPtr(b(*buf)?)),
+        Op::SliceLen(buf) => Some(Op::SliceLen(b(*buf)?)),
+        Op::Alloc { mem, buf, len } => Some(Op::Alloc {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+            len: n(*len)?,
+        }),
+        Op::Free { mem, buf } => Some(Op::Free {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+        }),
+        Op::Init { mem, buf, idx } => Some(Op::Init {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+            idx: n(*idx)?,
+        }),
+        Op::Load { mem, buf, idx } => Some(Op::Load {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+            idx: n(*idx)?,
+        }),
+        Op::Store { mem, buf, idx, val } => Some(Op::Store {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+            idx: n(*idx)?,
+            val: n(*val)?,
+        }),
+        Op::BoundsCheck { idx, len } => Some(Op::BoundsCheck {
+            idx: n(*idx)?,
+            len: n(*len)?,
+        }),
+        Op::SafetyAssert { mem, cond, kind } => Some(Op::SafetyAssert {
+            mem: n(*mem)?,
+            cond: n(*cond)?,
+            kind: *kind,
+        }),
+        Op::HostEffect { mem, op_tag, args } => Some(Op::HostEffect {
+            mem: n(*mem)?,
+            op_tag: *op_tag,
+            args: ns(args)?,
+        }),
+        Op::CheckGen {
+            mem,
+            buf,
+            expected_gen,
+        } => Some(Op::CheckGen {
+            mem: n(*mem)?,
+            buf: b(*buf)?,
+            expected_gen: *expected_gen,
+        }),
+        Op::Add(x, y) => Some(Op::Add(n(*x)?, n(*y)?)),
+        Op::Sub(x, y) => Some(Op::Sub(n(*x)?, n(*y)?)),
+        Op::Mul(x, y) => Some(Op::Mul(n(*x)?, n(*y)?)),
+        Op::Div(x, y) => Some(Op::Div(n(*x)?, n(*y)?)),
+        Op::Rem(x, y) => Some(Op::Rem(n(*x)?, n(*y)?)),
+        Op::Shl(x, y) => Some(Op::Shl(n(*x)?, n(*y)?)),
+        Op::Shr(x, y) => Some(Op::Shr(n(*x)?, n(*y)?)),
+        Op::Ushr(x, y) => Some(Op::Ushr(n(*x)?, n(*y)?)),
+        Op::BitAnd(x, y) => Some(Op::BitAnd(n(*x)?, n(*y)?)),
+        Op::BitOr(x, y) => Some(Op::BitOr(n(*x)?, n(*y)?)),
+        Op::BitXor(x, y) => Some(Op::BitXor(n(*x)?, n(*y)?)),
+        Op::BitNot(x) => Some(Op::BitNot(n(*x)?)),
+        Op::Neg(x) => Some(Op::Neg(n(*x)?)),
+        Op::Popcnt(x) => Some(Op::Popcnt(n(*x)?)),
+        Op::Tzcnt(x) => Some(Op::Tzcnt(n(*x)?)),
+        Op::Lzcnt(x) => Some(Op::Lzcnt(n(*x)?)),
+        Op::Cmp(k, x, y) => Some(Op::Cmp(*k, n(*x)?, n(*y)?)),
+        Op::Select { cond, t_val, f_val } => Some(Op::Select {
+            cond: n(*cond)?,
+            t_val: n(*t_val)?,
+            f_val: n(*f_val)?,
+        }),
+        Op::Cast { val, to, signed } => Some(Op::Cast {
+            val: n(*val)?,
+            to: *to,
+            signed: *signed,
+        }),
+        Op::Fma(x, y, z) => Some(Op::Fma(n(*x)?, n(*y)?, n(*z)?)),
+        Op::Abs(x) => Some(Op::Abs(n(*x)?)),
+        Op::Min(x, y) => Some(Op::Min(n(*x)?, n(*y)?)),
+        Op::Max(x, y) => Some(Op::Max(n(*x)?, n(*y)?)),
+        Op::FSqrt(x) => Some(Op::FSqrt(n(*x)?)),
+        Op::Broadcast { val, lanes } => Some(Op::Broadcast {
+            val: n(*val)?,
+            lanes: *lanes,
+        }),
+        Op::Shuffle {
+            lhs,
+            rhs,
+            mask,
+            lanes,
+        } => Some(Op::Shuffle {
+            lhs: n(*lhs)?,
+            rhs: n(*rhs)?,
+            mask: *mask,
+            lanes: *lanes,
+        }),
+        Op::BarrettDiv {
+            val,
+            divisor,
+            mul_const,
+            shift,
+            signed,
+        } => Some(Op::BarrettDiv {
+            val: n(*val)?,
+            divisor: *divisor,
+            mul_const: *mul_const,
+            shift: *shift,
+            signed: *signed,
+        }),
+        Op::MersenneRem { val, k } => Some(Op::MersenneRem {
+            val: n(*val)?,
+            k: *k,
+        }),
+        Op::NarrowPack {
+            lhs,
+            rhs,
+            src_ty,
+            dst_ty,
+            saturating,
+        } => Some(Op::NarrowPack {
+            lhs: n(*lhs)?,
+            rhs: n(*rhs)?,
+            src_ty: *src_ty,
+            dst_ty: *dst_ty,
+            saturating: *saturating,
+        }),
+    }
 }

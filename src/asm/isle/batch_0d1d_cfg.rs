@@ -4,15 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOp, MachineOperand, NodeId, Op,
-    PhysReg, RegMap, SafetyWitness,
+    PhysReg, RegClass, RegMap, SafetyWitness,
 };
 
 use super::batch_0d1d::{BatchLoopSpec, InvRef, clone_body_for_m_batches, collect_hoist_sets};
+use super::batch_0d1d_lcs::{LcsBodyArgs, select_lcs_unroll, try_emit_lcs_loop_body};
 use super::batch_0d1d_scalar::{
-    MAX_SAFE_VEC, alloc_safe_gpr, build_synced_function, can_widen_u32_to_64,
+    MAX_SAFE_GPR, MAX_SAFE_VEC, build_synced_function, can_widen_u32_to_64,
     canonicalize_select_clamps, domain_of, emit_mask_u16, eval_root_node, fits_domain,
-    max_used_base_gpr, push_store_pack_and_recolor, unwrap_all_casts,
+    push_store_pack_and_recolor, root_arg_regs, unwrap_all_casts,
 };
+use super::gpr_plan::alloc_caller_first_from_mask;
 use super::patterns::{
     LoweredBlock, LoweredFunction, LoweredInstr, LoweredOp, PackedSimdInfo, SelectedClass,
     node_domain,
@@ -46,7 +48,17 @@ struct BatchCfgInput<'a> {
     tail_plan: &'a BodyChunkPlan,
     root_cache: &'a BTreeMap<NodeId, PhysReg>,
     param_gprs: &'a BTreeMap<NodeId, PhysReg>,
-    next_gpr: u8,
+    used_gpr_mask: u32,
+    peak_gprs: usize,
+}
+
+fn alloc_cfg_gpr(
+    profile: ArchProfile,
+    used_mask: &mut u32,
+    peak_gprs: &mut usize,
+) -> Option<PhysReg> {
+    let max_gpr = profile.budget().max_gprs.min(usize::from(MAX_SAFE_GPR) + 1);
+    alloc_caller_first_from_mask(profile, max_gpr, true, 0, used_mask, peak_gprs)
 }
 
 fn build_chunk_template(
@@ -421,7 +433,7 @@ fn build_chunk_template(
     ))
 }
 
-fn patch_template_copy(
+pub(super) fn patch_template_copy(
     func: &Function,
     spec: &BatchLoopSpec,
     template: &[LoweredInstr],
@@ -429,6 +441,7 @@ fn patch_template_copy(
     batch_offset: usize,
     m_batches: usize,
     next_hoist: u8,
+    recolor: bool,
     dst_instrs: &mut Vec<LoweredInstr>,
 ) {
     let elem_disp_delta = |buf: u8| {
@@ -465,7 +478,7 @@ fn patch_template_copy(
         }
         copy.push(instr);
     }
-    if batch_offset > 0 {
+    if recolor && batch_offset > 0 {
         let _ = recolor_chunk_above(&mut copy, next_hoist, MAX_SAFE_VEC, batch_offset);
     }
     dst_instrs.extend(copy);
@@ -585,14 +598,24 @@ pub(super) fn emit_general_batch_loop(
             root_cache.insert(arg_id, r);
         }
     }
-    let mut next_gpr = max_used_base_gpr(func, map);
+    let mut used_gpr_mask = 0u32;
+    let mut peak_gprs = 0usize;
+    for r in map
+        .all_buf_regs()
+        .chain(root_arg_regs(func, map).values().copied())
+    {
+        if r.class == RegClass::Gpr && usize::from(r.index) < 32 {
+            used_gpr_mask |= 1u32 << r.index;
+            peak_gprs = peak_gprs.max(usize::from(r.index) + 1);
+        }
+    }
     let mut param_gprs = BTreeMap::new();
     for &iref in spec.invariants.values() {
         if let InvRef::Root(rn) = iref {
             let r = match root_cache.get(&rn) {
                 Some(&existing) => existing,
                 None => {
-                    let g = alloc_safe_gpr(&mut next_gpr)?;
+                    let g = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
                     root_cache.insert(rn, g);
                     g
                 }
@@ -617,13 +640,22 @@ pub(super) fn emit_general_batch_loop(
         build_chunk_template(func, safety, spec, &param_gprs, m_tail, class, Some(&reuse))?.0
     };
 
-    let unroll = if spec.groups.len() == 1 && m_main == 1 && main_plan.template_instrs.len() <= 14 {
-        4
-    } else if main_plan.template_instrs.len() <= 32 {
-        2
-    } else {
-        1
-    };
+    let base_unroll =
+        if spec.groups.len() == 1 && m_main == 1 && main_plan.template_instrs.len() <= 14 {
+            4
+        } else if main_plan.template_instrs.len() <= 32 {
+            2
+        } else {
+            1
+        };
+    let unroll = select_lcs_unroll(
+        func,
+        spec,
+        &main_plan.template_instrs,
+        next_hoist,
+        base_unroll,
+    )
+    .unwrap_or(base_unroll);
 
     let cfg = BatchCfgInput {
         func,
@@ -639,7 +671,8 @@ pub(super) fn emit_general_batch_loop(
         tail_plan: &tail_plan,
         root_cache: &root_cache,
         param_gprs: &param_gprs,
-        next_gpr,
+        used_gpr_mask,
+        peak_gprs,
     };
     emit_group_cfg(&cfg)
 }
@@ -659,7 +692,8 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
         tail_plan,
         root_cache: root_cache_in,
         param_gprs,
-        mut next_gpr,
+        mut used_gpr_mask,
+        mut peak_gprs,
     } = *cfg;
     let two_group = spec.groups.len() == 2;
     let mut blocks: Vec<LoweredBlock> = (0..8)
@@ -677,11 +711,12 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
         .collect();
     let mut root_cache = root_cache_in.clone();
 
+    let single_no_tail = !two_group && unroll == 1 && m_main == m_tail;
     let (r_offs, r_ctr, r_main_stop, r_tail_stop, main_step, tail_step) = if !two_group {
         let stride = spec.groups[0].stride;
         let (main_elems, tail_elems) = (m_main * unroll * stride, m_tail * stride);
-        let r_lim = alloc_safe_gpr(&mut next_gpr)?;
-        let mut eval_tmp = next_gpr;
+        let r_lim = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let mut eval_tmp = (32 - used_gpr_mask.leading_zeros()) as u8;
         eval_root_node(
             func,
             &mut blocks[0],
@@ -702,31 +737,37 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
                 )?;
             }
         }
-        let r_off = alloc_safe_gpr(&mut next_gpr)?;
-        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
-        let r_tail_stop = alloc_safe_gpr(&mut next_gpr)?;
+        let r_off = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let r_vec_stop = r_lim;
+        let r_tail_stop = if single_no_tail {
+            r_lim
+        } else {
+            alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?
+        };
         blocks[0].mov_i(r_off, 0);
         blocks[0].cbr_i(CmpKind::Lt, r_lim, stride as i64, 7);
         blocks[0].jmp(1);
 
         blocks[1].instrs.extend(main_plan.hoist_instrs.clone());
-        if tail_elems == 1 {
-            blocks[1].mov_r(r_tail_stop, r_lim);
+        if single_no_tail {
+            blocks[1].jmp(2);
         } else {
-            blocks[1].alu_i(
-                AluKind::Sub,
-                r_tail_stop,
-                r_lim,
-                (tail_elems - 1) as i64,
-                ElemTy::I64,
-            );
+            if tail_elems == 1 {
+                blocks[1].mov_r(r_tail_stop, r_lim);
+            } else {
+                blocks[1].alu_i(
+                    AluKind::Sub,
+                    r_tail_stop,
+                    r_lim,
+                    (tail_elems - 1) as i64,
+                    ElemTy::I64,
+                );
+            }
+            blocks[1].cbr_i(CmpKind::Lt, r_lim, main_elems as i64, 4);
+            blocks[1].jmp(2);
         }
-        blocks[1].cbr_i(CmpKind::Lt, r_lim, main_elems as i64, 4);
-        blocks[1].jmp(2);
 
-        if main_elems == 1 {
-            blocks[2].mov_r(r_vec_stop, r_lim);
-        } else {
+        if main_elems > 1 {
             blocks[2].alu_i(
                 AluKind::Sub,
                 r_vec_stop,
@@ -749,9 +790,9 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
         if !s0.is_power_of_two() || !s1.is_power_of_two() {
             return None;
         }
-        let r_batches = alloc_safe_gpr(&mut next_gpr)?;
-        let r_tmp_b = alloc_safe_gpr(&mut next_gpr)?;
-        let mut eval_tmp = next_gpr;
+        let r_batches = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let r_tmp_b = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let mut eval_tmp = (32 - used_gpr_mask.leading_zeros()) as u8;
         eval_root_node(
             func,
             &mut blocks[0],
@@ -780,10 +821,10 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
                 )?;
             }
         }
-        let r_bidx = alloc_safe_gpr(&mut next_gpr)?;
-        let r_off0 = alloc_safe_gpr(&mut next_gpr)?;
-        let r_off1 = alloc_safe_gpr(&mut next_gpr)?;
-        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
+        let r_bidx = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let r_off0 = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let r_off1 = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
+        let r_vec_stop = alloc_cfg_gpr(profile, &mut used_gpr_mask, &mut peak_gprs)?;
         for (r, sh) in [
             (r_batches, s0.trailing_zeros() as i64),
             (r_tmp_b, s1.trailing_zeros() as i64),
@@ -822,17 +863,32 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
         )
     };
 
-    for u in 0..unroll {
-        patch_template_copy(
+    let batch_m = if two_group { 1 } else { m_main };
+    if !try_emit_lcs_loop_body(
+        &LcsBodyArgs {
             func,
             spec,
-            &main_plan.template_instrs,
-            &r_offs,
-            u,
-            if two_group { 1 } else { m_main },
+            template: &main_plan.template_instrs,
+            r_offs: &r_offs,
+            unroll,
+            m_batches: batch_m,
             next_hoist,
-            &mut blocks[3].instrs,
-        );
+        },
+        &mut blocks[3].instrs,
+    ) {
+        for u in 0..unroll {
+            patch_template_copy(
+                func,
+                spec,
+                &main_plan.template_instrs,
+                &r_offs,
+                u,
+                batch_m,
+                next_hoist,
+                true,
+                &mut blocks[3].instrs,
+            );
+        }
     }
     if two_group {
         for (idx, g) in spec.groups.iter().enumerate() {
@@ -847,35 +903,55 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
     }
     blocks[3].alu_i(AluKind::Add, r_ctr, r_ctr, main_step as i64, ElemTy::U64);
     blocks[3].cbr_r(CmpKind::Ult, r_ctr, r_main_stop, 3);
-    blocks[3].jmp(4);
+    blocks[3].jmp(if single_no_tail { 6 } else { 4 });
 
-    blocks[4].cbr_r(CmpKind::Uge, r_ctr, r_tail_stop, 6);
-    blocks[4].jmp(5);
+    if single_no_tail {
+        blocks[4].jmp(6);
+        blocks[5].jmp(6);
+    } else {
+        blocks[4].cbr_r(CmpKind::Uge, r_ctr, r_tail_stop, 6);
+        blocks[4].jmp(5);
 
-    patch_template_copy(
-        func,
-        spec,
-        &tail_plan.template_instrs,
-        &r_offs,
-        0,
-        if two_group { 1 } else { m_tail },
-        next_hoist,
-        &mut blocks[5].instrs,
-    );
-    if two_group {
-        for (idx, g) in spec.groups.iter().enumerate() {
-            blocks[5].alu_i(
-                AluKind::Add,
-                r_offs[idx],
-                r_offs[idx],
-                g.stride as i64,
-                ElemTy::U64,
+        let tail_m = if two_group { 1 } else { m_tail };
+        if !try_emit_lcs_loop_body(
+            &LcsBodyArgs {
+                func,
+                spec,
+                template: &tail_plan.template_instrs,
+                r_offs: &r_offs,
+                unroll: 1,
+                m_batches: tail_m,
+                next_hoist,
+            },
+            &mut blocks[5].instrs,
+        ) {
+            patch_template_copy(
+                func,
+                spec,
+                &tail_plan.template_instrs,
+                &r_offs,
+                0,
+                tail_m,
+                next_hoist,
+                true,
+                &mut blocks[5].instrs,
             );
         }
+        if two_group {
+            for (idx, g) in spec.groups.iter().enumerate() {
+                blocks[5].alu_i(
+                    AluKind::Add,
+                    r_offs[idx],
+                    r_offs[idx],
+                    g.stride as i64,
+                    ElemTy::U64,
+                );
+            }
+        }
+        blocks[5].alu_i(AluKind::Add, r_ctr, r_ctr, tail_step as i64, ElemTy::U64);
+        blocks[5].cbr_r(CmpKind::Ult, r_ctr, r_tail_stop, 5);
+        blocks[5].jmp(6);
     }
-    blocks[5].alu_i(AluKind::Add, r_ctr, r_ctr, tail_step as i64, ElemTy::U64);
-    blocks[5].cbr_r(CmpKind::Ult, r_ctr, r_tail_stop, 5);
-    blocks[5].jmp(6);
 
     blocks[6].push_vzeroupper();
     blocks[6].jmp(7);

@@ -138,6 +138,8 @@ fn spec_file_digest_axioms_and_theorems_locked() {
         "theorem disjoint_mem_slice_commute_sound",
         "theorem overlapping_mem_slice_not_commute",
         "theorem host_io_barrier_not_commute",
+        "theorem pure_dag_inline_sound",
+        "theorem mutated_callee_or_aliased_buf_not_sound",
     ] {
         assert!(
             axioms_src.contains(thm),

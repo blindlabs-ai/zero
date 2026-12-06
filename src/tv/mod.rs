@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alive_slice;
 pub mod bisim;
 pub mod fuzz_rvsdg;
 pub mod monoid_fuzz;

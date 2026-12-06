@@ -124,5 +124,9 @@ pub const fn axiom_lean_spec(axiom: AxiomId) -> (&'static str, &'static str) {
             "ZeroAxioms.disjoint_mem_slice_commute_sound",
             "non-HostIo MemSliceTokens with ReadOnly/ReadOnly or disjoint alias_group commute",
         ),
+        AxiomId::PureDagInline => (
+            "ZeroAxioms.pure_dag_inline_sound",
+            "acyclic pure callee region splice with disjoint caller buffers preserves RVSDG semantics",
+        ),
     }
 }
