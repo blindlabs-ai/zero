@@ -83,8 +83,14 @@ impl LowerCtx {
                 peak_g = peak_g.max(idx + 1);
             }
         };
-        for &r in map.buf_regs.values() {
+        let (immortal_bufs, root_only_bufs) =
+            crate::opt::chordal_ra::classify_buf_len_liveness(func);
+        for r in map.buf_regs.values().copied() {
             mark(r, true);
+        }
+        for (&b, &r) in &map.buf_len_regs {
+            let pin = immortal_bufs.contains(&b) || !root_only_bufs.contains(&b);
+            mark(r, pin);
         }
         for (i, &arg_id) in func.regions[func.root_region].arguments.iter().enumerate() {
             let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
@@ -93,17 +99,38 @@ impl LowerCtx {
                 mark(r, false);
             }
         }
+        if crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile) {
+            mark(PhysReg::gpr(9), true);
+        }
         let fail_param_gprs = params.clone();
+        let buf_known_lens = func
+            .bufs
+            .iter()
+            .map(|b| {
+                b.known_len()
+                    .or((b.lanes > 0).then_some(usize::from(b.lanes)))
+                    .map(|k| k as u32)
+            })
+            .collect();
         Self {
             blocks: Vec::new(),
             used_gprs: used,
             pinned_gprs: pinned,
             param_gprs: params,
             fail_param_gprs,
+            buf_known_lens,
             next_v: 0,
             peak_g,
             peak_v: 0,
         }
+    }
+
+    pub(super) fn is_reg_pinned_or_param(&self, r: PhysReg) -> bool {
+        if r.class != RegClass::Gpr {
+            return false;
+        }
+        let i = usize::from(r.index);
+        (i < self.pinned_gprs.len() && self.pinned_gprs[i]) || self.param_gprs.contains(&r)
     }
 
     pub(super) fn free_gpr(&mut self, r: PhysReg) {
@@ -113,10 +140,6 @@ impl LowerCtx {
                 self.used_gprs[i] = false;
             }
         }
-    }
-
-    pub(super) fn release_scalar_params(&mut self) {
-        self.release_scalar_params_except(&[]);
     }
 
     /// Releases scalar parameter GPRs not in `keep` for loop allocation while
@@ -214,7 +237,11 @@ impl LowerCtx {
     }
 
     pub(super) fn slice_len(&mut self, blk: usize, dst: PhysReg, buf: u8) {
-        self.blocks[blk].push_slice_len(dst, buf);
+        if let Some(Some(known)) = self.buf_known_lens.get(usize::from(buf)).copied() {
+            self.mov_imm(blk, dst, i64::from(known));
+        } else {
+            self.blocks[blk].push_slice_len(dst, buf);
+        }
     }
 
     pub(super) fn alu(

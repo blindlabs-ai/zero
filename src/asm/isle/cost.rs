@@ -243,7 +243,10 @@ pub const fn zen2_op_cost(class: SelectedClass, pattern: IslePattern) -> Zen2Cos
         (_, IP::LoadNarrowExtend) => zc(1, 10, 1, 12),
         (_, IP::StoreNarrowPack) => zc(2, 15, 1, 18),
         (_, IP::Shuffle) => zc(2, 10, 1, 0),
+        (SC::VecF32x8, IP::Fma) => zc(4, 5, 1, 0),
         (SC::VecF32x16, IP::Fma) => zc(4, 5, 2, 0),
+        (SC::VecF32x8, IP::Alu(AluKind::Div | AluKind::FDiv)) => zc(11, 45, 1, 0),
+        (SC::VecF32x16, IP::Alu(AluKind::Div | AluKind::FDiv)) => zc(11, 45, 2, 0),
         (_, IP::Select) => zc(1, 8, 1, 0),
         (_, IP::BarrettDiv) => zc(7, 20, 2, 0),
         (_, IP::MersenneRem) => zc(3, 10, 1, 0),
@@ -385,6 +388,7 @@ pub fn select_rule_with_cost(
             RuleAction::EmitVecI16x16 => SelectedClass::VecI16x16,
             RuleAction::EmitVecI32x8 => SelectedClass::VecI32x8,
             RuleAction::EmitVecI64x4 => SelectedClass::VecI64x4,
+            RuleAction::EmitVecF32x8 => SelectedClass::VecF32x8,
             RuleAction::EmitVecF32x16 => SelectedClass::VecF32x16,
             _ => SelectedClass::Scalar64,
         };

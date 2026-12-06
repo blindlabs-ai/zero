@@ -47,7 +47,12 @@ pub(crate) fn allocate_registers_prevalidated(
     let num_nodes = func.nodes.len();
     let static_active = compute_static_active(func);
     let hot_nodes = hot_theta_nodes(func);
-    let unspillable = precompute_unspillable(func, &hot_nodes, &static_active);
+    let mut unspillable = precompute_unspillable(func, &hot_nodes, &static_active);
+    for &rep in abi.root_only_reps.values() {
+        if let Some(slot) = unspillable.get_mut(rep) {
+            *slot = true;
+        }
+    }
     let remat_costs = precompute_remat_costs(func);
     let node_class: Vec<Option<RegClass>> =
         (0..num_nodes).map(|n| node_reg_class(func, n)).collect();
@@ -132,8 +137,16 @@ pub(crate) fn allocate_registers_prevalidated(
     let gpr_peak = state.liveness.peak_gprs + tables.buf_count;
     let vec_peak = state.liveness.peak_vecs;
 
+    let mut rep_to_buf = std::collections::BTreeMap::new();
+    for (&buf_id, &rep) in &abi.root_only_reps {
+        rep_to_buf.insert(rep, buf_id);
+    }
     for (nid, reg) in gpr_assignments {
-        reg_map.assignments.insert(nid, reg);
+        if let Some(&buf_id) = rep_to_buf.get(&nid) {
+            reg_map.buf_len_regs.insert(buf_id, reg);
+        } else {
+            reg_map.assignments.insert(nid, reg);
+        }
     }
     for (nid, reg) in vec_assignments {
         reg_map.assignments.insert(nid, reg);

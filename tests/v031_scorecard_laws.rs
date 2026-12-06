@@ -449,7 +449,7 @@ fn build_cap_call_fn(name: &str, callee: &str) -> Function {
 
 #[test]
 fn law5_killswitch2_16_hot_kernels_l1i_cap_and_recursive_scc() {
-    const HOT_KERNELS: usize = 50;
+    const HOT_KERNELS: usize = 56;
     let mut funcs: Vec<Function> = (0..HOT_KERNELS)
         .map(|i| build_hot_strip_kernel(&format!("hot_k_{i:02}"), (i as u64) + 1))
         .collect();

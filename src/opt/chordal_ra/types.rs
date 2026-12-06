@@ -1,6 +1,6 @@
 //! Shared types for SSA liveness, ABI pool layout, and conflict resolution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{Function, NodeId, PhysReg, RegClass};
 
@@ -49,12 +49,15 @@ pub(crate) struct LivenessCtx<'a> {
     pub(crate) enclosing_mask: &'a mut [bool],
     pub(crate) mark_stamp: &'a mut [u32],
     pub(crate) stamp: &'a mut u32,
+    pub(crate) slice_len_rep: &'a [Option<NodeId>],
+    pub(crate) root_reps: &'a [NodeId],
     pub(crate) graph: &'a mut LivenessGraph,
 }
 
 /// Physical register pools, ABI preferences, and reserved scratches for a function.
 pub(crate) struct AbiSetup {
     pub(crate) used_for_bufs: BTreeSet<PhysReg>,
+    pub(crate) root_only_reps: BTreeMap<u8, NodeId>,
     pub(crate) abi_prefs: Vec<Vec<PhysReg>>,
     pub(crate) gpr_pool: Vec<PhysReg>,
     pub(crate) vec_pool: Vec<PhysReg>,

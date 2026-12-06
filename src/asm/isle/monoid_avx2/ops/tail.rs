@@ -11,8 +11,7 @@ use crate::opt::monoid_vec::WriteOnceLatchPlan;
 use super::super::types::{LowerCtx, MonoidEpilogueOp, MonoidLoopPlan, ThetaLoc};
 use super::ctx::CtxStep::{Alu, CmpBr, Jmp, Unary};
 use super::guard_epilogue::{
-    OuterGuardState, any_exit_or_guard_fail_uses_scalar_param, eval_outer_and_root_results,
-    finalize_with_guards, live_scalar_param_gprs,
+    OuterGuardState, eval_outer_and_root_results, finalize_with_guards, live_scalar_param_gprs,
 };
 use crate::asm::isle::batch_0d1d_scalar::build_synced_function_with_peaks;
 use crate::asm::isle::{LoweredFunction, SelectedClass, UnaryKind};
@@ -258,9 +257,7 @@ impl StripScaffold {
             n_keep += 1;
         }
         guard_state.release_pre_cache(&mut ctx, &keep[..n_keep]);
-        if !any_exit_or_guard_fail_uses_scalar_param(func, &plan.loc) {
-            ctx.release_scalar_params();
-        }
+        ctx.release_scalar_params_except(&live_scalar_param_gprs(func, &plan.loc, map));
         if mask_lim_u64_8 {
             ctx.alu(
                 pre_blk,

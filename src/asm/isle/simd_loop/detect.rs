@@ -691,11 +691,12 @@ fn analyze_theta(
 
     for &bn in &breg.nodes {
         match func.nodes[bn].op {
-            Op::HostEffect { .. }
-            | Op::Gamma { .. }
-            | Op::Theta { .. }
-            | Op::Div(..)
-            | Op::Rem(..) => return None,
+            Op::HostEffect { .. } | Op::Gamma { .. } | Op::Theta { .. } | Op::Div(..)
+                if func.nodes[bn].ty != ElemTy::F32 =>
+            {
+                return None;
+            }
+            Op::Rem(..) => return None,
             Op::SafetyAssert { .. } if !is_discharged_safety_assert(func, &func.nodes[bn].op) => {
                 return None;
             }
@@ -882,6 +883,7 @@ fn analyze_theta(
     let (class, ymm_lanes) = match elem_ty {
         ElemTy::I64 | ElemTy::U64 => (SelectedClass::VecI64x4, 4usize),
         ElemTy::I32 | ElemTy::U32 => (SelectedClass::VecI32x8, 8usize),
+        ElemTy::F32 => (SelectedClass::VecF32x8, 8usize),
         ElemTy::I16 | ElemTy::U16 => (SelectedClass::VecI16x16, 16usize),
         ElemTy::I8 | ElemTy::U8 => (SelectedClass::VecU8x32, 32usize),
         _ => return None,

@@ -61,7 +61,13 @@ pub(super) fn assoc_identity(op: AlgebraFoldOp, work_ty: ElemTy) -> i64 {
     }
 }
 
-fn root_expr_uses_scalar_param(func: &Function, start: NodeId, stop_nodes: &[NodeId]) -> bool {
+fn collect_root_param_gprs(
+    func: &Function,
+    start: NodeId,
+    map: &RegMap,
+    stop_nodes: &[NodeId],
+    keep: &mut Vec<PhysReg>,
+) {
     let mut stack = vec![start];
     let mut seen = Vec::new();
     let mut ops = Vec::new();
@@ -78,28 +84,38 @@ fn root_expr_uses_scalar_param(func: &Function, start: NodeId, stop_nodes: &[Nod
         {
             let is_buf =
                 func.params.get(index).and_then(|p| p.buf).is_some() || node.ty.is_mem_token();
-            if !is_buf {
-                return true;
+            if !is_buf
+                && let Some(&r) = map.assignments.get(&nid)
+                && !keep.contains(&r)
+            {
+                keep.push(r);
             }
+        } else if let Op::SliceLen(b) = node.op
+            && let Some(&r) = map.buf_len_regs.get(&b)
+            && !keep.contains(&r)
+        {
+            keep.push(r);
         }
         ops.clear();
         node.op.operands(&mut ops);
         stack.extend(ops.iter().copied());
     }
-    false
 }
 
 pub(super) fn maybe_release_scalar_params(
     ctx: &mut LowerCtx,
     func: &Function,
     loc: &ThetaLoc,
+    map: &RegMap,
     map_roots: &[NodeId],
     acc_slots: &[usize],
     delayed: &BTreeMap<NodeId, (u8, ElemTy)>,
 ) {
-    if super::guard_epilogue::any_exit_or_guard_fail_uses_scalar_param(func, loc) {
-        return;
-    }
+    let mut keep = if super::guard_epilogue::any_exit_or_guard_fail_uses_scalar_param(func, loc) {
+        super::guard_epilogue::live_scalar_param_gprs(func, loc, map)
+    } else {
+        Vec::new()
+    };
     let mut inv = Vec::new();
     for &r in map_roots {
         if collect_dag_invariants(func, loc.theta_body, r, &mut inv, delayed).is_none() {
@@ -107,31 +123,32 @@ pub(super) fn maybe_release_scalar_params(
         }
     }
     for nid in inv {
-        if matches!(
-            func.nodes[nid].op,
-            Op::ConstInt(_) | Op::SliceLen(_) | Op::BufPtr(_)
-        ) {
+        if matches!(func.nodes[nid].op, Op::ConstInt(_) | Op::BufPtr(_)) {
+            continue;
+        }
+        if let Op::SliceLen(b) = func.nodes[nid].op {
+            if let Some(&r) = map.buf_len_regs.get(&b)
+                && !keep.contains(&r)
+            {
+                keep.push(r);
+            }
             continue;
         }
         let Some(root_nid) = resolve_to_root(func, loc, nid) else {
             return;
         };
-        if root_expr_uses_scalar_param(func, root_nid, &[]) {
-            return;
-        }
+        collect_root_param_gprs(func, root_nid, map, &[], &mut keep);
     }
     let acc_outs: Vec<NodeId> = acc_slots
         .iter()
         .filter_map(|&s| find_root_acc_node(func, loc, s))
         .collect();
     for &res_id in &func.regions[func.root_region].results {
-        if !func.nodes[res_id].ty.is_mem_token()
-            && root_expr_uses_scalar_param(func, res_id, &acc_outs)
-        {
-            return;
+        if !func.nodes[res_id].ty.is_mem_token() {
+            collect_root_param_gprs(func, res_id, map, &acc_outs, &mut keep);
         }
     }
-    ctx.release_scalar_params();
+    ctx.release_scalar_params_except(&keep);
 }
 
 pub(super) fn can_vec_load(buf_ty: ElemTy, work_ty: ElemTy) -> bool {

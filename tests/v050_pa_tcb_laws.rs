@@ -24,7 +24,7 @@ use zero::ir::{
 };
 use zero::tcb::{check_lowering, sha256_hex};
 
-const PA1_VEX_MEM_SHA256: &str = "aff32f46d15ecfb6871fe76ec5f49bbf3683430f0d765261d3248533f890d05d";
+const PA1_VEX_MEM_SHA256: &str = "f2e31f1f92b1b917b5b8fe101e7355533814450434de27d2dbe7f6902ac2dc09";
 
 fn v(i: u8) -> PhysReg {
     PhysReg::vec(i)
@@ -146,6 +146,7 @@ fn base_rm(buf_regs: BTreeMap<u8, PhysReg>, assignments: BTreeMap<NodeId, PhysRe
         profile: ArchProfile::X86_64Avx2,
         assignments,
         buf_regs,
+        buf_len_regs: BTreeMap::new(),
         scratch_gpr: Some(g(11)),
         scratch_vec: Some(v(15)),
         hoisted_consts: Vec::new(),

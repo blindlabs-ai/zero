@@ -1008,4 +1008,112 @@ theorem scalar_f32_fma_vex_knockouts :
     (And.intro (fun v h => Bool.eq_false_iff.mpr fun ht => h ((checkScalarF32FmaVex_iff v).mp ht).1) (And.intro (fun v h => by unfold checkScalarF32FmaVex; simp [bne_iff_ne.mp h])
     (And.intro (fun v h => by unfold checkScalarF32FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkScalarF32FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkScalarF32FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkScalarF32FmaVex; simp [bne_iff_ne.mp h]) (by decide))))))))
 
+/-! Path A4: Packed 256-bit `f32x8` VEX ALU (`map=1, pp=0, l=1, w=0, md=3`; `0xC5` for `src2 < 8`, `0xC4` for `8 <= src2 < 16`). -/
+inductive PackedF32x8Op | vaddps | vmulps | vsubps | vminps | vdivps | vmaxps deriving DecidableEq, Repr
+def packedF32x8Opcode : PackedF32x8Op -> Nat | .vaddps => 0x58 | .vmulps => 0x59 | .vsubps => 0x5C | .vminps => 0x5D | .vdivps => 0x5E | .vmaxps => 0x5F
+def packedF32x8OpOfOpcode : Nat -> Option PackedF32x8Op | 0x58 => some .vaddps | 0x59 => some .vmulps | 0x5C => some .vsubps | 0x5D => some .vminps | 0x5E => some .vdivps | 0x5F => some .vmaxps | _ => none
+def isSupportedPackedF32x8Opcode (opc : Nat) : Bool := opc == 0x58 || opc == 0x59 || opc == 0x5C || opc == 0x5D || opc == 0x5E || opc == 0x5F
+def SupportedPackedF32x8Opcode (opc : Nat) : Prop := opc = 0x58 \/ opc = 0x59 \/ opc = 0x5C \/ opc = 0x5D \/ opc = 0x5E \/ opc = 0x5F
+theorem isSupportedPackedF32x8Opcode_iff (opc : Nat) : isSupportedPackedF32x8Opcode opc = true <-> SupportedPackedF32x8Opcode opc := by
+  unfold isSupportedPackedF32x8Opcode SupportedPackedF32x8Opcode; simp only [Bool.or_eq_true, beq_iff_eq, or_assoc]
+structure PackedF32x8Decoded where (op : PackedF32x8Op) (dst src1 src2 : Nat) deriving DecidableEq, Repr
+def encodePackedF32x8Vex (op : PackedF32x8Op) (dst src1 src2 : Nat) : List Nat :=
+  let modrm := 0xC0 + (dst % 8) * 8 + (src2 % 8)
+  if src2 < 8 then [0xC5, (1 - (dst / 8) % 2) * 128 + (15 - src1 % 16) * 8 + 4, packedF32x8Opcode op, modrm]
+  else [0xC4, (1 - (dst / 8) % 2) * 128 + 65, (15 - src1 % 16) * 8 + 4, packedF32x8Opcode op, modrm]
+def checkPackedF32x8Vex (v : VexRegDecoded) : Bool := isSupportedPackedF32x8Opcode v.opc && (v.map == 1) && (v.pp == 0) && (v.l == 1) && (v.w == 0) && (v.md == 3)
+def PackedF32x8VexSpec (v : VexRegDecoded) : Prop := SupportedPackedF32x8Opcode v.opc /\ v.map = 1 /\ v.pp = 0 /\ v.l = 1 /\ v.w = 0 /\ v.md = 3
+theorem checkPackedF32x8Vex_iff (v : VexRegDecoded) : checkPackedF32x8Vex v = true <-> PackedF32x8VexSpec v := by
+  unfold checkPackedF32x8Vex PackedF32x8VexSpec; simp only [Bool.and_eq_true, beq_iff_eq, isSupportedPackedF32x8Opcode_iff, and_assoc]
+def decodePackedF32x8Vex : List Nat -> Option PackedF32x8Decoded := decodeScalarVexWith checkPackedF32x8Vex packedF32x8OpOfOpcode (fun op d s1 s2 => { op := op, dst := d, src1 := s1, src2 := s2 })
+theorem packed_f32x8_vex_roundtrip_sound :
+    (forall (op : PackedF32x8Op) (dst src1 src2 : Nat), dst < 16 -> src1 < 16 -> src2 < 16 ->
+      (src2 < 8 -> (encodePackedF32x8Vex op dst src1 src2).head? = some 0xC5 /\ (encodePackedF32x8Vex op dst src1 src2).length = 4) /\
+      (8 <= src2 -> (encodePackedF32x8Vex op dst src1 src2).head? = some 0xC4 /\ (encodePackedF32x8Vex op dst src1 src2).length = 5) /\
+      decodePackedF32x8Vex (encodePackedF32x8Vex op dst src1 src2) = some { op := op, dst := dst, src1 := src1, src2 := src2 }) /\
+    (forall (bs : List Nat) (d : PackedF32x8Decoded), decodePackedF32x8Vex bs = some d -> exists v, decodeVexRegBytes bs = some v /\
+      PackedF32x8VexSpec v /\ v.reg = d.dst /\ v.vvvv = d.src1 /\ v.rm = d.src2 /\ d.dst < 16 /\ d.src1 < 16 /\ d.src2 < 16) /\
+    (forall (op : PackedF32x8Op) (dst a b : Nat), dst < 16 -> a < 16 -> b < 16 -> a != b ->
+      decodePackedF32x8Vex (encodePackedF32x8Vex op dst a b) != decodePackedF32x8Vex (encodePackedF32x8Vex op dst b a)) := by
+  have hrt : forall (op : PackedF32x8Op) (dst src1 src2 : Nat), dst < 16 -> src1 < 16 -> src2 < 16 ->
+      (src2 < 8 -> (encodePackedF32x8Vex op dst src1 src2).head? = some 0xC5 /\ (encodePackedF32x8Vex op dst src1 src2).length = 4) /\
+      (8 <= src2 -> (encodePackedF32x8Vex op dst src1 src2).head? = some 0xC4 /\ (encodePackedF32x8Vex op dst src1 src2).length = 5) /\
+      decodePackedF32x8Vex (encodePackedF32x8Vex op dst src1 src2) = some { op := op, dst := dst, src1 := src1, src2 := src2 } := by
+    intro op dst src1 src2 hd hs1 hs2; unfold encodePackedF32x8Vex decodePackedF32x8Vex decodeScalarVexWith decodeVexRegBytes checkPackedF32x8Vex
+    have hb : (1 - dst / 8 % 2) * 128 + (15 - src1 % 16) * 8 + 4 < 256 /\ (1 - dst / 8 % 2) * 128 + 65 < 256 /\
+      (15 - src1 % 16) * 8 + 4 < 256 /\ 0xC0 + dst % 8 * 8 + src2 % 8 < 256 /\ ((1 - dst / 8 % 2) * 128 + 65) % 32 = 1 := by omega
+    by_cases hlt : src2 < 8 <;> refine And.intro (fun hs => by first | (simp [hlt]; done) | omega) (And.intro (fun hs => by first | (simp [hlt]; done) | omega) ?_) <;>
+      cases op <;> simp [hlt, hb.1, hb.2.1, hb.2.2.1, hb.2.2.2.1, hb.2.2.2.2, packedF32x8Opcode, isSupportedPackedF32x8Opcode, packedF32x8OpOfOpcode] <;>
+      refine And.intro (by omega) (And.intro (by omega) (by omega))
+  refine And.intro hrt (And.intro ?_ ?_)
+  { intro bs d hdec; match decodeScalarVexWith_inv _ _ checkPackedF32x8Vex_iff _ _ bs d hdec with
+    | Exists.intro v h => match h.2.2.1 with | Exists.intro _ hhop => exact Exists.intro v (And.intro h.1 (And.intro h.2.1 (by
+        rw [hhop.2]; exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro h.2.2.2.1 (And.intro h.2.2.2.2.1 h.2.2.2.2.2))))))) }
+  { intro op dst a b hd ha hb hab; rw [(hrt op dst a b hd ha hb).2.2, (hrt op dst b a hd hb ha).2.2]; simp [bne_iff_ne]; intro h _; exact (bne_iff_ne.mp hab) h }
+theorem packed_f32x8_vex_knockouts :
+    (forall (v : VexRegDecoded), v.opc = 0xFE -> checkPackedF32x8Vex v = false) /\ (forall (v : VexRegDecoded), Not (SupportedPackedF32x8Opcode v.opc) -> checkPackedF32x8Vex v = false) /\
+    (forall (v : VexRegDecoded), v.pp != 0 -> checkPackedF32x8Vex v = false) /\ (forall (v : VexRegDecoded), v.l != 1 -> checkPackedF32x8Vex v = false) /\
+    (forall (v : VexRegDecoded), v.map != 1 -> checkPackedF32x8Vex v = false) /\ (forall (v : VexRegDecoded), v.w != 0 -> checkPackedF32x8Vex v = false) /\
+    (forall (v : VexRegDecoded), v.md != 3 -> checkPackedF32x8Vex v = false) /\
+    (decodePackedF32x8Vex [0xC5, 0xFC, 0x58, 0xC1] = some { op := .vaddps, dst := 0, src1 := 0, src2 := 1 } /\
+     decodePackedF32x8Vex [0xC5, 0xFC, 0x5E, 0xC1] = some { op := .vdivps, dst := 0, src1 := 0, src2 := 1 } /\
+     decodePackedF32x8Vex [0xC4, 0x41, 0x34, 0x5D, 0xCA] = some { op := .vminps, dst := 9, src1 := 9, src2 := 10 } /\
+     decodePackedF32x8Vex [0xC5, 0xFC, 0xFE, 0xC1] = none /\ decodePackedF32x8Vex [0xC4, 0xE2, 0x7C, 0x58, 0xC1] = none /\
+     decodePackedF32x8Vex [0xC5, 0xFD, 0x58, 0xC1] = none /\ decodePackedF32x8Vex [0xC5, 0xFE, 0x58, 0xC1] = none /\
+     decodePackedF32x8Vex [0xC5, 0xFF, 0x58, 0xC1] = none /\ decodePackedF32x8Vex [0xC5, 0xF8, 0x58, 0xC1] = none /\
+     decodePackedF32x8Vex [0xC4, 0xE1, 0xFC, 0x58, 0xC1] = none /\ decodePackedF32x8Vex [0xC5, 0xFC, 0x58, 0x01] = none) := by
+  refine And.intro (fun v h => by unfold checkPackedF32x8Vex isSupportedPackedF32x8Opcode; simp [h]) (And.intro (fun v h => Bool.eq_false_iff.mpr fun ht => h ((checkPackedF32x8Vex_iff v).mp ht).1)
+    (And.intro (fun v h => by unfold checkPackedF32x8Vex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8Vex; simp [bne_iff_ne.mp h])
+    (And.intro (fun v h => by unfold checkPackedF32x8Vex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8Vex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8Vex; simp [bne_iff_ne.mp h]) (by decide)))))))
+
+/-! Path A4-FMA: Packed 256-bit `f32x8` FMA VEX3 (`0xC4`, `map=2, pp=1, l=1, w=0, md=3`; rejects `0x99/0xA9/0xB9`, `l=0`, `w=1`, `0xFE`). -/
+inductive PackedF32x8FmaOp | vfmadd132ps | vfmadd213ps | vfmadd231ps deriving DecidableEq, Repr
+def packedF32x8FmaOpcode : PackedF32x8FmaOp -> Nat | .vfmadd132ps => 0x98 | .vfmadd213ps => 0xA8 | .vfmadd231ps => 0xB8
+def packedF32x8FmaOpOfOpcode : Nat -> Option PackedF32x8FmaOp | 0x98 => some .vfmadd132ps | 0xA8 => some .vfmadd213ps | 0xB8 => some .vfmadd231ps | _ => none
+def isSupportedPackedF32x8FmaOpcode (opc : Nat) : Bool := opc == 0x98 || opc == 0xA8 || opc == 0xB8
+def SupportedPackedF32x8FmaOpcode (opc : Nat) : Prop := opc = 0x98 \/ opc = 0xA8 \/ opc = 0xB8
+theorem isSupportedPackedF32x8FmaOpcode_iff (opc : Nat) : isSupportedPackedF32x8FmaOpcode opc = true <-> SupportedPackedF32x8FmaOpcode opc := by
+  unfold isSupportedPackedF32x8FmaOpcode SupportedPackedF32x8FmaOpcode; simp only [Bool.or_eq_true, beq_iff_eq, or_assoc]
+structure PackedF32x8FmaDecoded where (op : PackedF32x8FmaOp) (dst src1 src2 : Nat) deriving DecidableEq, Repr
+def encodePackedF32x8FmaVex (op : PackedF32x8FmaOp) (dst src1 src2 : Nat) : List Nat :=
+  [0xC4, (1 - (dst / 8) % 2) * 128 + (1 - (src2 / 8) % 2) * 32 + 66, (15 - src1 % 16) * 8 + 5, packedF32x8FmaOpcode op, 0xC0 + (dst % 8) * 8 + (src2 % 8)]
+def checkPackedF32x8FmaVex (v : VexRegDecoded) : Bool := isSupportedPackedF32x8FmaOpcode v.opc && (v.map == 2) && (v.pp == 1) && (v.l == 1) && (v.w == 0) && (v.md == 3)
+def PackedF32x8FmaVexSpec (v : VexRegDecoded) : Prop := SupportedPackedF32x8FmaOpcode v.opc /\ v.map = 2 /\ v.pp = 1 /\ v.l = 1 /\ v.w = 0 /\ v.md = 3
+theorem checkPackedF32x8FmaVex_iff (v : VexRegDecoded) : checkPackedF32x8FmaVex v = true <-> PackedF32x8FmaVexSpec v := by
+  unfold checkPackedF32x8FmaVex PackedF32x8FmaVexSpec; simp only [Bool.and_eq_true, beq_iff_eq, isSupportedPackedF32x8FmaOpcode_iff, and_assoc]
+def decodePackedF32x8FmaVex : List Nat -> Option PackedF32x8FmaDecoded := decodeScalarVexWith checkPackedF32x8FmaVex packedF32x8FmaOpOfOpcode (fun op d s1 s2 => { op := op, dst := d, src1 := s1, src2 := s2 })
+theorem packed_f32x8_fma_vex_roundtrip_sound :
+    (forall (op : PackedF32x8FmaOp) (dst src1 src2 : Nat), dst < 16 -> src1 < 16 -> src2 < 16 -> (encodePackedF32x8FmaVex op dst src1 src2).head? = some 0xC4 /\
+      (encodePackedF32x8FmaVex op dst src1 src2).length = 5 /\ decodePackedF32x8FmaVex (encodePackedF32x8FmaVex op dst src1 src2) = some { op := op, dst := dst, src1 := src1, src2 := src2 }) /\
+    (forall (bs : List Nat) (d : PackedF32x8FmaDecoded), decodePackedF32x8FmaVex bs = some d -> exists v, decodeVexRegBytes bs = some v /\
+      PackedF32x8FmaVexSpec v /\ v.reg = d.dst /\ v.vvvv = d.src1 /\ v.rm = d.src2 /\ d.dst < 16 /\ d.src1 < 16 /\ d.src2 < 16) /\
+    (forall (op : PackedF32x8FmaOp) (dst a b : Nat), dst < 16 -> a < 16 -> b < 16 -> a != b ->
+      decodePackedF32x8FmaVex (encodePackedF32x8FmaVex op dst a b) != decodePackedF32x8FmaVex (encodePackedF32x8FmaVex op dst b a)) := by
+  have hrt : forall (op : PackedF32x8FmaOp) (dst src1 src2 : Nat), dst < 16 -> src1 < 16 -> src2 < 16 -> (encodePackedF32x8FmaVex op dst src1 src2).head? = some 0xC4 /\
+      (encodePackedF32x8FmaVex op dst src1 src2).length = 5 /\ decodePackedF32x8FmaVex (encodePackedF32x8FmaVex op dst src1 src2) = some { op := op, dst := dst, src1 := src1, src2 := src2 } := by
+    intro op dst src1 src2 hd hs1 hs2; unfold encodePackedF32x8FmaVex decodePackedF32x8FmaVex decodeScalarVexWith decodeVexRegBytes checkPackedF32x8FmaVex
+    have hb : (1 - dst / 8 % 2) * 128 + (1 - src2 / 8 % 2) * 32 + 66 < 256 /\ (15 - src1 % 16) * 8 + 5 < 256 /\ 0xC0 + dst % 8 * 8 + src2 % 8 < 256 /\ ((1 - dst / 8 % 2) * 128 + (1 - src2 / 8 % 2) * 32 + 66) % 32 = 2 := by omega
+    cases op <;> simp [hb.1, hb.2.1, hb.2.2.1, hb.2.2.2, packedF32x8FmaOpcode, isSupportedPackedF32x8FmaOpcode, packedF32x8FmaOpOfOpcode] <;> refine And.intro (by omega) (And.intro (by omega) (by omega))
+  refine And.intro hrt (And.intro ?_ ?_)
+  { intro bs d hdec; match decodeScalarVexWith_inv _ _ checkPackedF32x8FmaVex_iff _ _ bs d hdec with
+    | Exists.intro v h => match h.2.2.1 with | Exists.intro _ hhop => exact Exists.intro v (And.intro h.1 (And.intro h.2.1 (by
+        rw [hhop.2]; exact And.intro rfl (And.intro rfl (And.intro rfl (And.intro h.2.2.2.1 (And.intro h.2.2.2.2.1 h.2.2.2.2.2))))))) }
+  { intro op dst a b hd ha hb hab; rw [(hrt op dst a b hd ha hb).2.2, (hrt op dst b a hd hb ha).2.2]; simp [bne_iff_ne]; intro h _; exact (bne_iff_ne.mp hab) h }
+theorem packed_f32x8_fma_vex_knockouts :
+    (forall (v : VexRegDecoded), (v.opc = 0x99 \/ v.opc = 0xA9 \/ v.opc = 0xB9) -> checkPackedF32x8FmaVex v = false) /\ (forall (v : VexRegDecoded), v.opc = 0xFE -> checkPackedF32x8FmaVex v = false) /\
+    (forall (v : VexRegDecoded), Not (SupportedPackedF32x8FmaOpcode v.opc) -> checkPackedF32x8FmaVex v = false) /\ (forall (v : VexRegDecoded), v.map != 2 -> checkPackedF32x8FmaVex v = false) /\
+    (forall (v : VexRegDecoded), v.pp != 1 -> checkPackedF32x8FmaVex v = false) /\ (forall (v : VexRegDecoded), v.l != 1 -> checkPackedF32x8FmaVex v = false) /\
+    (forall (v : VexRegDecoded), v.w != 0 -> checkPackedF32x8FmaVex v = false) /\ (forall (v : VexRegDecoded), v.md != 3 -> checkPackedF32x8FmaVex v = false) /\
+    (decodePackedF32x8FmaVex [0xC4, 0xE2, 0x75, 0x98, 0xC2] = some { op := .vfmadd132ps, dst := 0, src1 := 1, src2 := 2 } /\
+     decodePackedF32x8FmaVex [0xC4, 0x42, 0x2D, 0xA8, 0xCB] = some { op := .vfmadd213ps, dst := 9, src1 := 10, src2 := 11 } /\
+     decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6D, 0xB8, 0xC1] = some { op := .vfmadd231ps, dst := 0, src1 := 2, src2 := 1 } /\
+     decodePackedF32x8FmaVex [0xC5, 0xFD, 0xB8, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x69, 0xB8, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0xED, 0xB8, 0xC1] = none /\
+     decodePackedF32x8FmaVex [0xC4, 0xE1, 0x6D, 0xB8, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6C, 0xB8, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6E, 0xB8, 0xC1] = none /\
+     decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6F, 0xB8, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x75, 0x99, 0xC2] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6D, 0xA9, 0xC1] = none /\
+     decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6D, 0xB9, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6D, 0xFE, 0xC1] = none /\ decodePackedF32x8FmaVex [0xC4, 0xE2, 0x6D, 0xB8, 0x01] = none) := by
+  refine And.intro (fun v h => by unfold checkPackedF32x8FmaVex isSupportedPackedF32x8FmaOpcode; rcases h with h | h | h <;> simp [h])
+    (And.intro (fun v h => by unfold checkPackedF32x8FmaVex isSupportedPackedF32x8FmaOpcode; simp [h])
+    (And.intro (fun v h => Bool.eq_false_iff.mpr fun ht => h ((checkPackedF32x8FmaVex_iff v).mp ht).1) (And.intro (fun v h => by unfold checkPackedF32x8FmaVex; simp [bne_iff_ne.mp h])
+    (And.intro (fun v h => by unfold checkPackedF32x8FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8FmaVex; simp [bne_iff_ne.mp h]) (And.intro (fun v h => by unfold checkPackedF32x8FmaVex; simp [bne_iff_ne.mp h]) (by decide))))))))
+
 end ZeroVexMemSpec

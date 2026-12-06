@@ -213,7 +213,10 @@ pub(crate) fn compute_region_liveness<'a>(
         if ctx.active[nid] {
             record_node_coalesce_and_operand_edges(ctx, nid, nid_cls, &ops);
         }
-        state.remove(ctx, nid);
+        let is_root_slice_rep = ctx.slice_len_rep.get(nid).copied().flatten().is_some();
+        if !is_root_slice_rep {
+            state.remove(ctx, nid);
+        }
         let sub: &[RegionId] = match &ctx.func.nodes[nid].op {
             Op::Gamma { branches, .. } => branches,
             Op::Theta { body, .. } => std::slice::from_ref(body),
@@ -221,9 +224,23 @@ pub(crate) fn compute_region_liveness<'a>(
         };
         if !sub.is_empty() {
             collect_child_live_across(ctx, nid, &state.live_list, enclosing, &mut children);
+        } else if rid == ctx.func.root_region && ctx.active[nid] && nid_cls == Some(RegClass::Gpr) {
+            for &op_id in &ops {
+                if let Some(rep) = ctx.slice_len_rep.get(op_id).copied().flatten()
+                    && ctx.active[rep]
+                {
+                    ctx.graph.add_edge(nid, rep);
+                }
+            }
         }
         for &op_id in &ops {
-            state.insert(ctx, op_id);
+            let eff_id = ctx
+                .slice_len_rep
+                .get(op_id)
+                .copied()
+                .flatten()
+                .unwrap_or(op_id);
+            state.insert(ctx, eff_id);
         }
         for &ch in sub {
             if let Some(used) = &ctx.outer_memo[ch] {
@@ -237,6 +254,11 @@ pub(crate) fn compute_region_liveness<'a>(
 
     for &arg_id in &reg.arguments {
         state.insert(ctx, arg_id);
+    }
+    if rid == ctx.func.root_region {
+        for &rep in ctx.root_reps {
+            state.insert(ctx, rep);
+        }
     }
     state.bump_peaks(ctx, eg, ev);
     for peers in &state.class_live {

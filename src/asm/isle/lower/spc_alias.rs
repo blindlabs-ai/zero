@@ -190,6 +190,11 @@ pub(super) fn resolve_node_gpr(
 ) -> Option<PhysReg> {
     let r = if let Op::BufPtr(buf) = func.nodes[nid].op {
         map.buf_regs.get(&buf).copied()?
+    } else if let Op::SliceLen(buf) = func.nodes[nid].op
+        && !aliases.contains_key(&nid)
+        && !map.assignments.contains_key(&nid)
+    {
+        map.buf_len_regs.get(&buf).copied()?
     } else if let Some(&(_, _, hr)) = map.hoisted_consts.iter().find(|&&(h, _, _)| h == nid) {
         hr
     } else {
@@ -582,6 +587,11 @@ fn collect_theta_back_moves_for_map(
         }
         let src = if let Op::BufPtr(buf) = func.nodes[next_node].op {
             map.buf_regs.get(&buf).copied()
+        } else if let Op::SliceLen(buf) = func.nodes[next_node].op
+            && !aliases.contains_key(&next_node)
+            && !map.assignments.contains_key(&next_node)
+        {
+            map.buf_len_regs.get(&buf).copied()
         } else if let Some(&(_, _, hr)) =
             map.hoisted_consts.iter().find(|&&(h, _, _)| h == next_node)
         {

@@ -316,6 +316,7 @@ pub(super) fn lower_fused_map_fold(
         &mut ctx,
         func,
         &plan.loc,
+        map,
         &[rhs],
         &[acc_slot],
         &plan.delayed_arg_bufs,
@@ -483,6 +484,7 @@ pub(super) fn lower_popcount_bitmap(
         &mut ctx,
         func,
         &plan.loc,
+        map,
         &[inner],
         &[acc_slot],
         &empty_delayed,
@@ -762,6 +764,7 @@ pub(super) fn lower_two_acc_fold(
         &mut ctx,
         func,
         &plan.loc,
+        map,
         &roots,
         &[slot1, slot2],
         &empty_delayed,
@@ -1294,6 +1297,11 @@ pub(super) fn collect_theta_live_param_gprs(
             if let crate::ir::Op::RegionArg { region, .. } = node.op
                 && region == func.root_region
                 && let Some(&r) = map.assignments.get(&cur)
+                && !keep.contains(&r)
+            {
+                keep.push(r);
+            } else if let crate::ir::Op::SliceLen(b) = node.op
+                && let Some(&r) = map.buf_len_regs.get(&b)
                 && !keep.contains(&r)
             {
                 keep.push(r);

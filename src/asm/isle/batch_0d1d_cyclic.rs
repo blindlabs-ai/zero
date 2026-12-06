@@ -318,7 +318,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
     let v4 = SelectedClass::VecI64x4;
     blocks[0].mov_i(r_acc, 0);
     blocks[0].mov_i(r_i, 0);
-    blocks[0].push_slice_len(r_len, bdecl.id);
+    blocks[0].push_slice_len_of(func, r_len, bdecl.id, None);
     blocks[0].cbr_i(CmpKind::Eq, r_len, 0, 13);
     blocks[0].jmp(1);
 

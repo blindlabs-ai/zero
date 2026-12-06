@@ -1,6 +1,6 @@
 //! Fallback `RegMap` allocation and packed-SIMD base register assignment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     ArchProfile, DangerSignal, Function, NodeId, Op, ParallelMove, PhysReg, RegClass, RegMap,
@@ -111,6 +111,106 @@ fn alloc_seq_gpr(
     Ok(r)
 }
 
+fn has_slice_len_ref(func: &Function, buf_id: u8) -> bool {
+    func.nodes
+        .iter()
+        .any(|n| matches!(n.op, Op::SliceLen(id) if id == buf_id))
+}
+
+fn is_dynamic_slice_len(func: &Function, op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SliceLen(buf)
+            if func
+                .bufs
+                .get(usize::from(*buf))
+                .is_some_and(|b| b.known_len().is_none() && b.lanes == 0)
+    )
+}
+
+fn alloc_buf_and_len_regs(
+    func: &Function,
+    profile: ArchProfile,
+    next_gpr: &mut usize,
+    gpr_limit: usize,
+    reserve_rbp: bool,
+    map: &mut RegMap,
+    record_cs: bool,
+) -> Result<(usize, BTreeSet<u8>), DangerSignal> {
+    let (immortal_bufs, root_only_bufs) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
+    for b in &func.bufs {
+        let r = alloc_seq_gpr(
+            profile,
+            next_gpr,
+            gpr_limit,
+            reserve_rbp,
+            &mut map.peak_gprs,
+        )?;
+        map.buf_regs.insert(b.id, r);
+        if record_cs {
+            push_cs(profile, &mut map.callee_saved, r);
+        }
+        if b.known_len().is_none()
+            && b.lanes == 0
+            && immortal_bufs.contains(&b.id)
+            && has_slice_len_ref(func, b.id)
+        {
+            let lr = alloc_seq_gpr(
+                profile,
+                next_gpr,
+                gpr_limit,
+                reserve_rbp,
+                &mut map.peak_gprs,
+            )?;
+            map.buf_len_regs.insert(b.id, lr);
+            if record_cs {
+                push_cs(profile, &mut map.callee_saved, lr);
+            }
+        }
+    }
+    let perm_end = *next_gpr;
+    for b in &func.bufs {
+        if b.known_len().is_none() && b.lanes == 0 && root_only_bufs.contains(&b.id) {
+            let lr = alloc_seq_gpr(
+                profile,
+                next_gpr,
+                gpr_limit,
+                reserve_rbp,
+                &mut map.peak_gprs,
+            )?;
+            map.buf_len_regs.insert(b.id, lr);
+            if record_cs {
+                push_cs(profile, &mut map.callee_saved, lr);
+            }
+        }
+    }
+    Ok((perm_end, root_only_bufs))
+}
+
+/// Returns `true` when SysV x86-64 ABI slots exceed 6 registers so `RBP` (`gpr(9)`)
+/// must stay reserved as the frame pointer for `StackArgLoad`.
+pub(crate) fn needs_frame_rbp(func: &Function, profile: ArchProfile) -> bool {
+    if !matches!(profile, ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512) {
+        return false;
+    }
+    let buf_abi: usize = func
+        .bufs
+        .iter()
+        .map(|b| 1 + usize::from(b.known_len().is_none() && b.lanes == 0))
+        .sum();
+    let sc_abi = func.regions[func.root_region]
+        .arguments
+        .iter()
+        .enumerate()
+        .filter(|&(i, &a)| {
+            !func.nodes[a].ty.is_mem_token()
+                && !func.nodes[a].ty.is_float()
+                && func.params.get(i).and_then(|p| p.buf).is_none()
+        })
+        .count();
+    (buf_abi + sc_abi) > 6
+}
+
 /// Builds a conflict-free `RegMap` when the caller has not supplied one from `zero-opt`.
 pub fn default_reg_map(func: &Function, profile: ArchProfile) -> Result<RegMap, DangerSignal> {
     let budget = profile.budget();
@@ -131,65 +231,62 @@ pub fn default_reg_map(func: &Function, profile: ArchProfile) -> Result<RegMap, 
     };
 
     let root = &func.regions[func.root_region];
-    let buf_abi: usize = func
-        .bufs
-        .iter()
-        .map(|b| 1 + usize::from(b.known_len().is_none() && b.lanes == 0))
-        .sum();
-    let sc_abi = root
-        .arguments
-        .iter()
-        .enumerate()
-        .filter(|&(i, &a)| {
-            !func.nodes[a].ty.is_mem_token() && func.params.get(i).and_then(|p| p.buf).is_none()
-        })
-        .count();
-    let reserve_rbp = is_x86 && (buf_abi + sc_abi) > 6;
+    let reserve_rbp = needs_frame_rbp(func, profile);
 
     let mut next_gpr = 0usize;
-    for b in &func.bufs {
-        let r = alloc_seq_gpr(
+    let lin = (|| -> Result<(), DangerSignal> {
+        let (perm_end, root_only_bufs) = alloc_buf_and_len_regs(
+            func,
             profile,
             &mut next_gpr,
             gpr_limit,
             reserve_rbp,
-            &mut map.peak_gprs,
+            &mut map,
+            false,
         )?;
-        map.buf_regs.insert(b.id, r);
-    }
-    for (idx, &arg_id) in root.arguments.iter().enumerate() {
-        let node = &func.nodes[arg_id];
-        if node.ty.is_mem_token() || func.params.get(idx).and_then(|p| p.buf).is_some() {
-            continue;
+        for (idx, &arg_id) in root.arguments.iter().enumerate() {
+            let node = &func.nodes[arg_id];
+            if node.ty.is_mem_token() || func.params.get(idx).and_then(|p| p.buf).is_some() {
+                continue;
+            }
+            let r = if node.ty.is_float() {
+                PhysReg::vec(0)
+            } else {
+                alloc_seq_gpr(
+                    profile,
+                    &mut next_gpr,
+                    gpr_limit,
+                    reserve_rbp,
+                    &mut map.peak_gprs,
+                )?
+            };
+            map.assignments.insert(arg_id, r);
         }
-        let r = if node.ty.is_float() {
-            PhysReg::vec(0)
-        } else {
-            alloc_seq_gpr(
-                profile,
-                &mut next_gpr,
-                gpr_limit,
-                reserve_rbp,
-                &mut map.peak_gprs,
-            )?
-        };
-        map.assignments.insert(arg_id, r);
-    }
 
-    let (outer_uses, _, _) = super::lower::spc_verify::compute_outer_and_in_theta(func);
-    allocate_region_regs(
-        func,
-        func.root_region,
-        &mut map,
-        &outer_uses,
-        next_gpr,
-        gpr_limit,
-        max_vec.saturating_sub(1),
-        0,
-    )?;
+        let (outer_uses, _, _) = super::lower::spc_verify::compute_outer_and_in_theta(func);
+        allocate_region_regs(
+            func,
+            func.root_region,
+            &mut map,
+            &outer_uses,
+            &root_only_bufs,
+            perm_end,
+            gpr_limit,
+            reserve_rbp,
+            max_vec.saturating_sub(1),
+            0,
+        )
+    })();
+    match lin {
+        Ok(()) => {}
+        Err(DangerSignal::RegisterSpill { .. }) => {
+            return crate::opt::allocate_registers(func, profile);
+        }
+        Err(e) => return Err(e),
+    }
 
     let mut cs = Vec::new();
-    for &r in map.assignments.values().chain(map.buf_regs.values()) {
+    for r in map.assignments.values().copied().chain(map.all_buf_regs()) {
         push_cs(profile, &mut cs, r);
     }
     for &(_, _, r) in &map.hoisted_consts {
@@ -265,14 +362,18 @@ fn allocate_region_regs(
     region_id: RegionId,
     map: &mut RegMap,
     outer_uses: &[Vec<NodeId>],
+    root_only_bufs: &BTreeSet<u8>,
     gpr_start: usize,
     gpr_limit: usize,
+    reserve_rbp: bool,
     vec_limit: usize,
     enclosing_live_gprs: u64,
 ) -> Result<(), DangerSignal> {
     let region = &func.regions[region_id];
     let mut active_vec = 0usize;
     let mut last_use: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut root_len_last_use: BTreeMap<u8, usize> = BTreeMap::new();
+    let is_root = matches!(region.kind, RegionKind::Root);
     let mut ops = Vec::new();
     for (step, &nid) in region.nodes.iter().enumerate() {
         let node = &func.nodes[nid];
@@ -281,6 +382,13 @@ fn allocate_region_regs(
         for &op_id in &ops {
             let cur = last_use.get(&op_id).copied().unwrap_or(0);
             last_use.insert(op_id, cur.max(step));
+            if is_root
+                && let Op::SliceLen(b) = func.nodes[op_id].op
+                && root_only_bufs.contains(&b)
+            {
+                let prev = root_len_last_use.get(&b).copied().unwrap_or(0);
+                root_len_last_use.insert(b, prev.max(step));
+            }
         }
         match &node.op {
             Op::Gamma { branches, .. } => {
@@ -304,10 +412,12 @@ fn allocate_region_regs(
 
     let mut free_gprs: Vec<u8> = (gpr_start as u8..gpr_limit as u8)
         .rev()
-        .filter(|&r| r >= 64 || (enclosing_live_gprs & (1u64 << r)) == 0)
+        .filter(|&r| {
+            (!reserve_rbp || r != 9) && (r >= 64 || (enclosing_live_gprs & (1u64 << r)) == 0)
+        })
         .collect();
 
-    if !matches!(region.kind, RegionKind::Root) {
+    if !is_root {
         for &arg_id in &region.arguments {
             let ty = func.nodes[arg_id].ty;
             if ty.is_mem_token() || map.assignments.contains_key(&arg_id) {
@@ -341,7 +451,19 @@ fn allocate_region_regs(
             if last_use.contains_key(&arg_id) {
                 live_gprs.push((arg_id, r.index));
             } else if r.index >= 64 || (enclosing_live_gprs & (1u64 << r.index)) == 0 {
-                free_gprs.push(r.index);
+                free_gprs.insert(0, r.index);
+            }
+        }
+    }
+    let mut live_root_lens: Vec<(u8, usize)> = Vec::new();
+    if is_root {
+        for (&b, &lu) in &root_len_last_use {
+            if let Some(&lr) = map.buf_len_regs.get(&b)
+                && lr.class == RegClass::Gpr
+                && lr.index >= gpr_start as u8
+            {
+                free_gprs.retain(|&f| f != lr.index);
+                live_root_lens.push((lr.index, lu));
             }
         }
     }
@@ -351,19 +473,53 @@ fn allocate_region_regs(
         live_gprs.retain(|&(id, reg)| {
             let keep = last_use.get(&id).copied().unwrap_or(0) > step;
             if !keep && !free_gprs.contains(&reg) {
+                if is_root && region.arguments.contains(&id) {
+                    free_gprs.insert(0, reg);
+                } else {
+                    free_gprs.push(reg);
+                }
+            }
+            keep
+        });
+        let is_child_region = matches!(node.op, Op::Gamma { .. } | Op::Theta { .. });
+        live_root_lens.retain(|&(reg, lu)| {
+            let keep = if is_child_region {
+                lu > step
+            } else {
+                lu >= step
+            };
+            if !keep && !free_gprs.contains(&reg) {
                 free_gprs.push(reg);
             }
             keep
         });
-        let child_live = live_gprs.iter().fold(enclosing_live_gprs, |m, &(_, r)| {
-            if r < 64 { m | (1u64 << r) } else { m }
-        });
+        let child_live = live_gprs
+            .iter()
+            .map(|&(_, r)| r)
+            .chain(
+                live_root_lens
+                    .iter()
+                    .filter(|&&(_, lu)| lu > step)
+                    .map(|&(r, _)| r),
+            )
+            .fold(enclosing_live_gprs, |m, r| {
+                if r < 64 { m | (1u64 << r) } else { m }
+            });
 
         match &node.op {
             Op::Gamma { branches, .. } => {
                 for &br in branches {
                     allocate_region_regs(
-                        func, br, map, outer_uses, gpr_start, gpr_limit, vec_limit, child_live,
+                        func,
+                        br,
+                        map,
+                        outer_uses,
+                        root_only_bufs,
+                        gpr_start,
+                        gpr_limit,
+                        reserve_rbp,
+                        vec_limit,
+                        child_live,
                     )?;
                 }
             }
@@ -376,7 +532,19 @@ fn allocate_region_regs(
                             .then(|| {
                                 inputs
                                     .get(slot)
-                                    .and_then(|in_id| map.assignments.get(in_id))
+                                    .and_then(|&in_id| match func.nodes[in_id].op {
+                                        Op::SliceLen(b) => map
+                                            .buf_len_regs
+                                            .get(&b)
+                                            .filter(|&&r| {
+                                                root_only_bufs.contains(&b)
+                                                    && r.index >= gpr_start as u8
+                                                    && (r.index >= 64
+                                                        || (child_live & (1u64 << r.index)) == 0)
+                                            })
+                                            .or_else(|| map.assignments.get(&in_id)),
+                                        _ => map.assignments.get(&in_id),
+                                    })
                                     .filter(|&&r| {
                                         r.class == RegClass::Gpr
                                             && !body_reg
@@ -400,17 +568,37 @@ fn allocate_region_regs(
                     }
                 }
                 allocate_region_regs(
-                    func, *body, map, outer_uses, gpr_start, gpr_limit, vec_limit, child_live,
+                    func,
+                    *body,
+                    map,
+                    outer_uses,
+                    root_only_bufs,
+                    gpr_start,
+                    gpr_limit,
+                    reserve_rbp,
+                    vec_limit,
+                    child_live,
                 )?;
                 let mut moves = Vec::new();
                 for (slot, &barg) in body_reg.arguments.iter().enumerate() {
                     if !func.nodes[barg].ty.is_mem_token()
                         && let Some(&dst) = map.assignments.get(&barg)
                         && let Some(&next_node) = body_reg.results.get(slot + 1)
-                        && let Some(&src) = map.assignments.get(&next_node)
-                        && dst != src
                     {
-                        moves.push(ParallelMove { dst, src });
+                        let src_opt = match func.nodes[next_node].op {
+                            Op::BufPtr(buf) => map.buf_regs.get(&buf).copied(),
+                            Op::SliceLen(buf) => map
+                                .buf_len_regs
+                                .get(&buf)
+                                .or_else(|| map.assignments.get(&next_node))
+                                .copied(),
+                            _ => map.assignments.get(&next_node).copied(),
+                        };
+                        if let Some(src) = src_opt
+                            && dst != src
+                        {
+                            moves.push(ParallelMove { dst, src });
+                        }
                     }
                 }
                 let scratch = map.scratch_gpr.unwrap_or(PhysReg::gpr(gpr_limit as u8));
@@ -420,37 +608,45 @@ fn allocate_region_regs(
             _ => {}
         }
 
-        if node.ty.is_mem_token()
+        if !(node.ty.is_mem_token()
             || matches!(
                 node.op,
                 Op::ConstInt(_)
                     | Op::ConstF32(_)
                     | Op::MemInit
+                    | Op::BufPtr(_)
                     | Op::Store { .. }
                     | Op::SafetyAssert { .. }
                     | Op::Gamma { .. }
                     | Op::Theta { .. }
             )
-            || map.assignments.contains_key(&nid)
+            || is_dynamic_slice_len(func, &node.op)
+            || map.assignments.contains_key(&nid))
         {
-            continue;
-        }
-        if node.ty.is_float() {
-            let r = PhysReg::vec((active_vec % vec_limit.max(1)) as u8);
-            active_vec += 1;
-            map.peak_vecs = map.peak_vecs.max(active_vec.min(vec_limit));
-            map.assignments.insert(nid, r);
-        } else {
-            let r_idx = pop_caller_saved_gpr(map.profile, &mut free_gprs)
-                .ok_or_else(|| spill_err(map.profile, gpr_limit + 1, map.peak_vecs))?;
-            map.assignments.insert(nid, PhysReg::gpr(r_idx));
-            map.peak_gprs = map.peak_gprs.max(gpr_limit.saturating_sub(free_gprs.len()));
-            if last_use.get(&nid).copied().unwrap_or(0) > step {
-                live_gprs.push((nid, r_idx));
+            if node.ty.is_float() {
+                let r = PhysReg::vec((active_vec % vec_limit.max(1)) as u8);
+                active_vec += 1;
+                map.peak_vecs = map.peak_vecs.max(active_vec.min(vec_limit));
+                map.assignments.insert(nid, r);
             } else {
-                free_gprs.push(r_idx);
+                let r_idx = pop_caller_saved_gpr(map.profile, &mut free_gprs)
+                    .ok_or_else(|| spill_err(map.profile, gpr_limit + 1, map.peak_vecs))?;
+                map.assignments.insert(nid, PhysReg::gpr(r_idx));
+                map.peak_gprs = map.peak_gprs.max(gpr_limit.saturating_sub(free_gprs.len()));
+                if last_use.get(&nid).copied().unwrap_or(0) > step {
+                    live_gprs.push((nid, r_idx));
+                } else {
+                    free_gprs.push(r_idx);
+                }
             }
         }
+        live_root_lens.retain(|&(reg, lu)| {
+            let keep = lu > step;
+            if !keep && !free_gprs.contains(&reg) {
+                free_gprs.push(reg);
+            }
+            keep
+        });
     }
     Ok(())
 }
@@ -467,19 +663,42 @@ pub fn packed_base_reg_map(func: &Function, profile: ArchProfile) -> Result<RegM
         scratch_vec: Some(PhysReg::vec((max_vec - 1) as u8)),
         ..RegMap::default()
     };
+    let reserve_rbp = needs_frame_rbp(func, profile);
     let mut next_gpr = 0usize;
-    for b in &func.bufs {
-        let r = alloc_seq_gpr(profile, &mut next_gpr, limit, false, &mut map.peak_gprs)?;
-        map.buf_regs.insert(b.id, r);
-        push_cs(profile, &mut map.callee_saved, r);
-    }
+    let _ = alloc_buf_and_len_regs(
+        func,
+        profile,
+        &mut next_gpr,
+        limit,
+        reserve_rbp,
+        &mut map,
+        true,
+    )?;
+    let mut next_vec = 0usize;
+    let vec_limit = max_vec.saturating_sub(1).min(8);
     let root = &func.regions[func.root_region];
     for (i, &arg_id) in root.arguments.iter().enumerate() {
-        if func.params.get(i).and_then(|p| p.buf).is_some() || func.nodes[arg_id].ty.is_mem_token()
-        {
+        let node = &func.nodes[arg_id];
+        if func.params.get(i).and_then(|p| p.buf).is_some() || node.ty.is_mem_token() {
             continue;
         }
-        let r = alloc_seq_gpr(profile, &mut next_gpr, limit, false, &mut map.peak_gprs)?;
+        let r = if node.ty.is_float() {
+            if next_vec >= vec_limit {
+                return Err(spill_err(profile, map.peak_gprs, next_vec + 1));
+            }
+            let v = PhysReg::vec(next_vec as u8);
+            next_vec += 1;
+            map.peak_vecs = map.peak_vecs.max(next_vec);
+            v
+        } else {
+            alloc_seq_gpr(
+                profile,
+                &mut next_gpr,
+                limit,
+                reserve_rbp,
+                &mut map.peak_gprs,
+            )?
+        };
         map.assignments.insert(arg_id, r);
         push_cs(profile, &mut map.callee_saved, r);
     }

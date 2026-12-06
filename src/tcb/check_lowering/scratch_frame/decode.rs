@@ -1,26 +1,45 @@
-use super::super::vex::modrm_tail_len;
+use super::super::vex::{VexKind, decode_vex_evex, modrm_tail_len};
 use super::{HW_RBP, HW_RSP};
+
+/// Scans optional legacy prefixes (`0x66/0xF2/0xF3`) and optional REX byte (`0x40..=0x4F`),
+/// returning `(next_pos, has_legacy, has_66, rex)`.
+pub(in crate::tcb::check_lowering) fn scan_legacy_rex(
+    slice: &[u8],
+) -> (usize, bool, bool, Option<u8>) {
+    let mut pos = 0usize;
+    let mut has_legacy = false;
+    let mut has_66 = false;
+    while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
+        has_legacy = true;
+        if slice[pos] == 0x66 {
+            has_66 = true;
+        }
+        pos += 1;
+    }
+    let rex = match slice.get(pos) {
+        Some(&b) if (0x40..=0x4F).contains(&b) => {
+            pos += 1;
+            Some(b)
+        }
+        _ => None,
+    };
+    (pos, has_legacy, has_66, rex)
+}
 
 /// Returns `true` if `slice` is a `0x0F 0x18` prefetch opcode (with optional REX prefix).
 pub(in crate::tcb::check_lowering) fn is_prefetch_t0_bytes(slice: &[u8]) -> bool {
-    let mut pos = 0usize;
-    if matches!(slice.get(pos), Some(&b) if (0x40..=0x4F).contains(&b)) {
-        pos += 1;
-    }
+    let pos = usize::from(matches!(slice.first(), Some(&b) if (0x40..=0x4F).contains(&b)));
     slice.get(pos) == Some(&0x0F) && slice.get(pos + 1) == Some(&0x18)
 }
 
 /// Decodes `(hw_base, hw_index)` from a strict `prefetcht0` (`0x0F 0x18 /1`, `mod != 3`)
 /// instruction, returning the total decoded byte length alongside base/index registers.
 fn decode_prefetch_t0_full(slice: &[u8]) -> Result<(u8, Option<u8>, usize), String> {
-    let mut pos = 0usize;
-    let mut rex = 0u8;
-    if let Some(&b) = slice.get(pos)
-        && (0x40..=0x4F).contains(&b)
-    {
-        rex = b;
-        pos += 1;
+    let (mut pos, has_legacy, _, rex_opt) = scan_legacy_rex(slice);
+    if has_legacy {
+        return Err("prefetcht0 0x0F 0x18 forbids legacy 0x66/0xF2/0xF3 prefix".to_owned());
     }
+    let rex = rex_opt.unwrap_or(0);
     if slice.get(pos) != Some(&0x0F) || slice.get(pos + 1) != Some(&0x18) {
         return Err("expected 0x0F 0x18 prefetcht0 opcode".to_owned());
     }
@@ -98,10 +117,11 @@ pub(super) struct DecodedMemOp {
     pub(super) access_bytes: u32,
 }
 
-fn decode_modrm_sib_disp(
+pub(in crate::tcb::check_lowering) fn decode_modrm_sib_disp(
     rest: &[u8],
     rex_x: u8,
     rex_b: u8,
+    strict_vex: bool,
 ) -> Result<(u8, Option<u8>, u8, i32, usize), String> {
     let modrm = *rest
         .first()
@@ -117,6 +137,9 @@ fn decode_modrm_sib_disp(
             .get(pos)
             .ok_or_else(|| "missing SIB for memory operand".to_owned())?;
         pos += 1;
+        if strict_vex && md == 0 && (sib & 7) == 5 {
+            return Err("VEX SIB disp32-without-base disallowed".to_owned());
+        }
         let sc = (sib >> 6) & 3;
         let idx_raw = (rex_x << 3) | ((sib >> 3) & 7);
         let base_raw = (rex_b << 3) | (sib & 7);
@@ -125,10 +148,13 @@ fn decode_modrm_sib_disp(
         } else {
             Some(idx_raw)
         };
+        if strict_vex && hw_idx.is_none() && sc != 0 {
+            return Err("VEX SIB scale must be 0 when no index register is encoded".to_owned());
+        }
         (base_raw, hw_idx, sc, md == 0 && (sib & 7) == 5)
     } else {
         if md == 0 && rm == 5 {
-            return Err("RIP-relative addressing disallowed for scratch memory op".to_owned());
+            return Err("RIP-relative addressing disallowed for memory operand".to_owned());
         }
         ((rex_b << 3) | rm, None, 0, false)
     };
@@ -203,178 +229,83 @@ pub(super) fn decode_mem_access(slice: &[u8]) -> Result<DecodedMemOp, String> {
     if slice.is_empty() {
         return Err("empty memory instruction".to_owned());
     }
-    match slice[0] {
-        0xC5 => {
-            let b1 = *slice.get(1).ok_or_else(|| "truncated VEX2".to_owned())?;
-            let opc = *slice
-                .get(2)
-                .ok_or_else(|| "truncated VEX2 opc".to_owned())?;
-            let l = (b1 >> 2) & 1;
-            let pp = b1 & 3;
-            let (hw_base, hw_index, scale_shift, disp, consumed) =
-                decode_modrm_sib_disp(&slice[3..], 0, 0)?;
-            if 3 + consumed != slice.len() {
-                return Err("VEX2 memory length mismatch".to_owned());
-            }
-            let access_bytes = if pp == 2 && opc == 0x10 {
-                4
-            } else if pp == 3 && opc == 0x10 {
-                8
-            } else if pp == 2 && opc == 0x7E {
-                8
-            } else if l == 1 {
-                32
-            } else {
-                16
-            };
-            Ok(DecodedMemOp {
-                hw_base,
-                hw_index,
-                scale_shift,
-                disp,
-                access_bytes,
-            })
+    if matches!(slice[0], 0xC5 | 0xC4 | 0x62) {
+        let v = decode_vex_evex(slice)?;
+        if v.md == 3 {
+            return Err("memory operand cannot use mod == 3".to_owned());
         }
-        0xC4 => {
-            let b1 = *slice.get(1).ok_or_else(|| "truncated VEX3 b1".to_owned())?;
-            let b2 = *slice.get(2).ok_or_else(|| "truncated VEX3 b2".to_owned())?;
-            let opc = *slice
-                .get(3)
-                .ok_or_else(|| "truncated VEX3 opc".to_owned())?;
-            let map = b1 & 0x1F;
-            let x = (!b1 >> 6) & 1;
-            let b = (!b1 >> 5) & 1;
-            let l = (b2 >> 2) & 1;
-            let pp = b2 & 3;
-            let (hw_base, hw_index, scale_shift, disp, consumed) =
-                decode_modrm_sib_disp(&slice[4..], x, b)?;
-            if 4 + consumed != slice.len() {
-                return Err("VEX3 memory length mismatch".to_owned());
-            }
-            let access_bytes = if map == 2 && pp == 1 && opc == 0x18 {
-                4
-            } else if map == 2 && pp == 1 && opc == 0x19 {
-                8
-            } else if map == 1 && pp == 2 && opc == 0x10 {
-                4
-            } else if map == 1 && pp == 3 && opc == 0x10 {
-                8
-            } else if map == 1 && pp == 2 && opc == 0x7E {
-                8
-            } else if l == 1 {
-                32
-            } else {
-                16
-            };
-            Ok(DecodedMemOp {
-                hw_base,
-                hw_index,
-                scale_shift,
-                disp,
-                access_bytes,
-            })
+        let off = usize::from(v.modrm_off);
+        let (hw_base, hw_index, scale_shift, raw_disp, consumed) =
+            decode_modrm_sib_disp(&slice[off..], v.x, v.b, false)?;
+        if off + consumed != slice.len() {
+            return Err("VEX/EVEX memory length mismatch".to_owned());
         }
-        0x62 => {
-            let p0 = *slice.get(1).ok_or_else(|| "truncated EVEX p0".to_owned())?;
-            let p1 = *slice.get(2).ok_or_else(|| "truncated EVEX p1".to_owned())?;
-            let p2 = *slice.get(3).ok_or_else(|| "truncated EVEX p2".to_owned())?;
-            let opc = *slice
-                .get(4)
-                .ok_or_else(|| "truncated EVEX opc".to_owned())?;
-            let modrm = *slice
-                .get(5)
-                .ok_or_else(|| "truncated EVEX ModRM".to_owned())?;
-            if (p0 & 0x0C) != 0 || (p1 & 0x04) == 0 || (p2 & 0x07) != 0 {
-                return Err("invalid EVEX fixed header or opmask bits".to_owned());
-            }
-            let map = p0 & 7;
-            if !matches!(map, 1..=3) {
-                return Err(format!("invalid EVEX map={map}"));
-            }
-            let x = (!p0 >> 6) & 1;
-            let b = (!p0 >> 5) & 1;
-            let w = (p1 >> 7) & 1;
-            let pp = p1 & 3;
-            let ll = (p2 >> 5) & 3;
-            let evex_b = (p2 >> 4) & 1;
-            let md = modrm >> 6;
-            let (hw_base, hw_index, scale_shift, raw_disp, consumed) =
-                decode_modrm_sib_disp(&slice[5..], x, b)?;
-            if 5 + consumed != slice.len() {
-                return Err("EVEX memory length mismatch".to_owned());
-            }
-            let (access_bytes, disp8_scale) = evex_mem_tuple_bytes(map, pp, w, ll, evex_b, opc)?;
-            let disp = if md == 1 {
+        let (access_bytes, disp) = if v.kind == VexKind::Evex {
+            let (ab, disp8_scale) = evex_mem_tuple_bytes(v.map, v.pp, v.w, v.l, v.evex_b, v.opc)?;
+            let disp = if v.md == 1 {
                 raw_disp
                     .checked_mul(disp8_scale)
                     .ok_or_else(|| "EVEX disp8*N overflow".to_owned())?
             } else {
                 raw_disp
             };
-            Ok(DecodedMemOp {
-                hw_base,
-                hw_index,
-                scale_shift,
-                disp,
-                access_bytes,
-            })
-        }
-        _ => {
-            let mut pos = 0usize;
-            let mut has_66 = false;
-            while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
-                if slice[pos] == 0x66 {
-                    has_66 = true;
-                }
-                pos += 1;
-            }
-            let mut rex_w = false;
-            let mut rex_x = 0u8;
-            let mut rex_b = 0u8;
-            if let Some(&r) = slice.get(pos)
-                && (0x40..=0x4F).contains(&r)
-            {
-                rex_w = (r & 0x08) != 0;
-                rex_x = (r >> 1) & 1;
-                rex_b = r & 1;
-                pos += 1;
-            }
-            let opc = *slice
-                .get(pos)
-                .ok_or_else(|| "missing scalar opcode".to_owned())?;
-            pos += 1;
-            let (is_byte, is_word) = if opc == 0x0F {
-                let op2 = *slice
-                    .get(pos)
-                    .ok_or_else(|| "missing scalar 0x0F opcode".to_owned())?;
-                pos += 1;
-                (matches!(op2, 0xB6 | 0xBE), matches!(op2, 0xB7 | 0xBF))
-            } else {
-                (opc == 0x88, has_66)
+            (ab, disp)
+        } else {
+            let ab = match (v.map, v.pp, v.opc) {
+                (2, 1, 0x18) | (1, 2, 0x10) => 4,
+                (2, 1, 0x19) | (1, 3, 0x10) | (1, 2, 0x7E) => 8,
+                _ if v.l == 1 => 32,
+                _ => 16,
             };
-            let (hw_base, hw_index, scale_shift, disp, consumed) =
-                decode_modrm_sib_disp(&slice[pos..], rex_x, rex_b)?;
-            if pos + consumed != slice.len() {
-                return Err("scalar memory length mismatch".to_owned());
-            }
-            let access_bytes = if is_byte {
-                1
-            } else if is_word {
-                2
-            } else if rex_w {
-                8
-            } else {
-                4
-            };
-            Ok(DecodedMemOp {
-                hw_base,
-                hw_index,
-                scale_shift,
-                disp,
-                access_bytes,
-            })
-        }
+            (ab, raw_disp)
+        };
+        return Ok(DecodedMemOp {
+            hw_base,
+            hw_index,
+            scale_shift,
+            disp,
+            access_bytes,
+        });
     }
+    let (mut pos, _, has_66, rex_opt) = scan_legacy_rex(slice);
+    let rex = rex_opt.unwrap_or(0);
+    let rex_w = (rex & 0x08) != 0;
+    let rex_x = (rex >> 1) & 1;
+    let rex_b = rex & 1;
+    let opc = *slice
+        .get(pos)
+        .ok_or_else(|| "missing scalar opcode".to_owned())?;
+    pos += 1;
+    let (is_byte, is_word) = if opc == 0x0F {
+        let op2 = *slice
+            .get(pos)
+            .ok_or_else(|| "missing scalar 0x0F opcode".to_owned())?;
+        pos += 1;
+        (matches!(op2, 0xB6 | 0xBE), matches!(op2, 0xB7 | 0xBF))
+    } else {
+        (opc == 0x88, has_66)
+    };
+    let (hw_base, hw_index, scale_shift, disp, consumed) =
+        decode_modrm_sib_disp(&slice[pos..], rex_x, rex_b, false)?;
+    if pos + consumed != slice.len() {
+        return Err("scalar memory length mismatch".to_owned());
+    }
+    let access_bytes = if is_byte {
+        1
+    } else if is_word {
+        2
+    } else if rex_w {
+        8
+    } else {
+        4
+    };
+    Ok(DecodedMemOp {
+        hw_base,
+        hw_index,
+        scale_shift,
+        disp,
+        access_bytes,
+    })
 }
 
 /// Checks if `slice` is a `NopMarker` callee-saved GPR store `mov [rsp + disp], cs`
@@ -404,7 +335,7 @@ pub(super) fn decode_callee_save_rsp_mem(slice: &[u8]) -> Option<(bool, u8, i32)
         return None;
     }
     let (hw_base, hw_index, _, disp, consumed) =
-        decode_modrm_sib_disp(&slice[pos..], rex_x, rex_b).ok()?;
+        decode_modrm_sib_disp(&slice[pos..], rex_x, rex_b, false).ok()?;
     if pos + consumed != slice.len() || hw_base != HW_RSP || hw_index.is_some() {
         return None;
     }
@@ -416,17 +347,8 @@ pub(super) fn scalar_writes_rsp_or_rbp(slice: &[u8]) -> Result<bool, String> {
     if slice.is_empty() || matches!(slice[0], 0xC5 | 0xC4 | 0x62) {
         return Ok(false);
     }
-    let mut pos = 0usize;
-    while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
-        pos += 1;
-    }
-    let rex = match slice.get(pos) {
-        Some(&b) if (0x40..=0x4F).contains(&b) => {
-            pos += 1;
-            b
-        }
-        _ => 0,
-    };
+    let (mut pos, _, _, rex_opt) = scan_legacy_rex(slice);
+    let rex = rex_opt.unwrap_or(0);
     let rex_r = (rex >> 2) & 1;
     let rex_b = rex & 1;
     let opc = *slice.get(pos).ok_or_else(|| "missing opcode".to_owned())?;

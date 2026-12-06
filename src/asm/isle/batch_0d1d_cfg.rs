@@ -680,10 +680,7 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
     let (r_offs, r_ctr, r_main_stop, r_tail_stop, main_step, tail_step) = if !two_group {
         let stride = spec.groups[0].stride;
         let (main_elems, tail_elems) = (m_main * unroll * stride, m_tail * stride);
-        let r_off = alloc_safe_gpr(&mut next_gpr)?;
         let r_lim = alloc_safe_gpr(&mut next_gpr)?;
-        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
-        let r_tail_stop = alloc_safe_gpr(&mut next_gpr)?;
         let mut eval_tmp = next_gpr;
         eval_root_node(
             func,
@@ -705,6 +702,9 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
                 )?;
             }
         }
+        let r_off = alloc_safe_gpr(&mut next_gpr)?;
+        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
+        let r_tail_stop = alloc_safe_gpr(&mut next_gpr)?;
         blocks[0].mov_i(r_off, 0);
         blocks[0].cbr_i(CmpKind::Lt, r_lim, stride as i64, 7);
         blocks[0].jmp(1);
@@ -751,10 +751,6 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
         }
         let r_batches = alloc_safe_gpr(&mut next_gpr)?;
         let r_tmp_b = alloc_safe_gpr(&mut next_gpr)?;
-        let r_bidx = alloc_safe_gpr(&mut next_gpr)?;
-        let r_off0 = alloc_safe_gpr(&mut next_gpr)?;
-        let r_off1 = alloc_safe_gpr(&mut next_gpr)?;
-        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
         let mut eval_tmp = next_gpr;
         eval_root_node(
             func,
@@ -784,6 +780,10 @@ fn emit_group_cfg(cfg: &BatchCfgInput<'_>) -> Option<LoweredFunction> {
                 )?;
             }
         }
+        let r_bidx = alloc_safe_gpr(&mut next_gpr)?;
+        let r_off0 = alloc_safe_gpr(&mut next_gpr)?;
+        let r_off1 = alloc_safe_gpr(&mut next_gpr)?;
+        let r_vec_stop = alloc_safe_gpr(&mut next_gpr)?;
         for (r, sh) in [
             (r_batches, s0.trailing_zeros() as i64),
             (r_tmp_b, s1.trailing_zeros() as i64),

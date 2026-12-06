@@ -6,6 +6,8 @@ mod builtins;
 mod ctrl;
 #[path = "permissive_expr.rs"]
 mod expr;
+#[path = "permissive_iter.rs"]
+mod iter;
 #[path = "permissive_slices.rs"]
 mod slices;
 
@@ -18,8 +20,8 @@ use crate::ir::host_effect::fnv1a_u16;
 use crate::ir::{BufAccess, BufDecl, ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
 
 use super::lexer::{
-    Cur, PTy, Tok, analyze_type_tokens, extract_pattern_names, find_stmt_assign, lex_source,
-    parse_param_list, skip_attrs_and_vis, split_top_level,
+    Cur, PTy, Tok, analyze_type_tokens, find_stmt_assign, lex_source, parse_param_list,
+    skip_attrs_and_vis,
 };
 use super::shared::{
     SnapEntry, add_buf_param, emit_gamma_snap, new_gamma_pair, next_unique_alias_group, push_cast,
@@ -171,7 +173,7 @@ fn set_psnap_var(
     }
 }
 
-fn pval_to_bind(val: PVal, func: &mut Function, reg: RegionId) -> PBind {
+pub(super) fn pval_to_bind(val: PVal, func: &mut Function, reg: RegionId) -> PBind {
     match val {
         PVal::Buf(b, e, l) => PBind::Buf(b, e, l),
         PVal::Subslice {
@@ -824,70 +826,6 @@ impl<'a> PermLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn bind_pattern(&mut self, pat: &[Tok], val: PVal, reg: RegionId) {
-        if let PVal::Tuple(items) = &val
-            && is_outer_paren_group(pat)
-        {
-            let slots = split_top_level(&pat[1..pat.len() - 1], ",");
-            if slots.len() > 1 {
-                for (slot, item) in slots.iter().zip(items.iter()) {
-                    self.bind_pattern(slot, item.clone(), reg);
-                }
-                return;
-            }
-        }
-        let names = extract_pattern_names(pat);
-        if names.is_empty() {
-            return;
-        }
-        match val {
-            PVal::Buf(b, e, l) if names.len() == 1 => {
-                self.vars.insert(names[0].clone(), PBind::Buf(b, e, l));
-            }
-            PVal::Subslice {
-                buf,
-                elem,
-                start,
-                len,
-            } if names.len() == 1 => {
-                self.vars.insert(
-                    names[0].clone(),
-                    PBind::Subslice {
-                        buf,
-                        elem,
-                        start,
-                        len,
-                    },
-                );
-            }
-            PVal::Tuple(items) if names.len() > 1 => {
-                for (idx, name) in names.iter().enumerate() {
-                    let item = items.get(idx).cloned().unwrap_or(PVal::Unit);
-                    let b = pval_to_bind(item, self.func, reg);
-                    self.vars.insert(name.clone(), b);
-                }
-            }
-            PVal::Tuple(items) if names.len() == 1 => {
-                let b = pval_to_bind(PVal::Tuple(items), self.func, reg);
-                self.vars.insert(names[0].clone(), b);
-            }
-            other => {
-                let (nid, ty) = other.as_scalar_or_push(self.func, reg);
-                for (idx, name) in names.iter().enumerate() {
-                    let (sn, st) = if idx == 0 {
-                        (nid, ty)
-                    } else {
-                        (
-                            self.emit_host_effect(reg, "pat_extract", vec![nid], ElemTy::I64),
-                            ElemTy::I64,
-                        )
-                    };
-                    self.vars.insert(name.clone(), PBind::Scalar(sn, st));
-                }
-            }
-        }
-    }
-
     fn try_assign(
         &mut self,
         reg: RegionId,
@@ -1027,22 +965,4 @@ fn finish_early_exit(c: &mut Cur<'_>, require_braces: bool) -> Result<PVal, Fron
         c.req_s("}")?;
     }
     Ok(PVal::Unit)
-}
-
-fn is_outer_paren_group(pat: &[Tok]) -> bool {
-    if !(pat.first().is_some_and(|t| t.is_sym("(")) && pat.last().is_some_and(|t| t.is_sym(")"))) {
-        return false;
-    }
-    let mut depth = 0usize;
-    for (idx, tok) in pat.iter().enumerate() {
-        if tok.is_sym("(") {
-            depth += 1;
-        } else if tok.is_sym(")") {
-            depth = depth.saturating_sub(1);
-            if depth == 0 && idx + 1 < pat.len() {
-                return false;
-            }
-        }
-    }
-    depth == 0
 }

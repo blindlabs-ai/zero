@@ -27,6 +27,7 @@ pub(super) struct LowerCtx {
     pub(super) pinned_gprs: [bool; MAX_SAFE_GPR as usize],
     pub(super) param_gprs: Vec<PhysReg>,
     pub(super) fail_param_gprs: Vec<PhysReg>,
+    pub(super) buf_known_lens: Vec<Option<u32>>,
     pub(super) next_v: u8,
     pub(super) peak_g: usize,
     pub(super) peak_v: usize,

@@ -5,8 +5,67 @@ use std::collections::BTreeSet;
 use crate::ir::util::sequentialize_move_pairs;
 use crate::ir::{
     ArchProfile, DangerSignal, Function, NodeId, Op, ParallelMove, PhysReg, RegClass, RegMap,
-    Region, RegionKind,
+    Region, RegionId, RegionKind,
 };
+
+use super::abi::classify_buf_len_liveness;
+
+fn live_root_len_gprs_in_theta(
+    func: &Function,
+    theta_rid: RegionId,
+    reg_map: &RegMap,
+    immortal_bufs: &BTreeSet<u8>,
+    root_only_bufs: &BTreeSet<u8>,
+) -> BTreeSet<PhysReg> {
+    let mut blocked = BTreeSet::new();
+    for (&b, &r) in &reg_map.buf_len_regs {
+        if immortal_bufs.contains(&b) {
+            blocked.insert(r);
+        }
+    }
+    if root_only_bufs.is_empty() {
+        return blocked;
+    }
+    let mut cur = theta_rid;
+    let mut top_child = None;
+    while let Some(parent) = func.regions[cur].parent {
+        if parent == func.root_region {
+            top_child = Some(cur);
+            break;
+        }
+        cur = parent;
+    }
+    let Some(target_child) = top_child else {
+        return blocked;
+    };
+    let root = &func.regions[func.root_region];
+    let Some(child_pos) = root
+        .nodes
+        .iter()
+        .position(|&nid| match &func.nodes[nid].op {
+            Op::Gamma { branches, .. } => branches.contains(&target_child),
+            Op::Theta { body, .. } => *body == target_child,
+            _ => false,
+        })
+    else {
+        return blocked;
+    };
+    let mut ops = Vec::new();
+    for &nid in &root.nodes[child_pos + 1..] {
+        ops.clear();
+        func.nodes[nid].op.operands(&mut ops);
+        for &op in &ops {
+            if let Op::SliceLen(b) = func.nodes[op].op
+                && root_only_bufs.contains(&b)
+                && let Some(&r) = reg_map.buf_len_regs.get(&b)
+                && reg_map.assignments.get(&op).is_none_or(|&a| a == r)
+            {
+                blocked.insert(r);
+            }
+        }
+    }
+    blocked
+}
 
 /// Selects a `gpr_pool` register unused across all `assignments`, `buf_regs`,
 /// and `hoisted_consts` when the dedicated `scratch_gpr` was reclaimed.
@@ -21,7 +80,7 @@ pub(crate) fn pick_reclaimed_scratch_gpr(
         .assignments
         .values()
         .copied()
-        .chain(reg_map.buf_regs.values().copied())
+        .chain(reg_map.all_buf_regs())
         .chain(reg_map.hoisted_consts.iter().map(|&(_, _, r)| r))
     {
         if reg.class == RegClass::Gpr {
@@ -69,18 +128,24 @@ fn has_gpr_move_cycle(pairs: &[(PhysReg, PhysReg)]) -> bool {
 /// excluding all registers live outside `region.nodes`, in `region` arguments/results,
 /// in `buf_regs`/`hoisted_consts`, or participating in `gpr_pairs`.
 fn pick_local_theta_scratch_gpr(
+    func: &Function,
     profile: ArchProfile,
     gpr_pool: &[PhysReg],
     region: &Region,
     gpr_pairs: &[(PhysReg, PhysReg)],
     reg_map: &RegMap,
+    immortal_bufs: &BTreeSet<u8>,
+    root_only_bufs: &BTreeSet<u8>,
 ) -> Option<PhysReg> {
     let region_nodes: BTreeSet<NodeId> = region.nodes.iter().copied().collect();
+    let live_lens =
+        live_root_len_gprs_in_theta(func, region.id, reg_map, immortal_bufs, root_only_bufs);
     let mut forbidden = BTreeSet::new();
     for reg in reg_map
         .buf_regs
         .values()
         .copied()
+        .chain(live_lens)
         .chain(reg_map.hoisted_consts.iter().map(|&(_, _, r)| r))
     {
         if reg.class == RegClass::Gpr {
@@ -129,6 +194,7 @@ pub(crate) fn schedule_theta_back_edges(
     reg_map: &mut RegMap,
 ) -> Result<(), DangerSignal> {
     let budget = profile.budget();
+    let (immortal_bufs, root_only_bufs) = classify_buf_len_liveness(func);
     for region in &func.regions {
         if !matches!(region.kind, RegionKind::ThetaBody { .. }) {
             continue;
@@ -144,6 +210,11 @@ pub(crate) fn schedule_theta_back_edges(
             };
             let src_reg = match func.nodes[res_id].op {
                 Op::BufPtr(buf) => reg_map.buf_regs.get(&buf).copied(),
+                Op::SliceLen(buf) => reg_map
+                    .buf_len_regs
+                    .get(&buf)
+                    .or_else(|| reg_map.assignments.get(&res_id))
+                    .copied(),
                 _ => reg_map.assignments.get(&res_id).copied(),
             };
             let (Some(&dst), Some(src)) = (reg_map.assignments.get(&arg_id), src_reg) else {
@@ -166,7 +237,16 @@ pub(crate) fn schedule_theta_back_edges(
                 let sg = scratch_gpr
                     .filter(|&r| !gpr_pairs.iter().any(|&(dst, src)| dst == r || src == r))
                     .or_else(|| {
-                        pick_local_theta_scratch_gpr(profile, gpr_pool, region, &gpr_pairs, reg_map)
+                        pick_local_theta_scratch_gpr(
+                            func,
+                            profile,
+                            gpr_pool,
+                            region,
+                            &gpr_pairs,
+                            reg_map,
+                            &immortal_bufs,
+                            &root_only_bufs,
+                        )
                     })
                     .ok_or(DangerSignal::RegisterSpill {
                         profile,
@@ -219,7 +299,7 @@ pub(crate) fn record_peaks_and_callee_saved(profile: ArchProfile, reg_map: &mut 
         .assignments
         .values()
         .copied()
-        .chain(reg_map.buf_regs.values().copied())
+        .chain(reg_map.all_buf_regs())
         .filter(|r| r.class == RegClass::Gpr)
         .collect();
     let distinct_vecs: BTreeSet<PhysReg> = reg_map
@@ -239,17 +319,18 @@ pub(crate) fn record_peaks_and_callee_saved(profile: ArchProfile, reg_map: &mut 
     for reg in reg_map
         .assignments
         .values()
-        .chain(reg_map.buf_regs.values())
-        .chain(reg_map.hoisted_consts.iter().map(|(_, _, r)| r))
+        .copied()
+        .chain(reg_map.all_buf_regs())
+        .chain(reg_map.hoisted_consts.iter().map(|&(_, _, r)| r))
         .chain(
             reg_map
                 .loop_back_edges
                 .values()
-                .flat_map(|ms| ms.iter().map(|m| &m.dst)),
+                .flat_map(|ms| ms.iter().map(|m| m.dst)),
         )
     {
-        if profile.is_callee_saved(*reg) {
-            callee_saved.insert(*reg);
+        if profile.is_callee_saved(reg) {
+            callee_saved.insert(reg);
         }
     }
     reg_map.callee_saved = callee_saved.into_iter().collect();

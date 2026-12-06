@@ -13,6 +13,7 @@ pub enum SelectedClass {
     VecI16x16,
     VecI32x8,
     VecI64x4,
+    VecF32x8,
     VecF32x16,
 }
 
@@ -22,7 +23,7 @@ impl SelectedClass {
             Self::Scalar32 => (32, 1),
             Self::Scalar64 => (64, 1),
             Self::VecI64x4 => (64, 4),
-            Self::VecI32x8 => (32, 8),
+            Self::VecI32x8 | Self::VecF32x8 => (32, 8),
             Self::VecI16x16 | Self::VecF32x16 => (16, 16),
             Self::VecU8x32 => (8, 32),
         }
@@ -110,6 +111,7 @@ pub enum RuleAction {
     EmitVecI16x16,
     EmitVecI32x8,
     EmitVecI64x4,
+    EmitVecF32x8,
     EmitVecF32x16,
     EmitStrengthReduced,
     ElideChecked,
@@ -650,10 +652,16 @@ impl LoweredInstr {
                 signed,
             },
             &LoweredOp::Unary {
-                op: uk, dst, src, ..
+                op: uk,
+                dst,
+                src,
+                elem_ty,
             } => {
                 let (kind, rhs) = match uk {
                     UnaryKind::Abs => (AluKind::Abs, MachineOperand::Reg(src)),
+                    UnaryKind::Neg if elem_ty == ElemTy::F32 => {
+                        (AluKind::Xor, MachineOperand::Imm(i64::from(0x8000_0000u32)))
+                    }
                     _ => (AluKind::Sub, MachineOperand::Imm(0)),
                 };
                 MachineOp::Alu {
@@ -661,13 +669,23 @@ impl LoweredInstr {
                     dst,
                     lhs: src,
                     rhs,
-                    width_bits: if class.is_vec() {
+                    width_bits: if elem_ty == ElemTy::F32 {
+                        32
+                    } else if class.is_vec() {
                         class.lane_bits()
                     } else {
                         64
                     },
                 }
             }
+            &LoweredOp::Fma { dst, a, b, c } => MachineOp::SimdFma {
+                dst,
+                a,
+                b,
+                c,
+                elem_ty: ElemTy::F32,
+                lanes: class.lanes(),
+            },
             &LoweredOp::SimdMulI64Lo32 { dst, lhs, rhs, .. } => MachineOp::Alu {
                 kind: AluKind::Mul,
                 dst,
@@ -953,6 +971,27 @@ impl LoweredBlock {
             SelectedClass::Scalar64,
             None,
         );
+    }
+
+    pub(crate) fn push_slice_len_of(
+        &mut self,
+        func: &Function,
+        dst: PhysReg,
+        buf: u8,
+        source_node: Option<NodeId>,
+    ) {
+        if let Some(known) = func.bufs.get(usize::from(buf)).and_then(|b| {
+            b.known_len()
+                .or((b.lanes > 0).then_some(usize::from(b.lanes)))
+        }) {
+            self.mov_i(dst, known as i64);
+        } else {
+            self.emit(
+                LoweredOp::SliceLen { dst, buf },
+                SelectedClass::Scalar64,
+                source_node,
+            );
+        }
     }
 
     pub(crate) fn push_load(

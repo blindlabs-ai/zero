@@ -174,9 +174,15 @@ impl ExprEval<'_> {
                 dst
             }
             Op::SliceLen(buf) => {
-                let dst = self.alloc()?;
-                self.ctx.slice_len(blk, dst, *buf);
-                dst
+                if let Some(&len_reg) = self.map.buf_len_regs.get(buf)
+                    && self.ctx.is_reg_pinned_or_param(len_reg)
+                {
+                    len_reg
+                } else {
+                    let dst = self.alloc()?;
+                    self.ctx.slice_len(blk, dst, *buf);
+                    dst
+                }
             }
             Op::BoundsCheck { idx, .. } => return self.eval(*idx),
             Op::Load { buf, idx, .. } => {
@@ -278,6 +284,8 @@ impl ExprEval<'_> {
             }
             Op::Cmp(ck, a, b) => {
                 let (va, vb) = (self.eval(*a)?, self.eval(*b)?);
+                self.consume(*a, va);
+                self.consume(*b, vb);
                 let dst = self.alloc()?;
                 self.ctx.cmp(
                     blk,
@@ -289,8 +297,6 @@ impl ExprEval<'_> {
                     self.func.nodes[*a].ty,
                     false,
                 );
-                self.consume(*a, va);
-                self.consume(*b, vb);
                 dst
             }
             Op::Select { cond, t_val, f_val } => {

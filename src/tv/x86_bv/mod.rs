@@ -81,7 +81,6 @@ impl MachineState {
         &self,
         op: &MachineOperand,
         ir: &Function,
-        inputs: &SharedBvInputs,
         builder: &mut SmtBuilder,
         prefix: &str,
     ) -> Result<String, TvError> {
@@ -99,15 +98,6 @@ impl MachineState {
                 disp,
                 elem_bytes,
             } => {
-                if disp == -8 && index.is_none() && elem_bytes == 8 {
-                    return inputs
-                        .buf_lens
-                        .get(usize::from(buf))
-                        .cloned()
-                        .ok_or_else(|| {
-                            TvError::LoweringStructure(format!("missing SliceLen buffer {buf}"))
-                        });
-                }
                 let b_idx = usize::from(buf);
                 let decl = ir.bufs.get(b_idx).ok_or_else(|| {
                     TvError::LoweringStructure(format!("missing buffer {buf} in Mem operand"))
@@ -266,20 +256,6 @@ pub fn encode_lowering_bv(
         id_to_idx.insert(blk.block_id, idx);
     }
 
-    let mut init_gprs = BTreeMap::new();
-    let mut init_vecs = BTreeMap::new();
-    let root = &ir.regions[ir.root_region];
-    let mut abi_idx = 0usize;
-    for b_id in 0..ir.bufs.len() {
-        let uses_buf =
-            equiv.reg_map.buf_regs.is_empty() || equiv.reg_map.buf_regs.contains_key(&(b_id as u8));
-        if uses_buf {
-            abi_idx += 1;
-        }
-        if ir.bufs[b_id].known_len().is_none() {
-            abi_idx += 1;
-        }
-    }
     let has_stack_arg_load = |target_idx: usize| -> bool {
         equiv.blocks.iter().any(|blk| {
             blk.instrs.iter().any(|ins| {
@@ -291,6 +267,28 @@ pub fn encode_lowering_bv(
             })
         })
     };
+    let mut init_gprs = BTreeMap::new();
+    let mut init_vecs = BTreeMap::new();
+    let root = &ir.regions[ir.root_region];
+    let mut abi_idx = 0usize;
+    for b_id in 0..ir.bufs.len() {
+        let uses_buf =
+            equiv.reg_map.buf_regs.is_empty() || equiv.reg_map.buf_regs.contains_key(&(b_id as u8));
+        if uses_buf {
+            abi_idx += 1;
+        }
+        if ir.bufs[b_id].known_len().is_none() && ir.bufs[b_id].lanes == 0 {
+            if let Some(&len_reg) = equiv.reg_map.buf_len_regs.get(&(b_id as u8))
+                && !(abi_idx >= 6 && has_stack_arg_load(abi_idx))
+            {
+                let len_sym = inputs.buf_lens.get(b_id).cloned().ok_or_else(|| {
+                    TvError::LoweringStructure(format!("missing SliceLen buffer {b_id}"))
+                })?;
+                init_gprs.insert(len_reg.index, len_sym);
+            }
+            abi_idx += 1;
+        }
+    }
     let mut s_idx = 0usize;
     for (idx, &arg_id) in root.arguments.iter().enumerate() {
         let node = &ir.nodes[arg_id];
@@ -406,8 +404,7 @@ pub fn encode_lowering_bv(
                         )));
                     }
                     let l64 = state.read_gpr(*lhs, builder, &format!("{tag}_l"));
-                    let r64 =
-                        state.eval_operand_64(rhs, ir, inputs, builder, &format!("{tag}_r"))?;
+                    let r64 = state.eval_operand_64(rhs, ir, builder, &format!("{tag}_r"))?;
                     let taken_local = crate::tv::smt2::bv_cmp_pred(*kind, &l64, &r64);
                     let taken_cond = combine_cond(&path_cond, &taken_local);
                     incoming

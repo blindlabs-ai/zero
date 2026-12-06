@@ -83,7 +83,7 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 6] = [
     ),
     (
         "ZeroVexMemSpec.lean",
-        "aff32f46d15ecfb6871fe76ec5f49bbf3683430f0d765261d3248533f890d05d",
+        "f2e31f1f92b1b917b5b8fe101e7355533814450434de27d2dbe7f6902ac2dc09",
     ),
 ];
 

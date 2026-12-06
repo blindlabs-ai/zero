@@ -2,7 +2,7 @@
 
 use crate::ir::{
     BinaryFormat, BinaryLayout, BlockLoweringWitness, DangerSignal, EquivWitness, MachineInstr,
-    MachineOp, NodeId, PhysReg,
+    MachineOp, MachineOperand, NodeId, PhysReg,
 };
 
 use crate::asm::elf64::{ElfSymbol, emit_elf64_object, find_text_offset_in_elf};
@@ -12,6 +12,25 @@ pub(crate) fn mal_bin(detail: impl Into<String>) -> DangerSignal {
     DangerSignal::MalformedBinary {
         detail: detail.into(),
     }
+}
+
+/// Returns the compile-time immediate length for a static `SliceLen(buf)` when known.
+pub(crate) fn slice_len_imm(lf: &LoweredFunction, buf: u8, wop: &MachineOp) -> Option<i64> {
+    let idx = usize::from(buf);
+    if let Some(&lanes) = lf.buf_lanes.get(idx)
+        && lanes > 0
+    {
+        return Some(i64::from(lanes));
+    }
+    if !lf.buf_dyn_len.get(idx).copied().unwrap_or(true)
+        && let MachineOp::Mov {
+            src: MachineOperand::Imm(imm),
+            ..
+        } = *wop
+    {
+        return Some(imm);
+    }
+    None
 }
 
 pub(crate) fn begin_witness_block(

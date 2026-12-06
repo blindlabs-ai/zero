@@ -7,7 +7,6 @@ use crate::ir::{
 use super::super::super::patterns::{
     IslePattern, LoweredInstr, LoweredOp, SelectedClass, is_discharged, node_domain, select_rule,
 };
-use super::super::consts::{SCALAR_MEM_BYTES, SLICE_LEN_HEADER_DISP};
 use super::super::types::{GeneralLowerCtx, class_for_elem};
 
 fn mem_index_disp(idx_op: MachineOperand, elem_ty: ElemTy) -> (Option<PhysReg>, i32) {
@@ -25,6 +24,22 @@ impl<'a> GeneralLowerCtx<'a> {
         nid: NodeId,
         buf: u8,
     ) -> Result<(), DangerSignal> {
+        let is_dyn = self
+            .func
+            .bufs
+            .get(usize::from(buf))
+            .is_some_and(|b| b.known_len().is_none() && b.lanes == 0);
+        if is_dyn && !self.map.assignments.contains_key(&nid) && !self.is_spilled(nid) {
+            if self.map.buf_len_regs.contains_key(&buf) {
+                return Ok(());
+            }
+            return Err(DangerSignal::TcbRefinementFailure {
+                node: nid,
+                detail: format!(
+                    "missing RegMap::buf_len_regs entry for dynamic SliceLen buf {buf}"
+                ),
+            });
+        }
         let (dst, spill) = match self.resolve_dst_and_spill(nid) {
             Ok(res) => res,
             Err(DangerSignal::TcbRefinementFailure { .. })
@@ -39,11 +54,20 @@ impl<'a> GeneralLowerCtx<'a> {
             }
             Err(err) => return Err(err),
         };
-        let src = MachineOperand::Mem {
-            buf,
-            index: None,
-            disp: SLICE_LEN_HEADER_DISP,
-            elem_bytes: SCALAR_MEM_BYTES,
+        let src = if let Some(lanes) = self.func.bufs.get(usize::from(buf)).and_then(|b| {
+            b.known_len()
+                .or((b.lanes > 0).then_some(usize::from(b.lanes)))
+        }) {
+            MachineOperand::Imm(lanes as i64)
+        } else if let Some(&len_reg) = self.map.buf_len_regs.get(&buf) {
+            MachineOperand::Reg(len_reg)
+        } else {
+            return Err(DangerSignal::TcbRefinementFailure {
+                node: nid,
+                detail: format!(
+                    "missing RegMap::buf_len_regs entry for dynamic SliceLen buf {buf}"
+                ),
+            });
         };
         let ins = LoweredInstr::new(
             LoweredOp::SliceLen { dst, buf },

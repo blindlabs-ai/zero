@@ -209,7 +209,7 @@ fn coalesce_post_copy_alus(out_post: &mut [LoweredInstr], map: &RegMap) {
             || dst == lhs
             || matches!(kind, AluKind::Div | AluKind::Rem)
             || matches!(rhs, MachineOperand::Reg(r) if r == dst || r == lhs)
-            || map.buf_regs.values().any(|&r| r == lhs)
+            || map.all_buf_regs().any(|r| r == lhs)
         {
             continue;
         }
@@ -250,7 +250,7 @@ fn coalesce_post_copy_alus(out_post: &mut [LoweredInstr], map: &RegMap) {
 
     // Retarget single scalar return value to RAX (`PhysReg::gpr(0)`) when RAX is free.
     let rax = PhysReg::gpr(0);
-    if !map.buf_regs.values().any(|&r| r == rax)
+    if !map.all_buf_regs().any(|r| r == rax)
         && let Some(LoweredOp::Ret { vals }) = out_post.last().map(|i| &i.op)
         && vals.len() == 1
         && vals[0].class == RegClass::Gpr
@@ -309,7 +309,7 @@ fn coalesce_post_copy_alus(out_post: &mut [LoweredInstr], map: &RegMap) {
 }
 
 fn is_gpr_reserved(func: &Function, map: &RegMap, r: PhysReg) -> bool {
-    if map.buf_regs.values().any(|&br| br == r) {
+    if map.all_buf_regs().any(|br| br == r) {
         return true;
     }
     let root = &func.regions[func.root_region];
@@ -734,6 +734,11 @@ fn op_gpr_rw(map: &RegMap, op: &LoweredOp) -> (u32, u32, bool) {
         && let Some(&br) = map.buf_regs.get(&buf)
     {
         reads |= gpr_bit_mask(br);
+    }
+    if let LoweredOp::SliceLen { buf, .. } = op
+        && let Some(&lr) = map.buf_len_regs.get(buf)
+    {
+        reads |= gpr_bit_mask(lr);
     }
     let is_pure_gpr = match op {
         LoweredOp::Mov { dst, src } => {

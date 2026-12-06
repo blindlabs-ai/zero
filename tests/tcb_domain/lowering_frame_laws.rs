@@ -17,8 +17,8 @@ use zero::tcb::{ZERO_AXIOMS_SHA256, ZERO_TCB_SPEC_SHA256, check_lowering, verify
 use super::helpers::{
     Blks, Inst, alu, bc, bcr, br, buf_decl, build_elf64_rel, chk, chkb, dom, fn1, g, gamma_br, hex,
     imm, is_mal, is_ref, ld, lean_path, m_bif, m_cmp, m_hb, m_jmp, make_kernel_with_rewrites, mi,
-    mov, mut_buf, nd, nop, p_add, p_c, p_cmp, p_gm, p_th, proj, rargs, reg, ret, rm_avx2, ro_buf,
-    sp_ld, sp_st, st, v,
+    mi_n, mov, mut_buf, nd, nop, p_add, p_c, p_cmp, p_gm, p_th, proj, rargs, reg, ret, rm_avx2,
+    ro_buf, sp_ld, sp_st, st, v,
 };
 
 fn is_uninit(r: &Result<(usize, usize), DangerSignal>) -> bool {
@@ -433,7 +433,7 @@ fn knockout_13_track3_host_barrier_and_cold_spill_seams() {
             sp_st(0, g(0), a, s0),
             sp_st(16, g(1), b, "48898C2480000000"),
             sp_ld(g(7), 0, a, l0),
-            sp_ld(g(6), 16, b, "4D8B8C2480000000"),
+            sp_ld(g(6), 16, b, "4C8B8C2480000000"),
             alu(Add, g(7), g(7), reg(6), 64, "4D01CA"),
             nd(mov(g(0), reg(7), "4C89D0"), out),
             ret(&[g(0)]),
@@ -678,4 +678,393 @@ fn w8_amend_probed_stack_128k_and_avx2_pack_extend_knockouts() {
         let res = run_v(ops);
         assert!(res.is_err() && res.is_ok() != ok_v.is_ok(), "{lbl}");
     }
+}
+
+#[test]
+fn w15_buf_len_root_only_and_immortal_counterfactual_laws() {
+    let mk_theta_ir = |immortal: bool| {
+        let (mut f, root, n_in) = fn1("root_len_theta", I64, dom(1, 16));
+        f.add_buf(ro_buf(0, "buf", I64, None));
+        let k0 = p_c(&mut f, root, 0);
+        let slen = f.push_node(root, I64, Op::SliceLen(0));
+        let cmp_r = p_cmp(&mut f, root, Lt, slen, n_in);
+        let body = f.new_region(root, RegionKind::ThetaBody { theta_node: 0 });
+        let k = rargs(&mut f, body, &[I64])[0];
+        let one = p_c(&mut f, body, 1);
+        let nk = p_add(&mut f, body, k, one);
+        let cont = p_cmp(&mut f, body, Lt, nk, if immortal { slen } else { n_in });
+        f.set_results(body, vec![cont, nk]);
+        let th = p_th(&mut f, root, body, &[k0], &[I64]);
+        let out = proj(&mut f, root, I64, th, 0);
+        f.set_results(root, vec![out]);
+        (
+            RvsdgModule::single(f),
+            root,
+            body,
+            (n_in, k0, cmp_r, k, one, nk, cont, out),
+        )
+    };
+
+    let (m_ok, root, body, (n_in, k0, cmp_r, k, one, nk, cont, out)) = mk_theta_ir(false);
+    let mut rm = rm_avx2(
+        &[
+            (n_in, g(1)),
+            (k0, g(2)),
+            (cmp_r, g(3)),
+            (k, g(4)),
+            (one, g(8)),
+            (nk, g(5)),
+            (cont, g(3)),
+            (out, g(0)),
+        ],
+        9,
+        0,
+    );
+    rm.callee_saved = vec![g(8)];
+    rm.buf_regs.insert(0, g(7));
+    rm.buf_len_regs.insert(0, g(8));
+    rm.loop_back_edges.insert(
+        body,
+        vec![ParallelMove {
+            dst: g(4),
+            src: g(5),
+        }],
+    );
+
+    let b0 = vec![
+        nop("55"),
+        nop("4889E5"),
+        mi(
+            MachineOp::StackArgLoad {
+                dst: g(8),
+                arg_index: 6,
+            },
+            "4C8B4510",
+        ),
+        nd(mov(g(2), imm(0), "31D2"), k0),
+        mi_n(m_cmp(Lt, g(3), g(8), reg(1)), cmp_r, "4939C8"),
+        mov(g(4), reg(2), "4889D6"),
+        m_jmp(1),
+    ];
+    let b1 = vec![
+        nd(mov(g(8), imm(1), "49C7C001000000"), one),
+        nd(alu(Add, g(5), g(4), reg(8), 64, "4C01C6"), nk),
+        mi_n(m_cmp(Lt, g(3), g(5), reg(1)), cont, "4839CE"),
+        m_bif(g(3), 1),
+    ];
+    let b2 = vec![
+        mov(g(8), reg(5), "4989E8"),
+        nd(mov(g(0), reg(8), "4C89C0"), out),
+        ret(&[g(0)]),
+    ];
+    let blks = vec![
+        (0, root, b0.clone()),
+        (1, body, b1.clone()),
+        (2, root, b2.clone()),
+    ];
+
+    // Case 1 (GOOD): RootOnly(0) consumed before Theta and reused in ThetaBody & post-loop b2.
+    let ok_res = chkb(&m_ok, rm.clone(), blks.clone());
+    assert!(
+        ok_res.is_ok(),
+        "RootOnly ThetaBody + post-loop reuse: {ok_res:?}"
+    );
+
+    // Case 2 (KNOCKOUT A): RootOnly(0) clobbered before last_use(SliceLen(0)) (block + RVSDG).
+    let mut b0_clobber = b0.clone();
+    b0_clobber.insert(4, mov(g(8), imm(0), "4531C0"));
+    let clobber_blk = chkb(
+        &m_ok,
+        rm.clone(),
+        vec![
+            (0, root, b0_clobber),
+            (1, body, b1.clone()),
+            (2, root, b2.clone()),
+        ],
+    );
+    assert!(
+        clobber_blk.is_err() && ok_res.is_ok() != clobber_blk.is_ok(),
+        "{clobber_blk:?}"
+    );
+    let mut rm_overlap = rm.clone();
+    rm_overlap.assignments.insert(k0, g(8));
+    let clobber_rv = chkb(&m_ok, rm_overlap, blks.clone());
+    assert!(
+        clobber_rv.is_err() && ok_res.is_ok() != clobber_rv.is_ok(),
+        "{clobber_rv:?}"
+    );
+
+    // Case 3 (KNOCKOUT B): Immortal(0) clobbered in ThetaBody or loop_back_edges.
+    let (rm7, b0_7, b1_7, b2_7) = (rm.clone(), b0.clone(), b1.clone(), b2.clone());
+    let (m_imm, _, imm_body, (_, _, _, _, imm_one, _, _, _)) = mk_theta_ir(true);
+    let imm_theta = chkb(&m_imm, rm.clone(), blks);
+    assert!(
+        imm_theta.is_err() && ok_res.is_ok() != imm_theta.is_ok(),
+        "{imm_theta:?}"
+    );
+    let mut rm_imm_bk = rm;
+    rm_imm_bk.assignments.insert(imm_one, g(6));
+    rm_imm_bk.loop_back_edges.insert(
+        imm_body,
+        vec![
+            ParallelMove {
+                dst: g(4),
+                src: g(5),
+            },
+            ParallelMove {
+                dst: g(8),
+                src: g(5),
+            },
+        ],
+    );
+    let mut b1_imm = b1;
+    b1_imm[0] = nd(mov(g(6), imm(1), "48C7C601000000"), imm_one);
+    b1_imm[1] = nd(alu(Add, g(5), g(4), reg(6), 64, "4801F6"), nk);
+    let imm_bk = chkb(
+        &m_imm,
+        rm_imm_bk,
+        vec![(0, root, b0), (1, imm_body, b1_imm), (2, root, b2)],
+    );
+    assert!(
+        imm_bk.is_err() && ok_res.is_ok() != imm_bk.is_ok(),
+        "{imm_bk:?}"
+    );
+
+    // Case 4 (#2906/#2909): Legal bi == 0 intra-block post-death reclamation vs premature clobber.
+    let (mut f4, r4, n4) = fn1("bi0_reclaim", I64, dom(1, 16));
+    f4.add_buf(ro_buf(0, "buf", I64, None));
+    let sl4 = f4.push_node(r4, I64, Op::SliceLen(0));
+    let cmp4 = p_cmp(&mut f4, r4, Lt, sl4, n4);
+    let c0 = p_c(&mut f4, r4, 0);
+    let c1 = p_c(&mut f4, r4, 1);
+    let sum4 = p_add(&mut f4, r4, c0, c1);
+    f4.set_results(r4, vec![sum4]);
+    let m4 = RvsdgModule::single(f4);
+    let mut rm4 = rm_avx2(
+        &[
+            (n4, g(1)),
+            (cmp4, g(3)),
+            (c0, g(8)),
+            (c1, g(2)),
+            (sum4, g(8)),
+        ],
+        9,
+        0,
+    );
+    rm4.callee_saved = vec![g(8)];
+    rm4.buf_regs.insert(0, g(7));
+    rm4.buf_len_regs.insert(0, g(8));
+    let bi0_ok = chk(
+        &m4,
+        r4,
+        rm4.clone(),
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            mi_n(m_cmp(Lt, g(3), g(8), reg(1)), cmp4, "4939C8"),
+            nd(mov(g(8), imm(0), "4531C0"), c0),
+            nd(mov(g(2), imm(1), "BA01000000"), c1),
+            nd(alu(Add, g(8), g(8), reg(2), 64, "4901D0"), sum4),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(bi0_ok.is_ok(), "bi==0 post-death reclamation: {bi0_ok:?}");
+    let bi0_bad = chk(
+        &m4,
+        r4,
+        rm4.clone(),
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            nd(mov(g(8), imm(0), "4531C0"), c0),
+            mi_n(m_cmp(Lt, g(3), g(8), reg(1)), cmp4, "4939C8"),
+            nd(mov(g(2), imm(1), "BA01000000"), c1),
+            nd(alu(Add, g(8), g(8), reg(2), 64, "4901D0"), sum4),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(
+        bi0_bad.is_err() && bi0_ok.is_ok() != bi0_bad.is_ok(),
+        "{bi0_bad:?}"
+    );
+
+    // Case 5 (as32): Same-source_node multi-instr consumer positive & counterfactual knockout.
+    let mut rm5 = rm4;
+    rm5.assignments.insert(cmp4, g(8));
+    let multi_ok = chk(
+        &m4,
+        r4,
+        rm5.clone(),
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            mi_n(m_cmp(Lt, g(8), g(8), reg(1)), cmp4, "4939C8"),
+            nd(mov(g(8), imm(0), "4531C0"), cmp4),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(multi_ok.is_ok(), "multi-instr consumer write: {multi_ok:?}");
+    let multi_bad = chk(
+        &m4,
+        r4,
+        rm5.clone(),
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            nd(mov(g(8), imm(0), "4531C0"), cmp4),
+            mi_n(m_cmp(Lt, g(8), g(8), reg(1)), cmp4, "4939C8"),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(
+        multi_bad.is_err() && multi_ok.is_ok() != multi_bad.is_ok(),
+        "{multi_bad:?}"
+    );
+
+    // Case 6: Contiguous identical (source_node, op) run vs distinct op on same source_node.
+    let run_ok = chk(
+        &m4,
+        r4,
+        rm5.clone(),
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            mi_n(m_cmp(Lt, g(8), g(8), reg(1)), cmp4, "4939C8"),
+            mi_n(m_cmp(Lt, g(8), g(8), reg(1)), cmp4, "4939C8"),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(run_ok.is_ok(), "contiguous identical run: {run_ok:?}");
+    let run_bad = chk(
+        &m4,
+        r4,
+        rm5,
+        vec![
+            mov(g(8), reg(1), "4989C8"),
+            nd(alu(Add, g(8), g(8), reg(1), 64, "4901C8"), cmp4),
+            mi_n(m_cmp(Lt, g(8), g(8), reg(1)), cmp4, "4939C8"),
+            ret(&[g(8)]),
+        ],
+    );
+    assert!(
+        run_bad.is_err() && run_ok.is_ok() != run_bad.is_ok(),
+        "{run_bad:?}"
+    );
+
+    // Case 7 (v0.4.6 Gate-T): Synthetic shifted buf init after Alu in root vs ABI buf / ThetaBody.
+    let mut rm7 = rm7;
+    rm7.buf_regs
+        .insert(m_ok.functions[0].bufs.len() as u8, g(6));
+    let mut b0_syn = b0_7.clone();
+    b0_syn.insert(4, alu(Add, g(2), g(2), imm(0), 64, "4883C200"));
+    b0_syn.insert(5, mov(g(6), reg(7), "4D89D1"));
+    let syn_ok = chkb(
+        &m_ok,
+        rm7.clone(),
+        vec![
+            (0, root, b0_syn.clone()),
+            (1, body, b1_7.clone()),
+            (2, root, b2_7.clone()),
+        ],
+    );
+    assert!(
+        syn_ok.is_ok(),
+        "synthetic shifted buf init after Alu in root: {syn_ok:?}"
+    );
+    let mut b0_abi = b0_7;
+    b0_abi.insert(4, alu(Add, g(2), g(2), imm(0), 64, "4883C200"));
+    b0_abi.insert(5, mov(g(7), reg(2), "4989D2"));
+    let abi_bad = chkb(
+        &m_ok,
+        rm7.clone(),
+        vec![
+            (0, root, b0_abi),
+            (1, body, b1_7.clone()),
+            (2, root, b2_7.clone()),
+        ],
+    );
+    assert!(
+        abi_bad.is_err() && syn_ok.is_ok() != abi_bad.is_ok(),
+        "{abi_bad:?}"
+    );
+    let mut b1_theta = b1_7;
+    b1_theta.insert(0, mov(g(6), reg(7), "4D89D1"));
+    let syn_theta_bad = chkb(
+        &m_ok,
+        rm7,
+        vec![(0, root, b0_syn), (1, body, b1_theta), (2, root, b2_7)],
+    );
+    assert!(
+        syn_theta_bad.is_err() && syn_ok.is_ok() != syn_theta_bad.is_ok(),
+        "{syn_theta_bad:?}"
+    );
+
+    let (mut fg, rg, ng) = fn1("syn_gamma", I64, dom(1, 16));
+    fg.add_buf(ro_buf(0, "buf", I64, None));
+    let cz = p_c(&mut fg, rg, 0);
+    let cnd = p_cmp(&mut fg, rg, Lt, cz, ng);
+    let (br0, br1) = (gamma_br(&mut fg, rg, 0, 0), gamma_br(&mut fg, rg, 0, 1));
+    let r0 = p_c(&mut fg, br0, 1);
+    fg.set_results(br0, vec![r0]);
+    let r1 = p_c(&mut fg, br1, 2);
+    fg.set_results(br1, vec![r1]);
+    let gm = p_gm(&mut fg, rg, cnd, &[], &[br0, br1], &[I64]);
+    fg.regions[br0].kind = RegionKind::GammaBranch {
+        gamma_node: gm,
+        branch_idx: 0,
+    };
+    fg.regions[br1].kind = RegionKind::GammaBranch {
+        gamma_node: gm,
+        branch_idx: 1,
+    };
+    let gout = proj(&mut fg, rg, I64, gm, 0);
+    fg.set_results(rg, vec![gout]);
+    let mg = RvsdgModule::single(fg);
+    let mut rmg = rm_avx2(
+        &[
+            (ng, g(1)),
+            (cz, g(2)),
+            (cnd, g(3)),
+            (r0, g(4)),
+            (r1, g(4)),
+            (gout, g(0)),
+        ],
+        9,
+        0,
+    );
+    rmg.buf_regs.insert(0, g(7));
+    rmg.buf_regs.insert(1, g(6));
+    let gb0 = vec![
+        nd(mov(g(2), imm(0), "31D2"), cz),
+        mi_n(m_cmp(Lt, g(3), g(2), reg(1)), cnd, "4839CA"),
+        m_bif(g(3), 2),
+    ];
+    let gb1 = vec![nd(mov(g(4), imm(2), "BF02000000"), r1), m_jmp(3)];
+    let gb2 = vec![
+        mov(g(6), reg(7), "4D89D1"),
+        nd(mov(g(4), imm(1), "BF01000000"), r0),
+    ];
+    let gb3 = vec![nd(mov(g(0), reg(4), "4889F8"), gout), ret(&[g(0)])];
+    let syn_gamma_ok = chkb(
+        &mg,
+        rmg.clone(),
+        vec![
+            (0, rg, gb0.clone()),
+            (1, br1, gb1.clone()),
+            (2, br0, gb2.clone()),
+            (3, rg, gb3.clone()),
+        ],
+    );
+    assert!(
+        syn_gamma_ok.is_ok(),
+        "synthetic shifted buf init in non-Theta GammaBranch: {syn_gamma_ok:?}"
+    );
+    assert!(syn_gamma_ok.is_ok() != syn_theta_bad.is_ok());
+
+    let mut gb2_dbl = gb2;
+    gb2_dbl.insert(1, mov(g(6), reg(7), "4D89D1"));
+    let syn_double_write_bad = chkb(
+        &mg,
+        rmg,
+        vec![(0, rg, gb0), (1, br1, gb1), (2, br0, gb2_dbl), (3, rg, gb3)],
+    );
+    assert!(
+        syn_double_write_bad.is_err() && syn_gamma_ok.is_ok() != syn_double_write_bad.is_ok(),
+        "{syn_double_write_bad:?}"
+    );
 }

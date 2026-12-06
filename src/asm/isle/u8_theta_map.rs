@@ -421,7 +421,7 @@ fn emit_u8_theta_map(
         spec.bailout.as_ref(),
     )?;
     let mut used_gprs = pre.used_gprs;
-    for &r in map.buf_regs.values() {
+    for r in map.all_buf_regs() {
         if let Some(slot) = used_gprs.get_mut(usize::from(r.index)) {
             *slot = true;
         }

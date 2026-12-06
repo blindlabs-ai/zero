@@ -87,14 +87,7 @@ pub(in crate::tcb::check_lowering) fn check_scratch_frame(
             "scratch frame blocks[0] too short for aligned prologue",
         ));
     }
-    let mut b0_slices = Vec::with_capacity(blk0.instrs.len());
-    let mut off0 = 0usize;
-    for instr in &blk0.instrs {
-        let s = instr_slice(equiv, blk0, off0, instr.byte_len)
-            .ok_or_else(|| fail_bin("blocks[0] instruction slice out of bounds"))?;
-        b0_slices.push(s);
-        off0 += usize::from(instr.byte_len);
-    }
+    let b0_slices = collect_block_slices(equiv, blk0, fail_bin)?;
     for idx in 0..3 {
         if blk0.instrs[idx].op != MachineOp::NopMarker {
             return Err(fail_bin(format!(
@@ -202,38 +195,34 @@ pub(in crate::tcb::check_lowering) fn check_scratch_frame(
         .unwrap_or(frame_bytes);
 
     // Check RBP immutability in RegMap (Invariant ii) and StackArgLoad compatibility (Invariant iv).
-    for (&nid, &reg) in &equiv.reg_map.assignments {
+    let forbid_rbp = |reg: PhysReg, nid: NodeId, what: &str| -> Result<(), DangerSignal> {
         if reg == PhysReg::gpr(LOGICAL_RBP) {
             return Err(fail_ref(
                 nid,
-                "scratch frame forbids assigning RBP in RegMap",
+                format!("scratch frame forbids RBP in {what}"),
             ));
         }
+        Ok(())
+    };
+    for (&nid, &reg) in &equiv.reg_map.assignments {
+        forbid_rbp(reg, nid, "assignments")?;
     }
     for (&buf, &reg) in &equiv.reg_map.buf_regs {
-        if reg == PhysReg::gpr(LOGICAL_RBP) {
-            return Err(fail_ref(
-                usize::from(buf),
-                "scratch frame forbids assigning RBP as buf_reg",
-            ));
-        }
+        forbid_rbp(reg, usize::from(buf), "buf_regs")?;
     }
-    if equiv.reg_map.scratch_gpr == Some(PhysReg::gpr(LOGICAL_RBP)) {
-        return Err(fail_ref(0, "scratch frame forbids RBP as scratch_gpr"));
+    for (&buf, &reg) in &equiv.reg_map.buf_len_regs {
+        forbid_rbp(reg, usize::from(buf), "buf_len_regs")?;
+    }
+    if let Some(sg) = equiv.reg_map.scratch_gpr {
+        forbid_rbp(sg, 0, "scratch_gpr")?;
     }
     for &(nid, _, reg) in &equiv.reg_map.hoisted_consts {
-        if reg == PhysReg::gpr(LOGICAL_RBP) {
-            return Err(fail_ref(nid, "scratch frame forbids RBP in hoisted_consts"));
-        }
+        forbid_rbp(reg, nid, "hoisted_consts")?;
     }
     for (rid, moves) in &equiv.reg_map.loop_back_edges {
         for mv in moves {
-            if mv.dst == PhysReg::gpr(LOGICAL_RBP) || mv.src == PhysReg::gpr(LOGICAL_RBP) {
-                return Err(fail_ref(
-                    *rid,
-                    "scratch frame forbids RBP in loop_back_edges",
-                ));
-            }
+            forbid_rbp(mv.dst, *rid, "loop_back_edges")?;
+            forbid_rbp(mv.src, *rid, "loop_back_edges")?;
         }
     }
 
@@ -250,14 +239,7 @@ fn verify_body_and_epilogues(
     let mut epilogue_ranges: Vec<(usize, usize)> =
         vec![(usize::MAX, usize::MAX); equiv.blocks.len()];
     for (bi, blk) in equiv.blocks.iter().enumerate() {
-        let mut slices = Vec::with_capacity(blk.instrs.len());
-        let mut off = 0usize;
-        for instr in &blk.instrs {
-            let s = instr_slice(equiv, blk, off, instr.byte_len)
-                .ok_or_else(|| fail_bin("instruction slice out of bounds"))?;
-            slices.push(s);
-            off += usize::from(instr.byte_len);
-        }
+        let slices = collect_block_slices(equiv, blk, fail_bin)?;
 
         if let Some(ret_pos) = blk
             .instrs

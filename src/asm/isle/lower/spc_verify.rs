@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{
     ArchProfile, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionId, RegionKind,
 };
+use crate::opt::chordal_ra::classify_buf_len_liveness;
 
 use super::spc_alias::{compute_region_written_masks, gpr_bit, node_writes_gpr, resolve_node_gpr};
 use super::types::GeneralLowerCtx;
@@ -14,11 +15,14 @@ pub(in super::super) struct LivenessCache {
     pub outer_memo: Vec<Vec<NodeId>>,
     pub in_theta: Vec<bool>,
     pub region_post_order: Vec<RegionId>,
+    pub immortal_bufs: BTreeSet<u8>,
+    pub root_only_bufs: BTreeSet<u8>,
 }
 
 impl LivenessCache {
     pub(super) fn build(func: &Function) -> Self {
         let (outer_memo, in_theta, region_post_order) = compute_outer_and_in_theta(func);
+        let (immortal_bufs, root_only_bufs) = classify_buf_len_liveness(func);
         let mut intervals: Vec<Option<(RegionId, usize, usize)>> = vec![None; func.nodes.len()];
         let mut ops = Vec::new();
         for reg in &func.regions {
@@ -67,7 +71,67 @@ impl LivenessCache {
             outer_memo,
             in_theta,
             region_post_order,
+            immortal_bufs,
+            root_only_bufs,
         }
+    }
+
+    pub(super) fn partition_buf_lens(
+        &self,
+        func: &Function,
+        map: &RegMap,
+    ) -> (
+        BTreeSet<PhysReg>,
+        BTreeMap<PhysReg, usize>,
+        BTreeMap<PhysReg, NodeId>,
+    ) {
+        if self.immortal_bufs.is_empty()
+            && self.root_only_bufs.is_empty()
+            && map.buf_len_regs.is_empty()
+        {
+            return (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+        }
+        let immortal_regs: BTreeSet<PhysReg> = map
+            .buf_len_regs
+            .iter()
+            .filter(|(b, _)| self.immortal_bufs.contains(b))
+            .map(|(_, &r)| r)
+            .collect();
+        if self.root_only_bufs.is_empty() || map.buf_len_regs.is_empty() {
+            return (immortal_regs, BTreeMap::new(), BTreeMap::new());
+        }
+        let mut last_use: BTreeMap<PhysReg, usize> = BTreeMap::new();
+        let mut rep_by_reg: BTreeMap<PhysReg, NodeId> = BTreeMap::new();
+        let mut bump = |r: PhysReg, k: usize| {
+            last_use
+                .entry(r)
+                .and_modify(|m| *m = (*m).max(k))
+                .or_insert(k);
+        };
+        let mut ops = Vec::new();
+        for (k, &nid) in func.regions[func.root_region].nodes.iter().enumerate() {
+            if let Op::SliceLen(b) = func.nodes[nid].op
+                && self.root_only_bufs.contains(&b)
+                && let Some(&r) = map.buf_len_regs.get(&b)
+            {
+                rep_by_reg.entry(r).or_insert(nid);
+                if map.assignments.contains_key(&nid) {
+                    bump(r, k);
+                }
+            }
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            for &op in &ops {
+                if let Op::SliceLen(b) = func.nodes[op].op
+                    && self.root_only_bufs.contains(&b)
+                    && let Some(&r) = map.buf_len_regs.get(&b)
+                    && map.assignments.get(&op).is_none_or(|&a| a == r)
+                {
+                    bump(r, k);
+                }
+            }
+        }
+        (immortal_regs, last_use, rep_by_reg)
     }
 
     pub(super) fn interval_of(&self, nid: NodeId) -> Option<(RegionId, usize, usize)> {
@@ -101,11 +165,20 @@ impl LivenessCache {
         })
     }
 
-    pub(super) fn check_disjoint_group(&self, region_id: RegionId, nodes: &[NodeId]) -> bool {
-        if nodes.len() <= 1 {
+    pub(super) fn check_disjoint_group(
+        &self,
+        region_id: RegionId,
+        nodes: &[NodeId],
+        extra_entry: Option<(usize, NodeId)>,
+    ) -> bool {
+        if nodes.len() + usize::from(extra_entry.is_some()) <= 1 {
             return true;
         }
-        let mut spans: Vec<(usize, usize, NodeId)> = Vec::with_capacity(nodes.len());
+        let mut spans: Vec<(usize, usize, NodeId)> =
+            Vec::with_capacity(nodes.len() + usize::from(extra_entry.is_some()));
+        if let Some((end, rep_nid)) = extra_entry {
+            spans.push((0, end, rep_nid));
+        }
         for &nid in nodes {
             if let Some((r, s, e)) = self.intervals.get(nid).copied().flatten()
                 && r == region_id
@@ -272,6 +345,7 @@ fn check_cross_liveness_region(
     map: &RegMap,
     liveness: &LivenessCache,
     projects_by_owner: &[Vec<(usize, NodeId)>],
+    root_len_last_use: &BTreeMap<PhysReg, usize>,
     root_rid: RegionId,
 ) -> bool {
     let n_nodes = func.nodes.len();
@@ -281,10 +355,20 @@ fn check_cross_liveness_region(
     let mut by_reg: [Vec<NodeId>; 64] = std::array::from_fn(|_| Vec::new());
     let mut active_slots: u64 = 0;
     let mut live: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<(RegionId, Option<&[NodeId]>, Option<&[NodeId]>, Vec<NodeId>)> =
-        vec![(root_rid, None, None, Vec::new())];
-    while let Some((region_id, parent_gamma_inputs, parent_theta_inputs, enclosing_live)) =
-        stack.pop()
+    let mut stack: Vec<(
+        RegionId,
+        Option<&[NodeId]>,
+        Option<&[NodeId]>,
+        Vec<NodeId>,
+        u64,
+    )> = vec![(root_rid, None, None, Vec::new(), 0)];
+    while let Some((
+        region_id,
+        parent_gamma_inputs,
+        parent_theta_inputs,
+        enclosing_live,
+        live_root_slots,
+    )) = stack.pop()
     {
         let region = &func.regions[region_id];
         let is_theta = parent_theta_inputs.is_some();
@@ -353,60 +437,60 @@ fn check_cross_liveness_region(
                 );
             }
         }
-        for &nid in region.nodes.iter().rev() {
+        for (idx, &nid) in region.nodes.iter().enumerate().rev() {
             if let Some(&nid_reg) = map.assignments.get(&nid)
-                && by_reg[reg_slot(nid_reg)]
-                    .iter()
-                    .any(|&live_id| live_id != nid && func.nodes[live_id].region != region_id)
+                && ((live_root_slots & (1u64 << reg_slot(nid_reg))) != 0
+                    || by_reg[reg_slot(nid_reg)]
+                        .iter()
+                        .any(|&live_id| live_id != nid && func.nodes[live_id].region != region_id))
             {
                 return false;
             }
             remove_lv(&mut by_reg, &mut in_live, nid);
-            match &func.nodes[nid].op {
+            let (child_regs, child_gamma_inputs, child_theta_inputs): (
+                &[RegionId],
+                Option<&[NodeId]>,
+                Option<&[NodeId]>,
+            ) = match &func.nodes[nid].op {
                 Op::Gamma {
                     inputs, branches, ..
-                } => {
-                    for &(_, proj_id) in &projects_by_owner[nid] {
-                        if let Some(&pr) = map.assignments.get(&proj_id)
-                            && by_reg[reg_slot(pr)]
+                } => (branches.as_slice(), Some(inputs.as_slice()), None),
+                Op::Theta { inputs, body, .. } => {
+                    (std::slice::from_ref(body), None, Some(inputs.as_slice()))
+                }
+                _ => (&[], None, None),
+            };
+            if !child_regs.is_empty() {
+                let child_root_slots = if region_id == root_rid && !root_len_last_use.is_empty() {
+                    root_len_last_use
+                        .iter()
+                        .filter(|&(_, &lp)| lp > idx)
+                        .fold(0u64, |m, (&r, _)| m | (1u64 << reg_slot(r)))
+                } else {
+                    live_root_slots
+                };
+                for &(_, proj_id) in &projects_by_owner[nid] {
+                    if let Some(&pr) = map.assignments.get(&proj_id)
+                        && ((child_root_slots & (1u64 << reg_slot(pr))) != 0
+                            || by_reg[reg_slot(pr)]
                                 .iter()
-                                .any(|&live_id| live_id != proj_id)
-                        {
-                            return false;
-                        }
-                    }
-                    live.retain(|&id| in_live[id] == stamp);
-                    for &br in branches {
-                        stack.push((br, Some(inputs.as_slice()), None, live.clone()));
-                    }
-                    for &br in branches {
-                        for &u in &liveness.outer_memo[br] {
-                            if map.assignments.contains_key(&u) {
-                                insert_lv(
-                                    &mut live,
-                                    &mut by_reg,
-                                    &mut active_slots,
-                                    &mut in_live,
-                                    stamp,
-                                    u,
-                                );
-                            }
-                        }
+                                .any(|&live_id| live_id != proj_id))
+                    {
+                        return false;
                     }
                 }
-                Op::Theta { inputs, body, .. } => {
-                    for &(_, proj_id) in &projects_by_owner[nid] {
-                        if let Some(&pr) = map.assignments.get(&proj_id)
-                            && by_reg[reg_slot(pr)]
-                                .iter()
-                                .any(|&live_id| live_id != proj_id)
-                        {
-                            return false;
-                        }
-                    }
-                    live.retain(|&id| in_live[id] == stamp);
-                    stack.push((*body, None, Some(inputs.as_slice()), live.clone()));
-                    for &u in &liveness.outer_memo[*body] {
+                live.retain(|&id| in_live[id] == stamp);
+                for &cr in child_regs {
+                    stack.push((
+                        cr,
+                        child_gamma_inputs,
+                        child_theta_inputs,
+                        live.clone(),
+                        child_root_slots,
+                    ));
+                }
+                for &cr in child_regs {
+                    for &u in &liveness.outer_memo[cr] {
                         if map.assignments.contains_key(&u) {
                             insert_lv(
                                 &mut live,
@@ -419,7 +503,6 @@ fn check_cross_liveness_region(
                         }
                     }
                 }
-                _ => {}
             }
             ops.clear();
             func.nodes[nid].op.operands(&mut ops);
@@ -442,9 +525,18 @@ fn check_cross_liveness_region(
                     continue;
                 };
                 let in_id = inputs.get(slot).copied();
-                if by_reg[reg_slot(arg_reg)].iter().any(|&live_id| {
-                    func.nodes[live_id].region != region_id && in_id != Some(live_id)
-                }) {
+                let bad_root_len = (live_root_slots & (1u64 << reg_slot(arg_reg))) != 0
+                    && !in_id.is_some_and(|id| {
+                        matches!(
+                            func.nodes.get(id).map(|n| &n.op),
+                            Some(Op::SliceLen(b)) if map.buf_len_regs.get(b) == Some(&arg_reg)
+                        )
+                    });
+                if bad_root_len
+                    || by_reg[reg_slot(arg_reg)].iter().any(|&live_id| {
+                        func.nodes[live_id].region != region_id && in_id != Some(live_id)
+                    })
+                {
                     return false;
                 }
             }
@@ -462,6 +554,9 @@ fn check_cross_liveness_region(
                 let Some(&arg_reg) = map.assignments.get(&arg_id) else {
                     continue;
                 };
+                if (live_root_slots & (1u64 << reg_slot(arg_reg))) != 0 {
+                    return false;
+                }
                 let in_id = inputs.get(slot).copied();
                 let next_id = region.results.get(slot + 1).copied();
                 for &outer in &persistent_by_reg[reg_slot(arg_reg)] {
@@ -472,7 +567,9 @@ fn check_cross_liveness_region(
             }
             if let Some(moves) = map.loop_back_edges.get(&region_id) {
                 for mv in moves {
-                    if mv.dst != mv.src && (persistent_mask & (1u64 << reg_slot(mv.dst))) != 0 {
+                    if mv.dst != mv.src
+                        && ((persistent_mask | live_root_slots) & (1u64 << reg_slot(mv.dst))) != 0
+                    {
                         return false;
                     }
                 }
@@ -553,6 +650,7 @@ fn check_aliases_sound(
     liveness: &LivenessCache,
     projects_by_owner: &[Vec<(usize, NodeId)>],
     written_masks: &[u32],
+    root_len_last_use: &BTreeMap<PhysReg, usize>,
     root_region_id: RegionId,
 ) -> bool {
     if aliases.is_empty() {
@@ -629,7 +727,15 @@ fn check_aliases_sound(
         live_after_node.clear();
         live_after_node.resize(region.nodes.len(), 0);
         for (idx, &nid) in region.nodes.iter().enumerate().rev() {
-            live_after_node[idx] = live_mask;
+            let mut root_len_mask = 0u32;
+            if region_id == root_region_id && !root_len_last_use.is_empty() {
+                for (&r, &lp) in root_len_last_use {
+                    if lp > idx {
+                        root_len_mask |= gpr_bit(r);
+                    }
+                }
+            }
+            live_after_node[idx] = live_mask | root_len_mask;
             remove_live(
                 nid,
                 &mut in_live,
@@ -863,15 +969,44 @@ pub(super) fn is_map_tcb_valid(
 ) -> bool {
     let budget = profile.budget();
     let reserved = GeneralLowerCtx::reserved_abi_gpr_mask(func, profile, map);
-    let mut fixed_slot_mask = 0u64;
-    for &r in map.buf_regs.values() {
-        fixed_slot_mask |= 1u64 << reg_slot(r);
-    }
-    for &(_, _, r) in &map.hoisted_consts {
-        fixed_slot_mask |= 1u64 << reg_slot(r);
-    }
     let has_alloc = func.nodes.iter().any(|n| matches!(n.op, Op::Alloc { .. }));
     let forbid_rbp = has_alloc || (reserved & (1u32 << 9)) != 0;
+
+    let mut seen_buf_mask = 0u64;
+    for r in map.all_buf_regs() {
+        let bit = 1u64 << reg_slot(r);
+        if r.class != RegClass::Gpr
+            || usize::from(r.index) >= budget.max_gprs
+            || (forbid_rbp && r == PhysReg::gpr(9))
+            || (seen_buf_mask & bit) != 0
+        {
+            return false;
+        }
+        seen_buf_mask |= bit;
+    }
+    for (i, &arg_id) in func.regions[func.root_region].arguments.iter().enumerate() {
+        let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
+            || func.nodes[arg_id].ty.is_mem_token();
+        if !is_buf
+            && let Some(&reg) = map.assignments.get(&arg_id)
+            && (seen_buf_mask & (1u64 << reg_slot(reg))) != 0
+        {
+            return false;
+        }
+    }
+
+    let (immortal_buf_len_regs, root_len_last_use, root_len_rep) =
+        liveness.partition_buf_lens(func, map);
+    let mut fixed_slot_mask = 0u64;
+    for r in map
+        .buf_regs
+        .values()
+        .chain(immortal_buf_len_regs.iter())
+        .copied()
+        .chain(map.hoisted_consts.iter().map(|&(_, _, r)| r))
+    {
+        fixed_slot_mask |= 1u64 << reg_slot(r);
+    }
 
     for (&nid, &reg) in &map.assignments {
         let max = if reg.class == RegClass::Gpr {
@@ -905,8 +1040,22 @@ pub(super) fn is_map_tcb_valid(
             }
         }
     }
+    let mut extra_root: BTreeMap<u8, (usize, NodeId)> = BTreeMap::new();
+    for (&r, &lu) in &root_len_last_use {
+        if let Some(&rep_nid) = root_len_rep.get(&r) {
+            extra_root.insert(reg_slot(r) as u8, (lu + 2, rep_nid));
+        }
+    }
     let mut grouped: Vec<(RegionId, u8, NodeId)> = Vec::with_capacity(map.assignments.len());
     for (&nid, &reg) in &map.assignments {
+        if !root_len_last_use.is_empty()
+            && func.nodes[nid].region == func.root_region
+            && let Op::SliceLen(b) = func.nodes[nid].op
+            && map.buf_len_regs.get(&b) == Some(&reg)
+            && root_len_last_use.contains_key(&reg)
+        {
+            continue;
+        }
         grouped.push((func.nodes[nid].region, reg_slot(reg) as u8, nid));
     }
     grouped.sort_unstable();
@@ -919,11 +1068,21 @@ pub(super) fn is_map_tcb_valid(
             peers.push(grouped[i].2);
             i += 1;
         }
-        if !liveness.check_disjoint_group(rid, &peers) {
+        let extra = (rid == func.root_region)
+            .then(|| extra_root.get(&slot).copied())
+            .flatten();
+        if !liveness.check_disjoint_group(rid, &peers, extra) {
             return false;
         }
     }
-    if !check_cross_liveness_region(func, map, liveness, projects_by_owner, func.root_region) {
+    if !check_cross_liveness_region(
+        func,
+        map,
+        liveness,
+        projects_by_owner,
+        &root_len_last_use,
+        func.root_region,
+    ) {
         return false;
     }
     let written_masks = compute_region_written_masks(
@@ -940,6 +1099,7 @@ pub(super) fn is_map_tcb_valid(
         liveness,
         projects_by_owner,
         &written_masks,
+        &root_len_last_use,
         func.root_region,
     ) {
         return false;

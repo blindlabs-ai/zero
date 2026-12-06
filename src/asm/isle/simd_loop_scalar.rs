@@ -7,7 +7,10 @@ use crate::monoid::is_pure_passthrough;
 
 use super::lower::class_for_elem;
 use super::patterns::{LoweredBlock, LoweredOp, SelectedClass, UnaryKind, op_to_alu};
-use super::simd_loop::{CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_GPR};
+use super::simd_loop::{
+    CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_VEC, alloc_free_gpr,
+    match_f32_minmax_select,
+};
 
 pub(super) fn emit_scalar_epilogue(
     func: &Function,
@@ -15,15 +18,11 @@ pub(super) fn emit_scalar_epilogue(
     plan: &LowerPlan,
     blk: &mut LoweredBlock,
 ) -> Option<()> {
-    let (mut regs, mut next_g) = (BTreeMap::new(), plan.tmp_gpr_start);
-    let mut alloc_g = || -> Option<PhysReg> {
-        if next_g >= MAX_SAFE_GPR {
-            return None;
-        }
-        let r = PhysReg::gpr(next_g);
-        next_g += 1;
-        Some(r)
-    };
+    if plan.elem_ty == ElemTy::F32 {
+        return emit_f32_scalar_epilogue(func, spec, plan, blk);
+    }
+    let (mut regs, mut next_g) = (BTreeMap::new(), 0u8);
+    let mut alloc_g = || alloc_free_gpr(&mut next_g, plan.tmp_reserved_mask);
     let resolve_op = |id: NodeId, regs: &BTreeMap<NodeId, PhysReg>| -> Option<MachineOperand> {
         regs.get(&id)
             .or_else(|| plan.inv_gprs.get(&id))
@@ -295,6 +294,150 @@ pub(super) fn emit_scalar_epilogue(
     Some(())
 }
 
+fn emit_f32_scalar_epilogue(
+    func: &Function,
+    spec: &CountedLoopSpec,
+    plan: &LowerPlan,
+    blk: &mut LoweredBlock,
+) -> Option<()> {
+    let (mut regs, mut next_v) = (BTreeMap::new(), plan.next_free_vec);
+    let mut alloc_v = || -> Option<PhysReg> {
+        if next_v >= MAX_SAFE_VEC {
+            return None;
+        }
+        let r = PhysReg::vec(next_v);
+        next_v += 1;
+        Some(r)
+    };
+    let resolve_v = |id: NodeId, regs: &BTreeMap<NodeId, PhysReg>| -> Option<PhysReg> {
+        regs.get(&id)
+            .or_else(|| plan.inv_vecs.get(&id))
+            .copied()
+            .or_else(|| {
+                spec.invariants.iter().find_map(|&(k, r)| match r {
+                    InvariantRef::Const(c) if k == id => plan.const_vecs.get(&c).copied(),
+                    _ => None,
+                })
+            })
+    };
+    let eff_load_buf = |load_nid: NodeId, orig_buf: u8| -> u8 {
+        spec.load_shift_slots
+            .get(&load_nid)
+            .and_then(|&slot| plan.shifted_bufs.get(slot))
+            .map_or(orig_buf, |x| x.0)
+    };
+
+    for &nid in &spec.body_eval_order {
+        let node = &func.nodes[nid];
+        let dst = alloc_v()?;
+        match &node.op {
+            Op::Load { buf, .. } => {
+                let extra = spec.load_byte_offsets.get(&nid).copied().unwrap_or(0);
+                blk.push_load(
+                    SelectedClass::Scalar32,
+                    dst,
+                    eff_load_buf(nid, *buf),
+                    Some(plan.r_idx),
+                    extra,
+                    ElemTy::F32,
+                    1,
+                    None,
+                );
+            }
+            Op::Add(..) | Op::Sub(..) | Op::Mul(..) | Op::Div(..) | Op::Min(..) | Op::Max(..) => {
+                let (ak, a, b) = op_to_alu(&node.op)?;
+                let fk = match ak {
+                    AluKind::Add => AluKind::FAdd,
+                    AluKind::Sub => AluKind::FSub,
+                    AluKind::Mul => AluKind::FMul,
+                    AluKind::Div => AluKind::FDiv,
+                    other => other,
+                };
+                let (va, vb) = (resolve_v(a, &regs)?, resolve_v(b, &regs)?);
+                blk.push_alu(
+                    SelectedClass::Scalar32,
+                    fk,
+                    dst,
+                    va,
+                    MachineOperand::Reg(vb),
+                    ElemTy::F32,
+                    32,
+                );
+            }
+            Op::Fma(a, b, c) => {
+                blk.emit(
+                    LoweredOp::Fma {
+                        dst,
+                        a: resolve_v(*a, &regs)?,
+                        b: resolve_v(*b, &regs)?,
+                        c: resolve_v(*c, &regs)?,
+                    },
+                    SelectedClass::Scalar32,
+                    None,
+                );
+            }
+            Op::Abs(a) | Op::Neg(a) => {
+                let uk = if matches!(node.op, Op::Abs(_)) {
+                    UnaryKind::Abs
+                } else {
+                    UnaryKind::Neg
+                };
+                blk.emit(
+                    LoweredOp::Unary {
+                        op: uk,
+                        dst,
+                        src: resolve_v(*a, &regs)?,
+                        elem_ty: ElemTy::F32,
+                    },
+                    SelectedClass::Scalar32,
+                    None,
+                );
+            }
+            Op::Select { .. } => {
+                let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
+                let (va, vb) = (resolve_v(lhs, &regs)?, resolve_v(rhs, &regs)?);
+                blk.push_alu(
+                    SelectedClass::Scalar32,
+                    ak,
+                    dst,
+                    va,
+                    MachineOperand::Reg(vb),
+                    ElemTy::F32,
+                    32,
+                );
+            }
+            _ => return None,
+        }
+        regs.insert(nid, dst);
+    }
+
+    let LoopKind::Map {
+        stores,
+        store_stride: 1,
+    } = &plan.kind
+    else {
+        return None;
+    };
+    for st in stores {
+        let src_r = resolve_v(st.val_node, &regs)?;
+        let eff_buf = st
+            .shift_slot
+            .and_then(|slot| plan.shifted_bufs.get(slot))
+            .map_or(st.buf, |x| x.0);
+        blk.push_store(
+            SelectedClass::Scalar32,
+            eff_buf,
+            Some(plan.r_idx),
+            0,
+            src_r,
+            ElemTy::F32,
+            1,
+            None,
+        );
+    }
+    Some(())
+}
+
 pub(super) fn eval_root_target(
     func: &Function,
     blk: &mut LoweredBlock,
@@ -303,6 +446,19 @@ pub(super) fn eval_root_target(
     cache: &mut BTreeMap<NodeId, PhysReg>,
     aliases: &BTreeMap<NodeId, NodeId>,
     next_tmp: &mut u8,
+) -> Option<()> {
+    eval_root_target_masked(func, blk, target, dst, cache, aliases, next_tmp, 0)
+}
+
+pub(super) fn eval_root_target_masked(
+    func: &Function,
+    blk: &mut LoweredBlock,
+    target: InvariantRef,
+    dst: PhysReg,
+    cache: &mut BTreeMap<NodeId, PhysReg>,
+    aliases: &BTreeMap<NodeId, NodeId>,
+    next_tmp: &mut u8,
+    reserved_mask: u16,
 ) -> Option<()> {
     let nid = match target {
         InvariantRef::Const(c) => {
@@ -320,9 +476,9 @@ pub(super) fn eval_root_target(
     let node = &func.nodes[nid];
     match &node.op {
         Op::ConstInt(c) => blk.mov_i(dst, *c),
-        Op::SliceLen(buf) => blk.push_slice_len(dst, *buf),
+        Op::SliceLen(buf) => blk.push_slice_len_of(func, dst, *buf, None),
         Op::BoundsCheck { idx, .. } => {
-            let r = ensure_root_gpr(func, blk, *idx, cache, aliases, next_tmp)?;
+            let r = ensure_root_gpr(func, blk, *idx, cache, aliases, next_tmp, reserved_mask)?;
             if r != dst {
                 blk.mov_r(dst, r);
             }
@@ -345,15 +501,32 @@ pub(super) fn eval_root_target(
             {
                 return None;
             }
-            let r_pred = ensure_root_gpr(func, blk, *pred, cache, aliases, next_tmp)?;
+            let r_pred =
+                ensure_root_gpr(func, blk, *pred, cache, aliases, next_tmp, reserved_mask)?;
             let br_val = |br_idx: usize| -> Option<NodeId> {
                 let breg = &func.regions[branches[br_idx]];
                 let res = *breg.results.get(*index)?;
                 let pos = breg.arguments.iter().position(|&a| a == res)?;
                 inputs.get(pos).copied()
             };
-            let r0 = ensure_root_gpr(func, blk, br_val(0)?, cache, aliases, next_tmp)?;
-            let r1 = ensure_root_gpr(func, blk, br_val(1)?, cache, aliases, next_tmp)?;
+            let r0 = ensure_root_gpr(
+                func,
+                blk,
+                br_val(0)?,
+                cache,
+                aliases,
+                next_tmp,
+                reserved_mask,
+            )?;
+            let r1 = ensure_root_gpr(
+                func,
+                blk,
+                br_val(1)?,
+                cache,
+                aliases,
+                next_tmp,
+                reserved_mask,
+            )?;
             blk.emit(
                 LoweredOp::Select {
                     dst,
@@ -369,7 +542,7 @@ pub(super) fn eval_root_target(
         }
         Op::RegionArg { .. } => {
             let &aliased = aliases.get(&nid)?;
-            let r = ensure_root_gpr(func, blk, aliased, cache, aliases, next_tmp)?;
+            let r = ensure_root_gpr(func, blk, aliased, cache, aliases, next_tmp, reserved_mask)?;
             if r != dst {
                 blk.mov_r(dst, r);
             }
@@ -388,15 +561,23 @@ pub(super) fn eval_root_target(
         | Op::Min(..)
         | Op::Max(..) => {
             let (ak, a, b) = op_to_alu(&node.op)?;
-            let ra = ensure_root_gpr(func, blk, a, cache, aliases, next_tmp)?;
+            let ra = ensure_root_gpr(func, blk, a, cache, aliases, next_tmp, reserved_mask)?;
             let rb = match func.nodes[b].op {
                 Op::ConstInt(c) => MachineOperand::Imm(c),
-                _ => MachineOperand::Reg(ensure_root_gpr(func, blk, b, cache, aliases, next_tmp)?),
+                _ => MachineOperand::Reg(ensure_root_gpr(
+                    func,
+                    blk,
+                    b,
+                    cache,
+                    aliases,
+                    next_tmp,
+                    reserved_mask,
+                )?),
             };
             blk.push_alu(class_for_elem(node.ty), ak, dst, ra, rb, node.ty, 64);
         }
         Op::BitNot(a) => {
-            let src = ensure_root_gpr(func, blk, *a, cache, aliases, next_tmp)?;
+            let src = ensure_root_gpr(func, blk, *a, cache, aliases, next_tmp, reserved_mask)?;
             blk.emit(
                 LoweredOp::Unary {
                     op: UnaryKind::BitNot,
@@ -409,7 +590,7 @@ pub(super) fn eval_root_target(
             );
         }
         Op::Cast { val, to, signed } if !to.is_float() => {
-            let src = ensure_root_gpr(func, blk, *val, cache, aliases, next_tmp)?;
+            let src = ensure_root_gpr(func, blk, *val, cache, aliases, next_tmp, reserved_mask)?;
             blk.emit(
                 LoweredOp::Cast {
                     dst,
@@ -435,16 +616,13 @@ fn ensure_root_gpr(
     cache: &mut BTreeMap<NodeId, PhysReg>,
     aliases: &BTreeMap<NodeId, NodeId>,
     next_tmp: &mut u8,
+    reserved_mask: u16,
 ) -> Option<PhysReg> {
     if let Some(&r) = cache.get(&nid) {
         return Some(r);
     }
-    if *next_tmp >= MAX_SAFE_GPR {
-        return None;
-    }
-    let dst = PhysReg::gpr(*next_tmp);
-    *next_tmp += 1;
-    eval_root_target(
+    let dst = alloc_free_gpr(next_tmp, reserved_mask)?;
+    eval_root_target_masked(
         func,
         blk,
         InvariantRef::RootNode(nid),
@@ -452,6 +630,7 @@ fn ensure_root_gpr(
         cache,
         aliases,
         next_tmp,
+        reserved_mask,
     )?;
     Some(dst)
 }

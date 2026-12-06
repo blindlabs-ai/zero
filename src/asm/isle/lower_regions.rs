@@ -789,10 +789,11 @@ pub(super) fn lower_general_rvsdg(
             used_cs.push(r);
         }
     };
-    for &r in synced_map
+    for r in synced_map
         .assignments
         .values()
-        .chain(synced_map.buf_regs.values())
+        .copied()
+        .chain(synced_map.all_buf_regs())
     {
         record_cs(r);
     }

@@ -58,6 +58,8 @@ pub(in super::super) struct ZeroDState<'a> {
     pub child_ops: Vec<Vec<(usize, NodeId)>>,
     /// Conservative bitmask of ancestor live GPRs across each region.
     pub enclosing_live_mask: Vec<u32>,
+    /// Bitmask of `RootOnly(b)` `buf_len_regs` live across each region.
+    pub root_len_live_across_mask: Vec<u32>,
     /// Bitmask of GPRs forbidden inside `rid` due to an enclosing aliased `RegionArg`.
     pub enclosing_alias_forbidden_mask: Vec<u32>,
     /// Per-region `(entry, exit, theta_back)` exact live GPR bitmasks for parallel-move scratch selection.
@@ -310,6 +312,12 @@ impl<'a> ZeroDState<'a> {
             }
         }
 
+        let base_len = func.nodes.len();
+        if !work_map.buf_len_regs.is_empty() {
+            for (idx, &r) in work_map.buf_len_regs.values().enumerate() {
+                aliases.insert(base_len + idx, r);
+            }
+        }
         super::spc_alias::hoist_loop_invariant_consts(
             func,
             profile,
@@ -318,6 +326,9 @@ impl<'a> ZeroDState<'a> {
             &const_vals,
             require_scratches,
         );
+        if !work_map.buf_len_regs.is_empty() {
+            aliases.retain(|&k, _| k < base_len);
+        }
 
         let liveness = LivenessCache::build(func);
         let conflict_owners = collect_conflicting_project_owners(&work_map, projects_by_owner);
@@ -349,7 +360,7 @@ impl<'a> ZeroDState<'a> {
                 global_gpr_counts[usize::from(hr.index)] += 1;
             }
         }
-        for &r in work_map.buf_regs.values() {
+        for r in work_map.all_buf_regs() {
             if r.class == RegClass::Gpr && usize::from(r.index) < max_gprs {
                 global_gpr_counts[usize::from(r.index)] += 1;
             }
@@ -357,6 +368,11 @@ impl<'a> ZeroDState<'a> {
         for (nid, node) in func.nodes.iter().enumerate() {
             if let Op::BufPtr(buf) = node.op
                 && let Some(&r) = work_map.buf_regs.get(&buf)
+            {
+                locs[nid] = Some(ValLoc::Gpr(r));
+            } else if let Op::SliceLen(buf) = node.op
+                && locs[nid].is_none()
+                && let Some(&r) = work_map.buf_len_regs.get(&buf)
             {
                 locs[nid] = Some(ValLoc::Gpr(r));
             }
@@ -387,6 +403,17 @@ impl<'a> ZeroDState<'a> {
                 }
             }
         }
+        let (_, root_len_last_use, root_len_rep) = liveness.partition_buf_lens(func, &work_map);
+        for (&r, &rep_nid) in &root_len_rep {
+            if r.class == RegClass::Gpr
+                && usize::from(r.index) < max_gprs
+                && let Some(&lu) = root_len_last_use.get(&r)
+            {
+                let list = &mut reg_owners[func.root_region * max_gprs + usize::from(r.index)];
+                list.retain(|&(_, _, id)| id != rep_nid);
+                list.push((0, lu + 2, rep_nid));
+            }
+        }
         for list in &mut reg_owners {
             if list.len() > 1 {
                 list.sort_unstable_by_key(|&(sa, _, id)| (sa, id));
@@ -398,6 +425,35 @@ impl<'a> ZeroDState<'a> {
             for (step, &nid) in reg.nodes.iter().enumerate() {
                 if matches!(func.nodes[nid].op, Op::Gamma { .. } | Op::Theta { .. }) {
                     child_ops[rid].push((step, nid));
+                }
+            }
+        }
+        let mut root_len_live_across_mask = vec![0u32; n_regs];
+        if !root_len_last_use.is_empty() {
+            for &(step, cid) in &child_ops[func.root_region] {
+                let mut mask = 0u32;
+                for (&r, &lu) in &root_len_last_use {
+                    if lu > step {
+                        mask |= gpr_bit(r);
+                    }
+                }
+                if mask == 0 {
+                    continue;
+                }
+                let mut stack: Vec<RegionId> = match &func.nodes[cid].op {
+                    Op::Gamma { branches, .. } => branches.clone(),
+                    Op::Theta { body, .. } => vec![*body],
+                    _ => Vec::new(),
+                };
+                while let Some(cr) = stack.pop() {
+                    root_len_live_across_mask[cr] |= mask;
+                    for &(_, sub_cid) in &child_ops[cr] {
+                        match &func.nodes[sub_cid].op {
+                            Op::Gamma { branches, .. } => stack.extend(branches.iter().copied()),
+                            Op::Theta { body, .. } => stack.push(*body),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -424,6 +480,7 @@ impl<'a> ZeroDState<'a> {
             region_pre_order,
             child_ops,
             enclosing_live_mask: vec![0u32; n_regs],
+            root_len_live_across_mask,
             enclosing_alias_forbidden_mask: vec![0u32; n_regs],
             region_live_masks: vec![(0u32, 0u32, 0u32); n_regs],
         };
@@ -436,7 +493,10 @@ impl<'a> ZeroDState<'a> {
     }
 
     pub(super) fn pick_evacuate_gprs(&self, rid: RegionId, avoid: PhysReg) -> Vec<PhysReg> {
-        let mut region_used = self.reserved_mask | (1u32 << 9) | self.enclosing_live_mask[rid];
+        let mut region_used = self.reserved_mask
+            | (1u32 << 9)
+            | self.enclosing_live_mask[rid]
+            | self.root_len_live_across_mask[rid];
         for g in 0..self.max_gprs {
             if !self.reg_owners[self.owner_idx(rid, g)].is_empty() {
                 region_used |= 1u32 << g;
@@ -463,6 +523,7 @@ impl<'a> ZeroDState<'a> {
             let r = PhysReg::gpr(i as u8);
             if r != avoid
                 && (self.reserved_mask & (1u32 << i)) == 0
+                && (self.root_len_live_across_mask[rid] & (1u32 << i)) == 0
                 && !out.contains(&r)
                 && (!self.profile.is_callee_saved(r)
                     || self.global_gpr_counts[i] > 0
@@ -491,6 +552,7 @@ impl<'a> ZeroDState<'a> {
         let bit = 1u32 << g;
         if (self.enclosing_live_mask[rid] & bit) != 0
             || (self.enclosing_alias_forbidden_mask[rid] & bit) != 0
+            || (self.root_len_live_across_mask[rid] & bit) != 0
         {
             return false;
         }
@@ -578,7 +640,9 @@ impl<'a> ZeroDState<'a> {
                 }
                 if body_reg.results.get(slot + 1).copied() == Some(nid)
                     && self.resolve_gpr(barg) != Some(target)
-                    && (self.enclosing_live_mask[rid] & gpr_bit(target)) != 0
+                    && ((self.enclosing_live_mask[rid] | self.root_len_live_across_mask[rid])
+                        & gpr_bit(target))
+                        != 0
                 {
                     return false;
                 }
@@ -713,6 +777,7 @@ fn host_effect_needs_two_scratches(
         for &arg_id in args {
             let node = &func.nodes[arg_id];
             if matches!(node.op, Op::BufPtr(buf) if work_map.buf_regs.contains_key(&buf))
+                || matches!(node.op, Op::SliceLen(buf) if work_map.buf_len_regs.contains_key(&buf))
                 || work_map.hoisted_consts.iter().any(|&(h, _, _)| h == arg_id)
             {
                 continue;

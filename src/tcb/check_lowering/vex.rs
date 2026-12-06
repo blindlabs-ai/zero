@@ -22,6 +22,10 @@ pub(super) struct VexInsn {
     pub vvvv: u8,
     pub rm: u8,
     pub reg3: u8,
+    pub x: u8,
+    pub b: u8,
+    pub evex_b: u8,
+    pub modrm_off: u8,
 }
 
 pub(super) fn modrm_tail_len(rest: &[u8]) -> Result<usize, String> {
@@ -83,13 +87,17 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                     vvvv,
                     rm: 0,
                     reg3: 0,
+                    x: 0,
+                    b: 0,
+                    evex_b: 0,
+                    modrm_off: 3,
                 });
             }
             let modrm = *slice
                 .get(3)
                 .ok_or_else(|| "truncated VEX2 ModRM".to_owned())?;
             let tail = modrm_tail_len(&slice[3..])?;
-            let imm = usize::from(matches!(opc, 0x70..=0x73));
+            let imm = usize::from(matches!(opc, 0x70..=0x73) || (pp == 0 && opc == 0xC2));
             let decoded = 3 + tail + imm;
             if decoded != slice.len() {
                 return Err(format!(
@@ -110,6 +118,10 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                 vvvv,
                 rm: modrm & 7,
                 reg3,
+                x: 0,
+                b: 0,
+                evex_b: 0,
+                modrm_off: 3,
             })
         }
         0xC4 => {
@@ -123,6 +135,7 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                 return Err(format!("invalid VEX3 map={map}"));
             }
             let r = (!b1 >> 7) & 1;
+            let x = (!b1 >> 6) & 1;
             let b = (!b1 >> 5) & 1;
             let w = (b2 >> 7) & 1;
             let vvvv = (!b2 >> 3) & 0x0F;
@@ -132,7 +145,9 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                 .get(4)
                 .ok_or_else(|| "truncated VEX3 ModRM".to_owned())?;
             let tail = modrm_tail_len(&slice[4..])?;
-            let imm = usize::from(map == 3 || matches!(opc, 0x70..=0x73));
+            let imm = usize::from(
+                map == 3 || matches!(opc, 0x70..=0x73) || (map == 1 && pp == 0 && opc == 0xC2),
+            );
             let decoded = 4 + tail + imm;
             if decoded != slice.len() {
                 return Err(format!(
@@ -153,6 +168,10 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                 vvvv,
                 rm: (b << 3) | (modrm & 7),
                 reg3,
+                x,
+                b,
+                evex_b: 0,
+                modrm_off: 4,
             })
         }
         0x62 => {
@@ -177,6 +196,7 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
             let vvvv4 = (!p1 >> 3) & 0x0F;
             let pp = p1 & 3;
             let l = (p2 >> 5) & 3;
+            let evex_b = (p2 >> 4) & 1;
             let v2 = (!p2 >> 3) & 1;
             let modrm = *slice
                 .get(5)
@@ -210,6 +230,10 @@ pub(super) fn decode_vex_evex(slice: &[u8]) -> Result<VexInsn, String> {
                 vvvv,
                 rm,
                 reg3,
+                x,
+                b,
+                evex_b,
+                modrm_off: 5,
             })
         }
         other => Err(format!("expected VEX/EVEX prefix, got {other:#04x}")),
@@ -253,6 +277,38 @@ fn check_fma_231_regs(
         }
     }
     Ok(())
+}
+
+pub(super) fn is_evex_fp(v: VexInsn, opc: u8) -> bool {
+    v.kind == VexKind::Evex && v.map == 1 && v.pp == 0 && v.w == 0 && v.opc == opc
+}
+
+pub(super) fn is_scalar_f32_vex(v: VexInsn, opc: u8) -> bool {
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == 2 && v.l == 0 && v.w == 0 && v.opc == opc
+}
+
+pub(super) fn is_packed_f32x8_vex(v: VexInsn, opc: u8) -> bool {
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == 0 && v.l == 1 && v.w == 0 && v.opc == opc
+}
+
+pub(super) fn is_vmovd_r11(v: VexInsn) -> bool {
+    v.kind != VexKind::Evex
+        && v.map == 1
+        && v.pp == 1
+        && v.l == 0
+        && v.w == 0
+        && v.opc == 0x6E
+        && v.vvvv == 0
+        && v.rm == 11
+}
+
+pub(super) fn is_packed_f32x8_fma_insn(v: VexInsn) -> bool {
+    v.map == 2
+        && v.pp == 1
+        && v.w == 0
+        && v.md == 3
+        && ((v.kind == VexKind::Vex3 && v.l == 1 && matches!(v.opc, 0x98 | 0xA8 | 0xB8))
+            || (v.kind == VexKind::Evex && v.opc == 0xB8))
 }
 
 pub(super) fn is_scalar_f32_fma_insn(v: VexInsn) -> bool {
@@ -345,20 +401,21 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
         MachineOp::Mov { dst, src } => {
             if dst.class == RegClass::Vec {
                 let ok = v.kind != VexKind::Evex
-                    && v.l == 0
                     && v.md == 3
                     && v.reg == dst.index
                     && match src {
                         MachineOperand::Imm(0) => {
                             v.map == 1
                                 && v.pp == 1
+                                && matches!(v.l, 0 | 1)
                                 && v.w == 0
                                 && v.opc == 0xEF
                                 && v.vvvv == dst.index
                                 && v.rm == dst.index
                         }
                         MachineOperand::Imm(_) => {
-                            v.map == 1
+                            v.l == 0
+                                && v.map == 1
                                 && v.pp == 1
                                 && v.w == 0
                                 && v.opc == 0x6E
@@ -369,12 +426,14 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                             v.map == 1
                                 && v.pp == 0
                                 && v.w == 0
-                                && matches!(v.opc, 0x10 | 0x28)
+                                && (v.opc == 0x10 && matches!(v.l, 0 | 1)
+                                    || (v.opc == 0x28 && v.l == 0))
                                 && v.vvvv == 0
                                 && v.rm == sreg.index
                         }
                         MachineOperand::Reg(sreg) if sreg.class == RegClass::Gpr => {
-                            v.map == 1
+                            v.l == 0
+                                && v.map == 1
                                 && v.pp == 1
                                 && v.opc == 0x6E
                                 && v.vvvv == 0
@@ -524,6 +583,30 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                     v.kind, v.map, v.pp, v.l, v.w, v.opc
                 ));
             }
+            if *elem_ty == ElemTy::F32 && *lanes == 8 {
+                if is_packed_f32x8_fma_insn(v) {
+                    if v.opc == 0xB8 {
+                        check_fma_231_regs(v, vd, va, vb, vc, "packed f32x8 SimdFma vfmadd231ps")?;
+                    } else if v.reg != vd {
+                        return Err(format!("packed f32x8 SimdFma reg {} != dst {vd}", v.reg));
+                    }
+                    return Ok(());
+                }
+                let is_ymm_mov = v.kind != VexKind::Evex
+                    && v.map == 1
+                    && v.pp == 0
+                    && v.l == 1
+                    && v.w == 0
+                    && v.opc == 0x10
+                    && v.vvvv == 0;
+                if is_ymm_mov && ((v.reg == vd && v.rm == vc) || (v.rm == vd && v.reg != vd)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "packed f32x8 SimdFma disallowed VEX (kind={:?}, map={}, pp={}, l={}, w={}, opc={:#04x})",
+                    v.kind, v.map, v.pp, v.l, v.w, v.opc
+                ));
+            }
             if v.map == 2 && v.pp == 1 && v.w == 0 && v.opc == 0xB8 {
                 check_fma_231_regs(v, vd, va, vb, vc, "SimdFma vfmadd231ps")?;
                 return Ok(());
@@ -611,6 +694,12 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                         && v.pp == 1
                         && v.w == 0
                         && matches!(v.opc, 0x64..=0x66 | 0x71..=0x76 | 0xEF))
+                        || (v.kind != VexKind::Evex
+                            && v.map == 1
+                            && v.pp == 0
+                            && v.l == 1
+                            && v.w == 0
+                            && v.opc == 0xC2)
                         || (v.map == 2 && v.pp == 1 && v.w == 0 && matches!(v.opc, 0x29 | 0x37))));
             if !ok {
                 return Err(format!(

@@ -104,12 +104,14 @@ impl X86Builder {
             r
         };
         for b_idx in 0..lf.buf_count {
-            out.push(ExecAbiArg {
-                abi_reg: next_abi(),
-                val: (data_vaddr + buf_offsets[b_idx] as u64) as i64,
-                stride_bytes: buf_strides[b_idx],
-                is_vaddr: true,
-            });
+            if lf.reg_map.buf_regs.is_empty() || lf.reg_map.buf_regs.contains_key(&(b_idx as u8)) {
+                out.push(ExecAbiArg {
+                    abi_reg: next_abi(),
+                    val: (data_vaddr + buf_offsets[b_idx] as u64) as i64,
+                    stride_bytes: buf_strides[b_idx],
+                    is_vaddr: true,
+                });
+            }
             if lf.buf_dyn_len.get(b_idx).copied().unwrap_or(false) {
                 let eb = usize::from(lf.buf_elems[b_idx].bytes()).max(1);
                 out.push(ExecAbiArg {
@@ -561,23 +563,34 @@ pub fn compile_x86_64_exec_with_hosts_and_layout(
         };
         let min_bytes = len_elems * eb;
         let is_dyn = lf.buf_dyn_len.get(idx).copied().unwrap_or(false);
+        let legacy_minus8 = is_dyn && !lf.reg_map.buf_len_regs.contains_key(&(idx as u8));
         let block_stride = if is_dyn && batch_blocks > 1 {
-            (min_bytes + 8).div_ceil(32) * 32
+            (min_bytes + if legacy_minus8 { 8 } else { 0 }).div_ceil(32) * 32
         } else {
             min_bytes
         };
-        while data.len() % 32 != 24 {
-            data.push(0);
+        if legacy_minus8 {
+            while data.len() % 32 != 24 {
+                data.push(0);
+            }
+            data.extend_from_slice(&(len_elems as u64).to_le_bytes());
+        } else {
+            while !data.len().is_multiple_of(32) {
+                data.push(0);
+            }
         }
-        data.extend_from_slice(&(len_elems as u64).to_le_bytes());
         buf_offsets.push(data.len());
         for bi in 0..batch_blocks {
             let take = raw.len().min(min_bytes);
             data.extend_from_slice(&raw[..take]);
             data.resize(data.len() + (min_bytes - take), 0);
             if is_dyn && batch_blocks > 1 && bi + 1 < batch_blocks {
-                data.resize(data.len() + (block_stride - min_bytes - 8), 0);
-                data.extend_from_slice(&(len_elems as u64).to_le_bytes());
+                if legacy_minus8 {
+                    data.resize(data.len() + (block_stride - min_bytes - 8), 0);
+                    data.extend_from_slice(&(len_elems as u64).to_le_bytes());
+                } else {
+                    data.resize(data.len() + (block_stride - min_bytes), 0);
+                }
             }
         }
         buf_lens.push(min_bytes);

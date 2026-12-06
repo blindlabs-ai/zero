@@ -109,7 +109,11 @@ impl X86Builder {
         self.emit_mov_imm64(R11, imm, wop.clone(), sn);
         let w = u8::from(matches!(class, SelectedClass::VecI64x4));
         self.emit_vex_rrr(1, 1, 0, w, 0x6E, dst, 0, R11, wop.clone(), sn);
-        let opc = [0x78, 0x79, 0x58, 0x59][cls_idx(class)];
+        let opc = if class == SelectedClass::VecF32x8 {
+            0x18
+        } else {
+            [0x78, 0x79, 0x58, 0x59][cls_idx(class)]
+        };
         self.v38(l, opc, dst, 0, dst, &wop, sn);
     }
 
@@ -185,6 +189,13 @@ impl X86Builder {
         sn: Option<NodeId>,
     ) -> Result<(), DangerSignal> {
         let (vd, vl) = (map_vec(dst, self.max_vecs), map_vec(lhs, self.max_vecs));
+        if class == SelectedClass::VecF32x8
+            && let MachineOp::SimdBroadcast { src, .. } = &wop
+        {
+            let vs = map_vec(*src, self.max_vecs);
+            self.emit_vex_rrr(2, 1, l, 0, 0x18, vd, 0, vs, wop, sn);
+            return Ok(());
+        }
         if matches!(rhs, MachineOperand::Mem { .. }) {
             let opc = match (kind, class) {
                 (AluKind::Or, _) => 0xEB,
@@ -246,7 +257,7 @@ impl X86Builder {
             return Ok(());
         }
         if kind == AluKind::And
-            && !matches!(class, SelectedClass::VecF32x16)
+            && !matches!(class, SelectedClass::VecF32x8 | SelectedClass::VecF32x16)
             && let MachineOperand::Imm(c) = rhs
             && let MachineOp::Alu {
                 kind: AluKind::And,
@@ -302,6 +313,21 @@ impl X86Builder {
                 }
             };
             self.emit_evex_rrr(1, 0, 0, opc, vd, vl, vr, wop, sn);
+            return Ok(());
+        }
+        if class == SelectedClass::VecF32x8 {
+            let opc = match kind {
+                AluKind::FAdd | AluKind::Add => 0x58,
+                AluKind::FMul | AluKind::Mul => 0x59,
+                AluKind::FSub | AluKind::Sub => 0x5C,
+                AluKind::Min => 0x5D,
+                AluKind::FDiv | AluKind::Div => 0x5E,
+                AluKind::Max => 0x5F,
+                _ => {
+                    return Err(mal_bin(format!("unsupported VecF32x8 VEX ALU {kind:?}")));
+                }
+            };
+            self.emit_vex_rrr(1, 0, l, 0, opc, vd, vl, vr, wop, sn);
             return Ok(());
         }
         if class == SelectedClass::Scalar32 {
@@ -419,10 +445,18 @@ impl X86Builder {
             self.max_vecs - 1,
         );
         match op {
-            UnaryKind::Abs if class == SelectedClass::Scalar32 => {
+            UnaryKind::Abs
+                if matches!(class, SelectedClass::Scalar32 | SelectedClass::VecF32x8) =>
+            {
                 self.emit_mov_imm64(R11, 0x7FFF_FFFF, wop.clone(), sn);
                 self.emit_vex_rrr(1, 1, 0, 0, 0x6E, sc, 0, R11, wop.clone(), sn);
-                self.emit_vex_rrr(1, 0, 0, 0, 0x54, vd, vs, sc, wop, sn);
+                let eff_l = if class == SelectedClass::VecF32x8 {
+                    self.v38(l, 0x18, sc, 0, sc, &wop, sn);
+                    l
+                } else {
+                    0
+                };
+                self.emit_vex_rrr(1, 0, eff_l, 0, 0x54, vd, vs, sc, wop, sn);
             }
             UnaryKind::Abs if class == SelectedClass::VecI64x4 => {
                 self.emit_vec_sign_mask64(l, sc, vs, &wop, sn);
@@ -433,10 +467,18 @@ impl X86Builder {
                 let opc = [0x1C, 0x1D, 0x1E, 0x1E][cls_idx(class)];
                 self.v38(l, opc, vd, 0, vs, &wop, sn);
             }
-            UnaryKind::Neg if class == SelectedClass::Scalar32 => {
+            UnaryKind::Neg
+                if matches!(class, SelectedClass::Scalar32 | SelectedClass::VecF32x8) =>
+            {
                 self.emit_mov_imm64(R11, i64::from(0x8000_0000u32), wop.clone(), sn);
                 self.emit_vex_rrr(1, 1, 0, 0, 0x6E, sc, 0, R11, wop.clone(), sn);
-                self.emit_vex_rrr(1, 0, 0, 0, 0x57, vd, vs, sc, wop, sn);
+                let eff_l = if class == SelectedClass::VecF32x8 {
+                    self.v38(l, 0x18, sc, 0, sc, &wop, sn);
+                    l
+                } else {
+                    0
+                };
+                self.emit_vex_rrr(1, 0, eff_l, 0, 0x57, vd, vs, sc, wop, sn);
             }
             UnaryKind::Neg => {
                 let sub = [0xF8, 0xF9, 0xFA, 0xFB][cls_idx(class)];

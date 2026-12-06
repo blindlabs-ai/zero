@@ -205,12 +205,14 @@ fn verify_z3_unsat_and_flip_sat(tag: &str, f: &Function, obj: &CompiledX86) {
 
     let klen = obj.witness.layout.code_len.min(obj.code_bytes.len());
     assert!(klen > 0, "{tag}: empty code_bytes");
+    let ep = klen.saturating_sub(8);
+    let mid = ep / 2;
     let mut found_sat = false;
-    for pos in (0..klen).rev() {
+    for pos in (mid..ep).chain((0..mid).rev()).chain((ep..klen).rev()) {
         for mask in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80] {
             let mut bad = obj.code_bytes[..klen].to_vec();
             bad[pos] ^= mask;
-            if let Ok(rep) = verify_emitted_kernel_bytes(f, &obj.witness, &bad, None, 20_000) {
+            if let Ok(rep) = verify_emitted_kernel_bytes(f, &obj.witness, &bad, None, 4_000) {
                 match rep.verdict {
                     TvVerdict::ProvenEquivalent => {}
                     TvVerdict::Counterexample(m) => {

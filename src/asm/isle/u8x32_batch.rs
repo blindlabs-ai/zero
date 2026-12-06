@@ -736,7 +736,8 @@ fn try_lower_1d_multi_chunk(
         block_bytes: func.bufs.first().map_or(0, |b| b.block_bytes()),
         is_counted_loop: false,
     };
-    let min_gprs = pinned_map.buf_regs.len() + pinned_map.assignments.len();
+    let min_gprs =
+        pinned_map.buf_regs.len() + pinned_map.buf_len_regs.len() + pinned_map.assignments.len();
     Some(build_synced_function_with_peaks(
         func,
         &pinned_map,

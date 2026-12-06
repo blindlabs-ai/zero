@@ -451,9 +451,9 @@ fn ks4_byte_cmp_ct_128_unified_pipeline_bit_exact_and_sub_2ms_tcb() {
 #[test]
 fn w8_h2h_version_and_kernel_catalog_laws() {
     let ver = env!("CARGO_PKG_VERSION");
-    assert_eq!(ver, "0.4.5");
+    assert_eq!(ver, "0.4.6");
     for old in [
-        "0.4.0", "0.3.1", "0.3.0", "0.2.0", "0.1.0", "0.0.4", "0.0.3",
+        "0.4.5", "0.4.0", "0.3.1", "0.3.0", "0.2.0", "0.1.0", "0.0.4", "0.0.3",
     ] {
         assert_ne!(ver, old);
     }

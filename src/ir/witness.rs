@@ -392,6 +392,7 @@ pub struct RegMap {
     pub profile: ArchProfile,
     pub assignments: BTreeMap<NodeId, PhysReg>,
     pub buf_regs: BTreeMap<u8, PhysReg>,
+    pub buf_len_regs: BTreeMap<u8, PhysReg>,
     pub callee_saved: Vec<PhysReg>,
     pub loop_back_edges: BTreeMap<RegionId, Vec<ParallelMove>>,
     pub scratch_gpr: Option<PhysReg>,
@@ -403,6 +404,16 @@ pub struct RegMap {
     pub stack_slots: BTreeMap<NodeId, u16>,
     pub frame_bytes: u32,
     pub hot_spills: usize,
+}
+
+impl RegMap {
+    /// Iterates over all physical registers reserved for buffer pointers and dynamic slice lengths.
+    pub fn all_buf_regs(&self) -> impl Iterator<Item = PhysReg> + '_ {
+        self.buf_regs
+            .values()
+            .chain(self.buf_len_regs.values())
+            .copied()
+    }
 }
 
 /// Operand of a symbolic lowered machine instruction.

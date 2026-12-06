@@ -843,6 +843,7 @@ pub(super) fn lower_u8_lane_sum_psadbw(
         &mut ctx,
         func,
         &plan.loc,
+        map,
         &[rhs],
         &[acc_slot],
         &plan.delayed_arg_bufs,

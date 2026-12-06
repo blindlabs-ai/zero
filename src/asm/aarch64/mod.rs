@@ -130,6 +130,12 @@ impl Aarch64Builder {
                 abi += 1;
             }
             if lf.buf_dyn_len.get(b).copied().unwrap_or(false) {
+                if let Some(&len_pr) = lf.reg_map.buf_len_regs.get(&(b as u8)) {
+                    if abi >= 8 {
+                        return Err(mal_bin("AAPCS64 exceeds 8 argument registers"));
+                    }
+                    moves.push((map_gpr(len_pr), abi));
+                }
                 abi += 1;
             }
         }

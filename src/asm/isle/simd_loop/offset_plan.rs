@@ -77,6 +77,9 @@ impl SimdOuterCtx {
             if let Op::ConstInt(c) = node.op {
                 return Some(InvariantRef::Const(c));
             }
+            if let Op::ConstF32(b) = node.op {
+                return Some(InvariantRef::Const(i64::from(b)));
+            }
             if let Op::Min(a, b) | Op::Max(a, b) = node.op
                 && let (Some(ra), Some(rb)) = (
                     self.resolve_invariant(func, a),
@@ -861,6 +864,7 @@ pub(super) fn extract_shifted_map_stores(
                     | ElemTy::U64
                     | ElemTy::I32
                     | ElemTy::U32
+                    | ElemTy::F32
                     | ElemTy::I16
                     | ElemTy::U16
                     | ElemTy::I8

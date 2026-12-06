@@ -1,6 +1,6 @@
 //! Target ABI preference tables, buffer register reservation, and node classification.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionKind,
@@ -70,6 +70,14 @@ pub(crate) fn is_register_allocated_def_static(func: &Function, nid: NodeId) -> 
     {
         return false;
     }
+    if let Op::SliceLen(buf) = node.op
+        && func
+            .bufs
+            .get(usize::from(buf))
+            .is_some_and(|b| b.known_len().is_none() && b.lanes == 0)
+    {
+        return false;
+    }
     !matches!(
         node.op,
         Op::MemInit
@@ -85,10 +93,85 @@ pub(crate) fn is_register_allocated_def_static(func: &Function, nid: NodeId) -> 
     )
 }
 
+/// Partitions buffer IDs referenced by `Op::SliceLen(b)` into `(immortal_bufs, root_only_bufs)`.
+pub fn classify_buf_len_liveness(func: &Function) -> (BTreeSet<u8>, BTreeSet<u8>) {
+    if !func
+        .bufs
+        .iter()
+        .any(|b| b.known_len().is_none() && b.lanes == 0)
+        || !func.nodes.iter().any(|n| matches!(n.op, Op::SliceLen(_)))
+    {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let root_id = func.root_region;
+    let mut is_root_res = vec![false; func.nodes.len()];
+    for &r in &func.regions[root_id].results {
+        is_root_res[r] = true;
+    }
+    let mut non_root_refs = vec![false; func.nodes.len()];
+    let mut ops = Vec::new();
+    for reg in &func.regions {
+        if reg.id == root_id {
+            continue;
+        }
+        for &nid in &reg.nodes {
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            for &op_id in &ops {
+                non_root_refs[op_id] = true;
+            }
+        }
+        for &res_id in &reg.results {
+            non_root_refs[res_id] = true;
+        }
+    }
+    let mut all_bufs = BTreeSet::new();
+    let mut immortal = BTreeSet::new();
+    for node in &func.nodes {
+        if let Op::SliceLen(b) = node.op {
+            all_bufs.insert(b);
+            if node.region != root_id || non_root_refs[node.id] || is_root_res[node.id] {
+                immortal.insert(b);
+            }
+        }
+    }
+    let root_only: BTreeSet<u8> = all_bufs.difference(&immortal).copied().collect();
+    (immortal, root_only)
+}
+
+/// Maps each `RootOnly(b)` dynamic buffer to a canonical `Op::SliceLen(b)` node
+/// and maps every `RootOnly(b)` `Op::SliceLen(b)` node to that representative.
+pub(crate) fn root_slice_len_reps(
+    func: &Function,
+    root_only: &BTreeSet<u8>,
+) -> (BTreeMap<u8, NodeId>, Vec<Option<NodeId>>) {
+    if root_only.is_empty() {
+        return (BTreeMap::new(), Vec::new());
+    }
+    let mut rep_by_buf = BTreeMap::new();
+    let mut node_to_rep = vec![None; func.nodes.len()];
+    for node in &func.nodes {
+        if let Op::SliceLen(b) = node.op
+            && root_only.contains(&b)
+            && func
+                .bufs
+                .get(usize::from(b))
+                .is_some_and(|bf| bf.known_len().is_none() && bf.lanes == 0)
+        {
+            let rep = *rep_by_buf.entry(b).or_insert(node.id);
+            node_to_rep[node.id] = Some(rep);
+        }
+    }
+    (rep_by_buf, node_to_rep)
+}
+
 /// Computes `static_active` in O(V + E), additionally excluding dead
-/// `Op::Project` nodes (`uses == 0`) since `zero-asm` skips them in `find_project_regs`.
+/// `Op::Project` nodes (`uses == 0`) since `zero-asm` skips them in `find_project_regs`,
+/// while activating one representative per `RootOnly(b)` dynamic `Op::SliceLen(b)`.
 pub(crate) fn compute_static_active(func: &Function) -> Vec<bool> {
     let n = func.nodes.len();
+    let (_, root_only) = classify_buf_len_liveness(func);
+    let (_, node_to_rep) = root_slice_len_reps(func, &root_only);
     let mut has_use = vec![false; n];
     let mut ops = Vec::new();
     for node in &func.nodes {
@@ -109,8 +192,9 @@ pub(crate) fn compute_static_active(func: &Function) -> Vec<bool> {
     }
     (0..n)
         .map(|nid| {
-            is_register_allocated_def_static(func, nid)
-                && !(matches!(func.nodes[nid].op, Op::Project { .. }) && !has_use[nid])
+            node_to_rep.get(nid).copied().flatten() == Some(nid)
+                || (is_register_allocated_def_static(func, nid)
+                    && !(matches!(func.nodes[nid].op, Op::Project { .. }) && !has_use[nid]))
         })
         .collect()
 }
@@ -136,13 +220,49 @@ fn max_host_effect_non_reg_operands(func: &Function) -> usize {
     max_needed
 }
 
+fn reserve_buf_gpr(
+    profile: ArchProfile,
+    is_x86_sysv: bool,
+    abi_idx: usize,
+    gpr_pool_full: &[PhysReg],
+    used_for_bufs: &mut BTreeSet<PhysReg>,
+    buf_count: usize,
+) -> Result<PhysReg, DangerSignal> {
+    let preferred = if is_x86_sysv {
+        X86_ABI_ARG_LOGICAL.get(abi_idx).copied().map(PhysReg::gpr)
+    } else {
+        None
+    };
+    let reg = match preferred {
+        Some(r) if !used_for_bufs.contains(&r) && gpr_pool_full.contains(&r) => r,
+        _ => match gpr_pool_full
+            .iter()
+            .copied()
+            .find(|r| !used_for_bufs.contains(r))
+        {
+            Some(r) => r,
+            None => {
+                return Err(DangerSignal::RegisterSpill {
+                    profile,
+                    peak_gprs: used_for_bufs.len() + 1,
+                    max_gprs: profile.budget().max_gprs,
+                    peak_vecs: 0,
+                    max_vecs: profile.budget().max_vecs,
+                });
+            }
+        },
+    };
+    let _ = buf_count;
+    used_for_bufs.insert(reg);
+    Ok(reg)
+}
+
 /// Reserves dedicated buffer registers, records ABI preferences, and partitions scratch registers.
 pub(crate) fn setup_abi_and_pools(
     func: &Function,
     profile: ArchProfile,
     reg_map: &mut RegMap,
 ) -> Result<AbiSetup, DangerSignal> {
-    let budget = profile.budget();
     let mut gpr_pool_full = gpr_preference_order(profile);
     let vec_pool_full = vec_preference_order(profile);
 
@@ -176,38 +296,39 @@ pub(crate) fn setup_abi_and_pools(
         gpr_pool_full.retain(|&r| r != PhysReg::gpr(X86_HOST_TABLE_GPR));
     }
 
-    // Reserve dedicated registers for declared buffers (never clobbered by SSA defs or moves).
+    // Reserve dedicated registers for declared buffers and immortal dynamic slice lengths.
+    // Root-only dynamic slice lengths are entry-live over [0, max_last_use + 1) and
+    // reclaimable inside Theta/Gamma and after last use in root_region.
+    let (immortal_bufs, root_only_bufs) = classify_buf_len_liveness(func);
+    let (root_only_reps, _) = root_slice_len_reps(func, &root_only_bufs);
+    let mut root_len_abi_idx: Vec<(u8, usize)> = Vec::new();
     let mut used_for_bufs = BTreeSet::new();
     let mut abi_idx = 0usize;
     for buf in &func.bufs {
-        let preferred = if is_x86_sysv {
-            X86_ABI_ARG_LOGICAL.get(abi_idx).copied().map(PhysReg::gpr)
-        } else {
-            None
-        };
-        let reg = match preferred {
-            Some(r) if !used_for_bufs.contains(&r) && gpr_pool_full.contains(&r) => r,
-            _ => match gpr_pool_full
-                .iter()
-                .copied()
-                .find(|r| !used_for_bufs.contains(r))
-            {
-                Some(r) => r,
-                None => {
-                    return Err(DangerSignal::RegisterSpill {
-                        profile,
-                        peak_gprs: func.bufs.len(),
-                        max_gprs: budget.max_gprs,
-                        peak_vecs: 0,
-                        max_vecs: budget.max_vecs,
-                    });
-                }
-            },
-        };
+        let reg = reserve_buf_gpr(
+            profile,
+            is_x86_sysv,
+            abi_idx,
+            &gpr_pool_full,
+            &mut used_for_bufs,
+            func.bufs.len(),
+        )?;
         reg_map.buf_regs.insert(buf.id, reg);
-        used_for_bufs.insert(reg);
         abi_idx += 1;
-        if buf.known_len().is_none() {
+        if buf.known_len().is_none() && buf.lanes == 0 {
+            if immortal_bufs.contains(&buf.id) {
+                let len_reg = reserve_buf_gpr(
+                    profile,
+                    is_x86_sysv,
+                    abi_idx,
+                    &gpr_pool_full,
+                    &mut used_for_bufs,
+                    func.bufs.len(),
+                )?;
+                reg_map.buf_len_regs.insert(buf.id, len_reg);
+            } else if root_only_bufs.contains(&buf.id) {
+                root_len_abi_idx.push((buf.id, abi_idx));
+            }
             abi_idx += 1;
         }
     }
@@ -215,6 +336,13 @@ pub(crate) fn setup_abi_and_pools(
     let num_nodes = func.nodes.len();
     let mut abi_prefs: Vec<Vec<PhysReg>> = vec![Vec::new(); num_nodes];
     if is_x86_sysv {
+        for (buf_id, len_abi_idx) in root_len_abi_idx {
+            if let Some(&rep) = root_only_reps.get(&buf_id)
+                && let Some(&logical) = X86_ABI_ARG_LOGICAL.get(len_abi_idx)
+            {
+                abi_prefs[rep].push(PhysReg::gpr(logical));
+            }
+        }
         let mut xmm_idx = 0usize;
         for &arg_id in &func.regions[func.root_region].arguments {
             if let Op::RegionArg { index, .. } = func.nodes[arg_id].op
@@ -310,6 +438,7 @@ pub(crate) fn setup_abi_and_pools(
 
     Ok(AbiSetup {
         used_for_bufs,
+        root_only_reps,
         abi_prefs,
         gpr_pool,
         vec_pool,

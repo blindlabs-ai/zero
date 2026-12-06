@@ -207,6 +207,7 @@ pub(super) fn collect_callee_saved(lf: &LoweredFunction, has_stack_args: bool) -
         .assignments
         .values()
         .chain(lf.reg_map.buf_regs.values())
+        .chain(lf.reg_map.buf_len_regs.values())
         .chain(lf.reg_map.callee_saved.iter())
     {
         rec(r);
@@ -462,6 +463,9 @@ impl X86Builder {
                 abi_idx += 1;
             }
             if lf.buf_dyn_len.get(b_id).copied().unwrap_or(false) {
+                if let Some(&len_pr) = lf.reg_map.buf_len_regs.get(&(b_id as u8)) {
+                    rec(len_pr, abi_idx);
+                }
                 abi_idx += 1;
             }
         }

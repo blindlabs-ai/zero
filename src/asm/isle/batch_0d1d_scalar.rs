@@ -47,12 +47,7 @@ pub(super) fn root_arg_regs(func: &Function, map: &RegMap) -> BTreeMap<NodeId, P
 }
 
 pub(super) fn max_used_base_gpr(func: &Function, map: &RegMap) -> u8 {
-    let mut used = map
-        .buf_regs
-        .values()
-        .map(|r| r.index + 1)
-        .max()
-        .unwrap_or(0);
+    let mut used = map.all_buf_regs().map(|r| r.index + 1).max().unwrap_or(0);
     for &r in root_arg_regs(func, map).values() {
         used = used.max(r.index + 1);
     }
@@ -79,11 +74,7 @@ pub(super) fn eval_root_node(
             return Some(());
         }
         Op::SliceLen(buf) => {
-            blk.emit(
-                LoweredOp::SliceLen { dst, buf: *buf },
-                SelectedClass::Scalar64,
-                Some(nid),
-            );
+            blk.push_slice_len_of(func, dst, *buf, Some(nid));
             cache.insert(nid, dst);
             return Some(());
         }
@@ -358,7 +349,10 @@ pub(crate) fn build_synced_function_with_peaks(
             }
         }
     };
-    for &r in synced.buf_regs.values().chain(synced.assignments.values()) {
+    for r in synced
+        .all_buf_regs()
+        .chain(synced.assignments.values().copied())
+    {
         record_gpr(r);
     }
     for blk in &blocks {
@@ -395,15 +389,25 @@ pub(super) fn pin_scratch_abi_reg_map(
     func: &Function,
     map: &RegMap,
 ) -> Option<(RegMap, [bool; 14])> {
-    let mut entries: Vec<(bool, u8, NodeId, usize)> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum AbiSlot {
+        BufPtr(u8),
+        BufLen(u8),
+        Scalar(NodeId),
+    }
+
+    let mut entries: Vec<(AbiSlot, usize)> = Vec::new();
     let mut abi_idx = 0usize;
     for b_id in 0..func.bufs.len() {
         let key = b_id as u8;
         if map.buf_regs.contains_key(&key) {
-            entries.push((true, key, 0, abi_idx));
+            entries.push((AbiSlot::BufPtr(key), abi_idx));
             abi_idx += 1;
         }
         if func.bufs[b_id].known_len().is_none() && func.bufs[b_id].lanes == 0 {
+            if map.buf_len_regs.contains_key(&key) {
+                entries.push((AbiSlot::BufLen(key), abi_idx));
+            }
             abi_idx += 1;
         }
     }
@@ -411,31 +415,44 @@ pub(super) fn pin_scratch_abi_reg_map(
         let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
             || func.nodes[arg_id].ty.is_mem_token();
         if !is_buf && map.assignments.contains_key(&arg_id) {
-            entries.push((false, 0, arg_id, abi_idx));
+            entries.push((AbiSlot::Scalar(arg_id), abi_idx));
             abi_idx += 1;
         }
     }
 
     let mut pinned = map.clone();
     let mut used = [false; 14];
-    for &(is_buf, b_id, arg_id, idx) in &entries {
+    for &(slot, idx) in &entries {
         if idx < ABI_LOGICAL_GPRS.len() {
             let g = ABI_LOGICAL_GPRS[idx];
             used[usize::from(g)] = true;
-            if is_buf {
-                pinned.buf_regs.insert(b_id, PhysReg::gpr(g));
-            } else {
-                pinned.assignments.insert(arg_id, PhysReg::gpr(g));
+            let pr = PhysReg::gpr(g);
+            match slot {
+                AbiSlot::BufPtr(b_id) => {
+                    pinned.buf_regs.insert(b_id, pr);
+                }
+                AbiSlot::BufLen(b_id) => {
+                    pinned.buf_len_regs.insert(b_id, pr);
+                }
+                AbiSlot::Scalar(arg_id) => {
+                    pinned.assignments.insert(arg_id, pr);
+                }
             }
         }
     }
-    for &(is_buf, b_id, arg_id, idx) in &entries {
+    for &(slot, idx) in &entries {
         if idx >= ABI_LOGICAL_GPRS.len() {
             let pr = alloc_free_gpr(&mut used)?;
-            if is_buf {
-                pinned.buf_regs.insert(b_id, pr);
-            } else {
-                pinned.assignments.insert(arg_id, pr);
+            match slot {
+                AbiSlot::BufPtr(b_id) => {
+                    pinned.buf_regs.insert(b_id, pr);
+                }
+                AbiSlot::BufLen(b_id) => {
+                    pinned.buf_len_regs.insert(b_id, pr);
+                }
+                AbiSlot::Scalar(arg_id) => {
+                    pinned.assignments.insert(arg_id, pr);
+                }
             }
         }
     }

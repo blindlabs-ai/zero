@@ -58,7 +58,13 @@ impl<'a> GeneralLowerCtx<'a> {
         if is_x86_sysv && has_host_effect {
             mask |= 1u32 << 13;
         }
-        for &b in map.buf_regs.values() {
+        let (immortal_bufs, _) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
+        for b in map.buf_regs.values().copied().chain(
+            map.buf_len_regs
+                .iter()
+                .filter(|(id, _)| immortal_bufs.contains(id))
+                .map(|(_, &r)| r),
+        ) {
             if b.class == RegClass::Gpr && b.index < 32 {
                 mask |= 1u32 << b.index;
             }
@@ -81,6 +87,7 @@ impl<'a> GeneralLowerCtx<'a> {
         let max_gprs = profile.budget().max_gprs.min(32);
         let is_free = |r: PhysReg| -> bool {
             (reserved_mask & (1u32 << r.index)) == 0
+                && !map.all_buf_regs().any(|a| a == r)
                 && !map.assignments.values().any(|&a| a == r)
                 && !aliases.values().any(|&a| a == r)
                 && !map
@@ -130,6 +137,13 @@ impl<'a> GeneralLowerCtx<'a> {
         {
             return Ok(r);
         }
+        if let Op::SliceLen(buf) = self.func.nodes[node].op
+            && !self.map.assignments.contains_key(&node)
+            && !self.is_spilled(node)
+            && let Some(&r) = self.map.buf_len_regs.get(&buf)
+        {
+            return Ok(r);
+        }
         self.project_vals
             .get(&node)
             .or_else(|| self.aliases.get(&node))
@@ -163,12 +177,10 @@ impl<'a> GeneralLowerCtx<'a> {
             Op::ConstInt(c) => Ok(MachineOperand::Imm(self.func.nodes[node].ty.cast_i64(c))),
             Op::ConstF32(b) => Ok(MachineOperand::Imm(i64::from(b))),
             Op::SliceLen(buf) if !self.map.assignments.contains_key(&node) => {
-                if let Some(len) = self
-                    .func
-                    .bufs
-                    .get(usize::from(buf))
-                    .and_then(|b| b.known_len())
-                {
+                if let Some(len) = self.func.bufs.get(usize::from(buf)).and_then(|b| {
+                    b.known_len()
+                        .or((b.lanes > 0).then_some(usize::from(b.lanes)))
+                }) {
                     return Ok(MachineOperand::Imm(len as i64));
                 }
                 Ok(MachineOperand::Reg(self.reg_of(node)?))

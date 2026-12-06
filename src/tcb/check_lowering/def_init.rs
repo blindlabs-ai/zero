@@ -117,7 +117,12 @@ pub(super) fn verify_def_init(func: &Function, equiv: &EquivWitness) -> Result<(
     }
 
     let mut entry_regs = BTreeSet::new();
-    for &reg in equiv.reg_map.buf_regs.values() {
+    for &reg in equiv
+        .reg_map
+        .buf_regs
+        .values()
+        .chain(equiv.reg_map.buf_len_regs.values())
+    {
         entry_regs.insert(reg);
     }
     let root_region = &func.regions[func.root_region];

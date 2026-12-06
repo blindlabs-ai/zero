@@ -693,7 +693,7 @@ fn mark_used_gprs(func: &Function, map: &RegMap, used: &mut [bool; 13]) {
             *slot = true;
         }
     };
-    map.buf_regs.values().copied().for_each(&mut set_gpr);
+    map.all_buf_regs().for_each(&mut set_gpr);
     let root_args = &func.regions[func.root_region].arguments;
     for (param, &arg_id) in func.params.iter().zip(root_args) {
         if param.buf.is_none()

@@ -643,6 +643,20 @@ pub(super) fn emit_rans_refill_batch_vec(
     let (pinned_map, mut used) = pin_scratch_abi_reg_map(func, map)?;
     let r_off = alloc_free_gpr(&mut used)?;
     let r_lim = alloc_free_gpr(&mut used)?;
+    // Reclaim root-only slice-length GPRs after `eval_root_node` (`blocks[0]`) finishes.
+    let (_, root_only_bufs) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
+    let root_scalars = root_arg_regs(func, &pinned_map);
+    for b_id in root_only_bufs {
+        if let Some(&lr) = pinned_map.buf_len_regs.get(&b_id) {
+            let keep = lr == r_off
+                || lr == r_lim
+                || pinned_map.buf_regs.values().any(|&r| r == lr)
+                || root_scalars.values().any(|&r| r == lr);
+            if !keep && usize::from(lr.index) < used.len() {
+                used[usize::from(lr.index)] = false;
+            }
+        }
+    }
     let r_vec_stop = alloc_free_gpr(&mut used)?;
     let r_next = alloc_free_gpr(&mut used)?;
     let r_word = alloc_free_gpr(&mut used)?;

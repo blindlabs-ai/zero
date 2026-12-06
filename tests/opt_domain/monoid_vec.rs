@@ -1,15 +1,18 @@
 use std::time::Instant;
 
+use zero::asm::{LoweredOp, SelectedClass, compile_x86_64_object, select_function};
+use zero::fe::{normalize_counted_loops, parse_rust_fn_permissive};
 use zero::ir::BufAccess::{MutNoAlias as Mut, ReadOnly as Ro};
-use zero::ir::CmpKind::{Eq, Ult};
-use zero::ir::ElemTy::{I64, MemToken as M, U8, U16, U32, U64};
-use zero::ir::{ArchProfile, Function, NodeId, Op};
+use zero::ir::CmpKind::{Eq, Gt, Lt, Ule, Ult};
+use zero::ir::ElemTy::{F32, I64, MemToken as M, U8, U16, U32, U64};
+use zero::ir::{AluKind, ArchProfile, Function, MachineOperand, NodeId, Op, RvsdgModule};
 use zero::opt::{
     MONOID_VEC_WIDTH_16, MONOID_VEC_WIDTH_32, MonoidEpilogueOp, MonoidFoldOp, MonoidVecKind,
     analyze_function, batch_lift_0d_to_1d, classify_monoid_theta,
     classify_monoid_theta_with_fixpoint, classify_vec_algebra, prove_and_optimize,
     strip_mine_monoid_function, verify_strip_mine_safety_dbm,
 };
+use zero::tcb::verify_all;
 
 use crate::helpers::{Fb, afold, bps8, shell};
 
@@ -339,5 +342,239 @@ fn negative_counterfactuals_fail_closed_none() {
             classify_monoid_theta(&build_bad_loop(kind)).is_none(),
             "kind {kind}"
         );
+    }
+}
+
+fn compile_and_check_f32_simd(func: &Function) -> zero::asm::LoweredFunction {
+    let opt = prove_and_optimize(func, ArchProfile::X86_64Avx2).expect("prove_and_optimize");
+    let of = &opt.optimized.func;
+    let lf = select_function(
+        of,
+        Some(&opt.post_fixpoint.witness),
+        Some(&opt.reg_map),
+        ArchProfile::X86_64Avx2,
+    )
+    .expect("select_function");
+    let obj = compile_x86_64_object(&lf).expect("compile_x86_64_object");
+    verify_all(
+        &RvsdgModule::single(func.clone()),
+        &RvsdgModule::single(of.clone()),
+        &opt.pre_fixpoint.witness,
+        &opt.trace,
+        &obj.witness,
+    )
+    .expect("verify_all");
+    lf
+}
+
+fn has_unroll4_step32(lf: &zero::asm::LoweredFunction) -> bool {
+    lf.blocks.iter().flat_map(|b| &b.instrs).any(|ins| {
+        matches!(
+            ins.op,
+            LoweredOp::Alu {
+                kind: AluKind::Add,
+                rhs: MachineOperand::Imm(32),
+                elem_ty: U64,
+                ..
+            }
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+enum KwayLatticeCase {
+    Good3Way,
+    Good1BufMin,
+    MismatchBound,
+    SingleConjunct,
+    InclusiveUle,
+    SignednessMismatch,
+}
+
+fn build_kway_f32_lattice_loop(name: &str, case: KwayLatticeCase) -> Function {
+    let mut b = Fb::new(name, &[]);
+    let one_buf = matches!(
+        case,
+        KwayLatticeCase::Good1BufMin | KwayLatticeCase::SingleConjunct
+    );
+    let ba = (!one_buf).then(|| b.buf_ro("src_a", F32, None));
+    let bb = (!one_buf).then(|| b.buf_ro("src_b", F32, None));
+    let bc = b.buf_mut("dst", F32, None);
+    let n = (!matches!(case, KwayLatticeCase::Good3Way)).then(|| b.pt("n", U64));
+    let t = b.pt("t", F32);
+    let min_v = b.pt("min_v", F32);
+    let max_v = b.pt("max_v", F32);
+    let (m0, lc, c0) = (b.mem0(), b.slen(bc), b.ci(U64, 0));
+    let pc = b.cmp(Ult, c0, lc);
+    let mut buf_lens = None;
+    let (pred, lim) = if let (Some(ba_id), Some(bb_id)) = (ba, bb) {
+        let (la, lb) = (b.slen(ba_id), b.slen(bb_id));
+        buf_lens = Some((la, lb));
+        let (pa, pb) = (b.cmp(Ult, c0, la), b.cmp(Ult, c0, lb));
+        let pab = b.b(Op::BitAnd(pa, pb));
+        // Keep 0 < la, lb, lc in pred so prove_and_optimize stays OOB-safe and
+        // select_function exercises empty_guard_matches_rec on the Op::Min lattice.
+        let pabc = b.b(Op::BitAnd(pab, pc));
+        let min_ab = b.u(Op::Min(la, lb));
+        let min_abc = b.u(Op::Min(min_ab, lc));
+        match case {
+            KwayLatticeCase::Good3Way => (pabc, min_abc),
+            KwayLatticeCase::MismatchBound => {
+                let nv = n.expect("n");
+                (pabc, b.u(Op::Min(min_abc, nv)))
+            }
+            KwayLatticeCase::InclusiveUle => {
+                let nv = n.expect("n");
+                let pn = b.cmp(Ule, c0, nv);
+                (b.b(Op::BitAnd(pabc, pn)), b.u(Op::Min(min_abc, nv)))
+            }
+            KwayLatticeCase::SignednessMismatch => {
+                let nv = n.expect("n");
+                let pn = b.cmp(Lt, c0, nv);
+                (b.b(Op::BitAnd(pabc, pn)), b.u(Op::Min(min_abc, nv)))
+            }
+            KwayLatticeCase::Good1BufMin | KwayLatticeCase::SingleConjunct => unreachable!(),
+        }
+    } else {
+        let nv = n.expect("n");
+        let pn = b.cmp(Ult, c0, nv);
+        let pred = match case {
+            KwayLatticeCase::Good1BufMin => b.b(Op::BitAnd(pc, pn)),
+            KwayLatticeCase::SingleConjunct => pc,
+            _ => unreachable!(),
+        };
+        (pred, b.u(Op::Min(lc, nv)))
+    };
+    let f0 = |_: &mut Fb, a: &[NodeId]| vec![a[0]];
+    let f1 = |b: &mut Fb, a: &[NodeId]| {
+        let th = b.theta(&[a[0], a[1], a[2], a[3], a[4], a[5]], |b, ta| {
+            let base = if let (Some((ba_id, bb_id)), Some((la, lb))) = (ba.zip(bb), buf_lens) {
+                let va = b.ld_bc(F32, ta[0], ba_id, ta[1], la);
+                let vb = b.ld_bc(F32, ta[0], bb_id, ta[1], lb);
+                let diff = b.op(F32, Op::Sub(vb, va));
+                let scaled = b.op(F32, Op::Mul(diff, ta[3]));
+                b.op(F32, Op::Add(va, scaled))
+            } else {
+                let vc = b.ld_bc(F32, ta[0], bc, ta[1], lc);
+                b.op(F32, Op::Mul(vc, ta[3]))
+            };
+            let c_lo = b.cmp(Lt, base, ta[4]);
+            let v_lo = b.sel(F32, c_lo, ta[4], base);
+            let c_hi = b.cmp(Gt, v_lo, ta[5]);
+            let v_hi = b.sel(F32, c_hi, ta[5], v_lo);
+            let chk = b.bc(U64, ta[1], lc);
+            let ms = b.st(ta[0], bc, chk, v_hi);
+            let (ni, ct) = b.step(ta[1], ta[2]);
+            vec![ct, ms, ni, ta[2], ta[3], ta[4], ta[5]]
+        });
+        vec![th[0]]
+    };
+    let _ = b.gamma(pred, &[m0, c0, lim, t, min_v, max_v], &[M], f0, f1);
+    let f = b.finish(vec![]);
+    f.validate().expect("valid k-way f32 IR");
+    f
+}
+
+#[test]
+fn torin_kway_min_bitand_lattice_unlocks_4x_vecf32x8_and_knockouts() {
+    let clamp_lerp_src = r#"
+pub fn torin_area_clamp_lerp_batch(
+    src_a: &[f32],
+    src_b: &[f32],
+    dst: &mut [f32],
+    t: f32,
+    min_v: f32,
+    max_v: f32,
+) {
+    let n = dst.len();
+    let mut i = 0usize;
+    while i < n && i < src_a.len() && i < src_b.len() {
+        let a = src_a[i];
+        let b = src_b[i];
+        let mut v = a + (b - a) * t;
+        if v < min_v {
+            v = min_v;
+        }
+        if v > max_v {
+            v = max_v;
+        }
+        dst[i] = v;
+        i = i + 1usize;
+    }
+}
+"#;
+    let scale_clamp_src = r#"
+pub fn torin_area_scale_clamp_batch(
+    src: &[f32],
+    dst: &mut [f32],
+    scale: f32,
+    min_v: f32,
+    max_v: f32,
+) {
+    let n = dst.len();
+    let mut i = 0usize;
+    while i < n && i < src.len() {
+        let mut v = src[i] * scale;
+        if v < min_v {
+            v = min_v;
+        }
+        if v > max_v {
+            v = max_v;
+        }
+        dst[i] = v;
+        i = i + 1usize;
+    }
+}
+"#;
+    for (label, src) in [
+        ("clamp_lerp", clamp_lerp_src),
+        ("scale_clamp", scale_clamp_src),
+    ] {
+        let mut func = parse_rust_fn_permissive(src).expect(label);
+        normalize_counted_loops(&mut func);
+        func.validate().expect(label);
+        let lf = compile_and_check_f32_simd(&func);
+        assert_eq!(lf.primary_class, SelectedClass::VecF32x8, "{label}");
+        assert!(lf.packed_info.is_some() && lf.has_theta, "{label}");
+        assert!(has_unroll4_step32(&lf), "{label} unroll_factor == 4");
+    }
+
+    let good_ir = build_kway_f32_lattice_loop("good_3way_min", KwayLatticeCase::Good3Way);
+    let good_lf = compile_and_check_f32_simd(&good_ir);
+    assert_eq!(good_lf.primary_class, SelectedClass::VecF32x8);
+    assert!(good_lf.packed_info.is_some() && good_lf.has_theta);
+    assert!(has_unroll4_step32(&good_lf));
+
+    let good_1buf_ir = build_kway_f32_lattice_loop("good_1buf_min", KwayLatticeCase::Good1BufMin);
+    let good_1buf_lf = compile_and_check_f32_simd(&good_1buf_ir);
+    assert_eq!(good_1buf_lf.primary_class, SelectedClass::VecF32x8);
+    assert!(good_1buf_lf.packed_info.is_some() && good_1buf_lf.has_theta);
+    assert!(has_unroll4_step32(&good_1buf_lf));
+
+    for (label, ref_lf, bad_ir) in [
+        (
+            "mismatch_bound",
+            &good_lf,
+            build_kway_f32_lattice_loop("bad_mismatch", KwayLatticeCase::MismatchBound),
+        ),
+        (
+            "single_conjunct",
+            &good_1buf_lf,
+            build_kway_f32_lattice_loop("bad_single_conjunct", KwayLatticeCase::SingleConjunct),
+        ),
+        (
+            "inclusive_ule",
+            &good_lf,
+            build_kway_f32_lattice_loop("bad_ule", KwayLatticeCase::InclusiveUle),
+        ),
+        (
+            "signedness_mismatch",
+            &good_lf,
+            build_kway_f32_lattice_loop("bad_signed", KwayLatticeCase::SignednessMismatch),
+        ),
+    ] {
+        let bad_lf = compile_and_check_f32_simd(&bad_ir);
+        assert_ne!(ref_lf.primary_class, bad_lf.primary_class, "{label}");
+        assert!(bad_lf.packed_info.is_none(), "{label}");
     }
 }

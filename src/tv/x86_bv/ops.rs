@@ -33,14 +33,14 @@ pub(super) fn apply_machine_op(
                     MachineOperand::Reg(r) => state.read_vec(r),
                     MachineOperand::Imm(c) => zero_extend(192, &bv_i64(c, 64)),
                     MachineOperand::Mem { .. } | MachineOperand::StackSlot(_) => {
-                        let v64 = state.eval_operand_64(src, ir, inputs, builder, tag)?;
+                        let v64 = state.eval_operand_64(src, ir, builder, tag)?;
                         zero_extend(192, &v64)
                     }
                 };
                 let sym = builder.define_bv(tag, 256, &val256);
                 state.write_vec(*dst, sym);
             } else {
-                let v64 = state.eval_operand_64(src, ir, inputs, builder, tag)?;
+                let v64 = state.eval_operand_64(src, ir, builder, tag)?;
                 let sym = builder.define_bv(tag, 64, &v64);
                 state.write_gpr(*dst, sym);
             }
@@ -62,7 +62,7 @@ pub(super) fn apply_machine_op(
                     MachineOperand::Reg(r) => state.read_vec(r),
                     MachineOperand::Imm(c) => broadcast_imm_256(c, lane_bits),
                     MachineOperand::Mem { .. } | MachineOperand::StackSlot(_) => {
-                        let v64 = state.eval_operand_64(rhs, ir, inputs, builder, tag)?;
+                        let v64 = state.eval_operand_64(rhs, ir, builder, tag)?;
                         zero_extend(192, &v64)
                     }
                 };
@@ -77,7 +77,7 @@ pub(super) fn apply_machine_op(
                 let src_node = source_node.and_then(|nid| ir.nodes.get(nid));
                 let is_unsigned = src_node.is_some_and(|n| n.ty.is_unsigned());
                 let l64 = state.read_gpr(*lhs, builder, &format!("{tag}_l"));
-                let r64 = state.eval_operand_64(rhs, ir, inputs, builder, &format!("{tag}_r"))?;
+                let r64 = state.eval_operand_64(rhs, ir, builder, &format!("{tag}_r"))?;
                 let res64 = if matches!(kind, AluKind::Min | AluKind::Max)
                     && let Some(node) = src_node
                 {
@@ -110,7 +110,7 @@ pub(super) fn apply_machine_op(
                     MachineOperand::Reg(r) => state.read_vec(r),
                     MachineOperand::Imm(c) => broadcast_imm_256(c, 32),
                     MachineOperand::Mem { .. } | MachineOperand::StackSlot(_) => {
-                        let v64 = state.eval_operand_64(rhs, ir, inputs, builder, tag)?;
+                        let v64 = state.eval_operand_64(rhs, ir, builder, tag)?;
                         zero_extend(192, &v64)
                     }
                 };
@@ -119,7 +119,7 @@ pub(super) fn apply_machine_op(
                 state.write_vec(*dst, sym);
             } else {
                 let l64 = state.read_gpr(*lhs, builder, &format!("{tag}_l"));
-                let r64 = state.eval_operand_64(rhs, ir, inputs, builder, &format!("{tag}_r"))?;
+                let r64 = state.eval_operand_64(rhs, ir, builder, &format!("{tag}_r"))?;
                 let sym = builder.define_bv(tag, 64, &bv_cmp_u64(*kind, &l64, &r64));
                 state.write_gpr(*dst, sym);
             }
@@ -156,7 +156,7 @@ pub(super) fn apply_machine_op(
             let decl = ir.bufs.get(b_idx).ok_or_else(|| {
                 TvError::LoweringStructure(format!("MachineOp::Load missing buf {buf}"))
             })?;
-            let idx_bv = state.eval_operand_64(idx, ir, inputs, builder, &format!("{tag}_idx"))?;
+            let idx_bv = state.eval_operand_64(idx, ir, builder, &format!("{tag}_idx"))?;
             let raw = arr_select(&state.mems[b_idx], &idx_bv);
             let casted = cast_bv64_to_elem_ty(&raw, *elem_ty);
             let sym = builder.define_bv(tag, 64, &casted);
@@ -179,7 +179,7 @@ pub(super) fn apply_machine_op(
                     "MachineOp::Store missing buf {buf}"
                 )));
             }
-            let idx_bv = state.eval_operand_64(idx, ir, inputs, builder, &format!("{tag}_idx"))?;
+            let idx_bv = state.eval_operand_64(idx, ir, builder, &format!("{tag}_idx"))?;
             let val_bv = state.read_gpr(*src, builder, &format!("{tag}_val"));
             let stored = cast_bv64_to_elem_ty(&val_bv, *elem_ty);
             let next_mem = arr_store(&state.mems[b_idx], &idx_bv, &stored);
@@ -420,7 +420,7 @@ pub(super) fn apply_machine_op(
                     }
                     abi_idx += 1;
                 }
-                if ir.bufs[b_id].known_len().is_none() {
+                if ir.bufs[b_id].known_len().is_none() && ir.bufs[b_id].lanes == 0 {
                     if abi_idx == target {
                         found = inputs.buf_lens.get(b_id).cloned();
                         break;

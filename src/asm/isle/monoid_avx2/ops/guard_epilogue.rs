@@ -1013,9 +1013,11 @@ fn collect_scalar_param_nodes(
         if !seen.insert(nid) {
             continue;
         }
-        if is_scalar_root_arg(nid) {
+        if is_scalar_root_arg(nid) || matches!(func.nodes[nid].op, Op::SliceLen(_)) {
             out.push(nid);
-            continue;
+            if is_scalar_root_arg(nid) {
+                continue;
+            }
         }
         if let Op::Project { owner, .. } = func.nodes[nid].op {
             if owner != loc.theta_node && !chain_gammas.contains(&owner) {
@@ -1056,7 +1058,11 @@ fn collect_param_gprs(
 ) -> Vec<PhysReg> {
     let mut keep = Vec::new();
     for nid in collect_scalar_param_nodes(func, loc, include_guard_fail) {
-        if let Some(&r) = map.assignments.get(&nid)
+        let reg_opt = match func.nodes[nid].op {
+            Op::SliceLen(b) => map.buf_len_regs.get(&b).copied(),
+            _ => map.assignments.get(&nid).copied(),
+        };
+        if let Some(r) = reg_opt
             && !keep.contains(&r)
         {
             keep.push(r);

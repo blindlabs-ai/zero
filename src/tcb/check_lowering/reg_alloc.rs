@@ -19,60 +19,48 @@ fn is_callee_saved(profile: ArchProfile, reg: PhysReg) -> bool {
     }
 }
 
-fn check_reg_in_budget(
-    profile: ArchProfile,
-    reg: PhysReg,
-    node: NodeId,
-) -> Result<(), DangerSignal> {
-    let budget = profile.budget();
+const CLOBBER_MSG: &str = "cross-region register clobber of enclosing live value";
+
+fn req_ref(ok: bool, node: NodeId, msg: impl Into<String>) -> Result<(), DangerSignal> {
+    if ok { Ok(()) } else { Err(fail_ref(node, msg)) }
+}
+
+fn check_reg_in_budget(p: ArchProfile, reg: PhysReg, node: NodeId) -> Result<(), DangerSignal> {
+    let b = p.budget();
     let ok = match reg.class {
-        RegClass::Gpr => usize::from(reg.index) < budget.max_gprs,
-        RegClass::Vec => usize::from(reg.index) < budget.max_vecs,
+        RegClass::Gpr => usize::from(reg.index) < b.max_gprs,
+        RegClass::Vec => usize::from(reg.index) < b.max_vecs,
     };
-    if !ok {
-        return Err(fail_ref(
-            node,
-            format!("register {reg:?} exceeds {} budget", profile.name()),
-        ));
-    }
-    Ok(())
+    req_ref(ok, node, format!("{reg:?} exceeds {} budget", p.name()))
 }
 
 pub(super) fn instr_dst(op: &MachineOp) -> Option<PhysReg> {
+    use MachineOp::*;
     match op {
-        MachineOp::Mov { dst, .. }
-        | MachineOp::Alu { dst, .. }
-        | MachineOp::Cmp { dst, .. }
-        | MachineOp::Select { dst, .. }
-        | MachineOp::Load { dst, .. }
-        | MachineOp::SpillLoad { dst, .. }
-        | MachineOp::SimdPack { dst, .. }
-        | MachineOp::SimdBroadcast { dst, .. }
-        | MachineOp::SimdBroadcastConst { dst, .. }
-        | MachineOp::SimdShuffle { dst, .. }
-        | MachineOp::BarrettMulShift { dst, .. }
-        | MachineOp::MersenneFold { dst, .. }
-        | MachineOp::SimdFma { dst, .. }
-        | MachineOp::SimdConstMask { dst, .. }
-        | MachineOp::StackArgLoad { dst, .. } => Some(*dst),
-        MachineOp::HostBarrier { dst, .. } => *dst,
-        MachineOp::NopMarker
-        | MachineOp::Store { .. }
-        | MachineOp::SpillStore { .. }
-        | MachineOp::BranchIf { .. }
-        | MachineOp::CmpBranch { .. }
-        | MachineOp::Jump { .. }
-        | MachineOp::Ret { .. } => None,
+        Mov { dst, .. }
+        | Alu { dst, .. }
+        | Cmp { dst, .. }
+        | Select { dst, .. }
+        | Load { dst, .. }
+        | SpillLoad { dst, .. }
+        | SimdPack { dst, .. }
+        | SimdBroadcast { dst, .. }
+        | SimdBroadcastConst { dst, .. }
+        | SimdShuffle { dst, .. }
+        | BarrettMulShift { dst, .. }
+        | MersenneFold { dst, .. }
+        | SimdFma { dst, .. }
+        | SimdConstMask { dst, .. }
+        | StackArgLoad { dst, .. } => Some(*dst),
+        HostBarrier { dst, .. } => *dst,
+        _ => None,
     }
 }
 
 fn collect_operand_regs(op: &MachineOperand, out: &mut Vec<PhysReg>) {
     match op {
-        MachineOperand::Reg(r) => out.push(*r),
-        MachineOperand::Mem { index: Some(r), .. } => out.push(*r),
-        MachineOperand::Imm(_)
-        | MachineOperand::Mem { index: None, .. }
-        | MachineOperand::StackSlot(_) => {}
+        MachineOperand::Reg(r) | MachineOperand::Mem { index: Some(r), .. } => out.push(*r),
+        _ => {}
     }
 }
 
@@ -83,67 +71,47 @@ fn collect_operand_slot(op: &MachineOperand, out: &mut Vec<(u16, bool)>) {
 }
 
 pub(super) fn instr_stack_slots(op: &MachineOp) -> Vec<(u16, bool)> {
+    use MachineOp::*;
     let mut out = Vec::new();
     match op {
-        MachineOp::SpillStore { slot, .. } => out.push((*slot, true)),
-        MachineOp::SpillLoad { slot, .. } => out.push((*slot, false)),
-        MachineOp::Mov { src, .. } => collect_operand_slot(src, &mut out),
-        MachineOp::Alu { rhs, .. }
-        | MachineOp::Cmp { rhs, .. }
-        | MachineOp::CmpBranch { rhs, .. } => collect_operand_slot(rhs, &mut out),
-        MachineOp::Load { idx, .. } | MachineOp::Store { idx, .. } => {
-            collect_operand_slot(idx, &mut out);
+        SpillStore { slot, .. } => out.push((*slot, true)),
+        SpillLoad { slot, .. } => out.push((*slot, false)),
+        Mov { src, .. } => collect_operand_slot(src, &mut out),
+        Alu { rhs, .. } | Cmp { rhs, .. } | CmpBranch { rhs, .. } => {
+            collect_operand_slot(rhs, &mut out)
         }
-        MachineOp::SimdFma { .. } | MachineOp::StackArgLoad { .. } => {}
+        Load { idx, .. } | Store { idx, .. } => collect_operand_slot(idx, &mut out),
         _ => {}
     }
     out
 }
 
 pub(super) fn instr_src_regs(op: &MachineOp) -> Vec<PhysReg> {
+    use MachineOp::*;
     let mut out = Vec::new();
     match op {
-        MachineOp::Mov { src, .. } => collect_operand_regs(src, &mut out),
-        MachineOp::Alu { lhs, rhs, .. }
-        | MachineOp::Cmp { lhs, rhs, .. }
-        | MachineOp::CmpBranch { lhs, rhs, .. } => {
+        Mov { src, .. } | Load { idx: src, .. } => collect_operand_regs(src, &mut out),
+        Alu { lhs, rhs, .. } | Cmp { lhs, rhs, .. } | CmpBranch { lhs, rhs, .. } => {
             out.push(*lhs);
             collect_operand_regs(rhs, &mut out);
         }
-        MachineOp::Select {
+        Select {
             cond, t_val, f_val, ..
-        } => {
-            out.push(*cond);
-            out.push(*t_val);
-            out.push(*f_val);
-        }
-        MachineOp::Load { idx, .. } => collect_operand_regs(idx, &mut out),
-        MachineOp::Store { idx, src, .. } => {
+        } => out.extend([*cond, *t_val, *f_val]),
+        Store { idx, src, .. } => {
             collect_operand_regs(idx, &mut out);
             out.push(*src);
         }
-        MachineOp::SpillStore { src, .. } => out.push(*src),
-        MachineOp::SpillLoad { .. } => {}
-        MachineOp::HostBarrier { args, .. } => out.extend_from_slice(args),
-        MachineOp::SimdPack { lhs, rhs, .. } | MachineOp::SimdShuffle { lhs, rhs, .. } => {
-            out.push(*lhs);
-            out.push(*rhs);
-        }
-        MachineOp::SimdBroadcast { src, .. }
-        | MachineOp::SimdConstMask { lhs: src, .. }
-        | MachineOp::BarrettMulShift { src, .. }
-        | MachineOp::MersenneFold { src, .. } => out.push(*src),
-        MachineOp::SimdFma { a, b, c, .. } => {
-            out.push(*a);
-            out.push(*b);
-            out.push(*c);
-        }
-        MachineOp::BranchIf { cond, .. } => out.push(*cond),
-        MachineOp::NopMarker
-        | MachineOp::SimdBroadcastConst { .. }
-        | MachineOp::StackArgLoad { .. }
-        | MachineOp::Jump { .. } => {}
-        MachineOp::Ret { vals } => out.extend_from_slice(vals),
+        SpillStore { src, .. }
+        | SimdBroadcast { src, .. }
+        | SimdConstMask { lhs: src, .. }
+        | BarrettMulShift { src, .. }
+        | MersenneFold { src, .. }
+        | BranchIf { cond: src, .. } => out.push(*src),
+        HostBarrier { args, .. } | Ret { vals: args } => out.extend_from_slice(args),
+        SimdPack { lhs, rhs, .. } | SimdShuffle { lhs, rhs, .. } => out.extend([*lhs, *rhs]),
+        SimdFma { a, b, c, .. } => out.extend([*a, *b, *c]),
+        _ => {}
     }
     out
 }
@@ -157,36 +125,38 @@ impl RegionLivenessIndex {
     fn build(func: &Function) -> Self {
         let mut pos = vec![None; func.nodes.len()];
         for reg in &func.regions {
-            for (i, &arg_id) in reg.arguments.iter().enumerate() {
-                if let Some(slot) = pos.get_mut(arg_id) {
-                    *slot = Some((reg.id, true, i));
-                }
-            }
-            for (i, &nid) in reg.nodes.iter().enumerate() {
-                if let Some(slot) = pos.get_mut(nid) {
-                    *slot = Some((reg.id, false, i));
+            for (is_arg, list) in [(true, &reg.arguments), (false, &reg.nodes)] {
+                for (i, &id) in list.iter().enumerate() {
+                    if let Some(s) = pos.get_mut(id) {
+                        *s = Some((reg.id, is_arg, i));
+                    }
                 }
             }
         }
-        let mut last_use = vec![None; func.nodes.len()];
-        let mut ops = Vec::new();
+        let (mut last_use, mut ops) = (vec![None; func.nodes.len()], Vec::new());
         for reg in &func.regions {
             for (k, &nid) in reg.nodes.iter().enumerate() {
                 ops.clear();
                 func.nodes[nid].op.operands(&mut ops);
-                for &op_id in &ops {
-                    if let Some((op_reg, _, _)) = pos.get(op_id).copied().flatten()
-                        && op_reg == reg.id
+                for &op in &ops {
+                    if pos
+                        .get(op)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(r, _, _)| r == reg.id)
                     {
-                        last_use[op_id] = Some(k);
+                        last_use[op] = Some(k);
                     }
                 }
             }
-            for &res_id in &reg.results {
-                if let Some((res_reg, _, _)) = pos.get(res_id).copied().flatten()
-                    && res_reg == reg.id
+            for &res in &reg.results {
+                if pos
+                    .get(res)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(r, _, _)| r == reg.id)
                 {
-                    last_use[res_id] = Some(usize::MAX);
+                    last_use[res] = Some(usize::MAX);
                 }
             }
         }
@@ -197,12 +167,17 @@ impl RegionLivenessIndex {
         &self,
         region_id: RegionId,
         nodes: &[NodeId],
+        extra_entry: Option<(usize, NodeId)>,
         label: &str,
     ) -> Result<(), DangerSignal> {
-        if nodes.len() <= 1 {
+        if nodes.len() + usize::from(extra_entry.is_some()) <= 1 {
             return Ok(());
         }
-        let mut intervals: Vec<(usize, usize, NodeId)> = Vec::with_capacity(nodes.len());
+        let mut intervals: Vec<(usize, usize, NodeId)> =
+            Vec::with_capacity(nodes.len() + usize::from(extra_entry.is_some()));
+        if let Some((end, rep_nid)) = extra_entry {
+            intervals.push((0, end, rep_nid));
+        }
         for &nid in nodes {
             let Some((nid_reg, is_arg, p)) = self.pos.get(nid).copied().flatten() else {
                 continue;
@@ -211,25 +186,16 @@ impl RegionLivenessIndex {
                 continue;
             }
             let lu = self.last_use.get(nid).copied().flatten();
-            if is_arg {
+            let (start, end) = if is_arg {
                 let Some(lu_pos) = lu else {
                     continue;
                 };
-                let end = if lu_pos == usize::MAX {
-                    usize::MAX
-                } else {
-                    lu_pos + 1
-                };
-                intervals.push((0, end, nid));
+                (0, lu_pos.saturating_add(1))
             } else {
-                let start = p + 1;
-                let end = match lu {
-                    Some(usize::MAX) => usize::MAX,
-                    Some(lu_pos) if lu_pos > p => lu_pos + 1,
-                    _ => start,
-                };
-                intervals.push((start, end, nid));
-            }
+                let s = p + 1;
+                (s, lu.filter(|&k| k > p).map_or(s, |k| k.saturating_add(1)))
+            };
+            intervals.push((start, end, nid));
         }
         intervals.sort_unstable_by_key(|&(start, _, nid)| (start, nid));
         let mut active: Option<(usize, NodeId)> = None;
@@ -237,11 +203,7 @@ impl RegionLivenessIndex {
             if let Some((prev_end, prev_nid)) = active
                 && start < prev_end
             {
-                let (lo_id, hi_id) = if prev_nid < nid {
-                    (prev_nid, nid)
-                } else {
-                    (nid, prev_nid)
-                };
+                let (lo_id, hi_id) = (prev_nid.min(nid), prev_nid.max(nid));
                 return Err(fail_ref(
                     hi_id,
                     format!("{label} between live nodes {lo_id} and {hi_id}"),
@@ -274,24 +236,17 @@ fn collect_region_used_outer(
                 used.insert(op_id);
             }
         }
-        match &func.nodes[nid].op {
-            Op::Gamma { branches, .. } => {
-                for &br in branches {
-                    for u in collect_region_used_outer(func, br, memo) {
-                        if func.nodes[u].region != region_id {
-                            used.insert(u);
-                        }
-                    }
+        let sub: &[RegionId] = match &func.nodes[nid].op {
+            Op::Gamma { branches, .. } => branches,
+            Op::Theta { body, .. } => std::slice::from_ref(body),
+            _ => &[],
+        };
+        for &sr in sub {
+            for u in collect_region_used_outer(func, sr, memo) {
+                if func.nodes[u].region != region_id {
+                    used.insert(u);
                 }
             }
-            Op::Theta { body, .. } => {
-                for u in collect_region_used_outer(func, *body, memo) {
-                    if func.nodes[u].region != region_id {
-                        used.insert(u);
-                    }
-                }
-            }
-            _ => {}
         }
     }
     for &res in &region.results {
@@ -355,158 +310,151 @@ fn remove_live<K: Ord + Copy>(
     }
 }
 
+fn insert_outer_live<K: Ord + Copy>(
+    outer_memo: &BTreeMap<RegionId, BTreeSet<NodeId>>,
+    regions: &[RegionId],
+    key_map: &BTreeMap<NodeId, K>,
+    live: &mut BTreeSet<NodeId>,
+    by_key: &mut BTreeMap<K, BTreeSet<NodeId>>,
+    pred: impl Fn(NodeId) -> bool,
+) {
+    for &rid in regions {
+        if let Some(used) = outer_memo.get(&rid) {
+            for &u in used {
+                if pred(u) {
+                    insert_live(key_map, live, by_key, u);
+                }
+            }
+        }
+    }
+}
+
+struct CrossLiveCtx<'a> {
+    func: &'a Function,
+    reg_map: &'a RegMap,
+    emitted: &'a BTreeSet<NodeId>,
+    projs: &'a [Vec<NodeId>],
+    outer: &'a BTreeMap<RegionId, BTreeSet<NodeId>>,
+    imm_lens: &'a BTreeSet<PhysReg>,
+    root_lu: &'a BTreeMap<PhysReg, usize>,
+}
+
 fn check_projects_disjoint_from_live(
-    func: &Function,
-    reg_map: &RegMap,
-    emitted_nodes: &BTreeSet<NodeId>,
-    projects_by_owner: &[Vec<NodeId>],
+    ctx: &CrossLiveCtx<'_>,
     owner: NodeId,
     live_by_reg: &BTreeMap<PhysReg, BTreeSet<NodeId>>,
+    live_lens: &BTreeSet<PhysReg>,
 ) -> Result<(), DangerSignal> {
-    let Some(projs) = projects_by_owner.get(owner) else {
+    let Some(projs) = ctx.projs.get(owner) else {
         return Ok(());
     };
-    for &proj_id in projs {
-        if !has_live_reg(func, reg_map, emitted_nodes, proj_id) {
+    for &pid in projs {
+        if !has_live_reg(ctx.func, ctx.reg_map, ctx.emitted, pid) {
             continue;
         }
-        let Some(&proj_reg) = reg_map.assignments.get(&proj_id) else {
-            continue;
-        };
-        if let Some(bucket) = live_by_reg.get(&proj_reg)
-            && bucket.iter().any(|&live_id| live_id != proj_id)
-        {
-            return Err(fail_ref(
-                proj_id,
-                "cross-region register clobber of enclosing live value",
-            ));
-        }
+        let pr = ctx.reg_map.assignments[&pid];
+        let bad = live_lens.contains(&pr)
+            || live_by_reg
+                .get(&pr)
+                .is_some_and(|b| b.iter().any(|&id| id != pid));
+        req_ref(!bad, pid, CLOBBER_MSG)?;
     }
     Ok(())
 }
 
 fn check_region_cross_liveness(
-    func: &Function,
-    reg_map: &RegMap,
-    emitted_nodes: &BTreeSet<NodeId>,
-    projects_by_owner: &[Vec<NodeId>],
+    ctx: &CrossLiveCtx<'_>,
     region_id: RegionId,
     parent: Option<ParentRegion<'_>>,
     enclosing_live: &BTreeSet<NodeId>,
-    outer_memo: &BTreeMap<RegionId, BTreeSet<NodeId>>,
+    live_lens: &BTreeSet<PhysReg>,
 ) -> Result<(), DangerSignal> {
+    let (func, reg_map, emitted) = (ctx.func, ctx.reg_map, ctx.emitted);
     let region = &func.regions[region_id];
-    let is_theta_body = matches!(parent, Some(ParentRegion::Theta { .. }));
-
-    let mut persistent_outer = enclosing_live.clone();
-    if is_theta_body && let Some(used_outer) = outer_memo.get(&region_id) {
+    let mut pers = enclosing_live.clone();
+    if matches!(parent, Some(ParentRegion::Theta { .. }))
+        && let Some(used_outer) = ctx.outer.get(&region_id)
+    {
         for &u in used_outer {
-            if has_live_reg(func, reg_map, emitted_nodes, u) {
-                persistent_outer.insert(u);
+            if has_live_reg(func, reg_map, emitted, u) {
+                pers.insert(u);
             }
         }
     }
 
     let mut live = BTreeSet::new();
-    let mut live_by_reg: BTreeMap<PhysReg, BTreeSet<NodeId>> = BTreeMap::new();
-    for &u in &persistent_outer {
-        insert_live(&reg_map.assignments, &mut live, &mut live_by_reg, u);
+    let mut by_r: BTreeMap<PhysReg, BTreeSet<NodeId>> = BTreeMap::new();
+    for &u in &pers {
+        insert_live(&reg_map.assignments, &mut live, &mut by_r, u);
     }
     for &res_id in &region.results {
-        if has_live_reg(func, reg_map, emitted_nodes, res_id) {
-            insert_live(&reg_map.assignments, &mut live, &mut live_by_reg, res_id);
+        if has_live_reg(func, reg_map, emitted, res_id) {
+            insert_live(&reg_map.assignments, &mut live, &mut by_r, res_id);
         }
     }
 
     let mut ops = Vec::new();
-    for &nid in region.nodes.iter().rev() {
-        if has_live_reg(func, reg_map, emitted_nodes, nid)
-            && let Some(&nid_reg) = reg_map.assignments.get(&nid)
-            && let Some(bucket) = live_by_reg.get(&nid_reg)
-            && bucket
-                .iter()
-                .any(|&live_id| live_id != nid && func.nodes[live_id].region != region_id)
-        {
-            return Err(fail_ref(
-                nid,
-                "cross-region register clobber of enclosing live value",
-            ));
-        }
+    for (idx, &nid) in region.nodes.iter().enumerate().rev() {
+        let is_self_len = matches!(
+            func.nodes[nid].op,
+            Op::SliceLen(b) if reg_map.buf_len_regs.get(&b) == reg_map.assignments.get(&nid)
+        );
+        let clobbers = has_live_reg(func, reg_map, emitted, nid)
+            && reg_map.assignments.get(&nid).is_some_and(|r| {
+                (!is_self_len && live_lens.contains(r))
+                    || by_r.get(r).is_some_and(|b| {
+                        b.iter()
+                            .any(|&id| id != nid && func.nodes[id].region != region_id)
+                    })
+            });
+        req_ref(!clobbers, nid, CLOBBER_MSG)?;
+        remove_live(&reg_map.assignments, &mut live, &mut by_r, nid);
 
-        remove_live(&reg_map.assignments, &mut live, &mut live_by_reg, nid);
-
-        match &func.nodes[nid].op {
+        let sub: Option<(&[RegionId], ParentRegion<'_>)> = match &func.nodes[nid].op {
             Op::Gamma {
                 inputs, branches, ..
-            } => {
-                check_projects_disjoint_from_live(
-                    func,
-                    reg_map,
-                    emitted_nodes,
-                    projects_by_owner,
-                    nid,
-                    &live_by_reg,
-                )?;
-                for &br in branches {
-                    check_region_cross_liveness(
-                        func,
-                        reg_map,
-                        emitted_nodes,
-                        projects_by_owner,
-                        br,
-                        Some(ParentRegion::Gamma { inputs }),
-                        &live,
-                        outer_memo,
-                    )?;
-                }
-                for &br in branches {
-                    if let Some(used) = outer_memo.get(&br) {
-                        for &u in used {
-                            if has_live_reg(func, reg_map, emitted_nodes, u) {
-                                insert_live(&reg_map.assignments, &mut live, &mut live_by_reg, u);
-                            }
-                        }
-                    }
-                }
+            } => Some((branches, ParentRegion::Gamma { inputs })),
+            Op::Theta { inputs, body, .. } => Some((
+                std::slice::from_ref(body),
+                ParentRegion::Theta {
+                    theta_node: nid,
+                    inputs,
+                },
+            )),
+            _ => None,
+        };
+        if let Some((regs, child_parent)) = sub {
+            let child_lens = if region_id == func.root_region {
+                let mut s = ctx.imm_lens.clone();
+                s.extend(
+                    ctx.root_lu
+                        .iter()
+                        .filter(|&(_, &lp)| lp > idx)
+                        .map(|(&r, _)| r),
+                );
+                s
+            } else {
+                live_lens.clone()
+            };
+            check_projects_disjoint_from_live(ctx, nid, &by_r, &child_lens)?;
+            for &r in regs {
+                check_region_cross_liveness(ctx, r, Some(child_parent), &live, &child_lens)?;
             }
-            Op::Theta { inputs, body, .. } => {
-                check_projects_disjoint_from_live(
-                    func,
-                    reg_map,
-                    emitted_nodes,
-                    projects_by_owner,
-                    nid,
-                    &live_by_reg,
-                )?;
-                check_region_cross_liveness(
-                    func,
-                    reg_map,
-                    emitted_nodes,
-                    projects_by_owner,
-                    *body,
-                    Some(ParentRegion::Theta {
-                        theta_node: nid,
-                        inputs,
-                    }),
-                    &live,
-                    outer_memo,
-                )?;
-                if let Some(used) = outer_memo.get(body) {
-                    for &u in used {
-                        if has_live_reg(func, reg_map, emitted_nodes, u) {
-                            insert_live(&reg_map.assignments, &mut live, &mut live_by_reg, u);
-                        }
-                    }
-                }
-            }
-            _ => {}
+            insert_outer_live(
+                ctx.outer,
+                regs,
+                &reg_map.assignments,
+                &mut live,
+                &mut by_r,
+                |u| has_live_reg(func, reg_map, emitted, u),
+            );
         }
 
         ops.clear();
         func.nodes[nid].op.operands(&mut ops);
         for &op_id in &ops {
-            if has_live_reg(func, reg_map, emitted_nodes, op_id) {
-                insert_live(&reg_map.assignments, &mut live, &mut live_by_reg, op_id);
+            if has_live_reg(func, reg_map, emitted, op_id) {
+                insert_live(&reg_map.assignments, &mut live, &mut by_r, op_id);
             }
         }
     }
@@ -515,65 +463,53 @@ fn check_region_cross_liveness(
         None => {}
         Some(ParentRegion::Gamma { inputs }) => {
             for (slot, &arg_id) in region.arguments.iter().enumerate() {
-                if !has_live_reg(func, reg_map, emitted_nodes, arg_id) {
+                if !has_live_reg(func, reg_map, emitted, arg_id) {
                     continue;
                 }
-                let Some(&arg_reg) = reg_map.assignments.get(&arg_id) else {
-                    continue;
-                };
+                let arg_reg = reg_map.assignments[&arg_id];
                 let in_id = inputs.get(slot).copied();
-                if let Some(bucket) = live_by_reg.get(&arg_reg)
-                    && bucket.iter().any(|&live_id| {
-                        func.nodes[live_id].region != region_id && in_id != Some(live_id)
-                    })
-                {
-                    return Err(fail_ref(
-                        arg_id,
-                        "cross-region register clobber of enclosing live value",
-                    ));
-                }
+                let bad_len = live_lens.contains(&arg_reg)
+                    && !in_id.is_some_and(|id| {
+                        matches!(func.nodes.get(id).map(|n| &n.op), Some(Op::SliceLen(b)) if reg_map.buf_len_regs.get(b) == Some(&arg_reg))
+                    });
+                let bad = bad_len
+                    || by_r.get(&arg_reg).is_some_and(|b| {
+                        b.iter()
+                            .any(|&id| func.nodes[id].region != region_id && in_id != Some(id))
+                    });
+                req_ref(!bad, arg_id, CLOBBER_MSG)?;
             }
         }
         Some(ParentRegion::Theta { theta_node, inputs }) => {
-            let mut persistent_by_reg: BTreeMap<PhysReg, BTreeSet<NodeId>> = BTreeMap::new();
-            for &outer in &persistent_outer {
+            let mut p_reg: BTreeMap<PhysReg, BTreeSet<NodeId>> = BTreeMap::new();
+            for &outer in &pers {
                 if let Some(&r) = reg_map.assignments.get(&outer) {
-                    persistent_by_reg.entry(r).or_default().insert(outer);
+                    p_reg.entry(r).or_default().insert(outer);
                 }
             }
             for (slot, &arg_id) in region.arguments.iter().enumerate() {
-                if !has_live_reg(func, reg_map, emitted_nodes, arg_id) {
+                if !has_live_reg(func, reg_map, emitted, arg_id) {
                     continue;
                 }
-                let Some(&arg_reg) = reg_map.assignments.get(&arg_id) else {
-                    continue;
-                };
+                let arg_reg = reg_map.assignments[&arg_id];
+                req_ref(!live_lens.contains(&arg_reg), arg_id, CLOBBER_MSG)?;
                 let in_id = inputs.get(slot).copied();
                 let next_id = region.results.get(slot + 1).copied();
-                if let Some(bucket) = persistent_by_reg.get(&arg_reg) {
+                if let Some(bucket) = p_reg.get(&arg_reg) {
                     for &outer in bucket {
-                        let ro_passthrough = in_id == Some(outer) && next_id == Some(arg_id);
-                        if !ro_passthrough {
-                            return Err(fail_ref(
-                                arg_id,
-                                "cross-region register clobber of enclosing live value",
-                            ));
-                        }
+                        req_ref(
+                            in_id == Some(outer) && next_id == Some(arg_id),
+                            arg_id,
+                            CLOBBER_MSG,
+                        )?;
                     }
                 }
             }
             if let Some(moves) = reg_map.loop_back_edges.get(&region_id) {
-                for mv in moves {
-                    if mv.dst == mv.src {
-                        continue;
-                    }
-                    if persistent_by_reg.contains_key(&mv.dst) {
-                        return Err(fail_ref(
-                            theta_node,
-                            "cross-region register clobber of enclosing live value",
-                        ));
-                    }
-                }
+                let bad_mv = moves.iter().any(|mv| {
+                    mv.dst != mv.src && (p_reg.contains_key(&mv.dst) || live_lens.contains(&mv.dst))
+                });
+                req_ref(!bad_mv, theta_node, CLOBBER_MSG)?;
             }
         }
     }
@@ -583,479 +519,498 @@ fn check_region_cross_liveness(
 
 fn check_cross_region_clobbers(
     func: &Function,
-    reg_map: &RegMap,
+    rm: &RegMap,
     blocks: &[BlockLoweringWitness],
-    outer_memo: &BTreeMap<RegionId, BTreeSet<NodeId>>,
+    outer: &BTreeMap<RegionId, BTreeSet<NodeId>>,
+    imm_lens: &BTreeSet<PhysReg>,
+    root_lu: &BTreeMap<PhysReg, usize>,
 ) -> Result<(), DangerSignal> {
-    let mut emitted_nodes = BTreeSet::new();
+    let mut em = BTreeSet::new();
     for blk in blocks {
         for instr in &blk.instrs {
             if let Some(nid) = instr.source_node
                 && instr_dst(&instr.op).is_some()
             {
-                emitted_nodes.insert(nid);
+                em.insert(nid);
             }
         }
     }
-    let mut projects_by_owner = vec![Vec::new(); func.nodes.len()];
+    let mut projs = vec![Vec::new(); func.nodes.len()];
     for node in &func.nodes {
         if let Op::Project { owner, .. } = node.op
-            && let Some(bucket) = projects_by_owner.get_mut(owner)
+            && let Some(bucket) = projs.get_mut(owner)
         {
             bucket.push(node.id);
         }
     }
-    check_region_cross_liveness(
+    let e_nodes = BTreeSet::new();
+    let ctx = CrossLiveCtx {
         func,
-        reg_map,
-        &emitted_nodes,
-        &projects_by_owner,
-        func.root_region,
-        None,
-        &BTreeSet::new(),
-        outer_memo,
-    )
+        reg_map: rm,
+        emitted: &em,
+        projs: &projs,
+        outer,
+        imm_lens,
+        root_lu,
+    };
+    check_region_cross_liveness(&ctx, func.root_region, None, &e_nodes, imm_lens)
 }
 
 fn compute_regions_in_theta(func: &Function) -> Vec<bool> {
-    let n = func.regions.len();
-    let mut memo: Vec<Option<bool>> = vec![None; n];
-    for r in 0..n {
-        let mut cur = r;
-        let mut path = Vec::new();
-        let mut res = false;
-        let mut depth = 0usize;
-        while depth < n {
-            if let Some(cached) = memo.get(cur).copied().flatten() {
-                res = cached;
-                break;
-            }
-            path.push(cur);
-            let Some(reg) = func.regions.get(cur) else {
-                res = false;
-                break;
-            };
-            match reg.kind {
-                RegionKind::ThetaBody { .. } => {
-                    res = true;
-                    break;
-                }
-                RegionKind::GammaBranch { gamma_node, .. } => {
-                    let Some(node) = func.nodes.get(gamma_node) else {
-                        res = false;
-                        break;
-                    };
-                    cur = node.region;
-                }
-                RegionKind::Root => {
-                    res = false;
-                    break;
-                }
-            }
-            depth += 1;
+    fn visit(func: &Function, r: RegionId, memo: &mut [Option<bool>], depth: usize) -> bool {
+        if let Some(Some(cached)) = memo.get(r) {
+            return *cached;
         }
-        for rid in path {
-            if let Some(slot) = memo.get_mut(rid) {
-                *slot = Some(res);
+        let res = if depth >= func.regions.len() {
+            false
+        } else {
+            match func.regions.get(r).map(|reg| &reg.kind) {
+                Some(RegionKind::ThetaBody { .. }) => true,
+                Some(RegionKind::GammaBranch { gamma_node, .. }) => func
+                    .nodes
+                    .get(*gamma_node)
+                    .is_some_and(|n| visit(func, n.region, memo, depth + 1)),
+                _ => false,
             }
+        };
+        if let Some(slot) = memo.get_mut(r) {
+            *slot = Some(res);
         }
+        res
+    }
+    let mut memo = vec![None; func.regions.len()];
+    for r in 0..func.regions.len() {
+        visit(func, r, &mut memo, 0);
     }
     memo.into_iter().map(|v| v.unwrap_or(false)).collect()
 }
 
 fn check_slot_bounds(slot: u16, frame_bytes: u32, node: NodeId) -> Result<(), DangerSignal> {
-    if frame_bytes == 0 || frame_bytes % 16 != 0 {
-        return Err(fail_ref(
-            node,
-            format!("stack frame_bytes {frame_bytes} violates SysV 16-byte alignment"),
-        ));
-    }
-    let end_byte = u32::from(slot) * 8 + 8;
-    if end_byte > frame_bytes {
-        return Err(fail_ref(
-            node,
-            format!("stack slot {slot} out of bounds (end={end_byte} > frame_bytes={frame_bytes})"),
-        ));
-    }
-    Ok(())
+    req_ref(
+        frame_bytes != 0 && frame_bytes.is_multiple_of(16),
+        node,
+        "frame_bytes % 16 != 0",
+    )?;
+    let end = u32::from(slot) * 8 + 8;
+    req_ref(
+        end <= frame_bytes,
+        node,
+        format!("slot {slot} end {end} > {frame_bytes}"),
+    )
 }
 
 fn check_stack_slot_cross_liveness(
     func: &Function,
-    stack_slots: &BTreeMap<NodeId, u16>,
+    slots: &BTreeMap<NodeId, u16>,
     region_id: RegionId,
     enclosing_live: &BTreeSet<NodeId>,
     outer_memo: &BTreeMap<RegionId, BTreeSet<NodeId>>,
 ) -> Result<(), DangerSignal> {
     let region = &func.regions[region_id];
-    let mut live = BTreeSet::new();
-    let mut live_by_slot: BTreeMap<u16, BTreeSet<NodeId>> = BTreeMap::new();
+    let (mut live, mut by_slot, mut ops) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
     for &u in enclosing_live {
-        insert_live(stack_slots, &mut live, &mut live_by_slot, u);
+        insert_live(slots, &mut live, &mut by_slot, u);
     }
     for &res_id in &region.results {
-        if stack_slots.contains_key(&res_id) {
-            insert_live(stack_slots, &mut live, &mut live_by_slot, res_id);
+        if slots.contains_key(&res_id) {
+            insert_live(slots, &mut live, &mut by_slot, res_id);
         }
     }
-    let mut ops = Vec::new();
     for &nid in region.nodes.iter().rev() {
-        if let Some(&nid_slot) = stack_slots.get(&nid)
-            && let Some(bucket) = live_by_slot.get(&nid_slot)
-            && bucket
-                .iter()
-                .any(|&live_id| live_id != nid && func.nodes[live_id].region != region_id)
+        if let Some(&s) = slots.get(&nid)
+            && by_slot.get(&s).is_some_and(|b| {
+                b.iter()
+                    .any(|&id| id != nid && func.nodes[id].region != region_id)
+            })
         {
             return Err(fail_ref(
                 nid,
-                format!("cross-region stack slot collision on slot {nid_slot}"),
+                format!("cross-region stack slot collision on slot {s}"),
             ));
         }
-        remove_live(stack_slots, &mut live, &mut live_by_slot, nid);
-        match &func.nodes[nid].op {
+        remove_live(slots, &mut live, &mut by_slot, nid);
+        let sub: &[RegionId] = match &func.nodes[nid].op {
             Op::Gamma { branches, .. } => {
                 for &br in branches {
-                    check_stack_slot_cross_liveness(func, stack_slots, br, &live, outer_memo)?;
+                    check_stack_slot_cross_liveness(func, slots, br, &live, outer_memo)?;
                 }
-                for &br in branches {
-                    if let Some(used) = outer_memo.get(&br) {
-                        for &u in used {
-                            if stack_slots.contains_key(&u) {
-                                insert_live(stack_slots, &mut live, &mut live_by_slot, u);
-                            }
-                        }
-                    }
-                }
+                branches
             }
-            Op::Theta { body, .. } => {
-                if let Some(used) = outer_memo.get(body) {
-                    for &u in used {
-                        if stack_slots.contains_key(&u) {
-                            insert_live(stack_slots, &mut live, &mut live_by_slot, u);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+            Op::Theta { body, .. } => std::slice::from_ref(body),
+            _ => &[],
+        };
+        insert_outer_live(outer_memo, sub, slots, &mut live, &mut by_slot, |u| {
+            slots.contains_key(&u)
+        });
         ops.clear();
         func.nodes[nid].op.operands(&mut ops);
         for &op_id in &ops {
-            if stack_slots.contains_key(&op_id) {
-                insert_live(stack_slots, &mut live, &mut live_by_slot, op_id);
+            if slots.contains_key(&op_id) {
+                insert_live(slots, &mut live, &mut by_slot, op_id);
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn check_reg_map(
-    func: &Function,
-    profile: ArchProfile,
-    reg_map: &RegMap,
-    blocks: &[BlockLoweringWitness],
-) -> Result<(), DangerSignal> {
-    let budget = profile.budget();
-    if reg_map.profile != profile {
-        return Err(fail_ref(
-            0,
-            format!(
-                "RegMap profile {:?} disagrees with EquivWitness {:?}",
-                reg_map.profile, profile
-            ),
-        ));
-    }
-    if reg_map.hot_spills > 0
-        || reg_map.spills != reg_map.stack_slots.len()
-        || reg_map.peak_gprs > budget.max_gprs
-        || reg_map.peak_vecs > budget.max_vecs
-    {
-        return Err(DangerSignal::RegisterSpill {
-            profile,
-            peak_gprs: reg_map.peak_gprs,
-            max_gprs: budget.max_gprs,
-            peak_vecs: reg_map.peak_vecs,
-            max_vecs: budget.max_vecs,
-        });
-    }
-    if (!reg_map.stack_slots.is_empty() || reg_map.frame_bytes > 0)
-        && (reg_map.frame_bytes == 0 || reg_map.frame_bytes % 16 != 0)
-    {
-        return Err(fail_ref(
-            0,
-            format!(
-                "frame_bytes {} violates SysV 16-byte stack alignment",
-                reg_map.frame_bytes
-            ),
-        ));
-    }
-    let has_scratch_buf = super::scratch_frame::has_scratch_buf_in_blocks(blocks);
-    if has_scratch_buf {
-        if func.bufs.len() >= usize::from(u8::MAX) {
-            return Err(fail_ref(
-                0,
-                format!(
-                    "sentinel buf=u8::MAX requires func.bufs.len() < 255, got {}",
-                    func.bufs.len()
-                ),
-            ));
+impl RegionLivenessIndex {
+    fn check_map<K: Ord + Copy + std::fmt::Debug>(
+        &self,
+        func: &Function,
+        map: &BTreeMap<NodeId, K>,
+        extra_root: &BTreeMap<K, (usize, NodeId)>,
+        skip_root: &BTreeSet<NodeId>,
+        pfx: &str,
+    ) -> Result<(), DangerSignal> {
+        let mut active: BTreeMap<_, Vec<NodeId>> = BTreeMap::new();
+        for (&nid, &key) in map {
+            if let Some(node) = func.nodes.get(nid)
+                && !(node.region == func.root_region && skip_root.contains(&nid))
+            {
+                active.entry((node.region, key)).or_default().push(nid);
+            }
         }
-        if !reg_map.stack_slots.is_empty() {
-            return Err(fail_ref(
-                0,
-                "sentinel buf=u8::MAX requires empty RegMap.stack_slots",
-            ));
-        }
-    }
-    let reject_rbp = |reg: PhysReg, ctx_nid: NodeId, where_str: &str| -> Result<(), DangerSignal> {
-        if has_scratch_buf && reg == PhysReg::gpr(9) {
-            return Err(fail_ref(
-                ctx_nid,
-                format!("scratch frame forbids RBP ({reg:?}) in {where_str}"),
-            ));
+        for ((rid, key), peers) in &active {
+            let ex = (*rid == func.root_region)
+                .then(|| extra_root.get(key).copied())
+                .flatten();
+            self.check_disjoint_group(*rid, peers, ex, &format!("{pfx} {key:?}"))?;
         }
         Ok(())
+    }
+}
+
+fn partition_buf_len_regs(
+    func: &Function,
+    rm: &RegMap,
+    om: &BTreeMap<RegionId, BTreeSet<NodeId>>,
+) -> (BTreeSet<PhysReg>, BTreeMap<PhysReg, usize>) {
+    let root_id = func.root_region;
+    let root = &func.regions[root_id];
+    let (mut ib, mut rs, mut ops) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
+    for n in &func.nodes {
+        if let Op::SliceLen(b) = n.op {
+            if n.region != root_id
+                || root.results.contains(&n.id)
+                || om.iter().any(|(&r, u)| r != root_id && u.contains(&n.id))
+            {
+                ib.insert(b);
+            } else if let Some(&r) = rm.buf_len_regs.get(&b) {
+                rs.insert(n.id, (b, r));
+            }
+        }
+    }
+    let imm_regs = rm
+        .buf_len_regs
+        .iter()
+        .filter(|(b, _)| ib.contains(b))
+        .map(|(_, &r)| r)
+        .collect();
+    let mut last_use = BTreeMap::new();
+    let mut bump = |r, k: usize| {
+        let e = last_use.entry(r).or_insert(k);
+        *e = (*e).max(k);
     };
-    let in_theta = compute_regions_in_theta(func);
-    for (&nid, &slot) in &reg_map.stack_slots {
-        check_slot_bounds(slot, reg_map.frame_bytes, nid)?;
-        if let Some(node) = func.nodes.get(nid)
-            && in_theta.get(node.region).copied().unwrap_or(false)
+    for (k, &nid) in root.nodes.iter().enumerate() {
+        if let Some(&(b, r)) = rs.get(&nid)
+            && !ib.contains(&b)
+            && rm.assignments.contains_key(&nid)
         {
-            return Err(DangerSignal::RegisterSpill {
-                profile,
-                peak_gprs: reg_map.peak_gprs,
-                max_gprs: budget.max_gprs,
-                peak_vecs: reg_map.peak_vecs,
-                max_vecs: budget.max_vecs,
-            });
+            bump(r, k);
+        }
+        ops.clear();
+        func.nodes[nid].op.operands(&mut ops);
+        for &op in &ops {
+            if let Some(&(b, r)) = rs.get(&op)
+                && !ib.contains(&b)
+                && rm.assignments.get(&op).is_none_or(|&a| a == r)
+            {
+                bump(r, k);
+            }
+        }
+    }
+    (imm_regs, last_use)
+}
+
+pub(super) fn check_reg_map(
+    func: &Function,
+    p: ArchProfile,
+    rm: &RegMap,
+    blks: &[BlockLoweringWitness],
+) -> Result<(), DangerSignal> {
+    let budget = p.budget();
+    let spill_err = || DangerSignal::RegisterSpill {
+        profile: p,
+        peak_gprs: rm.peak_gprs,
+        max_gprs: budget.max_gprs,
+        peak_vecs: rm.peak_vecs,
+        max_vecs: budget.max_vecs,
+    };
+    req_ref(rm.profile == p, 0, "RegMap profile mismatch")?;
+    if rm.hot_spills > 0
+        || rm.spills != rm.stack_slots.len()
+        || rm.peak_gprs > budget.max_gprs
+        || rm.peak_vecs > budget.max_vecs
+    {
+        return Err(spill_err());
+    }
+    if !rm.stack_slots.is_empty() || rm.frame_bytes > 0 {
+        let fb = rm.frame_bytes;
+        req_ref(fb != 0 && fb.is_multiple_of(16), 0, "frame_bytes % 16 != 0")?;
+    }
+    let sb = super::scratch_frame::has_scratch_buf_in_blocks(blks);
+    if sb {
+        req_ref(
+            func.bufs.len() < usize::from(u8::MAX),
+            0,
+            "sentinel >= 255 bufs",
+        )?;
+        req_ref(rm.stack_slots.is_empty(), 0, "sentinel requires no spills")?;
+    }
+    let chk_rbp = |r, nid| {
+        check_reg_in_budget(p, r, nid)?;
+        req_ref(!(sb && r == PhysReg::gpr(9)), nid, "RBP")
+    };
+    let in_t = compute_regions_in_theta(func);
+    for (&nid, &slot) in &rm.stack_slots {
+        check_slot_bounds(slot, rm.frame_bytes, nid)?;
+        if func
+            .nodes
+            .get(nid)
+            .is_some_and(|n| in_t.get(n.region).copied().unwrap_or(false))
+        {
+            return Err(spill_err());
         }
     }
 
-    let callee_set: BTreeSet<PhysReg> = reg_map.callee_saved.iter().copied().collect();
-    for &cs in &reg_map.callee_saved {
-        check_reg_in_budget(profile, cs, 0)?;
+    let cs_set: BTreeSet<PhysReg> = rm.callee_saved.iter().copied().collect();
+    for &cs in &rm.callee_saved {
+        check_reg_in_budget(p, cs, 0)?;
+    }
+    for (&nid, &reg) in &rm.assignments {
+        chk_rbp(reg, nid)?;
+        req_ref(
+            !is_callee_saved(p, reg) || cs_set.contains(&reg),
+            nid,
+            "unsaved cs",
+        )?;
     }
 
-    for (&nid, &reg) in &reg_map.assignments {
-        check_reg_in_budget(profile, reg, nid)?;
-        reject_rbp(reg, nid, "assignments")?;
-        if is_callee_saved(profile, reg) && !callee_set.contains(&reg) {
-            return Err(fail_ref(
-                nid,
-                format!("callee-saved register {reg:?} assigned to node {nid} without save"),
-            ));
+    let (mut abi_bufs, mut syn_bufs) = (BTreeSet::new(), BTreeSet::new());
+    for (&buf, &reg) in &rm.buf_regs {
+        let bn = usize::from(buf);
+        chk_rbp(reg, bn)?;
+        let dup = abi_bufs.contains(&reg) || syn_bufs.contains(&reg);
+        req_ref(!dup, bn, "dup buf_regs")?;
+        if bn < func.bufs.len() {
+            abi_bufs.insert(reg);
+        } else {
+            syn_bufs.insert(reg);
         }
+    }
+    let has_buf = |r: &PhysReg| abi_bufs.contains(r) || syn_bufs.contains(r);
+    let mut lens = BTreeSet::new();
+    for (&buf, &reg) in &rm.buf_len_regs {
+        let bn = usize::from(buf);
+        req_ref(reg.class == RegClass::Gpr, bn, "buf_len not Gpr")?;
+        chk_rbp(reg, bn)?;
+        req_ref(!has_buf(&reg), bn, "buf_len aliases buf_regs")?;
+        req_ref(lens.insert(reg), bn, "dup buf_len_regs")?;
+    }
+    for (i, &arg_id) in func.regions[func.root_region].arguments.iter().enumerate() {
+        let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
+            || func.nodes[arg_id].ty.is_mem_token();
+        if !is_buf && let Some(&reg) = rm.assignments.get(&arg_id) {
+            let alias = has_buf(&reg) || lens.contains(&reg);
+            req_ref(!alias, arg_id, "root arg aliases buf/len")?;
+        }
+    }
+    if let Some(sg) = rm.scratch_gpr {
+        chk_rbp(sg, 0)?;
+    }
+    if let Some(sv) = rm.scratch_vec {
+        check_reg_in_budget(p, sv, 0)?;
+    }
+    for &(nid, _, reg) in &rm.hoisted_consts {
+        chk_rbp(reg, nid)?;
     }
 
-    let mut seen_buf_regs = BTreeSet::new();
-    for (&buf, &reg) in &reg_map.buf_regs {
-        check_reg_in_budget(profile, reg, usize::from(buf))?;
-        reject_rbp(reg, usize::from(buf), "buf_regs")?;
-        if !seen_buf_regs.insert(reg) {
-            return Err(fail_ref(
-                usize::from(buf),
-                format!("duplicate buffer base register {reg:?} for buf {buf}"),
-            ));
-        }
+    let mut outer = BTreeMap::new();
+    for r in 0..func.regions.len() {
+        collect_region_used_outer(func, r, &mut outer);
     }
-    if let Some(sg) = reg_map.scratch_gpr {
-        check_reg_in_budget(profile, sg, 0)?;
-        reject_rbp(sg, 0, "scratch_gpr")?;
-    }
-    if let Some(sv) = reg_map.scratch_vec {
-        check_reg_in_budget(profile, sv, 0)?;
-    }
-    for &(nid, _, reg) in &reg_map.hoisted_consts {
-        check_reg_in_budget(profile, reg, nid)?;
-        reject_rbp(reg, nid, "hoisted_consts")?;
-    }
+    let (imm, rlu) = partition_buf_len_regs(func, rm, &outer);
 
     for reg in &func.regions {
-        if let RegionKind::ThetaBody { .. } = reg.kind {
-            if let Some(moves) = reg_map.loop_back_edges.get(&reg.id) {
-                for mv in moves {
-                    check_reg_in_budget(profile, mv.dst, reg.id)?;
-                    check_reg_in_budget(profile, mv.src, reg.id)?;
-                    reject_rbp(mv.dst, reg.id, "loop_back_edges.dst")?;
-                    reject_rbp(mv.src, reg.id, "loop_back_edges.src")?;
-                    if seen_buf_regs.contains(&mv.dst) {
-                        return Err(fail_ref(
-                            reg.id,
-                            format!("Theta back-edge move clobbers buffer pointer {:?}", mv.dst),
-                        ));
+        if let RegionKind::ThetaBody { .. } = reg.kind
+            && let Some(moves) = rm.loop_back_edges.get(&reg.id)
+        {
+            for mv in moves {
+                chk_rbp(mv.dst, reg.id)?;
+                chk_rbp(mv.src, reg.id)?;
+                let bad = has_buf(&mv.dst) || imm.contains(&mv.dst);
+                req_ref(!bad, reg.id, "Theta back-edge clobbers buf/len")?;
+            }
+        }
+    }
+
+    let is_mv = |op: &_| matches!(op, MachineOp::Mov { .. } | MachineOp::StackArgLoad { .. });
+    let is_pro =
+        |op: &_, sn: Option<_>| sn.is_none() && (is_mv(op) || matches!(op, MachineOp::NopMarker));
+    let mut lr = BTreeMap::new();
+    let mut ops = Vec::new();
+    for (bi, blk) in blks.iter().enumerate() {
+        if blk.region != func.root_region {
+            continue;
+        }
+        let mut pro = bi == 0;
+        for (ii, ins) in blk.instrs.iter().enumerate() {
+            if pro && !is_pro(&ins.op, ins.source_node) {
+                pro = false;
+            }
+            let srcs = instr_src_regs(&ins.op);
+            let cont = ii > 0 && ins.source_node.is_some() && {
+                let p = &blk.instrs[ii - 1];
+                p.source_node == ins.source_node && p.op == ins.op
+            };
+            let mut mark = |b, op_id: Option<NodeId>| {
+                if !cont
+                    && let Some(&r) = rm.buf_len_regs.get(&b)
+                    && !imm.contains(&r)
+                    && op_id.is_none_or(|id| {
+                        srcs.contains(&r) && rm.assignments.get(&id).is_none_or(|&a| a == r)
+                    })
+                {
+                    lr.insert(r, (bi, ii));
+                }
+            };
+            if let Some(sn) = ins.source_node
+                && let Some(node) = func.nodes.get(sn)
+            {
+                if let Op::SliceLen(b) = node.op {
+                    mark(b, None);
+                }
+                ops.clear();
+                node.op.operands(&mut ops);
+                for &op in &ops {
+                    if let Some(on) = func.nodes.get(op)
+                        && on.region == func.root_region
+                        && let Op::SliceLen(b) = on.op
+                    {
+                        mark(b, Some(op));
+                    }
+                }
+            } else if bi == 0 && !pro && !matches!(ins.op, MachineOp::Ret { .. }) {
+                for r in srcs {
+                    if lens.contains(&r) && !imm.contains(&r) {
+                        lr.insert(r, (bi, ii));
                     }
                 }
             }
         }
     }
 
-    for blk in blocks {
-        let blk_in_theta = in_theta.get(blk.region).copied().unwrap_or(false);
-        for instr in &blk.instrs {
+    let mut syn_w = BTreeSet::new();
+    for (bi, blk) in blks.iter().enumerate() {
+        let in_th = in_t.get(blk.region).copied().unwrap_or(false);
+        let mut pro = bi == 0;
+        for (ii, instr) in blk.instrs.iter().enumerate() {
             let nid = instr.source_node.unwrap_or(0);
+            let ok = |c, msg| req_ref(c, nid, msg);
+            let mv_load = is_mv(&instr.op);
+            if pro && !is_pro(&instr.op, instr.source_node) {
+                pro = false;
+            }
+            let is_vec = |r: &PhysReg| r.class == RegClass::Vec;
             match &instr.op {
                 MachineOp::SimdFma { dst, a, b, c, .. } => {
-                    if dst.class != RegClass::Vec
-                        || a.class != RegClass::Vec
-                        || b.class != RegClass::Vec
-                        || c.class != RegClass::Vec
-                    {
-                        return Err(fail_ref(nid, "SimdFma requires RegClass::Vec registers"));
-                    }
+                    ok([dst, a, b, c].into_iter().all(is_vec), "SimdFma Vec")?;
                 }
                 MachineOp::StackArgLoad { dst, arg_index } => {
-                    if dst.class != RegClass::Gpr {
-                        return Err(fail_ref(nid, "StackArgLoad dst must be RegClass::Gpr"));
-                    }
-                    if *arg_index < 6 {
-                        return Err(fail_ref(
-                            nid,
-                            format!("StackArgLoad arg_index {arg_index} < 6"),
-                        ));
-                    }
+                    ok(
+                        dst.class == RegClass::Gpr && *arg_index >= 6,
+                        "StackArgLoad",
+                    )?;
                 }
                 MachineOp::SimdConstMask {
                     dst, lhs, lanes, ..
                 } => {
-                    if dst.class != RegClass::Vec
-                        || lhs.class != RegClass::Vec
-                        || !matches!(*lanes, 16 | 32)
-                    {
-                        return Err(fail_ref(
-                            nid,
-                            "SimdConstMask requires RegClass::Vec and lanes 16|32",
-                        ));
-                    }
+                    ok(
+                        is_vec(dst) && is_vec(lhs) && matches!(*lanes, 16 | 32),
+                        "SimdMask",
+                    )?;
                 }
                 _ => {}
             }
             let slots = instr_stack_slots(&instr.op);
-            if !slots.is_empty() && blk_in_theta {
-                return Err(DangerSignal::RegisterSpill {
-                    profile,
-                    peak_gprs: reg_map.peak_gprs,
-                    max_gprs: budget.max_gprs,
-                    peak_vecs: reg_map.peak_vecs,
-                    max_vecs: budget.max_vecs,
-                });
+            if !slots.is_empty() && in_th {
+                return Err(spill_err());
             }
             for (slot, _) in slots {
-                check_slot_bounds(slot, reg_map.frame_bytes, nid)?;
-                if let Some(src_nid) = instr.source_node
-                    && let Some(&expected_slot) = reg_map.stack_slots.get(&src_nid)
-                    && slot != expected_slot
+                check_slot_bounds(slot, rm.frame_bytes, nid)?;
+                if let Some(sn) = instr.source_node
+                    && let Some(&exp) = rm.stack_slots.get(&sn)
                 {
-                    return Err(fail_ref(
-                        src_nid,
-                        format!(
-                            "node {src_nid} stack spill uses slot {slot} != RegMap slot {expected_slot}"
-                        ),
-                    ));
+                    req_ref(slot == exp, sn, "spill slot mismatch")?;
                 }
             }
-            for src_r in instr_src_regs(&instr.op) {
-                check_reg_in_budget(profile, src_r, nid)?;
+            let srcs = instr_src_regs(&instr.op);
+            for &r in &srcs {
+                check_reg_in_budget(p, r, nid)?;
             }
             if let Some(dst) = instr_dst(&instr.op) {
-                check_reg_in_budget(profile, dst, nid)?;
-                reject_rbp(dst, nid, "instr_dst")?;
-                if is_callee_saved(profile, dst) && !callee_set.contains(&dst) {
-                    return Err(fail_ref(
-                        nid,
-                        format!("callee-saved register {dst:?} written without save in RegMap"),
-                    ));
+                chk_rbp(dst, nid)?;
+                ok(
+                    !is_callee_saved(p, dst) || cs_set.contains(&dst),
+                    "unsaved cs",
+                )?;
+                if abi_bufs.contains(&dst) || imm.contains(&dst) {
+                    ok(mv_load && pro, "overwrites buf/len")?;
+                } else if syn_bufs.contains(&dst) {
+                    ok(mv_load && !in_th && syn_w.insert(dst), "overwrites syn buf")?;
                 }
-                if seen_buf_regs.contains(&dst)
-                    && !matches!(
-                        instr.op,
-                        MachineOp::Mov { .. } | MachineOp::StackArgLoad { .. }
-                    )
+                if blk.region == func.root_region
+                    && !pro
+                    && let Some(&lp) = lr.get(&dst)
                 {
-                    return Err(fail_ref(
-                        nid,
-                        format!("instruction overwrites buffer pointer register {dst:?}"),
-                    ));
+                    let bad = (bi, ii) < lp || ((bi, ii) == lp && !srcs.contains(&dst));
+                    ok(!bad, "root clobbers buf_len")?;
                 }
-                if let Some(src_nid) = instr.source_node {
-                    if let Some(&expected_reg) = reg_map.assignments.get(&src_nid) {
-                        if dst != expected_reg {
-                            return Err(fail_ref(
-                                src_nid,
-                                format!(
-                                    "node {src_nid} lowered to {dst:?} but RegMap assigns {expected_reg:?}"
-                                ),
-                            ));
-                        }
-                    }
+                if let Some(sn) = instr.source_node
+                    && let Some(&exp) = rm.assignments.get(&sn)
+                {
+                    req_ref(dst == exp, sn, "lowered dst != RegMap")?;
                 }
             }
             if let MachineOp::Ret { vals } = &instr.op {
-                if vals.len() != func.return_tys.len() {
-                    return Err(fail_ref(
-                        nid,
-                        format!(
-                            "Ret arity {} != function return_tys {}",
-                            vals.len(),
-                            func.return_tys.len()
-                        ),
-                    ));
+                ok(vals.len() == func.return_tys.len(), "Ret arity")?;
+            }
+        }
+    }
+
+    let (mut extra_root, mut skip_root) = (BTreeMap::new(), BTreeSet::new());
+    if !rlu.is_empty() {
+        for &nid in &func.regions[func.root_region].nodes {
+            if let Op::SliceLen(b) = func.nodes[nid].op
+                && let Some(&reg) = rm.buf_len_regs.get(&b)
+                && let Some(&lu) = rlu.get(&reg)
+            {
+                extra_root.entry(reg).or_insert((lu + 1, nid));
+                if rm.assignments.get(&nid) == Some(&reg) {
+                    skip_root.insert(nid);
                 }
             }
         }
     }
 
-    let liveness = RegionLivenessIndex::build(func);
-    let mut active_in_region: BTreeMap<(usize, PhysReg), Vec<NodeId>> = BTreeMap::new();
-    for (&nid, &reg) in &reg_map.assignments {
-        let Some(node) = func.nodes.get(nid) else {
-            continue;
-        };
-        active_in_region
-            .entry((node.region, reg))
-            .or_default()
-            .push(nid);
-    }
-    for ((region_id, reg), peers) in &active_in_region {
-        liveness.check_disjoint_group(
-            *region_id,
-            peers,
-            &format!("register collision on {reg:?}"),
-        )?;
-    }
+    let lv = RegionLivenessIndex::build(func);
+    lv.check_map(func, &rm.assignments, &extra_root, &skip_root, "reg")?;
+    check_cross_region_clobbers(func, rm, blks, &outer, &imm, &rlu)?;
 
-    let mut outer_memo = BTreeMap::new();
-    for r in 0..func.regions.len() {
-        collect_region_used_outer(func, r, &mut outer_memo);
+    if !rm.stack_slots.is_empty() {
+        let (em, es) = (BTreeMap::new(), BTreeSet::new());
+        lv.check_map(func, &rm.stack_slots, &em, &es, "slot")?;
+        check_stack_slot_cross_liveness(func, &rm.stack_slots, func.root_region, &es, &outer)?;
     }
-    check_cross_region_clobbers(func, reg_map, blocks, &outer_memo)?;
-
-    if !reg_map.stack_slots.is_empty() {
-        let mut active_slots: BTreeMap<(usize, u16), Vec<NodeId>> = BTreeMap::new();
-        for (&nid, &slot) in &reg_map.stack_slots {
-            let Some(node) = func.nodes.get(nid) else {
-                continue;
-            };
-            active_slots
-                .entry((node.region, slot))
-                .or_default()
-                .push(nid);
-        }
-        for ((region_id, slot), peers) in &active_slots {
-            liveness.check_disjoint_group(
-                *region_id,
-                peers,
-                &format!("stack slot collision on slot {slot}"),
-            )?;
-        }
-        check_stack_slot_cross_liveness(
-            func,
-            &reg_map.stack_slots,
-            func.root_region,
-            &BTreeSet::new(),
-            &outer_memo,
-        )?;
-    }
-
     Ok(())
 }

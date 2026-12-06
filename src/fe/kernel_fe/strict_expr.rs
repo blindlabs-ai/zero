@@ -1,0 +1,426 @@
+//! Pratt expression and method lowering for the strict Rust kernel frontend.
+
+use std::collections::BTreeMap;
+
+use crate::fe::FrontendError;
+use crate::fe::builder::RvsdgEmit;
+use crate::fe::flat_abi::SsaNormalizer;
+use crate::ir::{ElemTy, NodeId, Op, RegionId};
+
+use super::lexer::{Cur, Tok, TyAst, is_pure_bool_rhs};
+use super::shared::{
+    Binding, ExprVal, Snap, binop_guarded, emit_bounds_check, new_gamma_pair, push_cast,
+    push_load_guarded,
+};
+use super::{Lowerer, flat_schema};
+
+impl<'a> Lowerer<'a> {
+    pub(super) fn expr(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        min_bp: u8,
+        allow_struct: bool,
+    ) -> Result<ExprVal, FrontendError> {
+        let mut lhs = self.prefix(reg, p, allow_struct)?;
+        while p.eat_k("as") {
+            let n = lhs.scalar()?.0;
+            let to = p.scalar_ty().ok_or_else(|| p.err("expected cast type"))?;
+            lhs = ExprVal::Scalar(push_cast(self.func, reg, n, to), to);
+        }
+        loop {
+            let Some((op, l_bp, r_bp)) = p.peek_binop() else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            p.pos += 1;
+            if op == "&&" || op == "||" {
+                let ln = lhs.scalar()?.0;
+                if is_pure_bool_rhs(p.toks, p.pos, r_bp, false) {
+                    let rn = self.expr(reg, p, r_bp, false)?.scalar()?.0;
+                    let comb = if op == "&&" {
+                        Op::BitAnd(ln, rn)
+                    } else {
+                        Op::BitOr(ln, rn)
+                    };
+                    lhs = ExprVal::Scalar(self.push(reg, ElemTy::Bool, comb), ElemTy::Bool);
+                    continue;
+                }
+                let snap = self.snap();
+                let [br0, br1] = new_gamma_pair(self.func, reg);
+                let (r0, r1) = if op == "&&" {
+                    let (_, _, mut o0) = self.seed(br0, &snap);
+                    o0.push(self.push(br0, ElemTy::Bool, Op::ConstInt(0)));
+                    let gh = crate::fe::is_guard_candidate(self.func, ln).then_some(ln);
+                    (o0, self.short_circuit_rhs(br1, &snap, p, r_bp, gh)?)
+                } else {
+                    let r_f = self.short_circuit_rhs(br0, &snap, p, r_bp, None)?;
+                    let (_, _, mut o1) = self.seed(br1, &snap);
+                    o1.push(self.push(br1, ElemTy::Bool, Op::ConstInt(1)));
+                    (r_f, o1)
+                };
+                self.func.set_results(br0, r0);
+                self.func.set_results(br1, r1);
+                let mut tys: Vec<ElemTy> = snap.iter().map(|v| v.3).collect();
+                tys.extend([ElemTy::MemToken, ElemTy::Bool]);
+                let projs = self.emit_gamma(reg, ln, &snap, [br0, br1], tys);
+                lhs = ExprVal::Scalar(projs[snap.len() + 1], ElemTy::Bool);
+                continue;
+            }
+            let (ln, lty) = lhs.scalar()?;
+            let rn = self.expr(reg, p, r_bp, false)?.scalar()?.0;
+            let ot = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                ElemTy::Bool
+            } else {
+                lty
+            };
+            lhs = ExprVal::Scalar(self.binop(reg, &op, ln, rn, lty)?, ot);
+        }
+        Ok(lhs)
+    }
+
+    fn lower_struct_lit(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        name: &str,
+    ) -> Result<ExprVal, FrontendError> {
+        p.req_s("{")?;
+        let mut raw = Vec::new();
+        while !p.at_s("}") && p.pos < p.toks.len() {
+            let fname = p.id()?;
+            let (vn, vt) = if p.eat_s(":") {
+                self.expr(reg, p, 0, false)?.scalar()?
+            } else if let Some(Binding::Scalar(n, t)) = self.vars.get(&fname) {
+                (*n, *t)
+            } else {
+                return Err(FrontendError::new(format!("unknown field init `{fname}`")));
+            };
+            raw.push((fname, (vn, vt)));
+            if !p.eat_s(",") {
+                break;
+            }
+        }
+        p.req_s("}")?;
+        let fields =
+            SsaNormalizer::build_struct_fields(self.func, reg, self.env.flat_env, name, raw)?;
+        Ok(ExprVal::Struct(name.to_owned(), fields))
+    }
+
+    fn prefix(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        allow_struct: bool,
+    ) -> Result<ExprVal, FrontendError> {
+        if p.eat_s("-") {
+            let (n, ty) = self.prefix(reg, p, false)?.scalar()?;
+            let op = match self.func.nodes[n].op {
+                Op::ConstInt(c) => Op::ConstInt(c.wrapping_neg()),
+                _ => Op::Neg(n),
+            };
+            return Ok(ExprVal::Scalar(self.push(reg, ty, op), ty));
+        }
+        if p.eat_s("!") {
+            let (n, ty) = self.prefix(reg, p, false)?.scalar()?;
+            let id = if ty == ElemTy::Bool {
+                self.not_bool(reg, n)
+            } else {
+                self.push(reg, ty, Op::BitNot(n))
+            };
+            return Ok(ExprVal::Scalar(id, ty));
+        }
+        self.postfix(reg, p, allow_struct)
+    }
+
+    fn postfix(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        allow_struct: bool,
+    ) -> Result<ExprVal, FrontendError> {
+        let mut lhs = self.primary(reg, p, allow_struct)?;
+        loop {
+            if p.eat_s(".") {
+                lhs = if let ExprVal::Struct(_, ref fields) = lhs {
+                    let fname = p.id()?;
+                    let (nid, ty) = SsaNormalizer::normalize_field_proj(fields, &fname)?;
+                    ExprVal::Scalar(nid, ty)
+                } else {
+                    self.method(reg, p, lhs)?
+                };
+            } else if p.eat_s("[") {
+                let idx = self.expr(reg, p, 0, false)?.scalar()?.0;
+                p.req_s("]")?;
+                let Op::BufPtr(buf) = self.func.nodes[lhs.scalar()?.0].op else {
+                    return Err(FrontendError::new("indexing non-buffer"));
+                };
+                let bdecl = &self.func.bufs[usize::from(buf)];
+                let (len, elem) = (bdecl.known_len(), bdecl.elem_ty);
+                let chk = emit_bounds_check(self.func, reg, buf, len, idx, false);
+                lhs = ExprVal::Scalar(
+                    push_load_guarded(self.func, reg, self.mem, buf, elem, chk),
+                    elem,
+                );
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn primary(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        allow_struct: bool,
+    ) -> Result<ExprVal, FrontendError> {
+        if p.at_k("if") {
+            return self.lower_if(reg, p, false, false);
+        }
+        if p.eat_s("(") {
+            if p.eat_s(")") {
+                return Ok(ExprVal::Unit);
+            }
+            let first = self.expr(reg, p, 0, allow_struct)?;
+            if p.eat_s(",") {
+                let mut items = vec![first.scalar()?];
+                while !p.at_s(")") {
+                    items.push(self.expr(reg, p, 0, false)?.scalar()?);
+                    if !p.eat_s(",") {
+                        break;
+                    }
+                }
+                p.req_s(")")?;
+                return Ok(ExprVal::Tuple(items));
+            }
+            p.req_s(")")?;
+            return Ok(first);
+        }
+        match p.peek().cloned() {
+            Some(Tok::Int(v, opt)) => {
+                p.pos += 1;
+                let ty = opt.unwrap_or(ElemTy::I64);
+                Ok(ExprVal::Scalar(self.push(reg, ty, Op::ConstInt(v)), ty))
+            }
+            Some(Tok::F32(b)) => {
+                p.pos += 1;
+                Ok(ExprVal::Scalar(self.cf32(reg, b), ElemTy::F32))
+            }
+            Some(Tok::Id(name)) => {
+                p.pos += 1;
+                if name == "true" || name == "false" {
+                    return Ok(ExprVal::Scalar(
+                        self.c_bool(reg, name == "true"),
+                        ElemTy::Bool,
+                    ));
+                }
+                if allow_struct && p.at_s("{") {
+                    return self.lower_struct_lit(reg, p, &name);
+                }
+                if p.eat_s("::") {
+                    let assoc = p.id()?;
+                    let ty = ElemTy::from_rust_name(&name).unwrap_or(ElemTy::I64);
+                    let dom = ty.natural_domain();
+                    let v = if assoc == "MIN" {
+                        dom.lo as i64
+                    } else if ty == ElemTy::U64 {
+                        u64::MAX as i64
+                    } else {
+                        dom.hi as i64
+                    };
+                    return Ok(ExprVal::Scalar(self.push(reg, ty, Op::ConstInt(v)), ty));
+                }
+                if p.eat_s("(") {
+                    let args = p.parse_arg_list(|c| self.expr(reg, c, 0, true))?;
+                    let (pns, hret, hbody) = self
+                        .env
+                        .helpers
+                        .get(&name)
+                        .cloned()
+                        .ok_or_else(|| FrontendError::new(format!("unknown fn `{name}`")))?;
+                    if pns.len() != args.len() {
+                        return Err(FrontendError::new(format!("arity mismatch in `{name}`")));
+                    }
+                    let mut hvars = BTreeMap::new();
+                    for ((pn, pty), arg) in pns.iter().zip(args) {
+                        match (pty, arg) {
+                            (TyAst::Struct(exp), ExprVal::Struct(got, fields)) if exp == &got => {
+                                hvars.insert(pn.clone(), Binding::Struct(got, fields));
+                            }
+                            (TyAst::Scalar(exp), ExprVal::Scalar(an, _)) => {
+                                let node = self.func.coerce(reg, an, *exp);
+                                hvars.insert(pn.clone(), Binding::Scalar(node, *exp));
+                            }
+                            (_, ExprVal::Scalar(an, at)) => {
+                                hvars.insert(pn.clone(), Binding::Scalar(an, at));
+                            }
+                            _ => {
+                                return Err(FrontendError::new(format!(
+                                    "arg type mismatch calling `{name}`"
+                                )));
+                            }
+                        }
+                    }
+                    let mut sub = self.spawn(hvars, self.mem);
+                    let tail = sub.lower_block(reg, &mut Cur::new(&hbody), true)?;
+                    let (rv, new_mem) = (sub.ret_vals.take(), sub.mem);
+                    self.mem = new_mem;
+                    return Ok(match rv {
+                        Some(rv) => match hret {
+                            TyAst::Struct(sname) => {
+                                let schema = flat_schema(self.env.flat_env, &sname)?;
+                                let fields = schema
+                                    .fields
+                                    .iter()
+                                    .zip(rv)
+                                    .map(|(f, (n, t))| (f.name.clone(), n, t))
+                                    .collect();
+                                ExprVal::Struct(sname, fields)
+                            }
+                            _ if rv.len() == 1 => ExprVal::Scalar(rv[0].0, rv[0].1),
+                            _ => ExprVal::Tuple(rv),
+                        },
+                        None => tail,
+                    });
+                }
+                if let Some(&(cv, ct)) = self.env.consts.get(&name) {
+                    return Ok(ExprVal::Scalar(self.push(reg, ct, Op::ConstInt(cv)), ct));
+                }
+                match self.vars.get(&name).cloned() {
+                    Some(Binding::Scalar(n, t)) => Ok(ExprVal::Scalar(n, t)),
+                    Some(Binding::Buf(id, ..)) => Ok(ExprVal::Scalar(
+                        self.push(reg, ElemTy::Ptr, Op::BufPtr(id)),
+                        ElemTy::Ptr,
+                    )),
+                    Some(Binding::Struct(sname, fields)) => Ok(ExprVal::Struct(sname, fields)),
+                    None => Err(FrontendError::new(format!("unknown id `{name}`"))),
+                }
+            }
+            other => Err(FrontendError::new(format!("unexpected {other:?}"))),
+        }
+    }
+
+    fn method(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        recv: ExprVal,
+    ) -> Result<ExprVal, FrontendError> {
+        let m = p.id()?;
+        p.req_s("(")?;
+        let args = p.parse_arg_list(|c| Ok(self.expr(reg, c, 0, false)?.scalar()?.0))?;
+        let (rn, rty) = recv.scalar()?;
+        if m == "len"
+            && let Op::BufPtr(buf) = self.func.nodes[rn].op
+        {
+            return Ok(ExprVal::Scalar(self.buf_len(reg, buf), ElemTy::U64));
+        }
+        if m == "clamp" {
+            let (lo, hi) = (
+                self.func.coerce(reg, args[0], rty),
+                self.func.coerce(reg, args[1], rty),
+            );
+            let clamped = self.min_or_max(reg, rn, lo, rty, false);
+            return Ok(ExprVal::Scalar(
+                self.min_or_max(reg, clamped, hi, rty, true),
+                rty,
+            ));
+        }
+        if m == "min" || m == "max" {
+            let rhs = self.func.coerce(reg, args[0], rty);
+            return Ok(ExprVal::Scalar(
+                self.min_or_max(reg, rn, rhs, rty, m == "min"),
+                rty,
+            ));
+        }
+        if matches!(
+            m.as_str(),
+            "count_ones" | "trailing_zeros" | "leading_zeros"
+        ) {
+            let op = match m.as_str() {
+                "count_ones" => Op::Popcnt(rn),
+                "trailing_zeros" => Op::Tzcnt(rn),
+                _ => Op::Lzcnt(rn),
+            };
+            let raw = self.push(reg, rty, op);
+            let res = if rty == ElemTy::U32 {
+                raw
+            } else {
+                push_cast(self.func, reg, raw, ElemTy::U32)
+            };
+            return Ok(ExprVal::Scalar(res, ElemTy::U32));
+        }
+        let (op, ot) = match m.as_str() {
+            "wrapping_add" => (Op::Add(rn, args[0]), rty),
+            "wrapping_sub" => (Op::Sub(rn, args[0]), rty),
+            "wrapping_mul" => (Op::Mul(rn, args[0]), rty),
+            "wrapping_neg" => (Op::Neg(rn), rty),
+            "abs" => (Op::Abs(rn), rty),
+            "sqrt" => (Op::FSqrt(rn), ElemTy::F32),
+            "mul_add" => (Op::Fma(rn, args[0], args[1]), ElemTy::F32),
+            _ => return Err(FrontendError::new(format!("unsupported `.{m}()`"))),
+        };
+        Ok(ExprVal::Scalar(self.push(reg, ot, op), ot))
+    }
+
+    fn min_or_max(
+        &mut self,
+        reg: RegionId,
+        a: NodeId,
+        b: NodeId,
+        ty: ElemTy,
+        is_min: bool,
+    ) -> NodeId {
+        if ty.is_float() {
+            let ck = if is_min {
+                crate::ir::CmpKind::Lt
+            } else {
+                crate::ir::CmpKind::Gt
+            };
+            let cond = self.push(reg, ElemTy::Bool, Op::Cmp(ck, a, b));
+            return self.push(
+                reg,
+                ty,
+                Op::Select {
+                    cond,
+                    t_val: a,
+                    f_val: b,
+                },
+            );
+        }
+        self.push(reg, ty, if is_min { Op::Min(a, b) } else { Op::Max(a, b) })
+    }
+
+    fn short_circuit_rhs(
+        &mut self,
+        br: RegionId,
+        snap: &Snap,
+        p: &mut Cur<'_>,
+        r_bp: u8,
+        guard_hint: Option<NodeId>,
+    ) -> Result<Vec<NodeId>, FrontendError> {
+        let (bv, bm, _) = self.seed(br, snap);
+        let mut sub = self.spawn(bv, bm);
+        if let Some(g) = guard_hint {
+            sub.guard = Some(g);
+        }
+        let rn = sub.expr(br, p, r_bp, false)?.scalar()?.0;
+        let mut out = sub.snap_out(snap, &sub.vars, sub.mem);
+        out.push(rn);
+        Ok(out)
+    }
+
+    pub(super) fn binop(
+        &mut self,
+        reg: RegionId,
+        op: &str,
+        a: NodeId,
+        b: NodeId,
+        ty: ElemTy,
+    ) -> Result<NodeId, FrontendError> {
+        binop_guarded(self.func, reg, &mut self.mem, self.guard, op, a, b, ty)
+    }
+}

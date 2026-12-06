@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOperand, NodeId, Op, PhysReg, RegMap,
-    SafetyWitness,
+    AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOp, MachineOperand, NodeId, Op,
+    PhysReg, RegClass, RegMap, SafetyWitness,
 };
 
 use super::batch_0d1d_scalar::build_synced_function_with_peaks;
@@ -17,11 +17,11 @@ use super::patterns::{
     node_domain, op_to_alu,
 };
 use super::simd_loop::{
-    CountedLoopChain, CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_GPR,
-    MAX_SAFE_VEC, REDUCE_TMP0, REDUCE_TMP1, build_lower_plan, byte_shift_mask, emit_pack_lane,
-    emit_shuf_tag, emit_widening_load, needs_multistep_widen,
+    CountedLoopChain, CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_VEC,
+    REDUCE_TMP0, REDUCE_TMP1, alloc_free_gpr, build_lower_plan, byte_shift_mask, emit_pack_lane,
+    emit_shuf_tag, emit_widening_load, match_f32_minmax_select, needs_multistep_widen,
 };
-use super::simd_loop_scalar::{emit_scalar_epilogue, eval_root_target};
+use super::simd_loop_scalar::{emit_scalar_epilogue, eval_root_target_masked};
 
 pub(super) fn emit_vec_guard(
     blk: &mut LoweredBlock,
@@ -156,7 +156,7 @@ pub(super) fn emit_simd_loop_chain(
             &pre_aliases,
         )?;
         cur_blk = next_blk;
-        max_peak_gpr = max_peak_gpr.max(usize::from(plan.tmp_gpr_start));
+        max_peak_gpr = max_peak_gpr.max(usize::from(plan.first_tmp_gpr()?.index));
         max_peak_vec = max_peak_vec.max(peak_vec);
         last_plan_info = Some((
             plan.class,
@@ -254,7 +254,7 @@ fn emit_single_loop_blocks(
     }
 
     let mut root_cache = pre_cache.clone();
-    let mut prelude_tmp = plan.tmp_gpr_start;
+    let mut prelude_tmp = 0u8;
     let normalize_idx = spec.dual_trip.is_some()
         || (!plan.shifted_bufs.is_empty() && plan.i_init != InvariantRef::Const(0));
     if normalize_idx {
@@ -267,7 +267,7 @@ fn emit_single_loop_blocks(
             |init_r: InvariantRef, bnd_r: InvariantRef, dst_r: PhysReg| -> Option<()> {
                 let mut tc = root_cache.clone();
                 let mut tmp = prelude_tmp;
-                eval_root_target(
+                eval_root_target_masked(
                     func,
                     &mut blocks[b_pre],
                     bnd_r,
@@ -275,9 +275,10 @@ fn emit_single_loop_blocks(
                     &mut tc,
                     aliases,
                     &mut tmp,
+                    plan.tmp_reserved_mask,
                 )?;
                 if init_r != InvariantRef::Const(0) {
-                    eval_root_target(
+                    eval_root_target_masked(
                         func,
                         &mut blocks[b_pre],
                         init_r,
@@ -285,6 +286,7 @@ fn emit_single_loop_blocks(
                         &mut tc,
                         aliases,
                         &mut tmp,
+                        plan.tmp_reserved_mask,
                     )?;
                     blocks[b_pre].push_alu(
                         SelectedClass::Scalar64,
@@ -323,7 +325,7 @@ fn emit_single_loop_blocks(
             );
         }
     } else {
-        eval_root_target(
+        eval_root_target_masked(
             func,
             &mut blocks[b_pre],
             plan.bound,
@@ -331,6 +333,7 @@ fn emit_single_loop_blocks(
             &mut root_cache,
             aliases,
             &mut prelude_tmp,
+            plan.tmp_reserved_mask,
         )?;
         if let Some(b2) = plan.bound2 {
             let min_ty = if plan.cmp_kind == CmpKind::Ult {
@@ -345,12 +348,8 @@ fn emit_single_loop_blocks(
                     let r = if let Some(&cached) = root_cache.get(&rn) {
                         cached
                     } else {
-                        if prelude_tmp >= MAX_SAFE_GPR {
-                            return None;
-                        }
-                        let tmp = PhysReg::gpr(prelude_tmp);
-                        prelude_tmp += 1;
-                        eval_root_target(
+                        let tmp = alloc_free_gpr(&mut prelude_tmp, plan.tmp_reserved_mask)?;
+                        eval_root_target_masked(
                             func,
                             &mut blocks[b_pre],
                             InvariantRef::RootNode(rn),
@@ -358,13 +357,19 @@ fn emit_single_loop_blocks(
                             &mut root_cache,
                             aliases,
                             &mut prelude_tmp,
+                            plan.tmp_reserved_mask,
                         )?;
                         tmp
                     };
                     MachineOperand::Reg(r)
                 }
             };
-            root_cache.retain(|_, &mut r| r != plan.r_lim && r.index < saved_tmp);
+            root_cache.retain(|_, &mut r| {
+                r != plan.r_lim
+                    && (r.class != RegClass::Gpr
+                        || r.index < saved_tmp
+                        || (r.index < 16 && (plan.tmp_reserved_mask & (1u16 << r.index)) != 0))
+            });
             prelude_tmp = saved_tmp;
             blocks[b_pre].push_alu(
                 SelectedClass::Scalar64,
@@ -380,11 +385,7 @@ fn emit_single_loop_blocks(
     for &(_, r_shifted, ref sb) in &plan.shifted_bufs {
         let r_base = *env.map.buf_regs.get(&sb.orig_buf)?;
         let saved_tmp = prelude_tmp;
-        if prelude_tmp >= MAX_SAFE_GPR {
-            return None;
-        }
-        let r_tmp = PhysReg::gpr(prelude_tmp);
-        prelude_tmp += 1;
+        let r_tmp = alloc_free_gpr(&mut prelude_tmp, plan.tmp_reserved_mask)?;
         match sb.offset {
             InvariantRef::Const(c) => {
                 let byte_off = c.checked_mul(i64::from(sb.elem_bytes))?;
@@ -404,7 +405,7 @@ fn emit_single_loop_blocks(
                 }
             }
             InvariantRef::RootNode(rn) => {
-                eval_root_target(
+                eval_root_target_masked(
                     func,
                     &mut blocks[b_pre],
                     InvariantRef::RootNode(rn),
@@ -412,6 +413,7 @@ fn emit_single_loop_blocks(
                     &mut root_cache,
                     aliases,
                     &mut prelude_tmp,
+                    plan.tmp_reserved_mask,
                 )?;
                 let sh = match sb.elem_bytes {
                     1 => 0,
@@ -427,14 +429,18 @@ fn emit_single_loop_blocks(
             }
         }
         blocks[b_pre].mov_r(r_shifted, r_tmp);
-        root_cache.retain(|_, &mut r| r.index < saved_tmp);
+        root_cache.retain(|_, &mut r| {
+            r.class != RegClass::Gpr
+                || r.index < saved_tmp
+                || (r.index < 16 && (plan.tmp_reserved_mask & (1u16 << r.index)) != 0)
+        });
         prelude_tmp = saved_tmp;
     }
     for &(body_nid, iref) in &spec.invariants {
         if let InvariantRef::RootNode(rn) = iref
             && let Some(&dst_r) = plan.inv_gprs.get(&body_nid)
         {
-            eval_root_target(
+            eval_root_target_masked(
                 func,
                 &mut blocks[b_pre],
                 InvariantRef::RootNode(rn),
@@ -442,11 +448,12 @@ fn emit_single_loop_blocks(
                 &mut root_cache,
                 aliases,
                 &mut prelude_tmp,
+                plan.tmp_reserved_mask,
             )?;
         }
     }
     if let LoopKind::Reduction { acc_init, .. } = &plan.kind {
-        eval_root_target(
+        eval_root_target_masked(
             func,
             &mut blocks[b_pre],
             *acc_init,
@@ -454,6 +461,7 @@ fn emit_single_loop_blocks(
             &mut root_cache,
             aliases,
             &mut prelude_tmp,
+            plan.tmp_reserved_mask,
         )?;
     }
     let init_target = if normalize_idx {
@@ -461,7 +469,7 @@ fn emit_single_loop_blocks(
     } else {
         plan.i_init
     };
-    eval_root_target(
+    eval_root_target_masked(
         func,
         &mut blocks[b_pre],
         init_target,
@@ -469,6 +477,7 @@ fn emit_single_loop_blocks(
         &mut root_cache,
         aliases,
         &mut prelude_tmp,
+        plan.tmp_reserved_mask,
     )?;
     blocks[b_pre].jmp(b_vec_guard);
 
@@ -494,13 +503,26 @@ fn emit_single_loop_blocks(
         blocks[b_vec_pre].bcast_i(plan.class, vd, c, plan.elem_ty, lanes_u8);
     }
     for (&bn, &vd) in &plan.inv_vecs {
-        blocks[b_vec_pre].bcast_r(
-            plan.class,
-            vd,
-            *plan.inv_gprs.get(&bn)?,
-            plan.elem_ty,
-            lanes_u8,
-        );
+        if let Some(&gpr) = plan.inv_gprs.get(&bn) {
+            blocks[b_vec_pre].bcast_r(plan.class, vd, gpr, plan.elem_ty, lanes_u8);
+        } else {
+            blocks[b_vec_pre].push(
+                LoweredOp::Alu {
+                    kind: AluKind::FAdd,
+                    dst: vd,
+                    lhs: vd,
+                    rhs: MachineOperand::Reg(vd),
+                    elem_ty: ElemTy::F32,
+                },
+                plan.class,
+                None,
+                MachineOp::SimdBroadcast {
+                    dst: vd,
+                    src: vd,
+                    lanes: lanes_u8,
+                },
+            );
+        }
     }
     blocks[b_vec_pre].jmp(b_vec_hdr);
 
@@ -595,7 +617,7 @@ fn emit_single_loop_blocks(
                 plan.elem_ty,
             );
         }
-        let hreduce_dst = PhysReg::gpr(plan.tmp_gpr_start);
+        let hreduce_dst = plan.first_tmp_gpr()?;
         need_peak_vec = need_peak_vec.max(REDUCE_TMP1 + 1);
         blocks[b_vec_post].emit(
             LoweredOp::SimdHReduceSum {
@@ -633,7 +655,7 @@ fn emit_single_loop_blocks(
             let add_op = if *hoisted_add == 1 {
                 MachineOperand::Reg(plan.r_vec_lim)
             } else {
-                let tmp = PhysReg::gpr(plan.tmp_gpr_start);
+                let tmp = plan.first_tmp_gpr()?;
                 blocks[b_vec_post].push_alu(
                     sc_cls,
                     AluKind::Mul,
@@ -669,6 +691,18 @@ fn emit_single_loop_blocks(
         plan.r_lim,
         b_exit,
     );
+    if plan.elem_ty == ElemTy::F32 {
+        for (&c, &vd) in &plan.const_vecs {
+            blocks[b_epi_guard].emit(
+                LoweredOp::Mov {
+                    dst: vd,
+                    src: MachineOperand::Imm(c),
+                },
+                SelectedClass::Scalar32,
+                None,
+            );
+        }
+    }
     blocks[b_epi_guard].jmp(b_epi_hdr);
 
     emit_scalar_epilogue(func, spec, plan, &mut blocks[b_epi_hdr])?;
@@ -819,14 +853,29 @@ fn emit_vec_chunk(
             Op::Add(..)
             | Op::Sub(..)
             | Op::Mul(..)
+            | Op::Div(..)
             | Op::BitAnd(..)
             | Op::BitOr(..)
             | Op::BitXor(..)
             | Op::Min(..)
             | Op::Max(..) => {
                 let (ak, a, b) = op_to_alu(&node.op)?;
+                if ak == AluKind::Div && plan.elem_ty != ElemTy::F32 {
+                    return None;
+                }
+                let eff_ak = if plan.elem_ty == ElemTy::F32 {
+                    match ak {
+                        AluKind::Add => AluKind::FAdd,
+                        AluKind::Sub => AluKind::FSub,
+                        AluKind::Mul => AluKind::FMul,
+                        AluKind::Div => AluKind::FDiv,
+                        other => other,
+                    }
+                } else {
+                    ak
+                };
                 let (va, vb) = (resolve_v(a, regs)?, resolve_v(b, regs)?);
-                if ak == AluKind::Mul && plan.class == SelectedClass::VecI64x4 {
+                if eff_ak == AluKind::Mul && plan.class == SelectedClass::VecI64x4 {
                     let (a_u32, b_u32) = (node_fits_u32(env, a), node_fits_u32(env, b));
                     if a_u32 || b_u32 {
                         let (lhs, rhs) = if b_u32 { (va, vb) } else { (vb, va) };
@@ -844,7 +893,19 @@ fn emit_vec_chunk(
                         continue;
                     }
                 }
-                blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
+                blk.valu_r(plan.class, eff_ak, dst, va, vb, plan.elem_ty);
+            }
+            Op::Fma(a, b, c) if plan.elem_ty == ElemTy::F32 => {
+                blk.emit(
+                    LoweredOp::Fma {
+                        dst,
+                        a: resolve_v(*a, regs)?,
+                        b: resolve_v(*b, regs)?,
+                        c: resolve_v(*c, regs)?,
+                    },
+                    plan.class,
+                    None,
+                );
             }
             Op::Abs(a) | Op::Neg(a) | Op::BitNot(a) => {
                 let uk = match node.op {
@@ -928,27 +989,33 @@ fn emit_vec_chunk(
                 }
             }
             Op::Select { cond, t_val, f_val } => {
-                let (vc, vt) = (resolve_v(*cond, regs)?, resolve_v(*t_val, regs)?);
-                let f_is_zero = matches!(func.nodes[*cond].op, Op::Cmp(..))
-                    && spec
-                        .vec_invariants
-                        .iter()
-                        .any(|&(k, r)| k == *f_val && matches!(r, InvariantRef::Const(0)));
-                if f_is_zero {
-                    blk.valu_r(plan.class, AluKind::And, dst, vc, vt, plan.elem_ty);
+                if plan.elem_ty == ElemTy::F32 {
+                    let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
+                    let (va, vb) = (resolve_v(lhs, regs)?, resolve_v(rhs, regs)?);
+                    blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
                 } else {
-                    blk.emit(
-                        LoweredOp::Select {
-                            dst,
-                            cond: vc,
-                            t_val: vt,
-                            f_val: resolve_v(*f_val, regs)?,
-                            elem_ty: plan.elem_ty,
-                            cond_is_mask: true,
-                        },
-                        plan.class,
-                        None,
-                    );
+                    let (vc, vt) = (resolve_v(*cond, regs)?, resolve_v(*t_val, regs)?);
+                    let f_is_zero = matches!(func.nodes[*cond].op, Op::Cmp(..))
+                        && spec
+                            .vec_invariants
+                            .iter()
+                            .any(|&(k, r)| k == *f_val && matches!(r, InvariantRef::Const(0)));
+                    if f_is_zero {
+                        blk.valu_r(plan.class, AluKind::And, dst, vc, vt, plan.elem_ty);
+                    } else {
+                        blk.emit(
+                            LoweredOp::Select {
+                                dst,
+                                cond: vc,
+                                t_val: vt,
+                                f_val: resolve_v(*f_val, regs)?,
+                                elem_ty: plan.elem_ty,
+                                cond_is_mask: true,
+                            },
+                            plan.class,
+                            None,
+                        );
+                    }
                 }
             }
             _ => return None,

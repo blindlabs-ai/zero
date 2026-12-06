@@ -5,7 +5,9 @@ use crate::ir::{
 
 use super::reg_alloc::instr_dst;
 use super::scratch_bounds::{step_gpr_bounds, verify_bound_op_bytes};
-use super::scratch_frame::{NUM_LOGICAL_GPRS, instr_slice, phys_reg_to_hw_gpr};
+use super::scratch_frame::{
+    NUM_LOGICAL_GPRS, decode_modrm_sib_disp, instr_slice, phys_reg_to_hw_gpr,
+};
 use super::vex::{VexInsn, VexKind, check_vec_reg_op, decode_vex_evex};
 use super::{fail_bin, fail_ref};
 
@@ -18,70 +20,16 @@ pub(super) struct VexMemOp {
 }
 
 fn decode_vex_mem_inner(slice: &[u8], v: VexInsn, has_imm8: bool) -> Result<VexMemOp, String> {
+    if v.kind == VexKind::Evex {
+        return Err("EVEX encoding disallowed for VEX memory ALU/CMP".to_owned());
+    }
     if v.md == 3 {
         return Err("VEX memory operand cannot have mod == 3".to_owned());
     }
-    let (modrm_off, x, b) = match v.kind {
-        VexKind::Vex2 => (3usize, 0u8, 0u8),
-        VexKind::Vex3 => {
-            let b1 = *slice
-                .get(1)
-                .ok_or_else(|| "truncated VEX3 header".to_owned())?;
-            (4usize, (!b1 >> 6) & 1, (!b1 >> 5) & 1)
-        }
-        VexKind::Evex => {
-            return Err("EVEX encoding disallowed for VEX memory ALU/CMP".to_owned());
-        }
-    };
-    let modrm = *slice
-        .get(modrm_off)
-        .ok_or_else(|| "missing ModRM byte for VEX memory operand".to_owned())?;
-    let md = modrm >> 6;
-    let rm = modrm & 7;
-    if md == 3 {
-        return Err("VEX memory operand cannot use mod == 3".to_owned());
-    }
-    let (hw_base, hw_index, scale_shift, pos) = if rm == 4 {
-        let sib = *slice
-            .get(modrm_off + 1)
-            .ok_or_else(|| "missing SIB byte for VEX memory operand".to_owned())?;
-        if md == 0 && (sib & 7) == 5 {
-            return Err("VEX SIB disp32-without-base disallowed".to_owned());
-        }
-        let sc = (sib >> 6) & 3;
-        let idx_raw = (x << 3) | ((sib >> 3) & 7);
-        let hw_base = (b << 3) | (sib & 7);
-        let hw_index = if idx_raw == 4 { None } else { Some(idx_raw) };
-        if hw_index.is_none() && sc != 0 {
-            return Err("VEX SIB scale must be 0 when no index register is encoded".to_owned());
-        }
-        (hw_base, hw_index, sc, modrm_off + 2)
-    } else {
-        if md == 0 && rm == 5 {
-            return Err("RIP-relative addressing disallowed for VEX memory operand".to_owned());
-        }
-        ((b << 3) | rm, None, 0, modrm_off + 1)
-    };
-    let (disp, end_pos) = match md {
-        0 => (0i32, pos),
-        1 => {
-            let d = *slice
-                .get(pos)
-                .ok_or_else(|| "missing disp8 for VEX memory operand".to_owned())?;
-            (i32::from(d as i8), pos + 1)
-        }
-        2 => {
-            let raw = slice
-                .get(pos..pos + 4)
-                .ok_or_else(|| "missing disp32 for VEX memory operand".to_owned())?;
-            (
-                i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                pos + 4,
-            )
-        }
-        _ => return Err("invalid ModRM mod bits for VEX memory operand".to_owned()),
-    };
-    let expected_len = end_pos + usize::from(has_imm8);
+    let off = usize::from(v.modrm_off);
+    let (hw_base, hw_index, scale_shift, disp, consumed) =
+        decode_modrm_sib_disp(&slice[off..], v.x, v.b, true)?;
+    let expected_len = off + consumed + usize::from(has_imm8);
     if expected_len != slice.len() {
         return Err(format!(
             "VEX memory operand length mismatch: decoded {expected_len} != {}",
@@ -202,7 +150,7 @@ pub(super) fn verify_vex_alu_mem(
             "VEX memory ALU/CMP cannot target sentinel scratch buf u8::MAX",
         ));
     }
-    let buf_decl = func
+    let _ = func
         .bufs
         .get(usize::from(buf))
         .ok_or_else(|| fail_ref(nid, format!("unknown buffer {buf} in VEX memory op")))?;
@@ -271,37 +219,7 @@ pub(super) fn verify_vex_alu_mem(
             ));
         }
     }
-    if let Some(static_len) = buf_decl.static_len {
-        let byte_len = (static_len as u64)
-            .checked_mul(u64::from(buf_decl.elem_ty.bytes()))
-            .ok_or_else(|| fail_ref(nid, "buffer static byte length overflow"))?;
-        let const_end = (mem.disp as u64)
-            .checked_add(width)
-            .ok_or_else(|| fail_ref(nid, "VEX memory offset + width overflow"))?;
-        if const_end > byte_len {
-            return Err(fail_ref(
-                nid,
-                format!("VEX memory access end {const_end} exceeds buffer len {byte_len}"),
-            ));
-        }
-        if let Some(idx_reg) = index
-            && let Some(idx_hi) = local_bounds[usize::from(idx_reg.index)]
-        {
-            let scaled_hi = idx_hi
-                .checked_shl(u32::from(mem.scale_shift))
-                .ok_or_else(|| fail_ref(nid, "VEX memory index scale overflow"))?;
-            let end = scaled_hi
-                .checked_add(const_end)
-                .ok_or_else(|| fail_ref(nid, "VEX memory total end offset overflow"))?;
-            if end > byte_len {
-                return Err(fail_ref(
-                    nid,
-                    format!("VEX memory access max end {end} exceeds buffer len {byte_len}"),
-                ));
-            }
-        }
-    }
-    Ok(())
+    check_buf_bounds_for_mem(nid, buf, func, mem, width, local_bounds, index)
 }
 
 /// Verifies `vblendvps (0x4A)` or `vpblendvb (0x4C)` and helper `vpcmp*`/`vpxor` on `Select`.
@@ -322,6 +240,12 @@ pub(super) fn check_vex_select_insn(
         && v.reg == vd;
     let is_cmp_helper =
         (v.map == 1 && v.pp == 1 && v.w == 0 && matches!(v.opc, 0xEF | 0x74 | 0x75 | 0x76))
+            || (v.kind != VexKind::Evex
+                && v.map == 1
+                && v.pp == 0
+                && v.l == 1
+                && v.w == 0
+                && v.opc == 0xC2)
             || (v.map == 2 && v.pp == 1 && v.w == 0 && v.opc == 0x29);
     if v.md != 3 || (!is_blend && !is_cmp_helper) {
         return Err(format!(
@@ -377,6 +301,7 @@ pub(super) fn check_vex_select_group(
         let direct_ok = mask_reg == cond.index && bv.vvvv == f_val.index && bv.rm == t_val.index;
         let group_cmp_ok = decoded[..idx].iter().any(|cv| {
             let is_cmp = (cv.map == 1 && cv.pp == 1 && matches!(cv.opc, 0x74 | 0x75 | 0x76))
+                || (cv.map == 1 && cv.pp == 0 && cv.l == 1 && cv.opc == 0xC2)
                 || (cv.map == 2 && cv.pp == 1 && cv.opc == 0x29);
             is_cmp && cv.reg == mask_reg && (cv.vvvv == cond.index || cv.rm == cond.index)
         }) && bv.vvvv == t_val.index
@@ -942,11 +867,7 @@ pub(super) fn verify_vex_mem_and_const_pool(
                 {
                     verify_vpblendw(func, equiv, instr, v, slice, &local_bounds)?;
                 } else if v.md != 3 {
-                    let modrm_off = match v.kind {
-                        VexKind::Vex2 => 3usize,
-                        VexKind::Vex3 => 4usize,
-                        VexKind::Evex => 5usize,
-                    };
+                    let modrm_off = usize::from(v.modrm_off);
                     if let Some(&modrm) = slice.get(modrm_off)
                         && (modrm >> 6) == 0
                         && (modrm & 7) == 4

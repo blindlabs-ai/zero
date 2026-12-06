@@ -9,7 +9,10 @@ pub(super) const LOGICAL_RBP: u8 = 9;
 pub(super) const NUM_LOGICAL_GPRS: usize = 14;
 
 pub(super) use check::check_scratch_frame;
-pub(super) use decode::{check_prefetch_t0_slice, decode_prefetch_t0_regs, is_prefetch_t0_bytes};
+pub(in crate::tcb::check_lowering) use decode::{
+    check_prefetch_t0_slice, decode_modrm_sib_disp, decode_prefetch_t0_regs, is_prefetch_t0_bytes,
+    scan_legacy_rex,
+};
 
 /// Inverse of `X86_GPR_TABLE` in `zero-asm`: maps hardware x86-64 GPR encoding `0..15`
 /// to `PhysReg::gpr(0..14)`, returning `None` for untracked `RSP` (`4`) and `R11` (`11`).
@@ -56,7 +59,7 @@ pub(super) fn has_scratch_buf_in_blocks(blocks: &[BlockLoweringWitness]) -> bool
     })
 }
 
-pub(super) fn instr_slice<'a>(
+pub(in crate::tcb::check_lowering) fn instr_slice<'a>(
     equiv: &'a EquivWitness,
     blk: &BlockLoweringWitness,
     in_blk_off: usize,
@@ -69,4 +72,20 @@ pub(super) fn instr_slice<'a>(
         .checked_add(in_blk_off)?;
     let end = start.checked_add(usize::from(byte_len))?;
     equiv.bytes.get(start..end)
+}
+
+pub(in crate::tcb::check_lowering) fn collect_block_slices<'a>(
+    equiv: &'a EquivWitness,
+    blk: &BlockLoweringWitness,
+    err: impl Fn(&'static str) -> zero_ir::DangerSignal,
+) -> Result<Vec<&'a [u8]>, zero_ir::DangerSignal> {
+    let mut slices = Vec::with_capacity(blk.instrs.len());
+    let mut off = 0usize;
+    for instr in &blk.instrs {
+        let s = instr_slice(equiv, blk, off, instr.byte_len)
+            .ok_or_else(|| err("instruction slice out of bounds"))?;
+        slices.push(s);
+        off += usize::from(instr.byte_len);
+    }
+    Ok(slices)
 }

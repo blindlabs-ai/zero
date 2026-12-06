@@ -3,13 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    BufAccess, CmpKind, ElemTy, Function, NodeId, Op, PhysReg, RegMap, Region, RegionId,
+    AluKind, BufAccess, CmpKind, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, Region,
 };
 
-use super::super::monoid_avx2::cold_host::region_has_host_effect;
-use super::detect::{
-    collect_single_theta, empty_branch_const_val, is_discharged_safety_assert,
-    region_contains_theta,
+pub(super) use super::empty_guard::{
+    empty_guard_matches_fn, is_empty_guard_candidate, match_empty_skip_gamma,
 };
 use super::offset_plan::{
     ExtendedIvMatch, ShiftedBufSpec, SimdOuterCtx, register_shifted_buf, resolve_idx_offset,
@@ -94,6 +92,7 @@ pub(in crate::asm::isle) fn extract_map_stores(
                     | ElemTy::U64
                     | ElemTy::I32
                     | ElemTy::U32
+                    | ElemTy::F32
                     | ElemTy::I16
                     | ElemTy::U16
                     | ElemTy::I8
@@ -131,18 +130,14 @@ pub(in crate::asm::isle) fn extract_map_stores(
             } else {
                 (raw[1], raw[0])
             };
-            let stores = vec![
-                super::StoreSpec {
-                    buf: even.0,
-                    val_node: even.2,
+            let stores = [even, odd]
+                .into_iter()
+                .map(|(buf, _, val_node)| super::StoreSpec {
+                    buf,
+                    val_node,
                     shift_slot: None,
-                },
-                super::StoreSpec {
-                    buf: odd.0,
-                    val_node: odd.2,
-                    shift_slot: None,
-                },
-            ];
+                })
+                .collect();
             return Some((ety, stores, 2));
         }
     }
@@ -221,6 +216,25 @@ fn load_idx_ok(
     idx == d.tb_i || d.alt_iv == Some(idx)
 }
 
+pub(in crate::asm::isle) fn match_f32_minmax_select(
+    func: &Function,
+    nid: NodeId,
+) -> Option<(AluKind, NodeId, NodeId)> {
+    let Op::Select { cond, t_val, f_val } = func.nodes[nid].op else {
+        return None;
+    };
+    let Op::Cmp(ck, a, b) = func.nodes[cond].op else {
+        return None;
+    };
+    match (ck, t_val, f_val) {
+        (CmpKind::Lt, t, f) if t == a && f == b => Some((AluKind::Min, a, b)),
+        (CmpKind::Gt, t, f) if t == a && f == b => Some((AluKind::Max, a, b)),
+        (CmpKind::Lt, t, f) if t == b && f == a => Some((AluKind::Max, b, a)),
+        (CmpKind::Gt, t, f) if t == b && f == a => Some((AluKind::Min, b, a)),
+        _ => None,
+    }
+}
+
 pub(in crate::asm::isle) fn collect_theta_body_dag(
     d: &mut ThetaDagCollectCtx<'_>,
     nid: NodeId,
@@ -272,6 +286,11 @@ pub(super) fn collect_theta_body_dag_ext(
             d.visited.insert(nid);
             return true;
         }
+        Op::ConstF32(b) if d.elem_ty == ElemTy::F32 => {
+            d.invariants.insert(nid, InvariantRef::Const(i64::from(*b)));
+            d.visited.insert(nid);
+            return true;
+        }
         Op::Load { buf, idx, .. } => {
             if !load_idx_ok(d, &mut shift, nid, *buf, *idx) {
                 return false;
@@ -281,8 +300,10 @@ pub(super) fn collect_theta_body_dag_ext(
             };
             let load_ok = if d.u8_load_and_minmax {
                 matches!(bdecl.elem_ty, ElemTy::U8 | ElemTy::I8)
+            } else if d.elem_ty == ElemTy::F32 {
+                bdecl.elem_ty == ElemTy::F32
             } else {
-                bdecl.elem_ty.bytes() == d.elem_ty.bytes()
+                bdecl.elem_ty.bytes() == d.elem_ty.bytes() && !bdecl.elem_ty.is_float()
             };
             if !load_ok {
                 return false;
@@ -293,8 +314,10 @@ pub(super) fn collect_theta_body_dag_ext(
             return true;
         }
         Op::Shl(a, b) | Op::Shr(a, b) | Op::Ushr(a, b)
-            if d.allow_shifts_and_mul
-                || (d.elem_ty.bytes() == 1 && matches!(node.op, Op::Shl(..) | Op::Ushr(..))) =>
+            if !d.elem_ty.is_float()
+                && (d.allow_shifts_and_mul
+                    || (d.elem_ty.bytes() == 1
+                        && matches!(node.op, Op::Shl(..) | Op::Ushr(..)))) =>
         {
             let (a, b) = (*a, *b);
             let theta_args = &d.func.regions[d.body].arguments;
@@ -352,6 +375,8 @@ pub(super) fn collect_theta_body_dag_ext(
         Op::Min(..) | Op::Max(..)
             if if d.u8_load_and_minmax {
                 d.elem_ty != ElemTy::U8 || node.ty != ElemTy::U8
+            } else if d.elem_ty == ElemTy::F32 {
+                node.ty != ElemTy::F32
             } else {
                 !matches!(
                     d.elem_ty,
@@ -361,6 +386,25 @@ pub(super) fn collect_theta_body_dag_ext(
                     ElemTy::U8 | ElemTy::I16 | ElemTy::I32 | ElemTy::I64
                 )
             } =>
+        {
+            return false;
+        }
+        Op::Select { .. } if d.elem_ty == ElemTy::F32 => {
+            let Some((_, lhs, rhs)) = match_f32_minmax_select(d.func, nid) else {
+                return false;
+            };
+            if !collect_theta_body_dag_ext(d, shift.as_deref_mut(), lhs)
+                || !collect_theta_body_dag_ext(d, shift.as_deref_mut(), rhs)
+            {
+                return false;
+            }
+            d.visited.insert(nid);
+            d.order.push(nid);
+            return true;
+        }
+        Op::Div(..) | Op::Fma(..) if d.elem_ty == ElemTy::F32 && node.ty == ElemTy::F32 => {}
+        Op::BitAnd(..) | Op::BitOr(..) | Op::BitXor(..) | Op::BitNot(..) | Op::Cmp(..)
+            if d.elem_ty.is_float() =>
         {
             return false;
         }
@@ -460,20 +504,39 @@ pub(super) fn collect_load_byte_offsets(
 }
 
 pub(super) fn mark_abi_used_gprs(func: &Function, map: &RegMap, used_gprs: &mut [bool; 13]) {
-    for &r in map.buf_regs.values() {
-        if let Some(slot) = used_gprs.get_mut(usize::from(r.index)) {
+    mark_abi_used_gprs_filtered(func, map, used_gprs, None);
+}
+
+fn mark_abi_used_gprs_filtered(
+    func: &Function,
+    map: &RegMap,
+    used_gprs: &mut [bool; 13],
+    skip_buf_lens: Option<&BTreeSet<u8>>,
+) {
+    if crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile) {
+        used_gprs[9] = true;
+    }
+    let mut mark_gpr = |r: PhysReg| {
+        if r.class == RegClass::Gpr
+            && let Some(slot) = used_gprs.get_mut(usize::from(r.index))
+        {
             *slot = true;
+        }
+    };
+    for &r in map.buf_regs.values() {
+        mark_gpr(r);
+    }
+    for (&b, &r) in &map.buf_len_regs {
+        if !skip_buf_lens.is_some_and(|skip| skip.contains(&b)) {
+            mark_gpr(r);
         }
     }
     let root = &func.regions[func.root_region];
     for (i, &arg_id) in root.arguments.iter().enumerate() {
         let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
             || func.nodes[arg_id].ty.is_mem_token();
-        if !is_buf
-            && let Some(&r) = map.assignments.get(&arg_id)
-            && let Some(slot) = used_gprs.get_mut(usize::from(r.index))
-        {
-            *slot = true;
+        if !is_buf && let Some(&r) = map.assignments.get(&arg_id) {
+            mark_gpr(r);
         }
     }
 }
@@ -499,6 +562,82 @@ pub(super) fn reserve_shifted_gprs(
     Some(out)
 }
 
+fn mark_root_slice_lens(
+    func: &Function,
+    iref: InvariantRef,
+    mask: &mut u64,
+    stop_owner: Option<(NodeId, Option<usize>)>,
+) {
+    let InvariantRef::RootNode(start) = iref else {
+        return;
+    };
+    let mut stack = vec![start];
+    let mut ops = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(nid) = stack.pop() {
+        if !seen.insert(nid) || func.nodes[nid].region != func.root_region {
+            continue;
+        }
+        match &func.nodes[nid].op {
+            Op::SliceLen(b) => {
+                if usize::from(*b) < 64 {
+                    *mask |= 1u64 << *b;
+                }
+            }
+            Op::Project { owner, index } => {
+                if stop_owner.is_some_and(|(so, acc)| {
+                    *owner == so && (func.nodes[nid].ty.is_mem_token() || Some(*index) == acc)
+                }) {
+                    continue;
+                }
+                if let Op::Gamma { inputs, .. } = &func.nodes[*owner].op {
+                    stack.extend(inputs.iter().copied());
+                }
+            }
+            op => {
+                ops.clear();
+                op.operands(&mut ops);
+                stack.extend(ops.iter().copied());
+            }
+        }
+    }
+}
+
+fn root_post_slice_len_mask(func: &Function, spec: &CountedLoopSpec) -> u64 {
+    let root = &func.regions[func.root_region];
+    let owner = if func.nodes[spec.root_owner].region == func.root_region {
+        Some(spec.root_owner)
+    } else {
+        let mut r = spec.theta_body;
+        while let Some(p) = func.regions[r].parent {
+            if p == func.root_region {
+                break;
+            }
+            r = p;
+        }
+        root.nodes
+            .iter()
+            .copied()
+            .find(|&nid| match &func.nodes[nid].op {
+                Op::Gamma { branches, .. } => branches.contains(&r),
+                Op::Theta { body, .. } => *body == r,
+                _ => false,
+            })
+    };
+    let Some(loop_pos) = owner.and_then(|o| root.nodes.iter().position(|&n| n == o)) else {
+        return u64::MAX;
+    };
+    let stop_acc = owner
+        .filter(|&o| o == spec.root_owner)
+        .and_then(|_| spec.acc_slot);
+    let stop = owner.map(|o| (o, stop_acc));
+    let mut mask = 0u64;
+    for &nid in root.nodes[loop_pos + 1..].iter().chain(root.results.iter()) {
+        mark_root_slice_lens(func, InvariantRef::RootNode(nid), &mut mask, stop);
+    }
+    mask
+}
+
 pub(in crate::asm::isle) fn build_lower_plan(
     func: &Function,
     map: &RegMap,
@@ -515,6 +654,9 @@ pub(in crate::asm::isle) fn build_lower_plan(
     }
     let mut used_gprs = *pre_used_gprs;
     mark_abi_used_gprs(func, map, &mut used_gprs);
+    let (_, root_only_bufs) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
+    let mut protected_gprs = [false; 13];
+    mark_abi_used_gprs_filtered(func, map, &mut protected_gprs, Some(&root_only_bufs));
 
     let mut shifted_bufs = Vec::with_capacity(spec.shifted_bufs.len());
     for (k, sb) in spec.shifted_bufs.iter().enumerate() {
@@ -527,9 +669,108 @@ pub(in crate::asm::isle) fn build_lower_plan(
         }
         if let Some(slot) = used_gprs.get_mut(usize::from(r_sh.index)) {
             *slot = true;
+            protected_gprs[usize::from(r_sh.index)] = true;
         }
         shifted_bufs.push(((next_syn_buf + k) as u8, r_sh, sb.clone()));
     }
+
+    let mut inv_gprs = BTreeMap::new();
+    let mut inv_vecs = BTreeMap::new();
+    let mut const_vecs = BTreeMap::new();
+    let mut used_vecs = [false; MAX_SAFE_VEC as usize];
+    let mut root_gpr_cache = super::super::batch_0d1d_scalar::root_arg_regs(func, map);
+    for &r in root_gpr_cache.values() {
+        if r.class == RegClass::Vec {
+            let idx = usize::from(r.index);
+            if idx >= MAX_SAFE_VEC as usize {
+                return None;
+            }
+            used_vecs[idx] = true;
+        }
+    }
+    for (&nid, &r) in pre_cache {
+        root_gpr_cache.entry(nid).or_insert(r);
+        if r.class == RegClass::Gpr
+            && usize::from(r.index) < 13
+            && !matches!(func.nodes[nid].op, Op::SliceLen(_))
+        {
+            protected_gprs[usize::from(r.index)] = true;
+        }
+    }
+
+    let mut post_bound_free: Vec<u8> = Vec::new();
+    if !root_only_bufs.is_empty() {
+        let mut bound_sl = 0u64;
+        mark_root_slice_lens(func, spec.bound, &mut bound_sl, None);
+        let mut rest_sl = 0u64;
+        let acc_init = match &spec.kind {
+            LoopKind::Reduction { acc_init, .. } => Some(*acc_init),
+            _ => None,
+        };
+        for iref in [
+            spec.bound2,
+            spec.dual_trip.map(|x| x.0),
+            spec.dual_trip.map(|x| x.1),
+            Some(spec.i_init),
+            acc_init,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            mark_root_slice_lens(func, iref, &mut rest_sl, None);
+        }
+        for sb in &spec.shifted_bufs {
+            mark_root_slice_lens(func, sb.offset, &mut rest_sl, None);
+        }
+        for &(_, iref) in &spec.invariants {
+            mark_root_slice_lens(func, iref, &mut rest_sl, None);
+        }
+        let post_sl = root_post_slice_len_mask(func, spec);
+        let mut has_root_only = [false; 13];
+        let mut live_after_bound = [false; 13];
+        let mut live_in_bound = [false; 13];
+        for (&b, &r) in &map.buf_len_regs {
+            if r.class == RegClass::Gpr && root_only_bufs.contains(&b) {
+                let idx = usize::from(r.index);
+                if idx < 13 && !protected_gprs[idx] {
+                    has_root_only[idx] = true;
+                    let bit = if usize::from(b) < 64 {
+                        1u64 << b
+                    } else {
+                        u64::MAX
+                    };
+                    if ((rest_sl | post_sl) & bit) != 0 {
+                        live_after_bound[idx] = true;
+                    } else if (bound_sl & bit) != 0 {
+                        live_in_bound[idx] = true;
+                    }
+                }
+            }
+        }
+        for idx in 0..13 {
+            if has_root_only[idx] && !live_after_bound[idx] {
+                if live_in_bound[idx] {
+                    post_bound_free.push(idx as u8);
+                } else {
+                    used_gprs[idx] = false;
+                }
+            }
+        }
+    }
+
+    let normalize_idx = spec.dual_trip.is_some()
+        || (!spec.shifted_bufs.is_empty() && spec.i_init != InvariantRef::Const(0));
+    let r_vec_lim_pre = if spec.dual_trip.is_none() {
+        post_bound_free.pop().map(PhysReg::gpr)
+    } else {
+        None
+    };
+    let r_idx_pre = if !normalize_idx {
+        post_bound_free.pop().map(PhysReg::gpr)
+    } else {
+        None
+    };
+    let is_red = matches!(spec.kind, LoopKind::Reduction { .. });
 
     let mut alloc_gpr = || -> Option<PhysReg> {
         let idx = (0..MAX_SAFE_GPR as usize).find(|&i| !used_gprs[i])?;
@@ -537,74 +778,99 @@ pub(in crate::asm::isle) fn build_lower_plan(
         Some(PhysReg::gpr(idx as u8))
     };
 
-    let r_idx = alloc_gpr()?;
-    let r_lim = alloc_gpr()?;
-    let r_vec_lim = alloc_gpr()?;
-    let r_acc = if matches!(spec.kind, LoopKind::Reduction { .. }) {
-        Some(alloc_gpr()?)
-    } else {
-        None
+    let r_idx = match r_idx_pre {
+        Some(r) => r,
+        None => alloc_gpr()?,
     };
-
-    let mut inv_gprs = BTreeMap::new();
-    let mut const_vecs = BTreeMap::new();
-    let mut root_gpr_cache = super::super::batch_0d1d_scalar::root_arg_regs(func, map);
-    for (&nid, &r) in pre_cache {
-        root_gpr_cache.entry(nid).or_insert(r);
-    }
+    let r_lim = alloc_gpr()?;
+    let r_vec_lim = match r_vec_lim_pre {
+        Some(r) => r,
+        None => alloc_gpr()?,
+    };
+    let r_acc = if is_red { Some(alloc_gpr()?) } else { None };
 
     for &(body_nid, iref) in &spec.invariants {
         if let InvariantRef::RootNode(rn) = iref {
-            let r = if let Some(&existing) = root_gpr_cache.get(&rn) {
-                existing
+            if func.nodes[rn].ty == ElemTy::F32 {
+                let &r = root_gpr_cache.get(&rn)?;
+                if r.class != RegClass::Vec || r.index >= MAX_SAFE_VEC {
+                    return None;
+                }
+                used_vecs[usize::from(r.index)] = true;
+                inv_vecs.insert(body_nid, r);
             } else {
-                let g = alloc_gpr()?;
-                root_gpr_cache.insert(rn, g);
-                g
-            };
-            inv_gprs.insert(body_nid, r);
+                let r = if let Some(&existing) = root_gpr_cache.get(&rn) {
+                    if existing.class != RegClass::Gpr {
+                        return None;
+                    }
+                    existing
+                } else {
+                    let g = alloc_gpr()?;
+                    root_gpr_cache.insert(rn, g);
+                    g
+                };
+                inv_gprs.insert(body_nid, r);
+            }
         }
     }
-    let tmp_gpr_start = used_gprs
-        .iter()
-        .rposition(|&u| u)
-        .map_or(0, |p| (p + 1) as u8);
-    // Require at least 2 scratch GPRs for prelude/scalar_epilogue expression evaluation.
-    if tmp_gpr_start + 2 > MAX_SAFE_GPR {
+    for &r in inv_gprs.values() {
+        if usize::from(r.index) < MAX_SAFE_GPR as usize {
+            used_gprs[usize::from(r.index)] = true;
+        }
+    }
+
+    let mut tmp_reserved_mask = 0u16;
+    for (idx, &used) in used_gprs[..MAX_SAFE_GPR as usize].iter().enumerate() {
+        if used {
+            tmp_reserved_mask |= 1u16 << idx;
+        }
+    }
+    if (0..MAX_SAFE_GPR).all(|g| (tmp_reserved_mask & (1u16 << g)) != 0) {
         return None;
     }
 
     let mut skip_const_nodes: BTreeSet<NodeId> = BTreeSet::new();
     let mut cmp_bias_consts: Vec<i64> = Vec::new();
     let mut const_uses: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut ops = Vec::new();
     for &bn in &spec.vec_body_eval_order {
-        let mut ops = Vec::new();
+        ops.clear();
         func.nodes[bn].op.operands(&mut ops);
-        for op_id in ops {
+        for &op_id in &ops {
             *const_uses.entry(op_id).or_default() += 1;
         }
     }
+    let vec_const = |nid: NodeId| {
+        spec.vec_invariants.iter().find_map(|&(k, r)| match r {
+            InvariantRef::Const(c) if k == nid => Some(c),
+            _ => None,
+        })
+    };
+    let mut maybe_skip = |nid: NodeId| {
+        if const_uses.get(&nid).copied().unwrap_or(0) <= 1 {
+            skip_const_nodes.insert(nid);
+        }
+    };
     let mut extra_byte_masks: Vec<i64> = Vec::new();
+    let mut multistep_widens = 0u8;
+    let mut extra_cmp_vecs = 0u8;
     for &bn in &spec.vec_body_eval_order {
+        if needs_multistep_widen(func, bn, spec.elem_ty) {
+            multistep_widens += 1;
+        }
         if spec.elem_ty.bytes() == 1
             && let Op::Shl(_, b) | Op::Ushr(_, b) = func.nodes[bn].op
-            && let Some(c) = spec.vec_invariants.iter().find_map(|&(k, r)| match r {
-                InvariantRef::Const(c) if k == b => Some(c),
-                _ => None,
-            })
+            && let Some(c) = vec_const(b)
         {
             extra_byte_masks.push(byte_shift_mask(&func.nodes[bn].op, c));
-            if const_uses.get(&b).copied().unwrap_or(0) <= 1 {
-                skip_const_nodes.insert(b);
-            }
+            maybe_skip(b);
         }
         match func.nodes[bn].op {
             Op::Cmp(ck, a, b) if spec.elem_ty.is_unsigned() => {
-                let const_pair = spec.vec_invariants.iter().find_map(|&(k, r)| match r {
-                    InvariantRef::Const(c) if k == b => Some((a, b, c, true)),
-                    InvariantRef::Const(c) if k == a => Some((b, a, c, false)),
-                    _ => None,
-                });
+                extra_cmp_vecs += 1;
+                let const_pair = vec_const(b)
+                    .map(|c| (a, b, c, true))
+                    .or_else(|| vec_const(a).map(|c| (b, a, c, false)));
                 if let Some((_, c_nid, c, const_is_rhs)) = const_pair
                     && let Some((_, sign_bit, biased)) =
                         super::super::simd_match_cmp::unsigned_cmp_bias(
@@ -617,21 +883,15 @@ pub(in crate::asm::isle) fn build_lower_plan(
                 {
                     cmp_bias_consts.push(sign_bit);
                     cmp_bias_consts.push(biased);
-                    if const_uses.get(&c_nid).copied().unwrap_or(0) <= 1 {
-                        skip_const_nodes.insert(c_nid);
-                    }
+                    maybe_skip(c_nid);
                 }
             }
             Op::Select { cond, f_val, .. }
-                if matches!(func.nodes[cond].op, Op::Cmp(..))
-                    && spec
-                        .vec_invariants
-                        .iter()
-                        .any(|&(k, r)| k == f_val && matches!(r, InvariantRef::Const(0))) =>
+                if !spec.elem_ty.is_float()
+                    && matches!(func.nodes[cond].op, Op::Cmp(..))
+                    && vec_const(f_val) == Some(0) =>
             {
-                if const_uses.get(&f_val).copied().unwrap_or(0) <= 1 {
-                    skip_const_nodes.insert(f_val);
-                }
+                maybe_skip(f_val);
             }
             _ => {}
         }
@@ -646,24 +906,12 @@ pub(in crate::asm::isle) fn build_lower_plan(
     for c in cmp_bias_consts.into_iter().chain(extra_byte_masks) {
         const_vecs.entry(c).or_insert(PhysReg::vec(0));
     }
-    let multistep_widens = spec
-        .vec_body_eval_order
-        .iter()
-        .filter(|&&bn| needs_multistep_widen(func, bn, spec.elem_ty))
-        .count() as u8;
     if multistep_widens > 0 {
         const_vecs.entry(0).or_insert(PhysReg::vec(0));
     }
 
-    let fixed_vecs = (inv_gprs.len() + const_vecs.len()) as u8;
-    let extra_cmp_vecs = if spec.elem_ty.is_unsigned() {
-        spec.vec_body_eval_order
-            .iter()
-            .filter(|&&bn| matches!(func.nodes[bn].op, Op::Cmp(..)))
-            .count() as u8
-    } else {
-        0
-    };
+    let reserved_vecs = used_vecs.iter().filter(|&&u| u).count() as u8;
+    let fixed_vecs = reserved_vecs + (inv_gprs.len() + const_vecs.len()) as u8;
     let stride2_extra = if matches!(
         spec.kind,
         LoopKind::Map {
@@ -680,11 +928,7 @@ pub(in crate::asm::isle) fn build_lower_plan(
         + multistep_widens * 3
         + stride2_extra)
         .max(1);
-    let acc_needed = if matches!(spec.kind, LoopKind::Reduction { .. }) {
-        4u8
-    } else {
-        0u8
-    };
+    let acc_needed = if is_red { 4u8 } else { 0u8 };
     let mut unroll_factor = if acc_needed + fixed_vecs + body_need <= MAX_SAFE_VEC {
         4usize
     } else {
@@ -712,34 +956,26 @@ pub(in crate::asm::isle) fn build_lower_plan(
         }
     }
 
-    let mut next_vec = 0u8;
     let mut alloc_vec = || -> Option<PhysReg> {
-        if next_vec >= MAX_SAFE_VEC {
-            return None;
-        }
-        let v = PhysReg::vec(next_vec);
-        next_vec += 1;
-        Some(v)
+        let idx = (0..MAX_SAFE_VEC as usize).find(|&i| !used_vecs[i])?;
+        used_vecs[idx] = true;
+        Some(PhysReg::vec(idx as u8))
     };
 
-    let v_accs = if matches!(spec.kind, LoopKind::Reduction { .. }) {
+    let v_accs = if is_red {
         let a0 = alloc_vec()?;
-        if unroll_factor == 1 {
-            [a0, a0, a0, a0]
-        } else if unroll_factor == 2 {
-            let a1 = alloc_vec()?;
-            [a0, a1, a0, a1]
+        let a1 = if unroll_factor > 1 { alloc_vec()? } else { a0 };
+        let [a2, a3] = if unroll_factor > 2 {
+            [alloc_vec()?, alloc_vec()?]
         } else {
-            let a1 = alloc_vec()?;
-            [a0, a1, alloc_vec()?, alloc_vec()?]
-        }
+            [a0, a1]
+        };
+        [a0, a1, a2, a3]
     } else {
         [PhysReg::vec(0); 4]
     };
 
-    let mut inv_vecs = BTreeMap::new();
-    for (&body_nid, &gpr) in &inv_gprs {
-        let _ = gpr;
+    for &body_nid in inv_gprs.keys() {
         inv_vecs.insert(body_nid, alloc_vec()?);
     }
     let const_keys: Vec<i64> = const_vecs.keys().copied().collect();
@@ -747,6 +983,10 @@ pub(in crate::asm::isle) fn build_lower_plan(
         const_vecs.insert(c, alloc_vec()?);
     }
 
+    let next_vec = used_vecs
+        .iter()
+        .rposition(|&u| u)
+        .map_or(0, |p| (p + 1) as u8);
     if next_vec + body_need > MAX_SAFE_VEC {
         return None;
     }
@@ -769,7 +1009,7 @@ pub(in crate::asm::isle) fn build_lower_plan(
         r_lim,
         r_vec_lim,
         r_acc,
-        tmp_gpr_start,
+        tmp_reserved_mask,
         inv_gprs,
         inv_vecs,
         const_vecs,
@@ -779,203 +1019,4 @@ pub(in crate::asm::isle) fn build_lower_plan(
         body_eval_order: spec.vec_body_eval_order.clone(),
         shifted_bufs,
     })
-}
-
-fn is_positive_bound_guard_rec(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-    depth: usize,
-) -> bool {
-    if depth >= 8 {
-        return false;
-    }
-    if expect_pos_on_true && let Op::BitAnd(a, b) = func.nodes[pred].op {
-        return is_positive_bound_guard_rec(func, a, true, depth + 1)
-            && is_positive_bound_guard_rec(func, b, true, depth + 1);
-    }
-    let Op::Cmp(kind, lhs, rhs) = func.nodes[pred].op else {
-        return false;
-    };
-    let lhs_c = const_int_val(func, lhs);
-    let rhs_c = const_int_val(func, rhs);
-    if expect_pos_on_true {
-        matches!(
-            (kind, lhs_c, rhs_c),
-            (CmpKind::Ugt | CmpKind::Gt | CmpKind::Ne, _, Some(0))
-                | (CmpKind::Ult | CmpKind::Lt | CmpKind::Ne, Some(0), _)
-                | (CmpKind::Ge, _, Some(1))
-                | (CmpKind::Le, Some(1), _)
-        )
-    } else {
-        matches!(
-            (kind, lhs_c, rhs_c),
-            (CmpKind::Ule | CmpKind::Le | CmpKind::Eq, _, Some(0))
-                | (CmpKind::Uge | CmpKind::Ge | CmpKind::Eq, Some(0), _)
-        )
-    }
-}
-
-pub(super) fn is_empty_guard_candidate(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-) -> bool {
-    is_empty_guard_candidate_rec(func, pred, expect_pos_on_true, 0)
-}
-
-fn is_empty_guard_candidate_rec(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-    depth: usize,
-) -> bool {
-    if depth >= 8 {
-        return false;
-    }
-    if expect_pos_on_true && let Op::BitAnd(a, b) = func.nodes[pred].op {
-        return is_empty_guard_candidate_rec(func, a, true, depth + 1)
-            && is_empty_guard_candidate_rec(func, b, true, depth + 1);
-    }
-    is_positive_bound_guard_rec(func, pred, expect_pos_on_true, depth)
-        || matches!(
-            (&func.nodes[pred].op, expect_pos_on_true),
-            (
-                Op::Cmp(
-                    CmpKind::Ult | CmpKind::Lt | CmpKind::Ugt | CmpKind::Gt,
-                    _,
-                    _
-                ),
-                true,
-            ) | (
-                Op::Cmp(
-                    CmpKind::Ule | CmpKind::Le | CmpKind::Uge | CmpKind::Ge,
-                    _,
-                    _
-                ),
-                false,
-            )
-        )
-}
-
-pub(in crate::asm::isle) fn empty_guard_matches(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-    i_init: InvariantRef,
-    bound: InvariantRef,
-    cmp_kind: CmpKind,
-    ctx: &OuterContext,
-) -> bool {
-    let resolve = |n: NodeId| resolve_invariant(func, n, ctx);
-    empty_guard_matches_rec(
-        func,
-        pred,
-        expect_pos_on_true,
-        i_init,
-        bound,
-        cmp_kind,
-        &resolve,
-        0,
-    )
-}
-
-pub(super) fn empty_guard_matches_fn(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-    i_init: InvariantRef,
-    bound: InvariantRef,
-    cmp_kind: CmpKind,
-    resolve: &dyn Fn(NodeId) -> Option<InvariantRef>,
-) -> bool {
-    empty_guard_matches_rec(
-        func,
-        pred,
-        expect_pos_on_true,
-        i_init,
-        bound,
-        cmp_kind,
-        resolve,
-        0,
-    )
-}
-
-fn empty_guard_matches_rec(
-    func: &Function,
-    pred: NodeId,
-    expect_pos_on_true: bool,
-    i_init: InvariantRef,
-    bound: InvariantRef,
-    cmp_kind: CmpKind,
-    resolve: &dyn Fn(NodeId) -> Option<InvariantRef>,
-    depth: usize,
-) -> bool {
-    if depth >= 8 {
-        return false;
-    }
-    if expect_pos_on_true && let Op::BitAnd(a, b) = func.nodes[pred].op {
-        return empty_guard_matches_rec(func, a, true, i_init, bound, cmp_kind, resolve, depth + 1)
-            && empty_guard_matches_rec(func, b, true, i_init, bound, cmp_kind, resolve, depth + 1);
-    }
-    if matches!(i_init, InvariantRef::Const(0))
-        && is_positive_bound_guard_rec(func, pred, expect_pos_on_true, depth)
-    {
-        return true;
-    }
-    let Op::Cmp(ck, lhs, rhs) = func.nodes[pred].op else {
-        return false;
-    };
-    let (pred_signed, l, r) = match (expect_pos_on_true, ck) {
-        (true, CmpKind::Ult) | (false, CmpKind::Uge) => (false, lhs, rhs),
-        (true, CmpKind::Ugt) | (false, CmpKind::Ule) => (false, rhs, lhs),
-        (true, CmpKind::Lt) | (false, CmpKind::Ge) => (true, lhs, rhs),
-        (true, CmpKind::Gt) | (false, CmpKind::Le) => (true, rhs, lhs),
-        _ => return false,
-    };
-    if (cmp_kind == CmpKind::Lt) != pred_signed {
-        return false;
-    }
-    resolve(l) == Some(i_init) && resolve(r) == Some(bound)
-}
-
-pub(in crate::asm::isle) fn match_empty_skip_gamma(
-    func: &Function,
-    inner_g: NodeId,
-    allow_cold_in_loop_br: bool,
-) -> Option<(RegionId, NodeId, Option<i64>, bool, NodeId)> {
-    let Op::Gamma { pred, branches, .. } = &func.nodes[inner_g].op else {
-        return None;
-    };
-    if branches.len() != 2 {
-        return None;
-    }
-    let br0 = branches[0];
-    let br1 = branches[1];
-    let (empty_br, loop_br, expect_pos_on_true) = match (
-        region_contains_theta(func, br0),
-        region_contains_theta(func, br1),
-    ) {
-        (false, true) => (br0, br1, true),
-        (true, false) => (br1, br0, false),
-        _ => return None,
-    };
-    if region_has_host_effect(func, empty_br)
-        || !is_empty_guard_candidate(func, *pred, expect_pos_on_true)
-    {
-        return None;
-    }
-    let (empty_val, _) = empty_branch_const_val(func, empty_br)?;
-    if !allow_cold_in_loop_br && region_has_host_effect(func, loop_br) {
-        return None;
-    }
-    if func.regions[loop_br].nodes.iter().any(|&n| {
-        matches!(func.nodes[n].op, Op::Div(..) | Op::Rem(..))
-            || (matches!(func.nodes[n].op, Op::SafetyAssert { .. })
-                && !is_discharged_safety_assert(func, &func.nodes[n].op))
-    }) {
-        return None;
-    }
-    let theta_node = collect_single_theta(func, loop_br, allow_cold_in_loop_br)?;
-    Some((loop_br, theta_node, empty_val, expect_pos_on_true, *pred))
 }

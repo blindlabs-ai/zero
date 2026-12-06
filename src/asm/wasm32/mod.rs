@@ -153,6 +153,13 @@ impl WasmBuilder {
                 pi += 1;
             }
             if lf.buf_dyn_len.get(b).copied().unwrap_or(false) {
+                if let Some(&len_pr) = lf.reg_map.buf_len_regs.get(&(b as u8)) {
+                    let mut v = Vec::new();
+                    lget(&mut v, pi);
+                    v.push(0xAD);
+                    lset(&mut v, self.gpr(len_pr));
+                    self.emit_bytes(&v, noop.clone(), None);
+                }
                 pi += 1;
             }
         }
@@ -169,7 +176,7 @@ impl WasmBuilder {
 
     fn emit_lowered_op(&mut self, lf: &LoweredFunction, flags: [bool; 4], instr: &LoweredInstr) {
         let [loop_hdr, last_b, last_i, next_loop] = flags;
-        let (sn, wop, mut v) = (instr.source_node, instr.witness_op.clone(), Vec::new());
+        let (sn, mut wop, mut v) = (instr.source_node, instr.witness_op.clone(), Vec::new());
         let ci = cls_idx(instr.class);
         match &instr.op {
             LoweredOp::Mov { dst, src } => {
@@ -209,9 +216,27 @@ impl WasmBuilder {
             | LoweredOp::BranchlessLsbXor { .. }
             | LoweredOp::SimdConstMask { .. } => v.push(0x01),
             LoweredOp::SliceLen { dst, buf } => {
-                let lanes = lf.buf_lanes.get(usize::from(*buf)).copied().unwrap_or(0);
-                c64(&mut v, i64::from(lanes));
-                lset(&mut v, self.gpr(*dst));
+                if let Some(lanes) = crate::asm::backend_common::slice_len_imm(lf, *buf, &wop) {
+                    c64(&mut v, lanes);
+                    lset(&mut v, self.gpr(*dst));
+                    wop = MachineOp::Mov {
+                        dst: *dst,
+                        src: MachineOperand::Imm(lanes),
+                    };
+                } else if let Some(&len_pr) = lf.reg_map.buf_len_regs.get(buf) {
+                    if *dst == len_pr {
+                        return;
+                    }
+                    lget(&mut v, self.gpr(len_pr));
+                    lset(&mut v, self.gpr(*dst));
+                    wop = MachineOp::Mov {
+                        dst: *dst,
+                        src: MachineOperand::Reg(len_pr),
+                    };
+                } else {
+                    c64(&mut v, 0);
+                    lset(&mut v, self.gpr(*dst));
+                }
             }
             LoweredOp::Load {
                 dst,

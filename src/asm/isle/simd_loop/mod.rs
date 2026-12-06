@@ -9,6 +9,7 @@ mod cold_prefix;
 #[path = "../simd_loop_const_copy.rs"]
 mod const_copy;
 mod detect;
+mod empty_guard;
 mod offset_plan;
 mod plan;
 
@@ -27,11 +28,11 @@ pub(crate) use detect::region_any_op;
 pub(in crate::asm::isle) use detect::{
     find_outer_loop_gamma, is_discharged_safety_assert, node_range_in_region,
 };
+pub(in crate::asm::isle) use empty_guard::{empty_guard_matches, match_empty_skip_gamma};
 pub(in crate::asm::isle) use plan::{
-    build_lower_plan, collect_theta_body_dag, empty_guard_matches, map_load_access_ok,
-    match_empty_skip_gamma, resolve_invariant,
+    build_lower_plan, collect_theta_body_dag, map_load_access_ok, resolve_invariant,
 };
-pub(super) use plan::{byte_shift_mask, needs_multistep_widen};
+pub(super) use plan::{byte_shift_mask, match_f32_minmax_select, needs_multistep_widen};
 
 pub(super) const MAX_SAFE_GPR: u8 = 13;
 pub(super) const MAX_SAFE_VEC: u8 = 13;
@@ -125,7 +126,7 @@ pub(super) struct LowerPlan {
     pub(super) r_lim: PhysReg,
     pub(super) r_vec_lim: PhysReg,
     pub(super) r_acc: Option<PhysReg>,
-    pub(super) tmp_gpr_start: u8,
+    pub(super) tmp_reserved_mask: u16,
     pub(super) inv_gprs: BTreeMap<NodeId, PhysReg>,
     pub(super) inv_vecs: BTreeMap<NodeId, PhysReg>,
     pub(super) const_vecs: BTreeMap<i64, PhysReg>,
@@ -134,6 +135,25 @@ pub(super) struct LowerPlan {
     pub(super) next_free_vec: u8,
     pub(super) body_eval_order: Vec<NodeId>,
     pub(super) shifted_bufs: Vec<(u8, PhysReg, offset_plan::ShiftedBufSpec)>,
+}
+
+impl LowerPlan {
+    pub(super) fn first_tmp_gpr(&self) -> Option<PhysReg> {
+        (0..MAX_SAFE_GPR)
+            .find(|&g| (self.tmp_reserved_mask & (1u16 << g)) == 0)
+            .map(PhysReg::gpr)
+    }
+}
+
+pub(super) fn alloc_free_gpr(next_g: &mut u8, reserved_mask: u16) -> Option<PhysReg> {
+    while *next_g < MAX_SAFE_GPR {
+        let g = *next_g;
+        *next_g += 1;
+        if (reserved_mask & (1u16 << g)) == 0 {
+            return Some(PhysReg::gpr(g));
+        }
+    }
+    None
 }
 
 pub(super) struct ThetaDagCollectCtx<'a> {

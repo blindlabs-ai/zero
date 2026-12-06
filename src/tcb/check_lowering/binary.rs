@@ -9,8 +9,10 @@ use crate::ir::{
 };
 
 use super::fail_bin;
+use super::scratch_frame::{decode_modrm_sib_disp, scan_legacy_rex};
 use super::vex::{
-    check_vex_group, check_vex_insn, is_packed_vfmadd231ps, is_scalar_f32_fma, modrm_tail_len,
+    check_vex_group, check_vex_insn, decode_vex_evex, is_packed_f32x8_fma_insn,
+    is_packed_vfmadd231ps, is_scalar_f32_fma, modrm_tail_len,
 };
 
 fn check_x86_64_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String> {
@@ -21,19 +23,7 @@ fn check_x86_64_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String> {
         return check_vex_insn(op, slice);
     }
 
-    let mut pos = 0usize;
-    let mut has_legacy_prefix = false;
-    while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
-        has_legacy_prefix = true;
-        pos += 1;
-    }
-    let rex = match slice.get(pos) {
-        Some(&b) if (0x40..=0x4F).contains(&b) => {
-            pos += 1;
-            Some(b)
-        }
-        _ => None,
-    };
+    let (mut pos, has_legacy_prefix, _, rex) = scan_legacy_rex(slice);
     let opc = *slice
         .get(pos)
         .ok_or_else(|| "missing x86_64 opcode".to_owned())?;
@@ -143,13 +133,7 @@ fn x86_has_simd_prefix(slice: &[u8]) -> bool {
 }
 
 fn decode_rsp_disp_bytes(slice: &[u8], expected_opcode: &[u8]) -> Result<i32, String> {
-    let mut pos = 0usize;
-    while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
-        pos += 1;
-    }
-    if matches!(slice.get(pos), Some(&b) if (0x40..=0x4F).contains(&b)) {
-        pos += 1;
-    }
+    let (mut pos, _, _, rex_opt) = scan_legacy_rex(slice);
     let opc = *slice
         .get(pos)
         .ok_or_else(|| "missing stack spill opcode".to_owned())?;
@@ -157,48 +141,17 @@ fn decode_rsp_disp_bytes(slice: &[u8], expected_opcode: &[u8]) -> Result<i32, St
         return Err(format!("unexpected stack spill opcode {opc:#04x}"));
     }
     pos += 1;
-    let modrm = *slice
-        .get(pos)
-        .ok_or_else(|| "missing spill ModRM".to_owned())?;
-    pos += 1;
-    let md = modrm >> 6;
-    let rm = modrm & 7;
-    if md == 3 || rm != 4 {
-        return Err("stack spill must address [rsp + disp] via SIB".to_owned());
+    let rex = rex_opt.unwrap_or(0);
+    let (hw_base, hw_index, _, disp, consumed) =
+        decode_modrm_sib_disp(&slice[pos..], (rex >> 1) & 1, rex & 1, false)?;
+    if pos + consumed != slice.len() || hw_base != 4 || hw_index.is_some() {
+        return Err("stack spill must address [rsp + disp] via SIB with no index".to_owned());
     }
-    let sib = *slice
-        .get(pos)
-        .ok_or_else(|| "missing spill SIB".to_owned())?;
-    pos += 1;
-    if (sib & 7) != 4 || ((sib >> 3) & 7) != 4 {
-        return Err("stack spill SIB must use rsp base with no index".to_owned());
-    }
-    match md {
-        0 => Ok(0),
-        1 => {
-            let d = *slice
-                .get(pos)
-                .ok_or_else(|| "missing spill disp8".to_owned())?;
-            Ok(i32::from(d as i8))
-        }
-        2 => {
-            let raw = slice
-                .get(pos..pos + 4)
-                .ok_or_else(|| "missing spill disp32".to_owned())?;
-            Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-        }
-        _ => Err("invalid ModRM mode for stack spill".to_owned()),
-    }
+    Ok(disp)
 }
 
 fn decode_f7_subop(slice: &[u8]) -> Option<u8> {
-    let mut pos = 0usize;
-    while matches!(slice.get(pos), Some(0x66 | 0xF2 | 0xF3)) {
-        pos += 1;
-    }
-    if matches!(slice.get(pos), Some(&b) if (0x40..=0x4F).contains(&b)) {
-        pos += 1;
-    }
+    let (pos, _, _, _) = scan_legacy_rex(slice);
     if *slice.get(pos)? != 0xF7 {
         return None;
     }
@@ -471,6 +424,15 @@ pub(super) fn check_block_control_flow(
                     if !ok {
                         return Err(fail_bin(
                             "x86_64 scalar f32 SimdFma group missing vfmadd*ss (map=2, pp=1, l=0, w=0, 0x99|0xA9|0xB9)",
+                        ));
+                    }
+                } else if *elem_ty == ElemTy::F32 && *lanes == 8 {
+                    if !group
+                        .iter()
+                        .any(|s| matches!(decode_vex_evex(s), Ok(v) if is_packed_f32x8_fma_insn(v)))
+                    {
+                        return Err(fail_bin(
+                            "x86_64 packed f32x8 SimdFma group missing VEX3 l=1 vfmadd*ps",
                         ));
                     }
                 } else if !group.iter().any(|s| is_packed_vfmadd231ps(s)) {

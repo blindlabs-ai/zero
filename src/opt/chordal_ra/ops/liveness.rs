@@ -4,6 +4,7 @@ use crate::ir::{Function, NodeId, Op, RegClass};
 use crate::opt::ir_util::collect_region_outer_used_sparse;
 
 use super::super::types::{LivenessCtx, LivenessGraph};
+use super::abi::{classify_buf_len_liveness, root_slice_len_reps};
 use super::region_liveness::compute_region_liveness;
 
 pub(crate) fn build_cmp_lhs_fallbacks(func: &Function) -> Vec<Vec<(NodeId, NodeId)>> {
@@ -142,6 +143,9 @@ pub(crate) fn compute_liveness(
         .into_iter()
         .map(Some)
         .collect();
+    let (_, root_only) = classify_buf_len_liveness(func);
+    let (rep_by_buf, slice_len_rep) = root_slice_len_reps(func, &root_only);
+    let root_reps: Vec<NodeId> = rep_by_buf.values().copied().collect();
     let mut visited = vec![false; func.regions.len()];
     let mut in_live = vec![false; n];
     let mut enclosing_mask = vec![false; n];
@@ -157,6 +161,8 @@ pub(crate) fn compute_liveness(
         enclosing_mask: &mut enclosing_mask,
         mark_stamp: &mut mark_stamp,
         stamp: &mut stamp,
+        slice_len_rep: &slice_len_rep,
+        root_reps: &root_reps,
         graph: &mut graph,
     };
     compute_region_liveness(&mut ctx, func.root_region, &[], 0, 0, None);

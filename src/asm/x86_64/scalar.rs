@@ -233,21 +233,25 @@ impl X86Builder {
             LoweredOp::Mov { .. } => {}
             LoweredOp::SliceLen { dst, buf } => {
                 let d = map_gpr(*dst);
-                if let Some(&lanes) = lf.buf_lanes.get(usize::from(*buf))
-                    && lanes > 0
-                {
-                    self.emit_mov_imm64(d, i64::from(lanes), wop, sn);
+                if let Some(lanes) = crate::asm::backend_common::slice_len_imm(lf, *buf, &wop) {
+                    let imm_wop = MachineOp::Mov {
+                        dst: *dst,
+                        src: MachineOperand::Imm(lanes),
+                    };
+                    self.emit_mov_imm64(d, lanes, imm_wop, sn);
+                } else if let Some(&len_reg) = lf.reg_map.buf_len_regs.get(buf) {
+                    let lr = map_gpr(len_reg);
+                    if d != lr {
+                        let mov_wop = MachineOp::Mov {
+                            dst: *dst,
+                            src: MachineOperand::Reg(len_reg),
+                        };
+                        self.emit_mov_rr(d, lr, mov_wop, sn);
+                    }
                 } else {
-                    let bytes = Self::encode_mem(
-                        &[],
-                        &[0x8B],
-                        d,
-                        self.buf_hw_reg(lf, *buf)?,
-                        None,
-                        -8,
-                        true,
-                    );
-                    self.emit_raw_insn(&bytes, wop, sn);
+                    return Err(crate::asm::backend_common::mal_bin(format!(
+                        "missing RegMap::buf_len_regs entry for dynamic SliceLen buf {buf}"
+                    )));
                 }
             }
             LoweredOp::Load {
