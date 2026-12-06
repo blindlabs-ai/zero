@@ -24,7 +24,9 @@ use self::extract::{
     CurMapArgs, InlineCtx, build_cur_node_map, collect_best_eclasses,
     collect_needed_for_subregions, emit_eclass, emit_inline_structured,
 };
-use self::rules::{PendingRewrite, saturate_region};
+pub use self::rules::{ExtraAegraphRule, ExtraRulePattern, ExtraRuleRhs};
+use self::rules::{PendingRewrite, saturate_region_with_seed_and_rules};
+pub use crate::opt::commutator::canonical_struct_hash;
 
 const MAX_SAT_ROUNDS: usize = 8;
 const MAX_ECLASSES_PER_REGION: usize = 4096;
@@ -88,6 +90,20 @@ pub fn optimize_function(
     })
 }
 
+pub fn optimize_function_with_seed(
+    func: &Function,
+    fix: &FunctionFixpoint,
+    seed: u64,
+    extra_rules: &[ExtraAegraphRule],
+) -> Result<OptimizedFunction, DangerSignal> {
+    func.validate()?;
+    let m = optimize_function_seeded_inner(func, fix, Some(seed), extra_rules)?;
+    Ok(OptimizedFunction {
+        func: m.func,
+        trace: m.trace,
+    })
+}
+
 pub(crate) fn optimize_function_with_map(
     func: &Function,
     fix: &FunctionFixpoint,
@@ -99,6 +115,15 @@ pub(crate) fn optimize_function_with_map(
 pub(crate) fn optimize_function_with_map_prevalidated(
     func: &Function,
     fix: &FunctionFixpoint,
+) -> Result<MappedOptimizedFunction, DangerSignal> {
+    optimize_function_seeded_inner(func, fix, None, &[])
+}
+
+fn optimize_function_seeded_inner(
+    func: &Function,
+    fix: &FunctionFixpoint,
+    sat_seed: Option<u64>,
+    extra_rules: &[ExtraAegraphRule],
 ) -> Result<MappedOptimizedFunction, DangerSignal> {
     let mut out = Function::new(func.name.clone());
     out.params = func.params.clone();
@@ -149,6 +174,8 @@ pub(crate) fn optimize_function_with_map_prevalidated(
             trace: &mut trace,
             in_to_pre_out: &mut in_to_pre_out,
             pre_out_to_in: &mut pre_out_to_in,
+            sat_seed,
+            extra_rules,
         };
         optimize_region_into(&mut octx, func.root_region, out_root, &outer_map)?;
     }
@@ -195,6 +222,8 @@ pub(super) struct OptCtx<'a, 'b> {
     pub(super) trace: &'b mut RewriteTrace,
     pub(super) in_to_pre_out: &'b mut BTreeMap<NodeId, NodeId>,
     pub(super) pre_out_to_in: &'b mut BTreeMap<NodeId, NodeId>,
+    pub(super) sat_seed: Option<u64>,
+    pub(super) extra_rules: &'a [ExtraAegraphRule],
 }
 
 impl OptCtx<'_, '_> {
@@ -216,6 +245,8 @@ impl OptCtx<'_, '_> {
             trace: self.trace,
             in_to_pre_out: self.in_to_pre_out,
             pre_out_to_in: self.pre_out_to_in,
+            sat_seed: self.sat_seed,
+            extra_rules: self.extra_rules,
         }
     }
 
@@ -605,7 +636,7 @@ pub(super) fn optimize_region_into(
         }
     }
 
-    saturate_region(
+    saturate_region_with_seed_and_rules(
         &mut eg,
         old_func,
         fix,
@@ -614,6 +645,8 @@ pub(super) fn optimize_region_into(
         reg_guards,
         all_guard_nodes,
         &mut pending_rewrites,
+        ctx.sat_seed,
+        ctx.extra_rules,
     );
     let best = eg.extract_best();
     let mut needed = BTreeSet::new();

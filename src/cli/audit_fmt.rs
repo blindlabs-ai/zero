@@ -4,6 +4,7 @@ use crate::audit::catalyze::{json_escape, md_cell};
 use crate::audit::{CatalyzeReport, DepGraphReport, LintReport};
 use crate::cli::bench_h2h::H2hFormat;
 use crate::cli::closed_loop::ClosedLoopAuditReport;
+use crate::cli::offload_tier::{AuditOffloadSummary, OffloadTier};
 use crate::ir::LoopSelectorId;
 use crate::tv::FuzzTvReport;
 use std::collections::BTreeMap;
@@ -431,4 +432,121 @@ pub fn format_closed_loop_audit_report(rep: &ClosedLoopAuditReport, format: H2hF
             out
         }
     }
+}
+
+/// Formats [`AuditOffloadSummary`] as developer text or structured JSON.
+#[must_use]
+pub fn format_honest_audit(s: &AuditOffloadSummary, json: bool) -> String {
+    if json {
+        let ct: Vec<String> = s.ct_findings.iter().map(|x| json_escape(x)).collect();
+        let zb: Vec<String> = s
+            .zipf_blockers
+            .iter()
+            .map(|b| {
+                format!(
+                    "{{\"kind\":{},\"count\":{},\"weight\":{}}}",
+                    json_escape(b.code),
+                    b.count,
+                    b.total_weight
+                )
+            })
+            .collect();
+        let recs: Vec<String> = s
+            .records
+            .iter()
+            .filter_map(|r| {
+                r.assessment
+                    .as_ref()
+                    .filter(|a| {
+                        matches!(
+                            a.tier,
+                            OffloadTier::NativeElf | OffloadTier::Avx2OffloadRecommended
+                        )
+                    })
+                    .map(|a| {
+                        format!(
+                            "{{\"file\":{},\"fn_name\":{},\"line\":{},\"tier\":{},\"predicted_speedup\":{:.2},\"direct_insns\":{},\"code_len\":{},\"reason\":{}}}",
+                            json_escape(&r.file),
+                            json_escape(&r.fn_name),
+                            r.line,
+                            json_escape(r.tier.as_str()),
+                            a.predicted_speedup,
+                            a.direct_insns,
+                            a.code_len,
+                            json_escape(a.reason)
+                        )
+                    })
+            })
+            .collect();
+        return format!(
+            "{{\"path\":{},\"files\":{},\"loc\":{},\"loc_per_sec\":{},\"wall_us\":{},\"total_fns\":{},\"fe_lowered_fns\":{},\"audited_safe\":{},\"native_elf\":{},\"avx2_offload_recommended\":{},\"eligible_avx2_kernels\":{},\"host_shell\":{},\"rejected_fns\":{},\"censored_fns\":{},\"safety_discharged\":{},\"safety_flagged\":{},\"safety_errors\":{},\"safety_warnings\":{},\"ct_audited\":{},\"ct_passed\":{},\"ct_blocked\":{},\"ct_alerts\":{},\"l1i_cap_respected\":{},\"ct_findings\":[{}],\"zipf_blockers\":[{}],\"offload_records\":[{}]}}",
+            json_escape(&s.path),
+            s.files,
+            s.loc,
+            s.loc_per_sec,
+            s.wall_us,
+            s.total_fns,
+            s.fe_lowered_fns,
+            s.audited_safe,
+            s.native_elf,
+            s.avx2_offload_recommended,
+            s.avx2_offload_recommended,
+            s.host_shell,
+            s.rejected_fns,
+            s.censored_fns,
+            s.safety_discharged,
+            s.safety_flagged,
+            s.safety_errors,
+            s.safety_warnings,
+            s.ct_audited,
+            s.ct_passed,
+            s.ct_blocked,
+            s.ct_alerts,
+            s.l1i_cap_respected,
+            ct.join(","),
+            zb.join(","),
+            recs.join(",")
+        );
+    }
+    let mut out = format!(
+        "zero audit: path={} files={} loc={} loc_per_sec={} wall_ms={:.2}\n\
+         safety: discharged={} flagged={} (errors={} warnings={} censored={}) l1i_cap={}\n\
+         ct: audited={} passed={} blocked={} alerts={}\n\
+         offload: audited_safe={} native_elf={} avx2_offload_recommended={} eligible_avx2_kernels={} host_shell={} total_fns={} fe_lowered={} rejected={}",
+        s.path,
+        s.files,
+        s.loc,
+        s.loc_per_sec,
+        s.wall_us as f64 / 1_000.0,
+        s.safety_discharged,
+        s.safety_flagged,
+        s.safety_errors,
+        s.safety_warnings,
+        s.censored_fns,
+        s.l1i_cap_respected,
+        s.ct_audited,
+        s.ct_passed,
+        s.ct_blocked,
+        s.ct_alerts,
+        s.audited_safe,
+        s.native_elf,
+        s.avx2_offload_recommended,
+        s.avx2_offload_recommended,
+        s.host_shell,
+        s.total_fns,
+        s.fe_lowered_fns,
+        s.rejected_fns
+    );
+    if !s.zipf_blockers.is_empty() {
+        let p: Vec<String> = s
+            .zipf_blockers
+            .iter()
+            .map(|b| format!("{}={}(w={})", b.code, b.count, b.total_weight))
+            .collect();
+        let _ = write!(out, "\nzipf_blockers: {}", p.join(" "));
+    }
+    for x in &s.ct_findings {
+        let _ = write!(out, "\n  ct_alert: {x}");
+    }
+    out
 }

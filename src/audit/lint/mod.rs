@@ -13,6 +13,7 @@ use std::time::Instant;
 
 pub use perf::{PerfFinding, PerfRule, PerfSeverity};
 pub(crate) use width::infer_fn_shift_lhs_width;
+pub(crate) use width_types::parse_int_ty_width;
 
 use perf::scan_perf_in_fn;
 
@@ -255,6 +256,63 @@ fn parse_standalone_shift_rhs(mlines: &[&str], line_idx: usize, d0: usize) -> Op
         || (ch == b'<' && next2 != Some(b'<'))
         || (ch == b'>' && next2 != Some(b'>'));
     standalone.then_some(sh)
+}
+
+fn is_neg_shift_rhs(mlines: &[&str], line_idx: usize, start: usize) -> bool {
+    let Some(&ml) = mlines.get(line_idx) else {
+        return false;
+    };
+    let b = ml.as_bytes();
+    let n = b.len();
+    let mut p = start;
+    let mut has_paren = false;
+    if b.get(p) == Some(&b'(') {
+        has_paren = true;
+        let Some((np, nc)) = next_non_ws(b, p + 1) else {
+            return false;
+        };
+        if nc != b'-' {
+            return false;
+        }
+        p = np;
+    } else if b.get(p) != Some(&b'-') {
+        return false;
+    }
+    let Some((d0, dc)) = next_non_ws(b, p + 1) else {
+        return false;
+    };
+    if !dc.is_ascii_digit() {
+        return false;
+    }
+    let mut end = d0;
+    while end < n && (b[end].is_ascii_digit() || b[end] == b'_') {
+        end += 1;
+    }
+    if end < n && is_ident_byte(b[end]) {
+        let suf_s = end;
+        while end < n && is_ident_byte(b[end]) {
+            end += 1;
+        }
+        if !is_int_type_suffix(&ml[suf_s..end]) {
+            return false;
+        }
+    }
+    if has_paren {
+        let Some((cp, b')')) = next_non_ws(b, end) else {
+            return false;
+        };
+        end = cp + 1;
+    }
+    match next_non_ws(b, end) {
+        None => true,
+        Some((pos, ch)) => {
+            let next2 = b.get(pos + 1).copied();
+            matches!(ch, b';' | b',' | b')' | b']' | b'}' | b'|' | b'^' | b'&')
+                || (matches!(ch, b'=' | b'!') && next2 == Some(b'='))
+                || (ch == b'<' && next2 != Some(b'<'))
+                || (ch == b'>' && next2 != Some(b'>'))
+        }
+    }
 }
 
 fn is_attr_prefix(b: &[u8], ident_start: usize) -> bool {
@@ -759,6 +817,14 @@ pub fn scan_rust_source_with_opts(file: &str, src: &str, opts: LintOptions) -> L
                                 raw,
                             );
                         }
+                    } else if (c == b'-' || c == b'(') && is_neg_shift_rhs(&mlines, line_idx, d0) {
+                        push(
+                            line_no,
+                            op_col,
+                            Severity::Error,
+                            LintKind::ShiftOverflow,
+                            raw,
+                        );
                     }
                 }
             } else if b[i] == b'/' || b[i] == b'%' {

@@ -312,7 +312,7 @@ pub(crate) fn parse_type_shape(
                     st @ ExprShape::Struct(_) => st,
                     _ => ExprShape::Unknown,
                 },
-                "Option" | "Wrapping" | "Saturating" | "Cell" | "UnsafeCell" => {
+                "Option" | "Wrapping" | "Saturating" | "Cell" | "UnsafeCell" | "NonZero" => {
                     parse_type_shape(toks, is, ie, globals)
                 }
                 "Result" => {

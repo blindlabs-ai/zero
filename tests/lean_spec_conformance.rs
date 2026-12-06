@@ -135,6 +135,9 @@ fn spec_file_digest_axioms_and_theorems_locked() {
         "theorem assoc_monoid_chunk_fold_eq",
         "theorem assoc_monoid_sub_knockout",
         "theorem branchless_ascii_or_sound",
+        "theorem disjoint_mem_slice_commute_sound",
+        "theorem overlapping_mem_slice_not_commute",
+        "theorem host_io_barrier_not_commute",
     ] {
         assert!(
             axioms_src.contains(thm),

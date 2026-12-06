@@ -265,6 +265,9 @@ pub(super) fn check_side_condition(
                 ));
             }
         }
+        SideCondition::DisjointAliasSlices { .. } => {
+            super::alias_slice::check_disjoint_slices_cond(func, region_id, node, cond)?;
+        }
     }
     Ok(())
 }

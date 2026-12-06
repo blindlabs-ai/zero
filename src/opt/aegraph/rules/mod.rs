@@ -9,6 +9,7 @@ use crate::ir::{
     SideCondition, ValueDomain,
 };
 use crate::opt::fixpoint::FunctionFixpoint;
+use crate::tv::fuzz_rvsdg::SplitMix64;
 
 use super::egraph::{EClassId, EGraph, ENode};
 use super::{MAX_ECLASSES_PER_REGION, MAX_SAT_ROUNDS};
@@ -45,6 +46,29 @@ impl RhsTree {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraRulePattern {
+    AddAny,
+    SubAny,
+    MulConst(i64),
+    AddOfMulConst(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraRuleRhs {
+    KeepLhs,
+    KeepRhs,
+    ConstInt(i64),
+    ShiftLeftConst(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtraAegraphRule {
+    pub pattern: ExtraRulePattern,
+    pub rhs: ExtraRuleRhs,
+    pub subsume: bool,
+}
+
 pub(super) struct RewriteAction {
     pub(super) lhs: EClassId,
     pub(super) rhs_tree: Option<(ElemTy, ValueDomain, RhsTree)>,
@@ -52,6 +76,8 @@ pub(super) struct RewriteAction {
     pub(super) axiom: AxiomId,
     pub(super) before_node: Option<NodeId>,
     pub(super) side_conditions: Vec<SideCondition>,
+    pub(super) subsume: bool,
+    pub(super) requires_child: Option<EClassId>,
 }
 
 pub(super) struct ActionSink<'a> {
@@ -76,6 +102,8 @@ impl ActionSink<'_> {
             axiom,
             before_node: self.orig,
             side_conditions,
+            subsume: false,
+            requires_child: None,
         });
     }
 
@@ -168,6 +196,135 @@ fn materialize_rhs(
 
 const MAX_REWRITE_ACTIONS_PER_ROUND: usize = 2048;
 
+fn shuffle_slice<T>(rng: &mut SplitMix64, items: &mut [T]) {
+    let len = items.len();
+    for i in (1..len).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+fn match_extra_rules(
+    ctx: &MatchCtx<'_>,
+    cid: EClassId,
+    ty: ElemTy,
+    nd: &ENode,
+    extra_rules: &[ExtraAegraphRule],
+    out: &mut Vec<RewriteAction>,
+) {
+    let ENode::Op(op) = nd else {
+        return;
+    };
+    let orig = ctx.eg.origin(cid);
+    for rule in extra_rules {
+        let (matched, lhs_ec, rhs_ec, mul_x_ec, req_child) = match (rule.pattern, op) {
+            (ExtraRulePattern::AddAny, Op::Add(a, b)) => (true, *a, *b, *a, None),
+            (ExtraRulePattern::SubAny, Op::Sub(a, b)) => (true, *a, *b, *a, None),
+            (ExtraRulePattern::MulConst(k), Op::Mul(a, b)) => {
+                if ctx.eg.const_of(*b) == Some(i128::from(k)) {
+                    (true, *a, *b, *a, None)
+                } else if ctx.eg.const_of(*a) == Some(i128::from(k)) {
+                    (true, *b, *a, *b, None)
+                } else {
+                    (false, cid, cid, cid, None)
+                }
+            }
+            (ExtraRulePattern::AddOfMulConst(k), Op::Add(a, b)) => {
+                let find_mul = |cand: EClassId| -> Option<EClassId> {
+                    let cls = ctx.eg.classes[ctx.eg.find(cand)].as_ref()?;
+                    cls.nodes.iter().find_map(|n| match n {
+                        ENode::Op(Op::Mul(ma, mb))
+                            if ctx.eg.const_of(*ma) == Some(i128::from(k))
+                                || ctx.eg.const_of(*mb) == Some(i128::from(k)) =>
+                        {
+                            Some(cand)
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(m) = find_mul(*a) {
+                    (true, *a, *b, *a, Some(m))
+                } else if let Some(m) = find_mul(*b) {
+                    (true, *b, *a, *b, Some(m))
+                } else {
+                    (false, cid, cid, cid, None)
+                }
+            }
+            _ => (false, cid, cid, cid, None),
+        };
+        if !matched {
+            continue;
+        }
+        let (rhs_tree, rhs_alias) = match rule.rhs {
+            ExtraRuleRhs::KeepLhs => (None, Some(lhs_ec)),
+            ExtraRuleRhs::KeepRhs => (None, Some(rhs_ec)),
+            ExtraRuleRhs::ConstInt(v) => {
+                let cv = ty.cast_i128(i128::from(v));
+                (
+                    Some((ty, ValueDomain::exact(cv), RhsTree::Const(ty, cv as i64))),
+                    None,
+                )
+            }
+            ExtraRuleRhs::ShiftLeftConst(sh) => (
+                Some((
+                    ty,
+                    ctx.eg.domain(cid),
+                    RhsTree::bin(Op::Shl, RhsTree::ec(mul_x_ec), RhsTree::ci(ElemTy::I64, sh)),
+                )),
+                None,
+            ),
+        };
+        out.push(RewriteAction {
+            lhs: cid,
+            rhs_tree,
+            rhs_alias,
+            axiom: AxiomId::CseIdentical,
+            before_node: orig,
+            side_conditions: Vec::new(),
+            subsume: rule.subsume,
+            requires_child: req_child,
+        });
+    }
+}
+
+fn apply_subsume_action(
+    eg: &mut EGraph,
+    act: &RewriteAction,
+    guard_for_lhs: Option<NodeId>,
+    subsumed: &mut BTreeSet<EClassId>,
+) -> bool {
+    let root = eg.find_mut(act.lhs);
+    if subsumed.contains(&root) {
+        return false;
+    }
+    let replacement = if let Some(alias) = act.rhs_alias {
+        let ar = eg.find_mut(alias);
+        eg.classes[ar]
+            .as_ref()
+            .map(|c| c.nodes.clone())
+            .unwrap_or_default()
+    } else if let Some((ty, dom, ref tree)) = act.rhs_tree {
+        let rhs_ec = materialize_rhs(eg, ty, dom, act.before_node, tree, guard_for_lhs.is_none());
+        let rr = eg.find_mut(rhs_ec);
+        eg.classes[rr]
+            .as_ref()
+            .map(|c| c.nodes.clone())
+            .unwrap_or_default()
+    } else {
+        return false;
+    };
+    if replacement.is_empty() {
+        return false;
+    }
+    if let Some(cls) = eg.classes[root].as_mut() {
+        cls.nodes = replacement;
+        cls.no_hashcons = true;
+        subsumed.insert(root);
+        return true;
+    }
+    false
+}
+
 pub(super) fn saturate_region(
     eg: &mut EGraph,
     func: &Function,
@@ -178,7 +335,115 @@ pub(super) fn saturate_region(
     all_guard_nodes: &BTreeSet<NodeId>,
     pending: &mut Vec<PendingRewrite>,
 ) {
+    saturate_region_inner(
+        eg,
+        func,
+        fix,
+        alias_zones,
+        region_id,
+        region_guards,
+        all_guard_nodes,
+        pending,
+        None,
+        &[],
+    );
+}
+
+/// Saturates `eg` for `region_id` while permuting e-class, e-node, and rule
+/// action application order via deterministic `SplitMix64(seed)`.
+pub fn saturate_region_with_seed(
+    eg: &mut EGraph,
+    func: &Function,
+    fix: &FunctionFixpoint,
+    alias_zones: &AliasZoneMap,
+    region_id: RegionId,
+    region_guards: &BTreeMap<NodeId, NodeId>,
+    all_guard_nodes: &BTreeSet<NodeId>,
+    pending: &mut Vec<PendingRewrite>,
+    seed: u64,
+) {
+    saturate_region_inner(
+        eg,
+        func,
+        fix,
+        alias_zones,
+        region_id,
+        region_guards,
+        all_guard_nodes,
+        pending,
+        Some(seed),
+        &[],
+    );
+}
+
+pub(super) fn saturate_region_with_seed_and_rules(
+    eg: &mut EGraph,
+    func: &Function,
+    fix: &FunctionFixpoint,
+    alias_zones: &AliasZoneMap,
+    region_id: RegionId,
+    region_guards: &BTreeMap<NodeId, NodeId>,
+    all_guard_nodes: &BTreeSet<NodeId>,
+    pending: &mut Vec<PendingRewrite>,
+    seed: Option<u64>,
+    extra_rules: &[ExtraAegraphRule],
+) {
+    if extra_rules.is_empty() {
+        if let Some(s) = seed {
+            saturate_region_with_seed(
+                eg,
+                func,
+                fix,
+                alias_zones,
+                region_id,
+                region_guards,
+                all_guard_nodes,
+                pending,
+                s,
+            );
+        } else {
+            saturate_region(
+                eg,
+                func,
+                fix,
+                alias_zones,
+                region_id,
+                region_guards,
+                all_guard_nodes,
+                pending,
+            );
+        }
+        return;
+    }
+    saturate_region_inner(
+        eg,
+        func,
+        fix,
+        alias_zones,
+        region_id,
+        region_guards,
+        all_guard_nodes,
+        pending,
+        seed,
+        extra_rules,
+    );
+}
+
+fn saturate_region_inner(
+    eg: &mut EGraph,
+    func: &Function,
+    fix: &FunctionFixpoint,
+    alias_zones: &AliasZoneMap,
+    region_id: RegionId,
+    region_guards: &BTreeMap<NodeId, NodeId>,
+    all_guard_nodes: &BTreeSet<NodeId>,
+    pending: &mut Vec<PendingRewrite>,
+    seed: Option<u64>,
+    extra_rules: &[ExtraAegraphRule],
+) {
+    let mut rng = seed.map(|s| SplitMix64::new(s ^ 0x9e37_79b9_7f4a_7c15));
     let mut recorded: BTreeSet<(NodeId, AxiomId)> = BTreeSet::new();
+    let mut subsumed: BTreeSet<EClassId> = BTreeSet::new();
     for _ in 0..MAX_SAT_ROUNDS {
         if eg.classes.len() >= MAX_ECLASSES_PER_REGION {
             break;
@@ -192,32 +457,56 @@ pub(super) fn saturate_region(
                 alias_zones,
                 region_id,
             };
-            for idx in 0..eg.classes.len() {
+            let mut class_order: Vec<usize> = (0..eg.classes.len()).collect();
+            if let Some(r) = rng.as_mut() {
+                shuffle_slice(r, &mut class_order);
+            }
+            for idx in class_order {
                 if actions.len() >= MAX_REWRITE_ACTIONS_PER_ROUND {
                     break;
                 }
                 let Some(cls) = eg.classes[idx].as_ref() else {
                     continue;
                 };
-                if cls
-                    .origin_node
-                    .is_some_and(|nid| all_guard_nodes.contains(&nid))
+                if subsumed.contains(&eg.find(idx))
+                    || cls
+                        .origin_node
+                        .is_some_and(|nid| all_guard_nodes.contains(&nid))
                 {
                     continue;
                 }
-                for nd in &cls.nodes {
+                let mut node_order: Vec<usize> = (0..cls.nodes.len()).collect();
+                if let Some(r) = rng.as_mut()
+                    && node_order.len() > 1
+                {
+                    shuffle_slice(r, &mut node_order);
+                }
+                for n_idx in node_order {
                     if actions.len() >= MAX_REWRITE_ACTIONS_PER_ROUND {
                         break;
                     }
+                    let nd = &cls.nodes[n_idx];
                     match_enode(&mctx, idx, cls.ty, nd, &mut actions);
+                    if !extra_rules.is_empty() {
+                        match_extra_rules(&mctx, idx, cls.ty, nd, extra_rules, &mut actions);
+                    }
                 }
             }
         }
+        if let Some(r) = rng.as_mut()
+            && actions.len() > 1
+        {
+            shuffle_slice(r, &mut actions);
+        }
         let mut changed = 0usize;
         for act in actions {
-            if act
-                .before_node
-                .is_some_and(|bn| all_guard_nodes.contains(&bn))
+            if subsumed.contains(&eg.find(act.lhs))
+                || act
+                    .requires_child
+                    .is_some_and(|ch| subsumed.contains(&eg.find(ch)))
+                || act
+                    .before_node
+                    .is_some_and(|bn| all_guard_nodes.contains(&bn))
             {
                 continue;
             }
@@ -245,6 +534,12 @@ pub(super) fn saturate_region(
                 {
                     continue;
                 }
+            }
+            if act.subsume {
+                if apply_subsume_action(eg, &act, guard_for_lhs, &mut subsumed) {
+                    changed += 1;
+                }
+                continue;
             }
             let rhs = if let Some(alias) = act.rhs_alias {
                 alias

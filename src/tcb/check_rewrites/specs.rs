@@ -120,5 +120,9 @@ pub const fn axiom_lean_spec(axiom: AxiomId) -> (&'static str, &'static str) {
             "ZeroAxioms.isle_basis_cost_sound",
             "minimum-cost equivalent ISLE basis rule preserves BitVec semantics",
         ),
+        AxiomId::DisjointSliceCommute => (
+            "ZeroAxioms.disjoint_mem_slice_commute_sound",
+            "non-HostIo MemSliceTokens with ReadOnly/ReadOnly or disjoint alias_group commute",
+        ),
     }
 }

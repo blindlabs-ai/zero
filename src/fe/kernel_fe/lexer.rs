@@ -6,6 +6,20 @@ use crate::ir::ElemTy;
 
 use super::shared;
 
+pub(super) const MAX_FE_NESTING_DEPTH: u16 = 64;
+pub(super) const MAX_MATCH_ARMS: usize = 64;
+
+pub(super) fn check_fe_depth(depth: u16) -> Result<u16, FrontendError> {
+    let next = depth.saturating_add(1);
+    if next > MAX_FE_NESTING_DEPTH {
+        Err(FrontendError::new(format!(
+            "frontend nesting depth exceeded (limit {MAX_FE_NESTING_DEPTH})"
+        )))
+    } else {
+        Ok(next)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Tok {
     Id(String),
@@ -199,19 +213,21 @@ impl<'a> Cur<'a> {
     }
     pub(super) fn else_if(&mut self, skip_let: bool) -> Result<Vec<Tok>, FrontendError> {
         let s = self.pos;
-        let _ = self.eat_k("if");
-        if skip_let && self.eat_k("let") {
-            let _ = self.read_until_top(&["="], &[]);
-            let _ = self.eat_s("=");
-        }
-        self.skip_until_top(false, false);
-        let _ = self.block()?;
-        if self.eat_k("else") {
-            if self.at_k("if") {
-                let _ = self.else_if(skip_let)?;
-            } else {
+        loop {
+            let _ = self.eat_k("if");
+            if skip_let && self.eat_k("let") {
+                let _ = self.read_until_top(&["="], &[]);
+                let _ = self.eat_s("=");
+            }
+            self.skip_until_top(false, false);
+            let _ = self.block()?;
+            if self.eat_k("else") {
+                if self.at_k("if") {
+                    continue;
+                }
                 let _ = self.block()?;
             }
+            break;
         }
         Ok(self.toks[s..self.pos].to_vec())
     }
@@ -512,6 +528,13 @@ pub(super) fn parse_param_list(c: &mut Cur<'_>) -> Result<Vec<(Vec<String>, PTy)
 }
 
 pub(super) fn analyze_type_tokens(toks: &[Tok]) -> PTy {
+    analyze_type_tokens_at(toks, 0)
+}
+
+fn analyze_type_tokens_at(toks: &[Tok], depth: u16) -> PTy {
+    if depth >= MAX_FE_NESTING_DEPTH {
+        return PTy::Opaque;
+    }
     let s = toks
         .iter()
         .position(|t| !matches!(t, Tok::Lifetime))
@@ -531,11 +554,11 @@ pub(super) fn analyze_type_tokens(toks: &[Tok]) -> PTy {
         if inner.first().is_some_and(|x| x.is_sym("["))
             && inner.last().is_some_and(|x| x.is_sym("]"))
         {
-            return parse_slice_or_array(&inner[1..inner.len() - 1], m);
+            return parse_slice_or_array(&inner[1..inner.len() - 1], m, depth + 1);
         }
         if let Some(Tok::Id(id)) = inner.first() {
             if id == "Vec" {
-                return parse_vec_inner(inner, m);
+                return parse_vec_inner(inner, m, depth + 1);
             }
             if inner.len() == 1
                 && let Some(e) = parse_scalar_name(id)
@@ -546,13 +569,13 @@ pub(super) fn analyze_type_tokens(toks: &[Tok]) -> PTy {
         return PTy::Opaque;
     }
     if t[0].is_sym("[") && t.last().is_some_and(|x| x.is_sym("]")) {
-        return parse_slice_or_array(&t[1..t.len() - 1], false);
+        return parse_slice_or_array(&t[1..t.len() - 1], false, depth + 1);
     }
     if t[0].is_sym("(") && t.last().is_some_and(|x| x.is_sym(")")) {
         let elems = split_top_level(&t[1..t.len() - 1], ",")
             .into_iter()
             .filter(|p| !p.is_empty())
-            .map(|p| match analyze_type_tokens(&p) {
+            .map(|p| match analyze_type_tokens_at(&p, depth + 1) {
                 PTy::Scalar(e) => e,
                 _ => ElemTy::I64,
             })
@@ -573,7 +596,7 @@ pub(super) fn analyze_type_tokens(toks: &[Tok]) -> PTy {
         return PTy::NonZero(nz);
     }
     if matches!(t.first(), Some(Tok::Id(id)) if id == "Vec") {
-        return parse_vec_inner(t, true);
+        return parse_vec_inner(t, true, depth + 1);
     }
     PTy::Opaque
 }
@@ -616,7 +639,7 @@ fn parse_scalar_name(id: &str) -> Option<ElemTy> {
     }
 }
 
-fn parse_slice_or_array(inner: &[Tok], m: bool) -> PTy {
+fn parse_slice_or_array(inner: &[Tok], m: bool, depth: u16) -> PTy {
     let (ty_s, len) = match find_top_level_sym(inner, ";") {
         Some(semi) => (
             &inner[..semi],
@@ -627,23 +650,23 @@ fn parse_slice_or_array(inner: &[Tok], m: bool) -> PTy {
         ),
         None => (inner, None),
     };
-    let elem = match analyze_type_tokens(ty_s) {
+    let elem = match analyze_type_tokens_at(ty_s, depth) {
         PTy::Scalar(e) => e,
         _ => ElemTy::I64,
     };
     PTy::Buf(m, elem, len)
 }
 
-fn parse_vec_inner(toks: &[Tok], m: bool) -> PTy {
+fn parse_vec_inner(toks: &[Tok], m: bool, depth: u16) -> PTy {
     let elem = toks
         .iter()
         .position(|t| t.is_sym("<"))
-        .and_then(
-            |lt| match analyze_type_tokens(&toks[lt + 1..toks.len().saturating_sub(1)]) {
+        .and_then(|lt| {
+            match analyze_type_tokens_at(&toks[lt + 1..toks.len().saturating_sub(1)], depth) {
                 PTy::Scalar(e) => Some(e),
                 _ => None,
-            },
-        )
+            }
+        })
         .unwrap_or(ElemTy::I64);
     PTy::Buf(m, elem, None)
 }

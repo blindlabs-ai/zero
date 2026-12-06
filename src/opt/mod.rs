@@ -9,6 +9,7 @@ pub mod batch_lift;
 pub mod chordal_ra;
 mod cold_spill;
 pub mod commutator;
+pub mod effect_relax;
 pub mod fixpoint;
 pub mod frontier;
 pub mod guarded_bailout;
@@ -17,6 +18,7 @@ pub(crate) mod ir_util;
 pub mod leaf_inline;
 pub mod monoid_vec;
 pub mod poc_synth;
+pub mod struct_soa;
 pub mod unroll;
 
 pub use aegraph::{
@@ -26,6 +28,10 @@ pub use aegraph::{
 pub use batch_lift::batch_lift_0d_to_1d;
 pub use chordal_ra::{allocate_module_registers, allocate_registers};
 pub use commutator::{CommutatorAuditReport, run_commutator_audit};
+pub use effect_relax::{
+    extract_callee_effect_summary, make_pure_read, remove_write_effect_disjoint,
+    split_alias_mem_chains,
+};
 pub use fixpoint::{FunctionFixpoint, analyze_function, analyze_module};
 pub use frontier::*;
 pub use guarded_bailout::{
@@ -38,6 +44,7 @@ pub use hot_path_split::{
 };
 pub use monoid_vec::*;
 pub use poc_synth::{SynthesizedPoc, synthesize_poc};
+pub use struct_soa::{detect_strided_aos, rewrite_aos_to_soa};
 pub use unroll::{strip_mine_function, unroll_function};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,7 +104,7 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
     } else {
         None
     };
-    let (split_func, split_fix, split_to_in) = match split {
+    let (mut split_func, mut split_fix, mut split_to_in) = match split {
         Some((s_fn, s_map)) => {
             let mut s_fix = fixpoint::analyze_function_prevalidated(&s_fn)?;
             rebase_local_dbm_hints(&s_fn, &mut s_fix.witness);
@@ -105,6 +112,13 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
         }
         None => (None, None, None),
     };
+    struct_soa::apply_pipeline(
+        func,
+        &pre_fixpoint,
+        &mut split_func,
+        &mut split_fix,
+        &mut split_to_in,
+    )?;
     let work_func = split_func.as_ref().unwrap_or(func);
     let work_fix = split_fix.as_ref().unwrap_or(&pre_fixpoint);
     let opt1 = aegraph::optimize_function_with_map_prevalidated(work_func, work_fix)?;
@@ -652,6 +666,22 @@ fn remap_side_conditions(
                     trip_node: tn,
                 });
             }
+            SideCondition::DisjointAliasSlices {
+                earlier,
+                later,
+                earlier_token,
+                later_token,
+            } => {
+                let e = map_node(*earlier)?;
+                let l = map_node(*later)?;
+                let _ = (in_func.nodes.get(e)?, in_func.nodes.get(l)?);
+                mapped.push(SideCondition::DisjointAliasSlices {
+                    earlier: e,
+                    later: l,
+                    earlier_token: *earlier_token,
+                    later_token: *later_token,
+                });
+            }
             SideCondition::BarrettValid { .. }
             | SideCondition::MersenneValid { .. }
             | SideCondition::ConstTripCount { .. }
@@ -735,6 +765,11 @@ fn step_provenance_valid(
             matches!(before.op, Op::BoundsCheck { .. })
         }
         AxiomId::HostEffectBarrier => matches!(before.op, Op::HostEffect { .. }),
+        AxiomId::DisjointSliceCommute => {
+            !before.op.is_pure()
+                && !matches!(before.op, Op::HostEffect { .. } | Op::SafetyAssert { .. })
+                && !matches!(after.op, Op::HostEffect { .. } | Op::SafetyAssert { .. })
+        }
         AxiomId::StripMineLoop => matches!(before.op, Op::Theta { .. }),
         AxiomId::ColdPathSpill | AxiomId::IsleBasisRule => true,
         AxiomId::CrtMeet

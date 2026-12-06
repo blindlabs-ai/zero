@@ -4,8 +4,8 @@ use crate::fe::FrontendError;
 use crate::ir::{CmpKind, ElemTy, NodeId, Op, RegionId, RegionKind};
 
 use super::super::lexer::{
-    Cur, Tok, extract_pattern_names, is_pure_bool_rhs, split_top_level, split_top_level_range,
-    try_parse_int_pat,
+    Cur, MAX_FE_NESTING_DEPTH, MAX_MATCH_ARMS, Tok, extract_pattern_names, is_pure_bool_rhs,
+    split_top_level, split_top_level_range, try_parse_int_pat,
 };
 use super::super::shared::{emit_theta_projs, new_gamma_pair, range_cmp};
 use super::iter::{bind_chain_pat, bind_slice_legs, chain_min_len};
@@ -24,6 +24,10 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         c: &mut Cur<'_>,
     ) -> Result<PVal, FrontendError> {
+        self.with_depth(|me| me.lower_if_impl(reg, c))
+    }
+
+    fn lower_if_impl(&mut self, reg: RegionId, c: &mut Cur<'_>) -> Result<PVal, FrontendError> {
         c.eat_k("if");
         let (cond, let_pat) = if c.eat_k("let") {
             let pat = c.read_until_top(&["="], &[]);
@@ -115,6 +119,11 @@ impl<'a> PermLowerer<'a> {
         c.req_s("{")?;
         let mut arms = Vec::new();
         while !c.at_s("}") && c.pos < c.toks.len() {
+            if arms.len() >= MAX_MATCH_ARMS {
+                return Err(FrontendError::new(format!(
+                    "match_arms_exceeded: exceeds limit {MAX_MATCH_ARMS}"
+                )));
+            }
             let pat = c.read_until_top(&["=>"], &["if"]);
             let guard = if c.eat_k("if") {
                 Some(c.read_until_top(&["=>"], &[]))
@@ -138,6 +147,22 @@ impl<'a> PermLowerer<'a> {
     }
 
     fn lower_match_arms(
+        &mut self,
+        reg: RegionId,
+        scr_node: NodeId,
+        scr_ty: ElemTy,
+        arms: &[(Vec<Tok>, Option<Vec<Tok>>, Vec<Tok>)],
+    ) -> Result<PVal, FrontendError> {
+        if arms.len() > MAX_MATCH_ARMS {
+            return Err(FrontendError::new(format!(
+                "match_arms_exceeded: {} arms exceeds limit {MAX_MATCH_ARMS}",
+                arms.len()
+            )));
+        }
+        self.with_depth(|me| me.lower_match_arms_impl(reg, scr_node, scr_ty, arms))
+    }
+
+    fn lower_match_arms_impl(
         &mut self,
         reg: RegionId,
         scr_node: NodeId,
@@ -253,6 +278,10 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         c: &mut Cur<'_>,
     ) -> Result<(), FrontendError> {
+        self.with_depth(|me| me.lower_loop_impl(reg, c))
+    }
+
+    fn lower_loop_impl(&mut self, reg: RegionId, c: &mut Cur<'_>) -> Result<(), FrontendError> {
         enum LoopKind {
             ForRange(String, NodeId, ElemTy, NodeId, CmpKind),
             ForSlices {
@@ -604,13 +633,20 @@ impl<'a> PermLowerer<'a> {
     }
 
     pub(super) fn bind_pattern(&mut self, pat: &[Tok], val: PVal, reg: RegionId) {
+        self.bind_pattern_at(pat, val, reg, 0);
+    }
+
+    fn bind_pattern_at(&mut self, pat: &[Tok], val: PVal, reg: RegionId, depth: u16) {
+        if depth >= MAX_FE_NESTING_DEPTH {
+            return;
+        }
         if let PVal::Tuple(items) = &val
             && is_outer_paren_group(pat)
         {
             let slots = split_top_level(&pat[1..pat.len() - 1], ",");
             if slots.len() > 1 {
                 for (slot, item) in slots.iter().zip(items.iter()) {
-                    self.bind_pattern(slot, item.clone(), reg);
+                    self.bind_pattern_at(slot, item.clone(), reg, depth + 1);
                 }
                 return;
             }

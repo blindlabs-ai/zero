@@ -15,9 +15,12 @@ use super::super::types::{AllocTables, SpillResolutionState};
 use super::abi::{compute_static_active, node_reg_class, setup_abi_and_pools};
 use super::liveness::{build_cmp_lhs_fallbacks, compute_liveness};
 use super::spill_bridge::{resolve_gpr_conflict, resolve_vec_conflict, sweep_gpr_conflicts};
+use super::spill_sets::{aligned_frame_bytes_for_slots, apply_spill_set_coalescing};
 use super::theta_moves::{
-    pick_reclaimed_scratch_gpr, record_peaks_and_callee_saved, schedule_theta_back_edges,
+    CycleBreakPlan, CycleBreakTier, pick_reclaimed_scratch_gpr, record_peaks_and_callee_saved,
+    schedule_theta_back_edges,
 };
+use super::theta_split::{SplitBoundaryPlan, split_theta_boundary_live_ranges};
 
 /// Allocates physical registers for every function in `module`.
 pub fn allocate_module_registers(
@@ -38,6 +41,40 @@ pub(crate) fn allocate_registers_prevalidated(
     func: &Function,
     profile: ArchProfile,
 ) -> Result<RegMap, DangerSignal> {
+    let (reg_map, _) = allocate_registers_with_plans(func, profile)?;
+    Ok(reg_map)
+}
+
+/// Performs chordal register allocation and also returns any non-trivial
+/// 3-tier cycle-breaking plans for `Theta` back-edges.
+pub fn allocate_registers_with_plans(
+    func: &Function,
+    profile: ArchProfile,
+) -> Result<(RegMap, Vec<CycleBreakPlan>), DangerSignal> {
+    func.validate()?;
+    allocate_registers_prevalidated_with_plans(func, profile)
+}
+
+/// Splits `Theta`-boundary live ranges when register pressure exceeds `profile`
+/// capacity, then runs chordal register allocation with `SpillSet` coalescing.
+pub fn allocate_registers_with_theta_split(
+    func: &Function,
+    profile: ArchProfile,
+) -> Result<(Function, RegMap, Vec<SplitBoundaryPlan>), DangerSignal> {
+    func.validate()?;
+    let mut split_func = func.clone();
+    let mut plans = split_theta_boundary_live_ranges(&mut split_func, profile);
+    let reg_map = allocate_registers_prevalidated(&split_func, profile)?;
+    for plan in &mut plans {
+        plan.cold_slot = reg_map.stack_slots.get(&plan.orig_node).copied();
+    }
+    Ok((split_func, reg_map, plans))
+}
+
+fn allocate_registers_prevalidated_with_plans(
+    func: &Function,
+    profile: ArchProfile,
+) -> Result<(RegMap, Vec<CycleBreakPlan>), DangerSignal> {
     let mut reg_map = RegMap {
         profile,
         ..RegMap::default()
@@ -156,7 +193,7 @@ pub(crate) fn allocate_registers_prevalidated(
         reg_map.scratch_gpr = pick_reclaimed_scratch_gpr(func, profile, &abi.gpr_pool, &reg_map);
     }
 
-    schedule_theta_back_edges(
+    let mut plans = schedule_theta_back_edges(
         func,
         profile,
         &abi.gpr_pool,
@@ -168,6 +205,31 @@ pub(crate) fn allocate_registers_prevalidated(
     )?;
     record_peaks_and_callee_saved(profile, &mut reg_map);
     finalize_cold_stack_slots(&mut reg_map, &state.spilled, state.spill_scratch_1);
+    let spill_plan =
+        apply_spill_set_coalescing(func, &state.liveness, &state.spilled, &mut reg_map);
+    let mut extra_scratch_slots = 0usize;
+    let mut base_slot = spill_plan.slots_coalesced;
+    for plan in &mut plans {
+        if plan.tier == CycleBreakTier::StackScratch {
+            let slot = u16::try_from(base_slot).unwrap_or(u16::MAX);
+            plan.scratch_slot = Some(slot);
+            for step in &mut plan.steps {
+                match step {
+                    super::theta_moves::CycleMoveStep::SaveToScratch { slot: s, .. }
+                    | super::theta_moves::CycleMoveStep::RestoreFromScratch { slot: s, .. } => {
+                        *s = slot;
+                    }
+                    _ => {}
+                }
+            }
+            base_slot += 1;
+            extra_scratch_slots += 1;
+        }
+    }
+    if extra_scratch_slots > 0 {
+        reg_map.frame_bytes =
+            aligned_frame_bytes_for_slots(spill_plan.slots_coalesced + extra_scratch_slots);
+    }
 
-    Ok(reg_map)
+    Ok((reg_map, plans))
 }

@@ -10,6 +10,7 @@ mod cold_prefix;
 mod const_copy;
 mod detect;
 mod empty_guard;
+mod lcs_emit;
 mod offset_plan;
 mod plan;
 
@@ -29,6 +30,9 @@ pub(in crate::asm::isle) use detect::{
     find_outer_loop_gamma, is_discharged_safety_assert, node_range_in_region,
 };
 pub(in crate::asm::isle) use empty_guard::{empty_guard_matches, match_empty_skip_gamma};
+pub(in crate::asm::isle) use lcs_emit::{
+    ChunkAlloc, LoopEmitCtx, VecChunkState, emit_unrolled_loop_body, resolve_vec_operand,
+};
 pub(in crate::asm::isle) use plan::{
     build_lower_plan, collect_theta_body_dag, map_load_access_ok, resolve_invariant,
 };

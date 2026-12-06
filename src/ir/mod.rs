@@ -29,9 +29,10 @@ pub use lattice::{
 };
 pub use packed_dbm::{AliasZone, AliasZoneMap, CommuteVerdict, PackedDbm, can_commute_ops};
 pub use rvsdg::{
-    BufAccess, BufDecl, ElemTy, Function, HostEffectReplayTable, HostOracle, Node, Op, ParamDecl,
+    AffineEffectGraph, BufAccess, BufDecl, CalleeEffectSummary, EffectAccess, EffectTokenKind,
+    ElemTy, Function, HostEffectReplayTable, HostOracle, MemSliceToken, Node, Op, ParamDecl,
     RecordedHostEffect, RecordingOracle, Region, RegionKind, RvsdgModule, ShadowMemDiff,
-    ZeroStubOracle, reduce_host_writes,
+    ZeroStubOracle, effects_commute, node_slice_token, reduce_host_writes,
 };
 pub use util::{sequentialize_move_pairs, sequentialize_parallel_moves, sha256_bytes, sha256_hex};
 pub use witness::{
@@ -545,6 +546,7 @@ mod tests {
             AxiomId::StripMineLoop,
             AxiomId::ColdPathSpill,
             AxiomId::IsleBasisRule,
+            AxiomId::DisjointSliceCommute,
         ];
         let _conds = [
             SideCondition::StripMineFactor {
@@ -554,6 +556,12 @@ mod tests {
             SideCondition::DisjointStackSlot {
                 slot: 0,
                 frame_bytes: 16,
+            },
+            SideCondition::DisjointAliasSlices {
+                earlier: x,
+                later: fx,
+                earlier_token: MemSliceToken::mut_no_alias(1),
+                later_token: MemSliceToken::read_only(2),
             },
         ];
         let _op = MachineOperand::StackSlot(0);

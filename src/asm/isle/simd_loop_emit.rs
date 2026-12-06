@@ -17,9 +17,10 @@ use super::patterns::{
     node_domain, op_to_alu,
 };
 use super::simd_loop::{
-    CountedLoopChain, CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_VEC,
-    REDUCE_TMP0, REDUCE_TMP1, alloc_free_gpr, build_lower_plan, byte_shift_mask, emit_pack_lane,
-    emit_shuf_tag, emit_widening_load, match_f32_minmax_select, needs_multistep_widen,
+    ChunkAlloc, CountedLoopChain, InvariantRef, LoopEmitCtx, LoopKind, LowerPlan, REDUCE_TMP0,
+    REDUCE_TMP1, StoreSpec, VecChunkState, alloc_free_gpr, build_lower_plan, byte_shift_mask,
+    emit_pack_lane, emit_shuf_tag, emit_unrolled_loop_body, match_f32_minmax_select,
+    resolve_vec_operand,
 };
 use super::simd_loop_scalar::{emit_scalar_epilogue, eval_root_target_masked};
 
@@ -531,46 +532,7 @@ fn emit_single_loop_blocks(
         peak_v: plan.next_free_vec,
     };
     let lane_bytes = (plan.ymm_lanes * usize::from(plan.elem_ty.bytes())) as i32;
-    let extra_cmp = if plan.elem_ty.is_unsigned() {
-        plan.body_eval_order
-            .iter()
-            .filter(|&&bn| matches!(func.nodes[bn].op, Op::Cmp(..)))
-            .count() as u8
-    } else {
-        0
-    };
-    let extra_widen = plan
-        .body_eval_order
-        .iter()
-        .filter(|&&bn| needs_multistep_widen(func, bn, plan.elem_ty))
-        .count() as u8
-        * 3;
-    let extra_stride2 = if matches!(
-        plan.kind,
-        LoopKind::Map {
-            store_stride: 2,
-            ..
-        }
-    ) {
-        4u8
-    } else {
-        0u8
-    };
-    let needed_per_chunk =
-        plan.body_eval_order.len() as u8 + extra_cmp + extra_widen + extra_stride2;
-    for c in 0..plan.unroll_factor {
-        if c > 0 && vec_state.next_v + needed_per_chunk > MAX_SAFE_VEC {
-            vec_state.next_v = plan.next_free_vec;
-        }
-        emit_vec_chunk(
-            env,
-            &mut blocks[b_vec_hdr],
-            (c as i32) * lane_bytes,
-            &mut vec_state,
-            &mut BTreeMap::new(),
-            Some(plan.v_accs[c]),
-        )?;
-    }
+    emit_unrolled_loop_body(env, &mut blocks[b_vec_hdr], lane_bytes, &mut vec_state)?;
     let mut need_peak_vec = vec_state.peak_v;
     blocks[b_vec_hdr].alu_i(
         AluKind::Add,
@@ -713,20 +675,7 @@ fn emit_single_loop_blocks(
     Some((b_exit, need_peak_vec))
 }
 
-struct VecChunkState {
-    next_v: u8,
-    peak_v: u8,
-}
-
-struct LoopEmitCtx<'a> {
-    func: &'a Function,
-    safety: Option<&'a SafetyWitness>,
-    map: &'a RegMap,
-    spec: &'a CountedLoopSpec,
-    plan: &'a LowerPlan,
-}
-
-fn node_fits_u32(env: &LoopEmitCtx<'_>, id: NodeId) -> bool {
+pub(in crate::asm::isle) fn node_fits_u32(env: &LoopEmitCtx<'_>, id: NodeId) -> bool {
     if let Some((_, InvariantRef::Const(c))) = env.spec.invariants.iter().find(|&&(k, _)| k == id) {
         return (0..=i64::from(u32::MAX)).contains(c);
     }
@@ -749,395 +698,308 @@ fn node_fits_u32(env: &LoopEmitCtx<'_>, id: NodeId) -> bool {
     !dom.is_empty() && dom.lo >= 0 && dom.hi <= i128::from(u32::MAX)
 }
 
-fn emit_vec_chunk(
+pub(in crate::asm::isle) fn emit_stride2_stores(
+    blk: &mut LoweredBlock,
+    plan: &LowerPlan,
+    disp: i32,
+    stores: &[StoreSpec],
+    v_even: PhysReg,
+    v_odd: PhysReg,
+    alloc_v: &mut impl FnMut() -> Option<PhysReg>,
+) -> Option<()> {
+    let (lo_opc, hi_opc, st_cls, st_ty, st_lanes) = match plan.elem_ty.bytes() {
+        1 => (0x60, 0x68, SelectedClass::VecI16x16, ElemTy::U16, 16u8),
+        2 => (0x61, 0x69, SelectedClass::VecI32x8, ElemTy::U32, 8u8),
+        _ => return None,
+    };
+    let (t_lo, t_hi, t_swap, out0) = (alloc_v()?, alloc_v()?, alloc_v()?, alloc_v()?);
+    emit_pack_lane(
+        blk,
+        plan.class,
+        lo_opc,
+        1,
+        t_lo,
+        v_even,
+        v_odd,
+        plan.elem_ty,
+        plan.elem_ty,
+    );
+    emit_pack_lane(
+        blk,
+        plan.class,
+        hi_opc,
+        1,
+        t_hi,
+        v_even,
+        v_odd,
+        plan.elem_ty,
+        plan.elem_ty,
+    );
+    emit_shuf_tag(
+        blk,
+        SelectedClass::VecI64x4,
+        0xD0,
+        0x4E,
+        t_swap,
+        t_lo,
+        t_lo,
+        4,
+    );
+    emit_shuf_tag(
+        blk,
+        plan.class,
+        0xC0,
+        1,
+        out0,
+        t_lo,
+        t_hi,
+        plan.ymm_lanes as u8,
+    );
+    emit_shuf_tag(
+        blk,
+        plan.class,
+        0xC0,
+        0,
+        t_hi,
+        t_hi,
+        t_swap,
+        plan.ymm_lanes as u8,
+    );
+    let st_disp = disp.checked_mul(2)?;
+    blk.vst(
+        st_cls,
+        stores[0].buf,
+        Some(plan.r_idx),
+        st_disp,
+        out0,
+        st_ty,
+        st_lanes,
+    );
+    blk.vst(
+        st_cls,
+        stores[0].buf,
+        Some(plan.r_idx),
+        st_disp.checked_add(32)?,
+        t_hi,
+        st_ty,
+        st_lanes,
+    );
+    Some(())
+}
+
+pub(in crate::asm::isle) fn emit_non_load_dag_node(
     env: &LoopEmitCtx<'_>,
     blk: &mut LoweredBlock,
-    disp: i32,
-    state: &mut VecChunkState,
+    nid: NodeId,
     regs: &mut BTreeMap<NodeId, PhysReg>,
-    acc_dst: Option<PhysReg>,
+    alloc: &mut ChunkAlloc<'_>,
 ) -> Option<()> {
     let (func, spec, plan) = (env.func, env.spec, env.plan);
-    let mut alloc_v = || -> Option<PhysReg> {
-        if state.next_v >= MAX_SAFE_VEC {
-            return None;
-        }
-        let r = PhysReg::vec(state.next_v);
-        state.next_v += 1;
-        state.peak_v = state.peak_v.max(state.next_v);
-        Some(r)
-    };
-    let resolve_v = |id: NodeId, regs: &BTreeMap<NodeId, PhysReg>| -> Option<PhysReg> {
-        regs.get(&id)
-            .or_else(|| plan.inv_vecs.get(&id))
-            .copied()
-            .or_else(|| {
-                spec.invariants.iter().find_map(|&(k, r)| match r {
-                    InvariantRef::Const(c) if k == id => plan.const_vecs.get(&c).copied(),
-                    _ => None,
-                })
-            })
-    };
-
-    let eff_load_buf = |load_nid: NodeId, orig_buf: u8| -> u8 {
-        spec.load_shift_slots
-            .get(&load_nid)
-            .and_then(|&slot| plan.shifted_bufs.get(slot))
-            .map_or(orig_buf, |x| x.0)
-    };
-    let eff_store_buf = |st: &super::simd_loop::StoreSpec| -> u8 {
-        st.shift_slot
-            .and_then(|slot| plan.shifted_bufs.get(slot))
-            .map_or(st.buf, |x| x.0)
-    };
-
-    for &nid in &plan.body_eval_order {
-        let node = &func.nodes[nid];
-        if let Op::Cast { val, .. } = node.op {
-            if let Op::Load { buf, .. } = func.nodes[val].op
-                && let Some(bty) = func.bufs.get(usize::from(buf)).map(|b| b.elem_ty)
-                && bty.bytes() < plan.elem_ty.bytes()
-            {
-                let dst = alloc_v()?;
-                let extra = spec.load_byte_offsets.get(&val).copied().unwrap_or(0);
-                let b_disp = ((disp / i32::from(plan.elem_ty.bytes())) * i32::from(bty.bytes()))
-                    .checked_add(extra)?;
-                emit_widening_load(
-                    blk,
-                    plan,
-                    dst,
-                    eff_load_buf(val, buf),
-                    bty,
-                    b_disp,
-                    &mut alloc_v,
-                )?;
-                regs.insert(nid, dst);
-            } else {
-                regs.insert(nid, resolve_v(val, regs)?);
-            }
-            continue;
-        }
-        let dst = alloc_v()?;
-        match &node.op {
-            Op::Load { buf, .. } => {
-                let extra = spec.load_byte_offsets.get(&nid).copied().unwrap_or(0);
-                blk.vld(
-                    plan.class,
-                    dst,
-                    eff_load_buf(nid, *buf),
-                    Some(plan.r_idx),
-                    disp.checked_add(extra)?,
-                    plan.elem_ty,
-                    plan.ymm_lanes as u8,
-                );
-            }
-            Op::Shl(a, b) | Op::Shr(a, b) | Op::Ushr(a, b) => {
-                let va = resolve_v(*a, regs)?;
-                let shift_c = spec.invariants.iter().find_map(|&(k, r)| match r {
-                    InvariantRef::Const(c) if k == *b => Some(c),
-                    _ => None,
-                })?;
-                let ak = match node.op {
-                    Op::Shl(..) => AluKind::Shl,
-                    Op::Shr(..) => AluKind::Shr,
-                    _ => AluKind::Ushr,
-                };
-                if plan.elem_ty.bytes() == 1 {
-                    let mask_v = *plan.const_vecs.get(&byte_shift_mask(&node.op, shift_c))?;
-                    blk.valu_i(SelectedClass::VecI16x16, ak, dst, va, shift_c, ElemTy::U16);
-                    blk.valu_r(plan.class, AluKind::And, dst, dst, mask_v, plan.elem_ty);
-                } else {
-                    blk.valu_i(plan.class, ak, dst, va, shift_c, plan.elem_ty);
-                }
-            }
-            Op::Add(..)
-            | Op::Sub(..)
-            | Op::Mul(..)
-            | Op::Div(..)
-            | Op::BitAnd(..)
-            | Op::BitOr(..)
-            | Op::BitXor(..)
-            | Op::Min(..)
-            | Op::Max(..) => {
-                let (ak, a, b) = op_to_alu(&node.op)?;
-                if ak == AluKind::Div && plan.elem_ty != ElemTy::F32 {
-                    return None;
-                }
-                let eff_ak = if plan.elem_ty == ElemTy::F32 {
-                    match ak {
-                        AluKind::Add => AluKind::FAdd,
-                        AluKind::Sub => AluKind::FSub,
-                        AluKind::Mul => AluKind::FMul,
-                        AluKind::Div => AluKind::FDiv,
-                        other => other,
-                    }
-                } else {
-                    ak
-                };
-                let (va, vb) = (resolve_v(a, regs)?, resolve_v(b, regs)?);
-                if eff_ak == AluKind::Mul && plan.class == SelectedClass::VecI64x4 {
-                    let (a_u32, b_u32) = (node_fits_u32(env, a), node_fits_u32(env, b));
-                    if a_u32 || b_u32 {
-                        let (lhs, rhs) = if b_u32 { (va, vb) } else { (vb, va) };
-                        blk.emit(
-                            LoweredOp::SimdMulI64Lo32 {
-                                dst,
-                                lhs,
-                                rhs: MachineOperand::Reg(rhs),
-                                both_u32: a_u32 && b_u32,
-                            },
-                            plan.class,
-                            None,
-                        );
-                        regs.insert(nid, dst);
-                        continue;
-                    }
-                }
-                blk.valu_r(plan.class, eff_ak, dst, va, vb, plan.elem_ty);
-            }
-            Op::Fma(a, b, c) if plan.elem_ty == ElemTy::F32 => {
-                blk.emit(
-                    LoweredOp::Fma {
-                        dst,
-                        a: resolve_v(*a, regs)?,
-                        b: resolve_v(*b, regs)?,
-                        c: resolve_v(*c, regs)?,
-                    },
-                    plan.class,
-                    None,
-                );
-            }
-            Op::Abs(a) | Op::Neg(a) | Op::BitNot(a) => {
-                let uk = match node.op {
-                    Op::Abs(_) => UnaryKind::Abs,
-                    Op::Neg(_) => UnaryKind::Neg,
-                    _ => UnaryKind::BitNot,
-                };
-                blk.emit(
-                    LoweredOp::Unary {
-                        op: uk,
-                        dst,
-                        src: resolve_v(*a, regs)?,
-                        elem_ty: plan.elem_ty,
-                    },
-                    plan.class,
-                    None,
-                );
-            }
-            Op::Cmp(ck, a, b) => {
-                let const_pair = spec.vec_invariants.iter().find_map(|&(k, r)| match r {
-                    InvariantRef::Const(c) if k == *b => Some((*a, c, true)),
-                    InvariantRef::Const(c) if k == *a => Some((*b, c, false)),
-                    _ => None,
-                });
-                let bias_match = if plan.elem_ty.is_unsigned()
-                    && let Some((var_n, c, const_is_rhs)) = const_pair
-                    && let Some((sk, sb, bc)) = super::simd_match_cmp::unsigned_cmp_bias(
-                        *ck,
-                        c,
-                        const_is_rhs,
-                        plan.class.lane_bits(),
-                        true,
-                    )
-                    && let (Some(&sr), Some(&br)) =
-                        (plan.const_vecs.get(&sb), plan.const_vecs.get(&bc))
-                {
-                    Some((sk, var_n, sr, br))
-                } else {
-                    None
-                };
-                if let Some((sk, var_n, sr, br)) = bias_match {
-                    let xored = alloc_v()?;
-                    blk.valu_r(
-                        plan.class,
-                        AluKind::Xor,
-                        xored,
-                        resolve_v(var_n, regs)?,
-                        sr,
-                        plan.elem_ty,
-                    );
-                    blk.emit(
-                        LoweredOp::Cmp {
-                            kind: sk,
-                            dst,
-                            lhs: xored,
-                            rhs: MachineOperand::Reg(br),
-                            elem_ty: plan.elem_ty,
-                            mask_only: true,
-                        },
-                        plan.class,
-                        None,
-                    );
-                } else {
-                    let eff_ck = if plan.elem_ty.is_unsigned() {
-                        ck.as_unsigned()
-                    } else {
-                        *ck
-                    };
-                    blk.emit(
-                        LoweredOp::Cmp {
-                            kind: eff_ck,
-                            dst,
-                            lhs: resolve_v(*a, regs)?,
-                            rhs: MachineOperand::Reg(resolve_v(*b, regs)?),
-                            elem_ty: plan.elem_ty,
-                            mask_only: true,
-                        },
-                        plan.class,
-                        None,
-                    );
-                }
-            }
-            Op::Select { cond, t_val, f_val } => {
-                if plan.elem_ty == ElemTy::F32 {
-                    let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
-                    let (va, vb) = (resolve_v(lhs, regs)?, resolve_v(rhs, regs)?);
-                    blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
-                } else {
-                    let (vc, vt) = (resolve_v(*cond, regs)?, resolve_v(*t_val, regs)?);
-                    let f_is_zero = matches!(func.nodes[*cond].op, Op::Cmp(..))
-                        && spec
-                            .vec_invariants
-                            .iter()
-                            .any(|&(k, r)| k == *f_val && matches!(r, InvariantRef::Const(0)));
-                    if f_is_zero {
-                        blk.valu_r(plan.class, AluKind::And, dst, vc, vt, plan.elem_ty);
-                    } else {
-                        blk.emit(
-                            LoweredOp::Select {
-                                dst,
-                                cond: vc,
-                                t_val: vt,
-                                f_val: resolve_v(*f_val, regs)?,
-                                elem_ty: plan.elem_ty,
-                                cond_is_mask: true,
-                            },
-                            plan.class,
-                            None,
-                        );
-                    }
-                }
-            }
-            _ => return None,
-        }
-        regs.insert(nid, dst);
+    let node = &func.nodes[nid];
+    if let Op::Cast { val, .. } = node.op {
+        regs.insert(nid, resolve_vec_operand(spec, plan, val, regs)?);
+        return Some(());
     }
-
-    match &plan.kind {
-        LoopKind::Reduction { vec_elem_root, .. } => {
-            let acc = acc_dst?;
-            blk.valu_r(
-                plan.class,
-                AluKind::Add,
-                acc,
-                acc,
-                resolve_v(*vec_elem_root, regs)?,
-                plan.elem_ty,
-            );
-        }
-        LoopKind::Map {
-            stores,
-            store_stride: 1,
-        } => {
-            for st in stores {
-                blk.vst(
-                    plan.class,
-                    eff_store_buf(st),
-                    Some(plan.r_idx),
-                    disp,
-                    resolve_v(st.val_node, regs)?,
-                    plan.elem_ty,
-                    plan.ymm_lanes as u8,
-                );
-            }
-        }
-        LoopKind::Map {
-            stores,
-            store_stride: 2,
-        } if stores.len() == 2 => {
-            let (lo_opc, hi_opc, st_cls, st_ty, st_lanes) = match plan.elem_ty.bytes() {
-                1 => (0x60, 0x68, SelectedClass::VecI16x16, ElemTy::U16, 16u8),
-                2 => (0x61, 0x69, SelectedClass::VecI32x8, ElemTy::U32, 8u8),
-                _ => return None,
+    let dst = alloc.alloc()?;
+    match &node.op {
+        Op::Shl(a, b) | Op::Shr(a, b) | Op::Ushr(a, b) => {
+            let va = resolve_vec_operand(spec, plan, *a, regs)?;
+            let shift_c = spec.invariants.iter().find_map(|&(k, r)| match r {
+                InvariantRef::Const(c) if k == *b => Some(c),
+                _ => None,
+            })?;
+            let ak = match node.op {
+                Op::Shl(..) => AluKind::Shl,
+                Op::Shr(..) => AluKind::Shr,
+                _ => AluKind::Ushr,
             };
-            let (v_even, v_odd) = (
-                resolve_v(stores[0].val_node, regs)?,
-                resolve_v(stores[1].val_node, regs)?,
+            if plan.elem_ty.bytes() == 1 {
+                let mask_v = *plan.const_vecs.get(&byte_shift_mask(&node.op, shift_c))?;
+                blk.valu_i(SelectedClass::VecI16x16, ak, dst, va, shift_c, ElemTy::U16);
+                blk.valu_r(plan.class, AluKind::And, dst, dst, mask_v, plan.elem_ty);
+            } else {
+                blk.valu_i(plan.class, ak, dst, va, shift_c, plan.elem_ty);
+            }
+        }
+        Op::Add(..)
+        | Op::Sub(..)
+        | Op::Mul(..)
+        | Op::Div(..)
+        | Op::BitAnd(..)
+        | Op::BitOr(..)
+        | Op::BitXor(..)
+        | Op::Min(..)
+        | Op::Max(..) => {
+            let (ak, a, b) = op_to_alu(&node.op)?;
+            if ak == AluKind::Div && plan.elem_ty != ElemTy::F32 {
+                return None;
+            }
+            let eff_ak = if plan.elem_ty == ElemTy::F32 {
+                match ak {
+                    AluKind::Add => AluKind::FAdd,
+                    AluKind::Sub => AluKind::FSub,
+                    AluKind::Mul => AluKind::FMul,
+                    AluKind::Div => AluKind::FDiv,
+                    other => other,
+                }
+            } else {
+                ak
+            };
+            let (va, vb) = (
+                resolve_vec_operand(spec, plan, a, regs)?,
+                resolve_vec_operand(spec, plan, b, regs)?,
             );
-            let (t_lo, t_hi, t_swap, out0) = (alloc_v()?, alloc_v()?, alloc_v()?, alloc_v()?);
-            emit_pack_lane(
-                blk,
+            if eff_ak == AluKind::Mul && plan.class == SelectedClass::VecI64x4 {
+                let (a_u32, b_u32) = (node_fits_u32(env, a), node_fits_u32(env, b));
+                if a_u32 || b_u32 {
+                    let (lhs, rhs) = if b_u32 { (va, vb) } else { (vb, va) };
+                    blk.emit(
+                        LoweredOp::SimdMulI64Lo32 {
+                            dst,
+                            lhs,
+                            rhs: MachineOperand::Reg(rhs),
+                            both_u32: a_u32 && b_u32,
+                        },
+                        plan.class,
+                        None,
+                    );
+                    regs.insert(nid, dst);
+                    return Some(());
+                }
+            }
+            blk.valu_r(plan.class, eff_ak, dst, va, vb, plan.elem_ty);
+        }
+        Op::Fma(a, b, c) if plan.elem_ty == ElemTy::F32 => {
+            blk.emit(
+                LoweredOp::Fma {
+                    dst,
+                    a: resolve_vec_operand(spec, plan, *a, regs)?,
+                    b: resolve_vec_operand(spec, plan, *b, regs)?,
+                    c: resolve_vec_operand(spec, plan, *c, regs)?,
+                },
                 plan.class,
-                lo_opc,
-                1,
-                t_lo,
-                v_even,
-                v_odd,
-                plan.elem_ty,
-                plan.elem_ty,
-            );
-            emit_pack_lane(
-                blk,
-                plan.class,
-                hi_opc,
-                1,
-                t_hi,
-                v_even,
-                v_odd,
-                plan.elem_ty,
-                plan.elem_ty,
-            );
-            emit_shuf_tag(
-                blk,
-                SelectedClass::VecI64x4,
-                0xD0,
-                0x4E,
-                t_swap,
-                t_lo,
-                t_lo,
-                4,
-            );
-            emit_shuf_tag(
-                blk,
-                plan.class,
-                0xC0,
-                1,
-                out0,
-                t_lo,
-                t_hi,
-                plan.ymm_lanes as u8,
-            );
-            emit_shuf_tag(
-                blk,
-                plan.class,
-                0xC0,
-                0,
-                t_hi,
-                t_hi,
-                t_swap,
-                plan.ymm_lanes as u8,
-            );
-            let st_disp = disp.checked_mul(2)?;
-            blk.vst(
-                st_cls,
-                stores[0].buf,
-                Some(plan.r_idx),
-                st_disp,
-                out0,
-                st_ty,
-                st_lanes,
-            );
-            blk.vst(
-                st_cls,
-                stores[0].buf,
-                Some(plan.r_idx),
-                st_disp.checked_add(32)?,
-                t_hi,
-                st_ty,
-                st_lanes,
+                None,
             );
         }
-        LoopKind::Map { .. } => return None,
+        Op::Abs(a) | Op::Neg(a) | Op::BitNot(a) => {
+            let uk = match node.op {
+                Op::Abs(_) => UnaryKind::Abs,
+                Op::Neg(_) => UnaryKind::Neg,
+                _ => UnaryKind::BitNot,
+            };
+            blk.emit(
+                LoweredOp::Unary {
+                    op: uk,
+                    dst,
+                    src: resolve_vec_operand(spec, plan, *a, regs)?,
+                    elem_ty: plan.elem_ty,
+                },
+                plan.class,
+                None,
+            );
+        }
+        Op::Cmp(ck, a, b) => {
+            let const_pair = spec.vec_invariants.iter().find_map(|&(k, r)| match r {
+                InvariantRef::Const(c) if k == *b => Some((*a, c, true)),
+                InvariantRef::Const(c) if k == *a => Some((*b, c, false)),
+                _ => None,
+            });
+            let bias_match = if plan.elem_ty.is_unsigned()
+                && let Some((var_n, c, const_is_rhs)) = const_pair
+                && let Some((sk, sb, bc)) = super::simd_match_cmp::unsigned_cmp_bias(
+                    *ck,
+                    c,
+                    const_is_rhs,
+                    plan.class.lane_bits(),
+                    true,
+                )
+                && let (Some(&sr), Some(&br)) = (plan.const_vecs.get(&sb), plan.const_vecs.get(&bc))
+            {
+                Some((sk, var_n, sr, br))
+            } else {
+                None
+            };
+            if let Some((sk, var_n, sr, br)) = bias_match {
+                let xored = alloc.alloc_temp()?;
+                blk.valu_r(
+                    plan.class,
+                    AluKind::Xor,
+                    xored,
+                    resolve_vec_operand(spec, plan, var_n, regs)?,
+                    sr,
+                    plan.elem_ty,
+                );
+                blk.emit(
+                    LoweredOp::Cmp {
+                        kind: sk,
+                        dst,
+                        lhs: xored,
+                        rhs: MachineOperand::Reg(br),
+                        elem_ty: plan.elem_ty,
+                        mask_only: true,
+                    },
+                    plan.class,
+                    None,
+                );
+                alloc.release_temps();
+            } else {
+                let eff_ck = if plan.elem_ty.is_unsigned() {
+                    ck.as_unsigned()
+                } else {
+                    *ck
+                };
+                blk.emit(
+                    LoweredOp::Cmp {
+                        kind: eff_ck,
+                        dst,
+                        lhs: resolve_vec_operand(spec, plan, *a, regs)?,
+                        rhs: MachineOperand::Reg(resolve_vec_operand(spec, plan, *b, regs)?),
+                        elem_ty: plan.elem_ty,
+                        mask_only: true,
+                    },
+                    plan.class,
+                    None,
+                );
+            }
+        }
+        Op::Select { cond, t_val, f_val } => {
+            if plan.elem_ty == ElemTy::F32 {
+                let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
+                let (va, vb) = (
+                    resolve_vec_operand(spec, plan, lhs, regs)?,
+                    resolve_vec_operand(spec, plan, rhs, regs)?,
+                );
+                blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
+            } else {
+                let (vc, vt) = (
+                    resolve_vec_operand(spec, plan, *cond, regs)?,
+                    resolve_vec_operand(spec, plan, *t_val, regs)?,
+                );
+                let f_is_zero = matches!(func.nodes[*cond].op, Op::Cmp(..))
+                    && spec
+                        .vec_invariants
+                        .iter()
+                        .any(|&(k, r)| k == *f_val && matches!(r, InvariantRef::Const(0)));
+                if f_is_zero {
+                    blk.valu_r(plan.class, AluKind::And, dst, vc, vt, plan.elem_ty);
+                } else {
+                    blk.emit(
+                        LoweredOp::Select {
+                            dst,
+                            cond: vc,
+                            t_val: vt,
+                            f_val: resolve_vec_operand(spec, plan, *f_val, regs)?,
+                            elem_ty: plan.elem_ty,
+                            cond_is_mask: true,
+                        },
+                        plan.class,
+                        None,
+                    );
+                }
+            }
+        }
+        _ => return None,
     }
+    regs.insert(nid, dst);
     Some(())
 }

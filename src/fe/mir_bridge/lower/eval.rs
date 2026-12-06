@@ -111,7 +111,7 @@ fn eval_rvalue_with_dest(
                         MirBinOp::SubOv => Op::Sub(a, b),
                         _ => Op::Mul(a, b),
                     };
-                    let res = ctx.op_checked(region, ty, op, true);
+                    let res = ctx.op_checked(region, ty, op, false);
                     let ov = super::overflow::compute_overflow_flag(
                         ctx.func,
                         region,
@@ -708,17 +708,7 @@ pub(super) fn emit_mir_assert(
             2u8,
         )
     } else if msg.contains("shift") {
-        let width = match ctx.func.nodes[check_cond].op {
-            Op::Cmp(_, _, w_id) => match ctx.func.nodes[w_id].op {
-                Op::ConstInt(w) if (1..=128).contains(&w) => w as u8,
-                Op::Cast { val, .. } => match ctx.func.nodes[val].op {
-                    Op::ConstInt(w) if (1..=128).contains(&w) => w as u8,
-                    _ => 32,
-                },
-                _ => 32,
-            },
-            _ => 32,
-        };
+        let width = infer_shift_width(ctx.func, mir_fn, check_cond, raw_cond);
         (
             ctx.sassert(
                 region,
@@ -729,15 +719,13 @@ pub(super) fn emit_mir_assert(
             3u8,
         )
     } else if msg.contains("overflow") {
+        let (signed, bits) = infer_overflow_ty(ctx.func, mir_fn, cond, raw_cond, msg);
         (
             ctx.sassert(
                 region,
                 &mut state.mem,
                 check_cond,
-                ObligationKind::IntegerOverflow {
-                    signed: true,
-                    bits: 64,
-                },
+                ObligationKind::IntegerOverflow { signed, bits },
             ),
             4u8,
         )
@@ -759,4 +747,185 @@ pub(super) fn emit_mir_assert(
         _ => {}
     }
     Ok(())
+}
+
+fn unwrap_const_int(func: &Function, id: NodeId, depth: usize) -> Option<i64> {
+    if depth >= 4 {
+        return None;
+    }
+    match func.nodes.get(id)?.op {
+        Op::ConstInt(v) => Some(v),
+        Op::Cast { val, .. } => unwrap_const_int(func, val, depth + 1),
+        _ => None,
+    }
+}
+
+fn shift_width_from_node(func: &Function, id: NodeId, depth: usize) -> Option<u8> {
+    if depth >= 8 {
+        return None;
+    }
+    match func.nodes.get(id)?.op {
+        Op::Cmp(kind, lhs, rhs) => {
+            if matches!(kind, CmpKind::Eq | CmpKind::Ne) {
+                if unwrap_const_int(func, rhs, 0) == Some(0) {
+                    if let Some(w) = shift_width_from_node(func, lhs, depth + 1) {
+                        return Some(w);
+                    }
+                }
+                if unwrap_const_int(func, lhs, 0) == Some(0) {
+                    if let Some(w) = shift_width_from_node(func, rhs, depth + 1) {
+                        return Some(w);
+                    }
+                }
+            }
+            for cand in [rhs, lhs] {
+                if let Some(c) = unwrap_const_int(func, cand, 0) {
+                    if matches!(
+                        kind,
+                        CmpKind::Lt | CmpKind::Ult | CmpKind::Ge | CmpKind::Uge
+                    ) && (1..=128).contains(&c)
+                    {
+                        return Some(c as u8);
+                    }
+                    if matches!(
+                        kind,
+                        CmpKind::Le | CmpKind::Ule | CmpKind::Gt | CmpKind::Ugt
+                    ) && (0..128).contains(&c)
+                    {
+                        return Some((c + 1) as u8);
+                    }
+                }
+            }
+            None
+        }
+        Op::BitAnd(a, b) | Op::BitOr(a, b) => shift_width_from_node(func, a, depth + 1)
+            .or_else(|| shift_width_from_node(func, b, depth + 1)),
+        Op::Cast { val, .. } => shift_width_from_node(func, val, depth + 1),
+        Op::Select { t_val, f_val, .. } => shift_width_from_node(func, t_val, depth + 1)
+            .or_else(|| shift_width_from_node(func, f_val, depth + 1)),
+        _ => None,
+    }
+}
+
+fn infer_shift_width(func: &Function, mir_fn: &MirFn, check_cond: NodeId, raw_cond: NodeId) -> u8 {
+    if let Some(w) = shift_width_from_node(func, raw_cond, 0)
+        .or_else(|| shift_width_from_node(func, check_cond, 0))
+    {
+        return w;
+    }
+    let mut found: Option<u8> = None;
+    for blk in &mir_fn.blocks {
+        for stmt in &blk.stmts {
+            if let MirStmt::Assign(_, MirRvalue::Binary(MirBinOp::Shl | MirBinOp::Shr, lhs, _)) =
+                stmt
+            {
+                let w = match lhs {
+                    MirOperand::ConstInt(_, ty) => Some(ty.bits()),
+                    MirOperand::Copy(p) | MirOperand::Move(p) => {
+                        match mir_fn.locals.get(p.local).map(|d| &d.ty) {
+                            Some(MirTy::Scalar(ty)) if ty.is_int() => Some(ty.bits()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(bits) = w.filter(|&b| b >= 8) {
+                    if found.is_some_and(|prev| prev != bits) {
+                        return 32;
+                    }
+                    found = Some(bits);
+                }
+            }
+        }
+    }
+    found.unwrap_or(32)
+}
+
+fn parse_scalar_bits_token(tok: &str) -> Option<(bool, u8)> {
+    match tok {
+        "i8" => Some((true, 8)),
+        "u8" => Some((false, 8)),
+        "i16" => Some((true, 16)),
+        "u16" => Some((false, 16)),
+        "i32" => Some((true, 32)),
+        "u32" => Some((false, 32)),
+        "i64" | "isize" => Some((true, 64)),
+        "u64" | "usize" => Some((false, 64)),
+        "i128" => Some((true, 128)),
+        "u128" => Some((false, 128)),
+        _ => None,
+    }
+}
+
+fn overflow_ty_from_node(func: &Function, id: NodeId, depth: usize) -> Option<(bool, u8)> {
+    if depth >= 8 {
+        return None;
+    }
+    let node = func.nodes.get(id)?;
+    match &node.op {
+        Op::Cast { val, to, .. } => {
+            let vty = func.nodes.get(*val)?.ty;
+            if *to == ElemTy::I64 && vty.is_int() && vty != ElemTy::Bool {
+                return Some((vty.is_signed(), vty.bits()));
+            }
+            if to.is_int() && *to != ElemTy::Bool {
+                return Some((to.is_signed(), to.bits()));
+            }
+            None
+        }
+        Op::BitOr(a, b) | Op::BitAnd(a, b) | Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) => {
+            overflow_ty_from_node(func, *a, depth + 1)
+                .or_else(|| overflow_ty_from_node(func, *b, depth + 1))
+        }
+        Op::Cmp(_, a, b) => overflow_ty_from_node(func, *a, depth + 1)
+            .or_else(|| overflow_ty_from_node(func, *b, depth + 1))
+            .or_else(|| {
+                let ta = func.nodes.get(*a)?.ty;
+                (ta.is_int() && ta != ElemTy::Bool).then(|| (ta.is_signed(), ta.bits()))
+            })
+            .or_else(|| {
+                let tb = func.nodes.get(*b)?.ty;
+                (tb.is_int() && tb != ElemTy::Bool).then(|| (tb.is_signed(), tb.bits()))
+            }),
+        Op::Project { owner, .. } => overflow_ty_from_node(func, *owner, depth + 1),
+        Op::Gamma { inputs, .. } => inputs.get(1).and_then(|&nid| {
+            let ty = func.nodes.get(nid)?.ty;
+            (ty.is_int() && ty != ElemTy::Bool).then(|| (ty.is_signed(), ty.bits()))
+        }),
+        Op::Select { t_val, f_val, .. } => overflow_ty_from_node(func, *t_val, depth + 1)
+            .or_else(|| overflow_ty_from_node(func, *f_val, depth + 1)),
+        _ => None,
+    }
+}
+
+fn infer_overflow_ty(
+    func: &Function,
+    mir_fn: &MirFn,
+    cond: &MirOperand,
+    raw_cond: NodeId,
+    msg: &str,
+) -> (bool, u8) {
+    for tok in msg.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(pair) = parse_scalar_bits_token(tok) {
+            return pair;
+        }
+    }
+    if let MirOperand::Copy(p) | MirOperand::Move(p) = cond
+        && let Some(decl) = mir_fn.locals.get(p.local)
+    {
+        if let MirTy::Tuple(elems) = &decl.ty
+            && let Some(MirTy::Scalar(ty)) = elems.first()
+            && ty.is_int()
+            && *ty != ElemTy::Bool
+        {
+            return (ty.is_signed(), ty.bits());
+        }
+        if let MirTy::Scalar(ty) = decl.ty
+            && ty.is_int()
+            && ty != ElemTy::Bool
+        {
+            return (ty.is_signed(), ty.bits());
+        }
+    }
+    overflow_ty_from_node(func, raw_cond, 0).unwrap_or((true, 64))
 }

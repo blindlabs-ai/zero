@@ -61,10 +61,7 @@ pub fn verify_host_call_trampoline_gate() -> bool {
 
 /// All 6 Init-only Lean 4.36.0 SHA-256 specification locks.
 pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 6] = [
-    (
-        "ZeroAxioms.lean",
-        "a5b7a84f6df6c36870bf18e653566092962fd94ad6515008521a7e1f0d0420b8",
-    ),
+    ("ZeroAxioms.lean", crate::tcb::ZERO_AXIOMS_SHA256),
     (
         "ZeroGuardedBailoutSpec.lean",
         "edd256954c16a39af501f259e89616d1a1784e8229fcbcb523edd1bd3263a34c",

@@ -24,16 +24,40 @@ pub(super) fn resolve_crate_mir(manifest: &Path, fp: u64) -> Result<String, Fron
     let info = parse_manifest(manifest)?;
     let crate_dir = manifest.parent().unwrap_or(manifest);
     let reg_roots = discover_registry_src_roots();
-    if !has_cargo_vendor_config(crate_dir) {
+    let preflight_ok = if !has_cargo_vendor_config(crate_dir) {
         preflight_offline_deps(crate_dir, &info, &reg_roots)?;
-    }
+        true
+    } else {
+        false
+    };
     let key = fnv1a_bytes(manifest.to_string_lossy().as_bytes()) ^ fp;
     let target_dir = std::env::temp_dir()
         .join("zero_fe_mir_cache")
         .join(format!("{}_{key:016x}", info.crate_ident()));
-    run_cargo_rustc_stage(manifest, crate_dir, &info, &target_dir, false)
-        .or_else(|_| run_cargo_rustc_stage(manifest, crate_dir, &info, &target_dir, true))
-        .or_else(|_| resolve_stage3_direct_rustc(manifest, crate_dir, &info, &target_dir))
+    let finish_offline = |err: FrontendError| {
+        if preflight_ok {
+            resolve_stage3_direct_rustc(manifest, crate_dir, &info, &target_dir).map_err(|_| err)
+        } else {
+            Err(err)
+        }
+    };
+    match run_cargo_rustc_stage(manifest, crate_dir, &info, &target_dir, false) {
+        Ok(mir) => Ok(mir),
+        Err(err) if err.message.starts_with("offline_missing_dep:") => finish_offline(err),
+        Err(_) => match run_cargo_rustc_stage(manifest, crate_dir, &info, &target_dir, true) {
+            Ok(mir) => Ok(mir),
+            Err(err) if err.message.starts_with("offline_missing_dep:") => finish_offline(err),
+            Err(_) => resolve_stage3_direct_rustc(manifest, crate_dir, &info, &target_dir),
+        },
+    }
+}
+
+fn config_has_vendor_source(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| {
+        text.contains("vendored-sources")
+            || text.contains("replace-with")
+            || text.contains("directory")
+    })
 }
 
 fn has_cargo_vendor_config(crate_dir: &Path) -> bool {
@@ -41,8 +65,8 @@ fn has_cargo_vendor_config(crate_dir: &Path) -> bool {
     for _ in 0..4 {
         let Some(dir) = cur else { break };
         if dir.join("vendor").is_dir()
-            || dir.join(".cargo/config.toml").is_file()
-            || dir.join(".cargo/config").is_file()
+            || config_has_vendor_source(&dir.join(".cargo/config.toml"))
+            || config_has_vendor_source(&dir.join(".cargo/config"))
         {
             return true;
         }
@@ -74,6 +98,15 @@ fn preflight_offline_deps(
                     .is_some_and(|c| !cfg_matches_host(c, &[]))
             {
                 continue;
+            }
+            if let Some(rel) = dep.rel_path.as_ref()
+                && !cur_dir.join(rel).join("Cargo.toml").exists()
+                && dep.version_req == "*"
+            {
+                return Err(FrontendError::new(format!(
+                    "offline_missing_dep: `{}` (path `{rel}`) not found for {}",
+                    dep.pkg_name, cur_info.pkg_name
+                )));
             }
             let Some(dep_dir) = find_dep_dir(&cur_dir, dep, reg_roots) else {
                 return Err(FrontendError::new(format!(
@@ -115,6 +148,23 @@ pub(super) fn resolve_crate_collection_mir(dir: &Path, fp: u64) -> Option<String
     (!combined.is_empty()).then_some(combined)
 }
 
+fn is_offline_missing_dep_stderr(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    low.contains("no matching package")
+        || low.contains("failed to select a version")
+        || low.contains("offline mode")
+        || low.contains("without internet")
+        || low.contains("unable to update registry")
+        || low.contains("failed to get")
+        || low.contains("failed to load source")
+        || low.contains("could not find")
+        || (low.contains("--offline")
+            && (low.contains("not ")
+                || low.contains("cannot ")
+                || low.contains("unable ")
+                || low.contains("failed")))
+}
+
 fn run_cargo_rustc_stage(
     manifest: &Path,
     crate_dir: &Path,
@@ -137,25 +187,52 @@ fn run_cargo_rustc_stage(
             .output()
             .map_err(|e| FrontendError::new(format!("spawn cargo rustc: {e}")))?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if is_offline_missing_dep_stderr(&stderr) {
+                let first = stderr.lines().next().unwrap_or("offline missing dep");
+                return Err(FrontendError::new(format!(
+                    "offline_missing_dep: {}: {first}",
+                    info.pkg_name
+                )));
+            }
             return Err(FrontendError::new(format!(
-                "cargo rustc --emit=mir failed for {}: {}",
+                "cargo rustc --emit=mir failed for {}: {stderr}",
                 info.pkg_name,
-                String::from_utf8_lossy(&out.stderr)
             )));
         }
         find_crate_mir_file(&target_dir.join("debug/deps"), &ident)
     };
-    if info.lib_path.is_some()
-        && let Ok(mir) = run_target(&["--lib"])
-    {
-        return Ok(mir);
+    let mut tried_lib = false;
+    if info.lib_path.is_some() {
+        tried_lib = true;
+        match run_target(&["--lib"]) {
+            Ok(mir) => return Ok(mir),
+            Err(err) if err.message.starts_with("offline_missing_dep:") => return Err(err),
+            Err(_) => {}
+        }
     }
-    if let Some((bname, _)) = info.bins.first()
-        && let Ok(mir) = run_target(&["--bin", bname])
-    {
-        return Ok(mir);
+    let mut tried_bin_name = None;
+    if let Some((bname, _)) = info.bins.first() {
+        tried_bin_name = Some(bname.as_str());
+        match run_target(&["--bin", bname]) {
+            Ok(mir) => return Ok(mir),
+            Err(err) if err.message.starts_with("offline_missing_dep:") => return Err(err),
+            Err(_) => {}
+        }
     }
-    run_target(&["--lib"]).or_else(|_| run_target(&["--bin", &info.pkg_name]))
+    let lib_res = if !tried_lib {
+        match run_target(&["--lib"]) {
+            Ok(mir) => return Ok(mir),
+            Err(err) if err.message.starts_with("offline_missing_dep:") => return Err(err),
+            Err(err) => Err(err),
+        }
+    } else {
+        Err(FrontendError::new("cargo rustc --lib failed"))
+    };
+    if tried_bin_name == Some(info.pkg_name.as_str()) {
+        return lib_res;
+    }
+    run_target(&["--bin", &info.pkg_name])
 }
 
 struct Stage3Ctx<'a> {

@@ -4,8 +4,8 @@ use crate::fe::FrontendError;
 use crate::ir::{CmpKind, ElemTy, NodeId, ObligationKind, Op, RegionId};
 
 use super::super::lexer::{
-    Cur, PTy, Tok, analyze_type_tokens, is_pure_bool_rhs, split_top_level_limit,
-    split_top_level_range,
+    Cur, MAX_FE_NESTING_DEPTH, PTy, Tok, analyze_type_tokens, is_pure_bool_rhs,
+    split_top_level_limit, split_top_level_range,
 };
 use super::super::shared::{
     RvsdgEmit, coerce_node, emit_bounds_check, emit_subslice_bound_assert, ensure_bool,
@@ -16,6 +16,16 @@ use super::{PBind, PVal, PermLowerer, SliceIterChain, SliceLegSpec};
 
 impl<'a> PermLowerer<'a> {
     pub(super) fn expr(
+        &mut self,
+        reg: RegionId,
+        c: &mut Cur<'_>,
+        min_bp: u8,
+        allow_struct: bool,
+    ) -> Result<PVal, FrontendError> {
+        self.with_depth(|me| me.expr_impl(reg, c, min_bp, allow_struct))
+    }
+
+    fn expr_impl(
         &mut self,
         reg: RegionId,
         c: &mut Cur<'_>,
@@ -445,36 +455,59 @@ impl<'a> PermLowerer<'a> {
         c: &mut Cur<'_>,
         allow_struct: bool,
     ) -> Result<PVal, FrontendError> {
-        if c.eat_s("-") {
-            let (n, ty) = self
-                .prefix(reg, c, allow_struct)?
-                .as_scalar_or_push(self.func, reg);
-            let op = match self.func.nodes[n].op {
-                Op::ConstInt(v) => Op::ConstInt(v.wrapping_neg()),
-                _ => Op::Neg(n),
-            };
-            return Ok(PVal::Scalar(self.push(reg, ty, op), ty));
+        enum PrefixOp {
+            Neg,
+            Not,
         }
-        if c.eat_s("!") {
-            let (n, ty) = self
-                .prefix(reg, c, allow_struct)?
-                .as_scalar_or_push(self.func, reg);
-            let id = if ty == ElemTy::Bool {
-                let z = self.push(reg, ElemTy::Bool, Op::ConstInt(0));
-                self.push(reg, ElemTy::Bool, Op::Cmp(CmpKind::Eq, n, z))
+        let mut ops = Vec::new();
+        let mut count = 0u16;
+        loop {
+            let op = if c.eat_s("-") {
+                Some(Some(PrefixOp::Neg))
+            } else if c.eat_s("!") {
+                Some(Some(PrefixOp::Not))
+            } else if c.eat_s("&") {
+                let _ = c.eat_k("mut");
+                Some(None)
+            } else if c.eat_s("*") {
+                Some(None)
             } else {
-                self.push(reg, ty, Op::BitNot(n))
+                None
             };
-            return Ok(PVal::Scalar(id, ty));
+            let Some(kind) = op else { break };
+            count += 1;
+            if self.depth.saturating_add(count) > MAX_FE_NESTING_DEPTH {
+                return Err(FrontendError::new(format!(
+                    "frontend nesting depth exceeded (limit {MAX_FE_NESTING_DEPTH})"
+                )));
+            }
+            if let Some(k) = kind {
+                ops.push(k);
+            }
         }
-        if c.eat_s("&") {
-            let _ = c.eat_k("mut");
-            return self.prefix(reg, c, allow_struct);
+        let mut val = self.postfix(reg, c, allow_struct)?;
+        for op in ops.into_iter().rev() {
+            let (n, ty) = val.as_scalar_or_push(self.func, reg);
+            let id = match op {
+                PrefixOp::Neg => {
+                    let node_op = match self.func.nodes[n].op {
+                        Op::ConstInt(v) => Op::ConstInt(v.wrapping_neg()),
+                        _ => Op::Neg(n),
+                    };
+                    self.push(reg, ty, node_op)
+                }
+                PrefixOp::Not => {
+                    if ty == ElemTy::Bool {
+                        let z = self.push(reg, ElemTy::Bool, Op::ConstInt(0));
+                        self.push(reg, ElemTy::Bool, Op::Cmp(CmpKind::Eq, n, z))
+                    } else {
+                        self.push(reg, ty, Op::BitNot(n))
+                    }
+                }
+            };
+            val = PVal::Scalar(id, ty);
         }
-        if c.eat_s("*") {
-            return self.prefix(reg, c, allow_struct);
-        }
-        self.postfix(reg, c, allow_struct)
+        Ok(val)
     }
 
     fn postfix(

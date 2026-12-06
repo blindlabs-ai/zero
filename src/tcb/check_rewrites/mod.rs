@@ -1,5 +1,8 @@
+mod alias_slice;
 mod conditions;
 mod specs;
+
+pub use alias_slice::verify_alias_slice_relax;
 
 use std::collections::BTreeMap;
 
@@ -20,7 +23,7 @@ use conditions::{
 /// Exact SHA-256 hex digest of `lean/ZeroAxioms.lean`
 /// verified by Lean 4.36.0 + `lean4checker`.
 pub const ZERO_AXIOMS_SHA256: &str =
-    "a5b7a84f6df6c36870bf18e653566092962fd94ad6515008521a7e1f0d0420b8";
+    "1eb7bc7c901a84cca82d0f70fab6fa32100f632369344861d371bf71f9d6929a";
 
 /// Verifies that `ZeroAxioms.lean` bytes match the locked SHA-256 digest.
 pub fn verify_zero_axioms_digest(lean_bytes: &[u8]) -> Result<(), DangerSignal> {
@@ -783,6 +786,9 @@ fn verify_step(
             a,
             "IsleBasisRule must preserve type, purity, and cannot alter HostEffect",
         )?,
+        AxiomId::DisjointSliceCommute => {
+            verify_alias_slice_relax(in_func, opt_func, step)?;
+        }
         AxiomId::CrtMeet
         | AxiomId::ShiftMask
         | AxiomId::ShiftMaskAlign

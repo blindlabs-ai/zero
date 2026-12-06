@@ -7,7 +7,7 @@ use crate::fe::builder::RvsdgEmit;
 use crate::fe::flat_abi::SsaNormalizer;
 use crate::ir::{ElemTy, NodeId, Op, RegionId};
 
-use super::lexer::{Cur, Tok, TyAst, is_pure_bool_rhs};
+use super::lexer::{Cur, MAX_FE_NESTING_DEPTH, Tok, TyAst, check_fe_depth, is_pure_bool_rhs};
 use super::shared::{
     Binding, ExprVal, Snap, binop_guarded, emit_bounds_check, new_gamma_pair, push_cast,
     push_load_guarded,
@@ -15,14 +15,16 @@ use super::shared::{
 use super::{Lowerer, flat_schema};
 
 impl<'a> Lowerer<'a> {
-    pub(super) fn expr(
+    pub(super) fn expr_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         min_bp: u8,
         allow_struct: bool,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
-        let mut lhs = self.prefix(reg, p, allow_struct)?;
+        let next = check_fe_depth(depth)?;
+        let mut lhs = self.prefix_at(reg, p, allow_struct, next)?;
         while p.eat_k("as") {
             let n = lhs.scalar()?.0;
             let to = p.scalar_ty().ok_or_else(|| p.err("expected cast type"))?;
@@ -39,7 +41,7 @@ impl<'a> Lowerer<'a> {
             if op == "&&" || op == "||" {
                 let ln = lhs.scalar()?.0;
                 if is_pure_bool_rhs(p.toks, p.pos, r_bp, false) {
-                    let rn = self.expr(reg, p, r_bp, false)?.scalar()?.0;
+                    let rn = self.expr_at(reg, p, r_bp, false, next)?.scalar()?.0;
                     let comb = if op == "&&" {
                         Op::BitAnd(ln, rn)
                     } else {
@@ -54,9 +56,12 @@ impl<'a> Lowerer<'a> {
                     let (_, _, mut o0) = self.seed(br0, &snap);
                     o0.push(self.push(br0, ElemTy::Bool, Op::ConstInt(0)));
                     let gh = crate::fe::is_guard_candidate(self.func, ln).then_some(ln);
-                    (o0, self.short_circuit_rhs(br1, &snap, p, r_bp, gh)?)
+                    (
+                        o0,
+                        self.short_circuit_rhs_at(br1, &snap, p, r_bp, gh, next)?,
+                    )
                 } else {
-                    let r_f = self.short_circuit_rhs(br0, &snap, p, r_bp, None)?;
+                    let r_f = self.short_circuit_rhs_at(br0, &snap, p, r_bp, None, next)?;
                     let (_, _, mut o1) = self.seed(br1, &snap);
                     o1.push(self.push(br1, ElemTy::Bool, Op::ConstInt(1)));
                     (r_f, o1)
@@ -70,7 +75,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             let (ln, lty) = lhs.scalar()?;
-            let rn = self.expr(reg, p, r_bp, false)?.scalar()?.0;
+            let rn = self.expr_at(reg, p, r_bp, false, next)?.scalar()?.0;
             let ot = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
                 ElemTy::Bool
             } else {
@@ -81,18 +86,19 @@ impl<'a> Lowerer<'a> {
         Ok(lhs)
     }
 
-    fn lower_struct_lit(
+    fn lower_struct_lit_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         name: &str,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
         p.req_s("{")?;
         let mut raw = Vec::new();
         while !p.at_s("}") && p.pos < p.toks.len() {
             let fname = p.id()?;
             let (vn, vt) = if p.eat_s(":") {
-                self.expr(reg, p, 0, false)?.scalar()?
+                self.expr_at(reg, p, 0, false, depth)?.scalar()?
             } else if let Some(Binding::Scalar(n, t)) = self.vars.get(&fname) {
                 (*n, *t)
             } else {
@@ -109,39 +115,57 @@ impl<'a> Lowerer<'a> {
         Ok(ExprVal::Struct(name.to_owned(), fields))
     }
 
-    fn prefix(
+    fn prefix_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         allow_struct: bool,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
-        if p.eat_s("-") {
-            let (n, ty) = self.prefix(reg, p, false)?.scalar()?;
-            let op = match self.func.nodes[n].op {
-                Op::ConstInt(c) => Op::ConstInt(c.wrapping_neg()),
-                _ => Op::Neg(n),
+        let mut ops = Vec::new();
+        loop {
+            let op = if p.eat_s("-") {
+                true
+            } else if p.eat_s("!") {
+                false
+            } else {
+                break;
             };
-            return Ok(ExprVal::Scalar(self.push(reg, ty, op), ty));
+            if depth.saturating_add(ops.len() as u16 + 1) > MAX_FE_NESTING_DEPTH {
+                return Err(FrontendError::new(format!(
+                    "frontend nesting depth exceeded (limit {MAX_FE_NESTING_DEPTH})"
+                )));
+            }
+            ops.push(op);
         }
-        if p.eat_s("!") {
-            let (n, ty) = self.prefix(reg, p, false)?.scalar()?;
-            let id = if ty == ElemTy::Bool {
+        let inner_allow = allow_struct && ops.is_empty();
+        let mut val = self.postfix_at(reg, p, inner_allow, depth)?;
+        for is_neg in ops.into_iter().rev() {
+            let (n, ty) = val.scalar()?;
+            let id = if is_neg {
+                let op = match self.func.nodes[n].op {
+                    Op::ConstInt(c) => Op::ConstInt(c.wrapping_neg()),
+                    _ => Op::Neg(n),
+                };
+                self.push(reg, ty, op)
+            } else if ty == ElemTy::Bool {
                 self.not_bool(reg, n)
             } else {
                 self.push(reg, ty, Op::BitNot(n))
             };
-            return Ok(ExprVal::Scalar(id, ty));
+            val = ExprVal::Scalar(id, ty);
         }
-        self.postfix(reg, p, allow_struct)
+        Ok(val)
     }
 
-    fn postfix(
+    fn postfix_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         allow_struct: bool,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
-        let mut lhs = self.primary(reg, p, allow_struct)?;
+        let mut lhs = self.primary_at(reg, p, allow_struct, depth)?;
         loop {
             if p.eat_s(".") {
                 lhs = if let ExprVal::Struct(_, ref fields) = lhs {
@@ -149,10 +173,10 @@ impl<'a> Lowerer<'a> {
                     let (nid, ty) = SsaNormalizer::normalize_field_proj(fields, &fname)?;
                     ExprVal::Scalar(nid, ty)
                 } else {
-                    self.method(reg, p, lhs)?
+                    self.method_at(reg, p, lhs, depth)?
                 };
             } else if p.eat_s("[") {
-                let idx = self.expr(reg, p, 0, false)?.scalar()?.0;
+                let idx = self.expr_at(reg, p, 0, false, depth)?.scalar()?.0;
                 p.req_s("]")?;
                 let Op::BufPtr(buf) = self.func.nodes[lhs.scalar()?.0].op else {
                     return Err(FrontendError::new("indexing non-buffer"));
@@ -171,24 +195,25 @@ impl<'a> Lowerer<'a> {
         Ok(lhs)
     }
 
-    fn primary(
+    fn primary_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         allow_struct: bool,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
         if p.at_k("if") {
-            return self.lower_if(reg, p, false, false);
+            return self.lower_if_at(reg, p, false, false, depth);
         }
         if p.eat_s("(") {
             if p.eat_s(")") {
                 return Ok(ExprVal::Unit);
             }
-            let first = self.expr(reg, p, 0, allow_struct)?;
+            let first = self.expr_at(reg, p, 0, allow_struct, depth)?;
             if p.eat_s(",") {
                 let mut items = vec![first.scalar()?];
                 while !p.at_s(")") {
-                    items.push(self.expr(reg, p, 0, false)?.scalar()?);
+                    items.push(self.expr_at(reg, p, 0, false, depth)?.scalar()?);
                     if !p.eat_s(",") {
                         break;
                     }
@@ -218,7 +243,7 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
                 if allow_struct && p.at_s("{") {
-                    return self.lower_struct_lit(reg, p, &name);
+                    return self.lower_struct_lit_at(reg, p, &name, depth);
                 }
                 if p.eat_s("::") {
                     let assoc = p.id()?;
@@ -234,7 +259,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(ExprVal::Scalar(self.push(reg, ty, Op::ConstInt(v)), ty));
                 }
                 if p.eat_s("(") {
-                    let args = p.parse_arg_list(|c| self.expr(reg, c, 0, true))?;
+                    let args = p.parse_arg_list(|c| self.expr_at(reg, c, 0, true, depth))?;
                     let (pns, hret, hbody) = self
                         .env
                         .helpers
@@ -265,7 +290,7 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     let mut sub = self.spawn(hvars, self.mem);
-                    let tail = sub.lower_block(reg, &mut Cur::new(&hbody), true)?;
+                    let tail = sub.lower_block_at(reg, &mut Cur::new(&hbody), true, depth)?;
                     let (rv, new_mem) = (sub.ret_vals.take(), sub.mem);
                     self.mem = new_mem;
                     return Ok(match rv {
@@ -303,15 +328,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn method(
+    fn method_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         recv: ExprVal,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
         let m = p.id()?;
         p.req_s("(")?;
-        let args = p.parse_arg_list(|c| Ok(self.expr(reg, c, 0, false)?.scalar()?.0))?;
+        let args = p.parse_arg_list(|c| Ok(self.expr_at(reg, c, 0, false, depth)?.scalar()?.0))?;
         let (rn, rty) = recv.scalar()?;
         if m == "len"
             && let Op::BufPtr(buf) = self.func.nodes[rn].op
@@ -394,20 +420,21 @@ impl<'a> Lowerer<'a> {
         self.push(reg, ty, if is_min { Op::Min(a, b) } else { Op::Max(a, b) })
     }
 
-    fn short_circuit_rhs(
+    fn short_circuit_rhs_at(
         &mut self,
         br: RegionId,
         snap: &Snap,
         p: &mut Cur<'_>,
         r_bp: u8,
         guard_hint: Option<NodeId>,
+        depth: u16,
     ) -> Result<Vec<NodeId>, FrontendError> {
         let (bv, bm, _) = self.seed(br, snap);
         let mut sub = self.spawn(bv, bm);
         if let Some(g) = guard_hint {
             sub.guard = Some(g);
         }
-        let rn = sub.expr(br, p, r_bp, false)?.scalar()?.0;
+        let rn = sub.expr_at(br, p, r_bp, false, depth)?.scalar()?.0;
         let mut out = sub.snap_out(snap, &sub.vars, sub.mem);
         out.push(rn);
         Ok(out)

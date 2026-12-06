@@ -11,5 +11,18 @@ mod tests;
 
 pub(crate) use ops::abi::{classify_buf_len_liveness, node_reg_class};
 pub(crate) use ops::alloc::allocate_registers_prevalidated;
-pub use ops::alloc::{allocate_module_registers, allocate_registers};
+pub use ops::alloc::{
+    allocate_module_registers, allocate_registers, allocate_registers_with_plans,
+    allocate_registers_with_theta_split,
+};
+pub use ops::spill_sets::{SpillSet, SpillSetPlan, verify_spill_sets_disjoint};
+pub use ops::sym_check::{
+    SymVal, verify_cycle_break_plan, verify_reg_map_symbolic, verify_reg_map_symbolic_with_plans,
+};
+pub use ops::theta_moves::{
+    CycleBreakPlan, CycleBreakTier, CycleMoveStep, break_parallel_moves_3tier,
+};
+pub use ops::theta_split::{
+    SplitBoundaryPlan, split_hot_theta_live_ranges, split_theta_boundary_live_ranges,
+};
 pub(crate) use types::LivenessGraph;

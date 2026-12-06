@@ -112,7 +112,21 @@ fn ks2_bufptr_into_host_effect_passes_def_init_and_unguarded_fails_oob() {
 #[test]
 fn w6_offline_mir_resolver_t0_t1_all_8_crates() {
     let md = workspace_root().to_path_buf();
-    let zc = md.parent().unwrap().join("zero-check").join("src");
+    let mut zc = md.parent().unwrap().join("zero-check").join("src");
+    if !zc.exists() {
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["-C", &md.to_string_lossy(), "remote", "get-url", "origin"])
+            .output()
+        {
+            if let Some(orig) = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).parent()
+            {
+                let cand = orig.join("zero-check").join("src");
+                if cand.exists() {
+                    zc = cand;
+                }
+            }
+        }
+    }
     let mut tgts = vec![
         ("zero", md),
         ("zero-check/src", zc),
@@ -381,12 +395,8 @@ fn w7_i64_wrap_free_select_overflow_predicates_bounded_concrete_and_unguarded() 
     for f in [ao, so] {
         let reg = &f.regions[f.root_region];
         let (vn, on) = (reg.results[0], reg.results[1]);
-        assert!(f.nodes[vn].checked_overflow);
-        assert!(
-            reg.nodes
-                .iter()
-                .all(|&id| id == vn || !f.nodes[id].checked_overflow)
-        );
+        assert!(!f.nodes[vn].checked_overflow);
+        assert!(reg.nodes.iter().all(|&id| !f.nodes[id].checked_overflow));
         assert_eq!(
             eval_entry_domains(f, &[bnd, bnd]).domain(on),
             ValueDomain::exact(0)

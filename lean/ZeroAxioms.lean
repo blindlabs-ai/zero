@@ -2416,4 +2416,87 @@ theorem branchless_ascii_or_sound :
     simp
   . decide
 
+-- ============================================================================
+-- 17. Affine MemSliceToken Commutation Soundness & Knockouts
+-- ============================================================================
+
+inductive EffectAccess where
+  | readOnly
+  | mutNoAlias
+  | hostIo
+  deriving DecidableEq, Repr
+
+structure MemSliceToken where
+  aliasGroup : Nat
+  access : EffectAccess
+  deriving DecidableEq, Repr
+
+def effectsCommute (a b : MemSliceToken) : Bool :=
+  match a.access, b.access with
+  | .hostIo, _ => false
+  | _, .hostIo => false
+  | .readOnly, .readOnly => true
+  | _, _ => !(a.aliasGroup == b.aliasGroup)
+
+def applySliceMem {V : Type} (tok : MemSliceToken) (upd : V -> V) (mem : Nat -> V) :
+    Nat -> V :=
+  match tok.access with
+  | .readOnly => mem
+  | .mutNoAlias => fun g => if g == tok.aliasGroup then upd (mem g) else mem g
+  | .hostIo => mem
+
+def readSliceMem {V : Type} (tok : MemSliceToken) (mem : Nat -> V) : V :=
+  mem tok.aliasGroup
+
+theorem disjoint_mem_slice_commute_sound
+    {V : Type}
+    (a b : MemSliceToken)
+    (fa fb : V -> V)
+    (mem : Nat -> V)
+    (h_comm : effectsCommute a b = true) :
+    applySliceMem a fa (applySliceMem b fb mem) =
+      applySliceMem b fb (applySliceMem a fa mem) /\
+    readSliceMem b (applySliceMem a fa mem) = readSliceMem b mem /\
+    readSliceMem a (applySliceMem b fb mem) = readSliceMem a mem := by
+  cases ha : a.access <;> cases hb : b.access <;>
+    simp [effectsCommute, ha, hb] at h_comm
+  case readOnly.readOnly =>
+    simp [applySliceMem, readSliceMem, ha, hb]
+  case readOnly.mutNoAlias =>
+    simp [applySliceMem, readSliceMem, ha, hb, h_comm]
+  case mutNoAlias.readOnly =>
+    simp [applySliceMem, readSliceMem, ha, hb, Ne.symm h_comm]
+  case mutNoAlias.mutNoAlias =>
+    refine And.intro ?_ (And.intro ?_ ?_)
+    . funext g
+      by_cases hga : g = a.aliasGroup
+      . subst hga
+        simp [applySliceMem, ha, hb, h_comm]
+      . by_cases hgb : g = b.aliasGroup
+        . subst hgb
+          simp [applySliceMem, ha, hb, Ne.symm h_comm]
+        . simp [applySliceMem, ha, hb, hga, hgb]
+    . simp [applySliceMem, readSliceMem, ha, Ne.symm h_comm]
+    . simp [applySliceMem, readSliceMem, hb, h_comm]
+
+theorem overlapping_mem_slice_not_commute :
+    effectsCommute (MemSliceToken.mk 1 .mutNoAlias) (MemSliceToken.mk 1 .mutNoAlias) = false /\
+    effectsCommute (MemSliceToken.mk 1 .mutNoAlias) (MemSliceToken.mk 1 .readOnly) = false /\
+    effectsCommute (MemSliceToken.mk 1 .readOnly) (MemSliceToken.mk 1 .mutNoAlias) = false /\
+    Not (readSliceMem (MemSliceToken.mk 1 .readOnly)
+          (applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun _ => (42 : Nat)) (fun _ => 0)) =
+         readSliceMem (MemSliceToken.mk 1 .readOnly) (fun _ => (0 : Nat))) := by
+  decide
+
+theorem host_io_barrier_not_commute :
+    (forall (g : Nat) (acc : EffectAccess),
+      effectsCommute (MemSliceToken.mk g acc) (MemSliceToken.mk 0 .hostIo) = false) /\
+    (forall (g : Nat) (acc : EffectAccess),
+      effectsCommute (MemSliceToken.mk 0 .hostIo) (MemSliceToken.mk g acc) = false) := by
+  constructor
+  . intro g acc
+    cases acc <;> rfl
+  . intro g acc
+    cases acc <;> rfl
+
 end ZeroAxioms

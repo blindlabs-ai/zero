@@ -20,8 +20,8 @@ use crate::ir::host_effect::fnv1a_u16;
 use crate::ir::{BufAccess, BufDecl, ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
 
 use super::lexer::{
-    Cur, PTy, Tok, analyze_type_tokens, find_stmt_assign, lex_source, parse_param_list,
-    skip_attrs_and_vis,
+    Cur, PTy, Tok, analyze_type_tokens, check_fe_depth, find_stmt_assign, lex_source,
+    parse_param_list, skip_attrs_and_vis,
 };
 use super::shared::{
     SnapEntry, add_buf_param, emit_gamma_snap, new_gamma_pair, next_unique_alias_group, push_cast,
@@ -389,6 +389,7 @@ fn parse_and_lower_fn(
         ret_vals: None,
         guard: None,
         broke: false,
+        depth: 0,
     };
     if has_nested_return {
         let zf = lw.push(root, ElemTy::Bool, Op::ConstInt(0));
@@ -486,6 +487,7 @@ pub(super) struct PermLowerer<'a> {
     pub(super) ret_vals: Option<Vec<(NodeId, ElemTy)>>,
     pub(super) guard: Option<NodeId>,
     pub(super) broke: bool,
+    pub(super) depth: u16,
 }
 
 impl RvsdgEmit for PermLowerer<'_> {
@@ -512,7 +514,18 @@ impl<'a> PermLowerer<'a> {
             ret_vals: None,
             guard: self.guard,
             broke: false,
+            depth: self.depth,
         }
+    }
+    pub(super) fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, FrontendError>,
+    ) -> Result<T, FrontendError> {
+        let saved = self.depth;
+        self.depth = check_fe_depth(saved)?;
+        let res = f(self);
+        self.depth = saved;
+        res
     }
     pub(super) fn spawn_gamma(&mut self, reg: RegionId, snap: &PSnap) -> PermLowerer<'_> {
         let (bv, bm, _) = self.seed(reg, snap);
@@ -651,6 +664,16 @@ impl<'a> PermLowerer<'a> {
     }
 
     pub(super) fn lower_block_inner(
+        &mut self,
+        reg: RegionId,
+        c: &mut Cur<'_>,
+        eat_open: bool,
+        require_braces: bool,
+    ) -> Result<PVal, FrontendError> {
+        self.with_depth(|me| me.lower_block_inner_impl(reg, c, eat_open, require_braces))
+    }
+
+    fn lower_block_inner_impl(
         &mut self,
         reg: RegionId,
         c: &mut Cur<'_>,

@@ -3,10 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::archive::{EmitArchiveConfig, emit_archive_bundle};
-use super::audit_fmt::{self, OutputFormat};
-use super::offload_tier::{AuditOffloadSummary, OffloadTier, audit_crate_offload};
+use super::audit_fmt::{self, OutputFormat, format_honest_audit};
+use super::offload_tier::audit_crate_offload;
 use crate::asm::ExecSpec;
-use crate::audit::catalyze::json_escape;
 use crate::audit::{
     CatalyzeOptions, DepAuditOptions, LintOptions, ZipfConfig, audit_dep_graph, catalyze_dir,
     dep_graph_exit_code, run_zipf_profile, scan_crate_dir_with_opts,
@@ -16,6 +15,8 @@ use crate::cli::bench_kernels::{H2H_BENCH_KERNELS, build_cyclic_slice_acc_ir};
 use crate::cli::closed_loop::format_closed_loop_audit_report;
 use crate::cli::h2h_soma::run_soma_replay_cli;
 use crate::cli::h2h_zipf::run_zipf_h2h_bench;
+use crate::cli::harvest_bench::{HarvestCliAction, run_harvest_cli_action, try_parse_harvest_cli};
+use crate::cli::replay_bench::{ReplayCliAction, run_replay_cli_action, try_parse_replay_cli};
 use crate::cli::scorecard::{
     ScorecardCliAction, run_scorecard_cli_action, try_parse_scorecard_cli,
     verify_host_call_trampoline_gate, verify_workspace_lean_digests,
@@ -67,6 +68,8 @@ enum CliAction {
     AuditSummary(PathBuf, bool),
     EmitArchive(EmitArchiveConfig),
     ScorecardExt(ScorecardCliAction),
+    HarvestExt(HarvestCliAction),
+    ReplayExt(ReplayCliAction),
     CheckTcb,
     Version,
     Help,
@@ -94,6 +97,8 @@ const USAGE: &str = "Usage:\n  \
  zero --corpus-funnel <dir> [--format md|json|text]\n  \
  zero --fuzz-monoid-tv --seed <u64|0xhex> [--count <N>] [--format md|json|text]\n  \
  zero --commutator-audit [--seed <u64|0xhex>] [--format md|json|text]\n  \
+ zero --harvest-bench <dir> [--seed <u64>] [--self-check] [--format md|json|text]\n  \
+ zero --replay-bench [--corpus <dir>] [--seed <u64>] [--self-check] [--format md|json|text]\n  \
  zero --version";
 
 struct ArgCur<'a>(&'a [String], usize);
@@ -233,6 +238,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     }
     if let Some(ext) = try_parse_scorecard_cli(args)? {
         return Ok(CliAction::ScorecardExt(ext));
+    }
+    if let Some(ext) = try_parse_harvest_cli(args)? {
+        return Ok(CliAction::HarvestExt(ext));
+    }
+    if let Some(ext) = try_parse_replay_cli(args)? {
+        return Ok(CliAction::ReplayExt(ext));
     }
     match args[1].as_str() {
         "-h" | "--help" | "help" => Ok(CliAction::Help),
@@ -852,6 +863,8 @@ pub(super) fn main_entry() -> ExitCode {
         CliAction::ScorecardExt(x) => {
             exit_of("scorecard", ok(run_scorecard_cli_action(x, &ws_root())))
         }
+        CliAction::HarvestExt(x) => exit_of("harvest-bench", ok(run_harvest_cli_action(x))),
+        CliAction::ReplayExt(x) => exit_of("replay-bench", ok(run_replay_cli_action(x))),
     }
 }
 
@@ -887,123 +900,6 @@ pub fn parse_emit_archive_args(args: &[String]) -> Result<EmitArchiveConfig, Str
         cargo_directives: cargo,
         fn_filter: fns,
     })
-}
-
-/// Formats [`AuditOffloadSummary`] as developer text or structured JSON.
-#[must_use]
-pub fn format_honest_audit(s: &AuditOffloadSummary, json: bool) -> String {
-    if json {
-        let ct: Vec<String> = s.ct_findings.iter().map(|x| json_escape(x)).collect();
-        let zb: Vec<String> = s
-            .zipf_blockers
-            .iter()
-            .map(|b| {
-                format!(
-                    "{{\"kind\":{},\"count\":{},\"weight\":{}}}",
-                    json_escape(b.code),
-                    b.count,
-                    b.total_weight
-                )
-            })
-            .collect();
-        let recs: Vec<String> = s
-            .records
-            .iter()
-            .filter_map(|r| {
-                r.assessment
-                    .as_ref()
-                    .filter(|a| {
-                        matches!(
-                            a.tier,
-                            OffloadTier::NativeElf | OffloadTier::Avx2OffloadRecommended
-                        )
-                    })
-                    .map(|a| {
-                        format!(
-                            "{{\"file\":{},\"fn_name\":{},\"line\":{},\"tier\":{},\"predicted_speedup\":{:.2},\"direct_insns\":{},\"code_len\":{},\"reason\":{}}}",
-                            json_escape(&r.file),
-                            json_escape(&r.fn_name),
-                            r.line,
-                            json_escape(r.tier.as_str()),
-                            a.predicted_speedup,
-                            a.direct_insns,
-                            a.code_len,
-                            json_escape(a.reason)
-                        )
-                    })
-            })
-            .collect();
-        return format!(
-            "{{\"path\":{},\"files\":{},\"loc\":{},\"loc_per_sec\":{},\"wall_us\":{},\"total_fns\":{},\"fe_lowered_fns\":{},\"audited_safe\":{},\"native_elf\":{},\"avx2_offload_recommended\":{},\"eligible_avx2_kernels\":{},\"host_shell\":{},\"rejected_fns\":{},\"censored_fns\":{},\"safety_discharged\":{},\"safety_flagged\":{},\"safety_errors\":{},\"safety_warnings\":{},\"ct_audited\":{},\"ct_passed\":{},\"ct_blocked\":{},\"ct_alerts\":{},\"l1i_cap_respected\":{},\"ct_findings\":[{}],\"zipf_blockers\":[{}],\"offload_records\":[{}]}}",
-            json_escape(&s.path),
-            s.files,
-            s.loc,
-            s.loc_per_sec,
-            s.wall_us,
-            s.total_fns,
-            s.fe_lowered_fns,
-            s.audited_safe,
-            s.native_elf,
-            s.avx2_offload_recommended,
-            s.avx2_offload_recommended,
-            s.host_shell,
-            s.rejected_fns,
-            s.censored_fns,
-            s.safety_discharged,
-            s.safety_flagged,
-            s.safety_errors,
-            s.safety_warnings,
-            s.ct_audited,
-            s.ct_passed,
-            s.ct_blocked,
-            s.ct_alerts,
-            s.l1i_cap_respected,
-            ct.join(","),
-            zb.join(","),
-            recs.join(",")
-        );
-    }
-    let mut out = format!(
-        "zero audit: path={} files={} loc={} loc_per_sec={} wall_ms={:.2}\n\
-         safety: discharged={} flagged={} (errors={} warnings={} censored={}) l1i_cap={}\n\
-         ct: audited={} passed={} blocked={} alerts={}\n\
-         offload: audited_safe={} native_elf={} avx2_offload_recommended={} eligible_avx2_kernels={} host_shell={} total_fns={} fe_lowered={} rejected={}",
-        s.path,
-        s.files,
-        s.loc,
-        s.loc_per_sec,
-        s.wall_us as f64 / 1_000.0,
-        s.safety_discharged,
-        s.safety_flagged,
-        s.safety_errors,
-        s.safety_warnings,
-        s.censored_fns,
-        s.l1i_cap_respected,
-        s.ct_audited,
-        s.ct_passed,
-        s.ct_blocked,
-        s.ct_alerts,
-        s.audited_safe,
-        s.native_elf,
-        s.avx2_offload_recommended,
-        s.avx2_offload_recommended,
-        s.host_shell,
-        s.total_fns,
-        s.fe_lowered_fns,
-        s.rejected_fns
-    );
-    if !s.zipf_blockers.is_empty() {
-        let p: Vec<String> = s
-            .zipf_blockers
-            .iter()
-            .map(|b| format!("{}={}(w={})", b.code, b.count, b.total_weight))
-            .collect();
-        let _ = write!(out, "\nzipf_blockers: {}", p.join(" "));
-    }
-    for x in &s.ct_findings {
-        let _ = write!(out, "\n  ct_alert: {x}");
-    }
-    out
 }
 
 /// Runs `zero audit <path>` and formats crisp developer text or structured JSON.

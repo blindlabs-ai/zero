@@ -8,10 +8,12 @@ mod batch_0d1d_kernels;
 mod batch_0d1d_scalar;
 mod closed_loop;
 mod cost;
+mod gpr_plan;
 mod lower;
 mod lower_regions;
 mod lower_spill;
 pub mod monoid_avx2;
+pub mod overlap_lint;
 mod patterns;
 mod regalloc;
 mod sgemm_avx2;
@@ -46,6 +48,7 @@ pub use cost::{
     zen2_op_cost,
 };
 pub use monoid_avx2::{MonoidAsmSummary, classify_monoid_avx2_summary, has_zero_d_lut8};
+pub use overlap_lint::{OverlapViolation, check_isle_rules, check_isle_rules_all};
 pub(crate) use patterns::push_lowered_block;
 pub use patterns::{
     ArchGuard, DomainGuard, ISLE_RULES, IslePattern, IsleRule, LoweredBlock, LoweredFunction,

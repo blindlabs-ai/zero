@@ -6,4 +6,7 @@ pub(crate) mod coalesce;
 pub(crate) mod liveness;
 pub(crate) mod region_liveness;
 pub(crate) mod spill_bridge;
+pub(crate) mod spill_sets;
+pub(crate) mod sym_check;
 pub(crate) mod theta_moves;
+pub(crate) mod theta_split;

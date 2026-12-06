@@ -31,6 +31,9 @@ use place_host::{
 };
 use shape::{collect_switch_live_locals, unify_state_outputs};
 
+const MAX_MIR_SWITCH_ARMS: usize = 64;
+const MAX_MIR_SWITCH_DEPTH: u16 = 64;
+
 #[derive(Clone, Debug)]
 pub(super) enum MirVal {
     Scalar(NodeId, ElemTy),
@@ -520,6 +523,12 @@ fn lower_cfg_segment_inner(
                     bb = *otherwise;
                     continue;
                 }
+                if live_arms.len() > MAX_MIR_SWITCH_ARMS {
+                    return Err(FrontendError::new(format!(
+                        "mir_switch_arms_exceeded: {} arms exceeds limit {MAX_MIR_SWITCH_ARMS}",
+                        live_arms.len()
+                    )));
+                }
 
                 let merge_bb = find_switch_merge(mir_fn, ctx, bb, stop_bbs);
                 let live_locals = collect_switch_live_locals(
@@ -588,7 +597,7 @@ fn lower_cfg_segment_inner(
                         let last = live_arms[live_arms.len() - 1].1;
                         (&live_arms[..live_arms.len() - 1], last)
                     };
-                    lower_switch_cascade(ctx, &sg, disc_val, arms, default_bb, state)?
+                    lower_switch_cascade(ctx, &sg, disc_val, arms, default_bb, state, 0)?
                 };
 
                 if let Some(m) = merge_bb {
@@ -701,6 +710,7 @@ fn lower_switch_cascade(
     arms: &[(i64, usize)],
     default_bb: usize,
     state: &mut LowerState,
+    depth: u16,
 ) -> Result<SegmentExit, FrontendError> {
     if arms.is_empty() {
         return lower_cfg_segment(
@@ -712,6 +722,17 @@ fn lower_switch_cascade(
             sg.active_loop,
             state,
         );
+    }
+    if arms.len() > MAX_MIR_SWITCH_ARMS {
+        return Err(FrontendError::new(format!(
+            "mir_switch_arms_exceeded: {} arms exceeds limit {MAX_MIR_SWITCH_ARMS}",
+            arms.len()
+        )));
+    }
+    if depth >= MAX_MIR_SWITCH_DEPTH {
+        return Err(FrontendError::new(format!(
+            "MIR switch cascade exceeded max depth ({MAX_MIR_SWITCH_DEPTH})"
+        )));
     }
     let (val, arm_bb) = arms[0];
     let disc_ty = ctx.func.nodes[disc_val].ty;
@@ -733,6 +754,7 @@ fn lower_switch_cascade(
         },
         SwitchBranchTarget::Block(arm_bb),
         state,
+        depth,
     )
 }
 
@@ -751,6 +773,7 @@ fn lower_binary_gamma(
         SwitchBranchTarget::Block(false_bb),
         SwitchBranchTarget::Block(true_bb),
         state,
+        0,
     )
 }
 
@@ -761,6 +784,7 @@ fn lower_switch_gamma_pair(
     br0_target: SwitchBranchTarget<'_>,
     br1_target: SwitchBranchTarget<'_>,
     state: &mut LowerState,
+    depth: u16,
 ) -> Result<SegmentExit, FrontendError> {
     let (in_nodes_tys, shape) = state.snapshot_slots(sg.live_locals);
     let inputs: Vec<NodeId> = in_nodes_tys.iter().map(|&(id, _)| id).collect();
@@ -823,7 +847,15 @@ fn lower_switch_gamma_pair(
                     region: br_reg,
                     ..*sg
                 };
-                lower_switch_cascade(ctx, &nested_sg, disc_val, arms, default_bb, &mut br_state)?
+                lower_switch_cascade(
+                    ctx,
+                    &nested_sg,
+                    disc_val,
+                    arms,
+                    default_bb,
+                    &mut br_state,
+                    depth + 1,
+                )?
             }
         };
         finish_gamma_branch(

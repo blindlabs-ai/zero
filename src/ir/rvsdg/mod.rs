@@ -965,9 +965,14 @@ impl Function {
     }
 }
 
+pub mod effect_slice;
 mod eval;
 pub mod host_oracle;
 
+pub use effect_slice::{
+    AffineEffectGraph, CalleeEffectSummary, EffectAccess, EffectTokenKind, MemSliceToken,
+    effects_commute, node_mem_buf, node_mem_input, node_slice_token, set_node_mem_input,
+};
 pub use host_oracle::{
     HostEffectReplayTable, HostOracle, RecordedHostEffect, RecordingOracle, ShadowMemDiff,
     ZeroStubOracle, reduce_host_writes,

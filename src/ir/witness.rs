@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ir::lattice::{ArchProfile, CmpKind, NodeId, ReducedState, RegionId};
-use crate::ir::rvsdg::ElemTy;
+use crate::ir::rvsdg::{ElemTy, MemSliceToken};
 
 /// Semantic damage signals emitted when verification, allocation, or TCB
 /// checking detects an unprovable safety obligation or tampered artifact.
@@ -270,6 +270,7 @@ pub enum AxiomId {
     ColdPathSpill,
     IsleBasisRule,
     MulSmallConstShiftAdd,
+    DisjointSliceCommute,
 }
 
 /// Canonical alias for `AxiomId` rewrite rules checked by `zero-tcb`.
@@ -323,6 +324,12 @@ pub enum SideCondition {
     DisjointStackSlot {
         slot: u16,
         frame_bytes: u32,
+    },
+    DisjointAliasSlices {
+        earlier: NodeId,
+        later: NodeId,
+        earlier_token: MemSliceToken,
+        later_token: MemSliceToken,
     },
 }
 

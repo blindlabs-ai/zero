@@ -555,9 +555,11 @@ pub(super) fn reserve_shifted_gprs(
     let mut used = [false; 13];
     mark_abi_used_gprs(func, map, &mut used);
     for _ in 0..count {
-        let idx = (0..MAX_SAFE_GPR as usize).find(|&i| i != 9 && !used[i])?;
-        used[idx] = true;
-        out.push(PhysReg::gpr(idx as u8));
+        out.push(crate::asm::isle::gpr_plan::alloc_caller_first_from_used(
+            map.profile,
+            &mut used,
+            true,
+        )?);
     }
     Some(out)
 }
@@ -772,10 +774,13 @@ pub(in crate::asm::isle) fn build_lower_plan(
     };
     let is_red = matches!(spec.kind, LoopKind::Reduction { .. });
 
+    let reserve_rbp = crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile);
     let mut alloc_gpr = || -> Option<PhysReg> {
-        let idx = (0..MAX_SAFE_GPR as usize).find(|&i| !used_gprs[i])?;
-        used_gprs[idx] = true;
-        Some(PhysReg::gpr(idx as u8))
+        crate::asm::isle::gpr_plan::alloc_caller_first_from_used(
+            map.profile,
+            &mut used_gprs,
+            reserve_rbp,
+        )
     };
 
     let r_idx = match r_idx_pre {

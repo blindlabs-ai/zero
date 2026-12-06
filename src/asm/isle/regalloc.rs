@@ -7,6 +7,10 @@ use crate::ir::{
     RegionId, RegionKind,
 };
 
+use super::gpr_plan::{
+    alloc_caller_first_from_mask, build_free_gpr_stack, count_usable_gprs, is_x86_profile,
+    pick_scratch_gpr,
+};
 use super::sequentialize_parallel_moves;
 
 fn spill_err(profile: ArchProfile, peak_gprs: usize, peak_vecs: usize) -> DangerSignal {
@@ -92,23 +96,27 @@ pub(super) fn pack_caller_saved_gprs(state: &mut super::lower::zerod_state::Zero
     }
 }
 
-fn alloc_seq_gpr(
+fn alloc_planned_gpr(
     profile: ArchProfile,
-    next_gpr: &mut usize,
-    limit: usize,
+    max_gpr: usize,
     reserve_rbp: bool,
+    forbidden_mask: u32,
+    used_mask: &mut u32,
+    usable_total: usize,
     peak: &mut usize,
 ) -> Result<PhysReg, DangerSignal> {
-    if reserve_rbp && *next_gpr == 9 {
-        *next_gpr += 1;
+    if (used_mask.count_ones() as usize) + 1 >= usable_total {
+        return Err(spill_err(profile, (*peak).max(max_gpr), 0));
     }
-    if *next_gpr >= limit {
-        return Err(spill_err(profile, *next_gpr + 1, 0));
-    }
-    let r = PhysReg::gpr(*next_gpr as u8);
-    *next_gpr += 1;
-    *peak = (*peak).max(*next_gpr);
-    Ok(r)
+    alloc_caller_first_from_mask(
+        profile,
+        max_gpr,
+        reserve_rbp,
+        forbidden_mask,
+        used_mask,
+        peak,
+    )
+    .ok_or_else(|| spill_err(profile, max_gpr, 0))
 }
 
 fn has_slice_len_ref(func: &Function, buf_id: u8) -> bool {
@@ -131,19 +139,23 @@ fn is_dynamic_slice_len(func: &Function, op: &Op) -> bool {
 fn alloc_buf_and_len_regs(
     func: &Function,
     profile: ArchProfile,
-    next_gpr: &mut usize,
-    gpr_limit: usize,
+    max_gpr: usize,
     reserve_rbp: bool,
+    forbidden_mask: u32,
+    usable_total: usize,
+    used_mask: &mut u32,
     map: &mut RegMap,
     record_cs: bool,
-) -> Result<(usize, BTreeSet<u8>), DangerSignal> {
+) -> Result<(u32, BTreeSet<u8>), DangerSignal> {
     let (immortal_bufs, root_only_bufs) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
     for b in &func.bufs {
-        let r = alloc_seq_gpr(
+        let r = alloc_planned_gpr(
             profile,
-            next_gpr,
-            gpr_limit,
+            max_gpr,
             reserve_rbp,
+            forbidden_mask,
+            used_mask,
+            usable_total,
             &mut map.peak_gprs,
         )?;
         map.buf_regs.insert(b.id, r);
@@ -155,11 +167,13 @@ fn alloc_buf_and_len_regs(
             && immortal_bufs.contains(&b.id)
             && has_slice_len_ref(func, b.id)
         {
-            let lr = alloc_seq_gpr(
+            let lr = alloc_planned_gpr(
                 profile,
-                next_gpr,
-                gpr_limit,
+                max_gpr,
                 reserve_rbp,
+                forbidden_mask,
+                used_mask,
+                usable_total,
                 &mut map.peak_gprs,
             )?;
             map.buf_len_regs.insert(b.id, lr);
@@ -168,14 +182,16 @@ fn alloc_buf_and_len_regs(
             }
         }
     }
-    let perm_end = *next_gpr;
+    let perm_mask = *used_mask;
     for b in &func.bufs {
         if b.known_len().is_none() && b.lanes == 0 && root_only_bufs.contains(&b.id) {
-            let lr = alloc_seq_gpr(
+            let lr = alloc_planned_gpr(
                 profile,
-                next_gpr,
-                gpr_limit,
+                max_gpr,
                 reserve_rbp,
+                forbidden_mask,
+                used_mask,
+                usable_total,
                 &mut map.peak_gprs,
             )?;
             map.buf_len_regs.insert(b.id, lr);
@@ -184,7 +200,7 @@ fn alloc_buf_and_len_regs(
             }
         }
     }
-    Ok((perm_end, root_only_bufs))
+    Ok((perm_mask, root_only_bufs))
 }
 
 /// Returns `true` when SysV x86-64 ABI slots exceed 6 registers so `RBP` (`gpr(9)`)
@@ -216,31 +232,32 @@ pub fn default_reg_map(func: &Function, profile: ArchProfile) -> Result<RegMap, 
     let budget = profile.budget();
     let max_gpr = budget.max_gprs.max(6);
     let max_vec = budget.max_vecs.max(4);
-    let is_x86 = matches!(profile, ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512);
+    let is_x86 = is_x86_profile(profile);
     let has_host = is_x86
         && func
             .nodes
             .iter()
             .any(|n| matches!(n.op, Op::HostEffect { .. }));
-    let gpr_limit = max_gpr.saturating_sub(if has_host { 2 } else { 1 });
+    let forbidden_mask = if has_host { 1u32 << 13 } else { 0u32 };
+    let reserve_rbp = needs_frame_rbp(func, profile);
+    let usable_total = count_usable_gprs(profile, max_gpr, reserve_rbp, forbidden_mask);
     let mut map = RegMap {
         profile,
-        scratch_gpr: Some(PhysReg::gpr(gpr_limit as u8)),
         scratch_vec: Some(PhysReg::vec((max_vec - 1) as u8)),
         ..RegMap::default()
     };
 
     let root = &func.regions[func.root_region];
-    let reserve_rbp = needs_frame_rbp(func, profile);
-
-    let mut next_gpr = 0usize;
+    let mut used_mask = 0u32;
     let lin = (|| -> Result<(), DangerSignal> {
-        let (perm_end, root_only_bufs) = alloc_buf_and_len_regs(
+        let (perm_mask, root_only_bufs) = alloc_buf_and_len_regs(
             func,
             profile,
-            &mut next_gpr,
-            gpr_limit,
+            max_gpr,
             reserve_rbp,
+            forbidden_mask,
+            usable_total,
+            &mut used_mask,
             &mut map,
             false,
         )?;
@@ -252,16 +269,23 @@ pub fn default_reg_map(func: &Function, profile: ArchProfile) -> Result<RegMap, 
             let r = if node.ty.is_float() {
                 PhysReg::vec(0)
             } else {
-                alloc_seq_gpr(
+                alloc_planned_gpr(
                     profile,
-                    &mut next_gpr,
-                    gpr_limit,
+                    max_gpr,
                     reserve_rbp,
+                    forbidden_mask,
+                    &mut used_mask,
+                    usable_total,
                     &mut map.peak_gprs,
                 )?
             };
             map.assignments.insert(arg_id, r);
         }
+
+        let scratch = pick_scratch_gpr(profile, max_gpr, reserve_rbp, used_mask, forbidden_mask)
+            .ok_or_else(|| spill_err(profile, max_gpr + 1, map.peak_vecs))?;
+        map.scratch_gpr = Some(scratch);
+        let region_forbidden = forbidden_mask | perm_mask | (1u32 << scratch.index);
 
         let (outer_uses, _, _) = super::lower::spc_verify::compute_outer_and_in_theta(func);
         allocate_region_regs(
@@ -270,9 +294,9 @@ pub fn default_reg_map(func: &Function, profile: ArchProfile) -> Result<RegMap, 
             &mut map,
             &outer_uses,
             &root_only_bufs,
-            perm_end,
-            gpr_limit,
+            max_gpr,
             reserve_rbp,
+            region_forbidden,
             max_vec.saturating_sub(1),
             0,
         )
@@ -363,9 +387,9 @@ fn allocate_region_regs(
     map: &mut RegMap,
     outer_uses: &[Vec<NodeId>],
     root_only_bufs: &BTreeSet<u8>,
-    gpr_start: usize,
-    gpr_limit: usize,
+    max_gpr: usize,
     reserve_rbp: bool,
+    region_forbidden: u32,
     vec_limit: usize,
     enclosing_live_gprs: u64,
 ) -> Result<(), DangerSignal> {
@@ -410,12 +434,13 @@ fn allocate_region_regs(
         last_use.insert(rid, region.nodes.len());
     }
 
-    let mut free_gprs: Vec<u8> = (gpr_start as u8..gpr_limit as u8)
-        .rev()
-        .filter(|&r| {
-            (!reserve_rbp || r != 9) && (r >= 64 || (enclosing_live_gprs & (1u64 << r)) == 0)
-        })
-        .collect();
+    let mut free_gprs = build_free_gpr_stack(
+        map.profile,
+        max_gpr,
+        reserve_rbp,
+        region_forbidden,
+        enclosing_live_gprs,
+    );
 
     if !is_root {
         for &arg_id in &region.arguments {
@@ -433,7 +458,7 @@ fn allocate_region_regs(
                 r
             } else {
                 let r_idx = pop_caller_saved_gpr(map.profile, &mut free_gprs)
-                    .ok_or_else(|| spill_err(map.profile, gpr_limit + 1, map.peak_vecs))?;
+                    .ok_or_else(|| spill_err(map.profile, max_gpr + 1, map.peak_vecs))?;
                 map.peak_gprs = map.peak_gprs.max(usize::from(r_idx) + 1);
                 PhysReg::gpr(r_idx)
             };
@@ -445,7 +470,7 @@ fn allocate_region_regs(
     for &arg_id in &region.arguments {
         if let Some(&r) = map.assignments.get(&arg_id)
             && r.class == RegClass::Gpr
-            && r.index >= gpr_start as u8
+            && (r.index >= 32 || (region_forbidden & (1u32 << r.index)) == 0)
         {
             free_gprs.retain(|&f| f != r.index);
             if last_use.contains_key(&arg_id) {
@@ -460,7 +485,7 @@ fn allocate_region_regs(
         for (&b, &lu) in &root_len_last_use {
             if let Some(&lr) = map.buf_len_regs.get(&b)
                 && lr.class == RegClass::Gpr
-                && lr.index >= gpr_start as u8
+                && (lr.index >= 32 || (region_forbidden & (1u32 << lr.index)) == 0)
             {
                 free_gprs.retain(|&f| f != lr.index);
                 live_root_lens.push((lr.index, lu));
@@ -515,9 +540,9 @@ fn allocate_region_regs(
                         map,
                         outer_uses,
                         root_only_bufs,
-                        gpr_start,
-                        gpr_limit,
+                        max_gpr,
                         reserve_rbp,
+                        region_forbidden,
                         vec_limit,
                         child_live,
                     )?;
@@ -538,7 +563,9 @@ fn allocate_region_regs(
                                             .get(&b)
                                             .filter(|&&r| {
                                                 root_only_bufs.contains(&b)
-                                                    && r.index >= gpr_start as u8
+                                                    && (r.index >= 32
+                                                        || (region_forbidden & (1u32 << r.index))
+                                                            == 0)
                                                     && (r.index >= 64
                                                         || (child_live & (1u64 << r.index)) == 0)
                                             })
@@ -561,7 +588,7 @@ fn allocate_region_regs(
                         } else {
                             let idx = pop_caller_saved_gpr(map.profile, &mut body_free)
                                 .ok_or_else(|| {
-                                    spill_err(map.profile, gpr_limit + 1, map.peak_vecs)
+                                    spill_err(map.profile, max_gpr + 1, map.peak_vecs)
                                 })?;
                             map.assignments.insert(barg, PhysReg::gpr(idx));
                         }
@@ -573,9 +600,9 @@ fn allocate_region_regs(
                     map,
                     outer_uses,
                     root_only_bufs,
-                    gpr_start,
-                    gpr_limit,
+                    max_gpr,
                     reserve_rbp,
+                    region_forbidden,
                     vec_limit,
                     child_live,
                 )?;
@@ -601,7 +628,9 @@ fn allocate_region_regs(
                         }
                     }
                 }
-                let scratch = map.scratch_gpr.unwrap_or(PhysReg::gpr(gpr_limit as u8));
+                let scratch = map
+                    .scratch_gpr
+                    .unwrap_or(PhysReg::gpr(max_gpr.saturating_sub(1) as u8));
                 map.loop_back_edges
                     .insert(*body, sequentialize_parallel_moves(&moves, scratch));
             }
@@ -630,9 +659,9 @@ fn allocate_region_regs(
                 map.assignments.insert(nid, r);
             } else {
                 let r_idx = pop_caller_saved_gpr(map.profile, &mut free_gprs)
-                    .ok_or_else(|| spill_err(map.profile, gpr_limit + 1, map.peak_vecs))?;
+                    .ok_or_else(|| spill_err(map.profile, max_gpr + 1, map.peak_vecs))?;
                 map.assignments.insert(nid, PhysReg::gpr(r_idx));
-                map.peak_gprs = map.peak_gprs.max(gpr_limit.saturating_sub(free_gprs.len()));
+                map.peak_gprs = map.peak_gprs.max(usize::from(r_idx) + 1);
                 if last_use.get(&nid).copied().unwrap_or(0) > step {
                     live_gprs.push((nid, r_idx));
                 } else {
@@ -656,21 +685,28 @@ pub fn packed_base_reg_map(func: &Function, profile: ArchProfile) -> Result<RegM
     let budget = profile.budget();
     let max_gpr = budget.max_gprs.max(6);
     let max_vec = budget.max_vecs.max(4);
-    let limit = max_gpr.saturating_sub(1);
+    let has_host = is_x86_profile(profile)
+        && func
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::HostEffect { .. }));
+    let forbidden_mask = if has_host { 1u32 << 13 } else { 0u32 };
+    let reserve_rbp = needs_frame_rbp(func, profile);
+    let usable_total = count_usable_gprs(profile, max_gpr, reserve_rbp, forbidden_mask);
     let mut map = RegMap {
         profile,
-        scratch_gpr: Some(PhysReg::gpr(limit as u8)),
         scratch_vec: Some(PhysReg::vec((max_vec - 1) as u8)),
         ..RegMap::default()
     };
-    let reserve_rbp = needs_frame_rbp(func, profile);
-    let mut next_gpr = 0usize;
+    let mut used_mask = 0u32;
     let _ = alloc_buf_and_len_regs(
         func,
         profile,
-        &mut next_gpr,
-        limit,
+        max_gpr,
         reserve_rbp,
+        forbidden_mask,
+        usable_total,
+        &mut used_mask,
         &mut map,
         true,
     )?;
@@ -691,16 +727,19 @@ pub fn packed_base_reg_map(func: &Function, profile: ArchProfile) -> Result<RegM
             map.peak_vecs = map.peak_vecs.max(next_vec);
             v
         } else {
-            alloc_seq_gpr(
+            alloc_planned_gpr(
                 profile,
-                &mut next_gpr,
-                limit,
+                max_gpr,
                 reserve_rbp,
+                forbidden_mask,
+                &mut used_mask,
+                usable_total,
                 &mut map.peak_gprs,
             )?
         };
         map.assignments.insert(arg_id, r);
         push_cs(profile, &mut map.callee_saved, r);
     }
+    map.scratch_gpr = pick_scratch_gpr(profile, max_gpr, reserve_rbp, used_mask, forbidden_mask);
     Ok(map)
 }

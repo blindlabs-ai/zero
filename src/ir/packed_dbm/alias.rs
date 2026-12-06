@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::lattice::{NodeId, RegionId};
-use crate::ir::rvsdg::{BufAccess, Function, Op};
+use crate::ir::rvsdg::{
+    BufAccess, EffectAccess, Function, MemSliceToken, Op, effects_commute, node_slice_token,
+};
 
 /// Outcome of querying whether two RVSDG nodes inside a region may commute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -452,6 +454,40 @@ impl AliasZoneMap {
                 CommuteVerdict::Commutes
             }
         }
+    }
+
+    /// Returns the fine-grained [`MemSliceToken`] for `node_id` in `func`, if any.
+    #[must_use]
+    pub fn slice_token_of(&self, func: &Function, node_id: NodeId) -> Option<MemSliceToken> {
+        node_slice_token(func, node_id)
+    }
+
+    /// Checks commutation of `a` and `b` in `region` using both `AliasZoneMap`
+    /// guard/data-dep checks and the decidable `effects_commute` law.
+    #[must_use]
+    pub fn can_commute_slice_tokens(
+        &self,
+        func: &Function,
+        region: RegionId,
+        a: NodeId,
+        b: NodeId,
+    ) -> CommuteVerdict {
+        let verdict = self.can_commute_ops(func, region, a, b);
+        if !verdict.commutes() {
+            return verdict;
+        }
+        if let (Some(ta), Some(tb)) = (self.slice_token_of(func, a), self.slice_token_of(func, b))
+            && !effects_commute(ta, tb)
+        {
+            if matches!(ta.access, EffectAccess::HostIo) {
+                return CommuteVerdict::BlockedByGuardDominance(a);
+            }
+            if matches!(tb.access, EffectAccess::HostIo) {
+                return CommuteVerdict::BlockedByGuardDominance(b);
+            }
+            return CommuteVerdict::BlockedByAliasGroup(Self::group_to_u8(ta.alias_group));
+        }
+        CommuteVerdict::Commutes
     }
 }
 

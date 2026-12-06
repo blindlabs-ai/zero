@@ -6,7 +6,7 @@ use crate::fe::FrontendError;
 use crate::fe::builder::RvsdgEmit;
 use crate::ir::{ElemTy, Function, NodeId, Op, RegionId};
 
-use super::lexer::{Cur, Tok, TyAst, parse_strict_ty};
+use super::lexer::{Cur, Tok, TyAst, check_fe_depth, parse_strict_ty};
 use super::shared::{
     Binding, ExprVal, Snap, emit_bounds_check, emit_gamma_snap, emit_theta_projs, new_gamma_pair,
     push_cast, push_load_guarded, push_store_guarded, range_cmp, seed_snap, snap_out_vars,
@@ -81,6 +81,17 @@ impl<'a> Lowerer<'a> {
         p: &mut Cur<'_>,
         is_fn_body: bool,
     ) -> Result<ExprVal, FrontendError> {
+        self.lower_block_at(reg, p, is_fn_body, 0)
+    }
+
+    pub(super) fn lower_block_at(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        is_fn_body: bool,
+        depth: u16,
+    ) -> Result<ExprVal, FrontendError> {
+        let next = check_fe_depth(depth)?;
         p.req_s("{")?;
         let mut last = ExprVal::Unit;
         while !p.at_s("}") && p.pos < p.toks.len() {
@@ -95,7 +106,7 @@ impl<'a> Lowerer<'a> {
                     None
                 };
                 p.req_s("=")?;
-                let val = self.expr(reg, p, 0, true)?;
+                let val = self.expr_at(reg, p, 0, true, next)?;
                 p.req_s(";")?;
                 match val {
                     ExprVal::Scalar(mut n, mut ty) => {
@@ -125,24 +136,24 @@ impl<'a> Lowerer<'a> {
                 let v = if p.at_s(";") {
                     ExprVal::Unit
                 } else {
-                    self.expr(reg, p, 0, true)?
+                    self.expr_at(reg, p, 0, true, next)?
                 };
                 let _ = p.eat_s(";");
                 self.ret_vals = Some(expr_ret_vals(v));
                 return Ok(ExprVal::Unit);
             } else if p.at_k("for") || p.at_k("while") {
-                self.lower_loop(reg, p)?;
+                self.lower_loop_at(reg, p, next)?;
                 last = ExprVal::Unit;
             } else if p.at_k("if") {
-                let v = self.lower_if(reg, p, true, is_fn_body)?;
+                let v = self.lower_if_at(reg, p, true, is_fn_body, next)?;
                 if self.ret_vals.is_some() {
                     return Ok(ExprVal::Unit);
                 }
                 last = if p.eat_s(";") { ExprVal::Unit } else { v };
-            } else if let Some(v) = self.try_assign(reg, p)? {
+            } else if let Some(v) = self.try_assign_at(reg, p, next)? {
                 last = v;
             } else {
-                let e = self.expr(reg, p, 0, true)?;
+                let e = self.expr_at(reg, p, 0, true, next)?;
                 last = if p.eat_s(";") { ExprVal::Unit } else { e };
             }
         }
@@ -150,20 +161,21 @@ impl<'a> Lowerer<'a> {
         Ok(last)
     }
 
-    fn try_assign(
+    fn try_assign_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
+        depth: u16,
     ) -> Result<Option<ExprVal>, FrontendError> {
         let save = p.pos;
         if let Some(Tok::Id(name)) = p.peek().cloned() {
             p.pos += 1;
             if p.eat_s("[") {
-                let idx = self.expr(reg, p, 0, true)?.scalar()?.0;
+                let idx = self.expr_at(reg, p, 0, true, depth)?.scalar()?.0;
                 if p.eat_s("]")
                     && let Some(op) = p.eat_assign()
                 {
-                    let rhs = self.expr(reg, p, 0, true)?.scalar()?.0;
+                    let rhs = self.expr_at(reg, p, 0, true, depth)?.scalar()?.0;
                     p.req_s(";")?;
                     let Some(Binding::Buf(buf, elem, len)) = self.vars.get(&name).cloned() else {
                         return Err(FrontendError::new(format!("unknown buf `{name}`")));
@@ -182,7 +194,7 @@ impl<'a> Lowerer<'a> {
                 if let Ok(field) = p.id()
                     && let Some(op) = p.eat_assign()
                 {
-                    let rhs = self.expr(reg, p, 0, true)?.scalar()?.0;
+                    let rhs = self.expr_at(reg, p, 0, true, depth)?.scalar()?.0;
                     p.req_s(";")?;
                     let Some(Binding::Struct(sname, mut fields)) = self.vars.get(&name).cloned()
                     else {
@@ -200,7 +212,7 @@ impl<'a> Lowerer<'a> {
                     return Ok(Some(ExprVal::Unit));
                 }
             } else if let Some(op) = p.eat_assign() {
-                let rhs = self.expr(reg, p, 0, true)?;
+                let rhs = self.expr_at(reg, p, 0, true, depth)?;
                 p.req_s(";")?;
                 match (op, self.vars.get(&name).cloned(), rhs) {
                     (None, Some(Binding::Struct(sname, _)), ExprVal::Struct(rname, rfields))
@@ -237,17 +249,19 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub(super) fn lower_if(
+    pub(super) fn lower_if_at(
         &mut self,
         reg: RegionId,
         p: &mut Cur<'_>,
         in_stmt: bool,
         is_fn_body: bool,
+        depth: u16,
     ) -> Result<ExprVal, FrontendError> {
+        let next = check_fe_depth(depth)?;
         if !p.eat_k("if") {
             return Err(p.err("expected `if`"));
         }
-        let cond = self.expr(reg, p, 0, false)?.scalar()?.0;
+        let cond = self.expr_at(reg, p, 0, false, next)?.scalar()?.0;
         let then_t = p.block()?;
         let (is_else_if, else_t) = p.else_branch()?;
         let snap = self.snap();
@@ -257,7 +271,7 @@ impl<'a> Lowerer<'a> {
         if crate::fe::is_guard_candidate(sub1.func, cond) {
             sub1.guard = Some(cond);
         }
-        let tail1 = sub1.lower_block(br1, &mut Cur::new(&then_t), false)?;
+        let tail1 = sub1.lower_block_at(br1, &mut Cur::new(&then_t), false, next)?;
         let Lowerer {
             vars: mut v1,
             mem: mut m1,
@@ -274,7 +288,7 @@ impl<'a> Lowerer<'a> {
             Some(ref rest) => (Cur::merge_else_if(&else_t, rest), is_fn_body),
             None => (else_t, false),
         };
-        let tail0 = sub0.lower_block(br0, &mut Cur::new(&else_src), else_fn)?;
+        let tail0 = sub0.lower_block_at(br0, &mut Cur::new(&else_src), else_fn, next)?;
         let Lowerer {
             vars: mut v0,
             mem: mut m0,
@@ -300,7 +314,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let rest = p.take_rest();
                     let mut sub = self.spawn(v0, m0);
-                    let rv = sub.finish_non_ret(br0, &rest, is_fn_body)?;
+                    let rv = sub.finish_non_ret_at(br0, &rest, is_fn_body, next)?;
                     v0 = sub.vars;
                     m0 = sub.mem;
                     rv
@@ -309,7 +323,7 @@ impl<'a> Lowerer<'a> {
             if r1.is_none() {
                 let rest = merged_rest.unwrap_or_else(|| p.take_rest());
                 let mut sub = self.spawn(v1, m1);
-                let rv = sub.finish_non_ret(br1, &rest, is_fn_body)?;
+                let rv = sub.finish_non_ret_at(br1, &rest, is_fn_body, next)?;
                 v1 = sub.vars;
                 m1 = sub.mem;
                 r1 = Some(rv);
@@ -356,13 +370,14 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
-    fn finish_non_ret(
+    fn finish_non_ret_at(
         &mut self,
         br: RegionId,
         rest: &[Tok],
         is_fn_body: bool,
+        depth: u16,
     ) -> Result<Vec<(NodeId, ElemTy)>, FrontendError> {
-        let t = self.lower_block(br, &mut Cur::new(rest), is_fn_body)?;
+        let t = self.lower_block_at(br, &mut Cur::new(rest), is_fn_body, depth)?;
         match self.ret_vals.take() {
             Some(v) => Ok(v),
             None if is_fn_body => Ok(expr_ret_vals(t)),
@@ -390,7 +405,13 @@ impl<'a> Lowerer<'a> {
         self.emit_gamma(reg, cond, snap, brs, tys)
     }
 
-    fn lower_loop(&mut self, reg: RegionId, p: &mut Cur<'_>) -> Result<(), FrontendError> {
+    fn lower_loop_at(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        depth: u16,
+    ) -> Result<(), FrontendError> {
+        let next = check_fe_depth(depth)?;
         let (for_spec, init_cond, while_cond, body) = if p.eat_k("for") {
             let iv = p.id()?;
             if !p.eat_k("in") {
@@ -405,7 +426,7 @@ impl<'a> Lowerer<'a> {
                 {
                     p.pos += 1;
                     let incl = p.eat_range_op()?;
-                    let (en_raw, en_ty) = self.expr(reg, p, 0, false)?.scalar()?;
+                    let (en_raw, en_ty) = self.expr_at(reg, p, 0, false, next)?.scalar()?;
                     let sty = if en_ty.is_int()
                         && en_ty != ElemTy::Bool
                         && en_ty.natural_domain().contains(i128::from(k))
@@ -423,9 +444,14 @@ impl<'a> Lowerer<'a> {
                     (st, sty, end, incl)
                 }
                 _ => {
-                    let (st, sty) = self.expr(reg, p, 0, false)?.scalar()?;
+                    let (st, sty) = self.expr_at(reg, p, 0, false, next)?.scalar()?;
                     let incl = p.eat_range_op()?;
-                    (st, sty, self.expr(reg, p, 0, false)?.scalar()?.0, incl)
+                    (
+                        st,
+                        sty,
+                        self.expr_at(reg, p, 0, false, next)?.scalar()?.0,
+                        incl,
+                    )
                 }
             };
             let body = p.block()?;
@@ -436,7 +462,10 @@ impl<'a> Lowerer<'a> {
             let _ = p.eat_k("while");
             let ctoks = p.until_brace();
             let body = p.block()?;
-            let cond = self.expr(reg, &mut Cur::new(&ctoks), 0, false)?.scalar()?.0;
+            let cond = self
+                .expr_at(reg, &mut Cur::new(&ctoks), 0, false, next)?
+                .scalar()?
+                .0;
             (None, cond, ctoks, body)
         };
         let mut lvars = self.snap();
@@ -458,7 +487,7 @@ impl<'a> Lowerer<'a> {
         if crate::fe::is_guard_candidate(sub.func, init_cond) {
             sub.guard = Some(init_cond);
         }
-        let _ = sub.lower_block(tb, &mut Cur::new(&body), false)?;
+        let _ = sub.lower_block_at(tb, &mut Cur::new(&body), false, next)?;
         if sub.ret_vals.is_some() {
             return Err(FrontendError::new("unsupported early return in loop"));
         }
@@ -471,7 +500,7 @@ impl<'a> Lowerer<'a> {
             sub.vars.insert(iv.clone(), Binding::Scalar(ni, *ty));
             sub.push(tb, ElemTy::Bool, Op::Cmp(*cmp, ni, *end))
         } else {
-            sub.expr(tb, &mut Cur::new(&while_cond), 0, false)?
+            sub.expr_at(tb, &mut Cur::new(&while_cond), 0, false, next)?
                 .scalar()?
                 .0
         };
