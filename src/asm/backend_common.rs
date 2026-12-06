@@ -1,0 +1,172 @@
+//! Shared code-buffer witness tracking and ELF64 object assembly helpers.
+
+use crate::ir::{
+    BinaryFormat, BinaryLayout, BlockLoweringWitness, DangerSignal, EquivWitness, MachineInstr,
+    MachineOp, NodeId, PhysReg,
+};
+
+use crate::asm::elf64::{ElfSymbol, emit_elf64_object, find_text_offset_in_elf};
+use crate::asm::isle::LoweredFunction;
+
+pub(crate) fn mal_bin(detail: impl Into<String>) -> DangerSignal {
+    DangerSignal::MalformedBinary {
+        detail: detail.into(),
+    }
+}
+
+pub(crate) fn begin_witness_block(
+    code: &mut Vec<u8>,
+    blocks: &mut Vec<BlockLoweringWitness>,
+    cur_block_idx: &mut Option<usize>,
+    block_id: usize,
+    region: usize,
+    pad_bytes: &[u8],
+    pad_byte_len: u8,
+) {
+    if !pad_bytes.is_empty() && !code.len().is_multiple_of(16) {
+        let count = (16 - code.len() % 16) / pad_bytes.len();
+        let pad_start = code.len();
+        let mut pad_instrs = Vec::with_capacity(count);
+        for _ in 0..count {
+            code.extend_from_slice(pad_bytes);
+            pad_instrs.push(MachineInstr {
+                op: MachineOp::NopMarker,
+                source_node: None,
+                byte_len: pad_byte_len,
+            });
+        }
+        let added = count * pad_bytes.len();
+        if let Some(prev) = blocks.last_mut() {
+            prev.byte_len += added;
+            prev.instrs.extend(pad_instrs);
+        } else {
+            blocks.push(BlockLoweringWitness {
+                block_id: 9000 + blocks.len(),
+                region,
+                byte_offset: pad_start,
+                byte_len: added,
+                instrs: pad_instrs,
+            });
+        }
+    }
+    blocks.push(BlockLoweringWitness {
+        block_id,
+        region,
+        byte_offset: code.len(),
+        byte_len: 0,
+        instrs: Vec::new(),
+    });
+    *cur_block_idx = Some(blocks.len() - 1);
+}
+
+pub(crate) fn record_witness_insn(
+    code: &mut Vec<u8>,
+    blocks: &mut [BlockLoweringWitness],
+    cur_block_idx: Option<usize>,
+    insns: &mut usize,
+    bytes: &[u8],
+    op: MachineOp,
+    source_node: Option<NodeId>,
+) {
+    code.extend_from_slice(bytes);
+    *insns += 1;
+    if let Some(bi) = cur_block_idx {
+        let b = &mut blocks[bi];
+        b.byte_len += bytes.len();
+        b.instrs.push(MachineInstr {
+            op,
+            source_node,
+            byte_len: bytes.len() as u8,
+        });
+    }
+}
+
+pub(crate) fn buf_hw_reg_common(
+    lf: &LoweredFunction,
+    buf: u8,
+    map_fn: fn(PhysReg) -> u8,
+    arch: &str,
+) -> Result<u8, DangerSignal> {
+    lf.reg_map
+        .buf_regs
+        .get(&buf)
+        .map(|&r| map_fn(r))
+        .ok_or_else(|| mal_bin(format!("missing {arch} buf_reg for buf {buf}")))
+}
+
+pub(crate) struct BuiltElfObject {
+    pub(crate) kernel_sym: String,
+    pub(crate) code_bytes: Vec<u8>,
+    pub(crate) elf_bytes: Vec<u8>,
+    pub(crate) witness: EquivWitness,
+}
+
+type LowerObjectFn<T> =
+    fn(&LoweredFunction) -> Result<(Vec<u8>, Vec<BlockLoweringWitness>, T), DangerSignal>;
+
+type LowerObjectWithPoolFn<T> =
+    fn(&LoweredFunction) -> Result<(Vec<u8>, Vec<BlockLoweringWitness>, usize, T), DangerSignal>;
+
+fn assemble_elf_object<T>(
+    lf: &LoweredFunction,
+    e_machine: u16,
+    code_bytes: Vec<u8>,
+    blocks: Vec<BlockLoweringWitness>,
+    const_pool_len: usize,
+    extra: T,
+) -> Result<(BuiltElfObject, T), DangerSignal> {
+    let code_len = code_bytes
+        .len()
+        .checked_sub(const_pool_len)
+        .ok_or_else(|| mal_bin("const_pool_len exceeds code_bytes length"))?;
+    let kernel_sym = format!("zero_{}", lf.name);
+    let syms = [ElfSymbol {
+        name: kernel_sym.clone(),
+        offset: 0,
+        size: code_len as u64,
+    }];
+    let elf_bytes = emit_elf64_object(e_machine, &code_bytes, &syms, &[])?;
+    let code_offset = find_text_offset_in_elf(&elf_bytes)?;
+    let witness = EquivWitness {
+        profile: lf.profile,
+        reg_map: lf.reg_map.clone(),
+        blocks,
+        layout: BinaryLayout {
+            format: BinaryFormat::Elf64Rel,
+            entry_offset: 0,
+            code_offset,
+            code_len,
+            const_pool_len,
+            stack_nx: true,
+            wx_enforced: true,
+        },
+        bytes: elf_bytes.clone(),
+    };
+    Ok((
+        BuiltElfObject {
+            kernel_sym,
+            code_bytes,
+            elf_bytes,
+            witness,
+        },
+        extra,
+    ))
+}
+
+pub(crate) fn compile_elf_object<T>(
+    lf: &LoweredFunction,
+    e_machine: u16,
+    lower: LowerObjectFn<T>,
+) -> Result<(BuiltElfObject, T), DangerSignal> {
+    let (code_bytes, blocks, extra) = lower(lf)?;
+    assemble_elf_object(lf, e_machine, code_bytes, blocks, 0, extra)
+}
+
+pub(crate) fn compile_elf_object_with_pool<T>(
+    lf: &LoweredFunction,
+    e_machine: u16,
+    lower: LowerObjectWithPoolFn<T>,
+) -> Result<(BuiltElfObject, T), DangerSignal> {
+    let (code_bytes, blocks, const_pool_len, extra) = lower(lf)?;
+    assemble_elf_object(lf, e_machine, code_bytes, blocks, const_pool_len, extra)
+}

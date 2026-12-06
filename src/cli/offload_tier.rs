@@ -1,0 +1,428 @@
+//! SSOT 4-tier offload classifier shared by `zero audit` and `zero emit-archive`.
+//! Enforces `AuditEligible(f) <=> EmitArchiveAccepts(f)` with zero leaf-getter false positives.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::asm::{ElfObjectSummary, LoweredFunction, verify_elf64_object};
+use crate::audit::catalyze::{
+    BlockerEntry, CatalyzeOptions, CatalyzeReport, FrontendTier, catalyze_dir,
+};
+use crate::audit::lint::{LintOptions, scan_crate_dir_with_opts};
+use crate::audit::scanner::{ScannedFn, load_crate_sources, scan_module_items};
+use crate::fe::{compile_crate_via_rustc_mir, parse_rust_kernel, parse_rust_module};
+use crate::ir::host_effect::{EffectClass, classify_rvsdg_op};
+use crate::ir::{ArchProfile, Function, Op};
+
+use super::closed_loop::is_crypto_or_ct_candidate;
+use super::soma_exec::run_soma_closed_loop_audit;
+use super::{
+    CertifiedArtifact, CertifiedFunctionBundle, CompileTarget, compile_and_verify_function,
+};
+
+const MIN_LEAF_INSNS: usize = 16;
+const MIN_STRAIGHTLINE_OFFLOAD_INSNS: usize = 48;
+
+/// Mutually exclusive 4-tier SSOT classification for one function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OffloadTier {
+    HostShell,
+    AuditedSafe,
+    NativeElf,
+    Avx2OffloadRecommended,
+}
+
+impl OffloadTier {
+    /// Returns the canonical snake-case tier identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostShell => "host_shell",
+            Self::AuditedSafe => "audited_safe",
+            Self::NativeElf => "native_elf",
+            Self::Avx2OffloadRecommended => "avx2_offload_recommended",
+        }
+    }
+}
+
+/// Offload profitability assessment for a verified pure native ELF64 kernel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OffloadAssessment {
+    pub tier: OffloadTier,
+    pub predicted_speedup: f64,
+    pub direct_insns: usize,
+    pub code_len: usize,
+    pub reason: &'static str,
+}
+
+/// Per-function SSOT audit record returned by [`audit_crate_offload`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FnOffloadRecord {
+    pub file: String,
+    pub fn_name: String,
+    pub line: usize,
+    pub tier: OffloadTier,
+    pub assessment: Option<OffloadAssessment>,
+}
+
+/// Ranked Zipfian blocker bucket aggregated over censored functions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZipfBlockerBucket {
+    pub code: &'static str,
+    pub count: usize,
+    pub total_weight: u64,
+}
+
+/// Honest audit summary produced by [`audit_crate_offload`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditOffloadSummary {
+    pub path: String,
+    pub files: usize,
+    pub loc: usize,
+    pub loc_per_sec: u64,
+    pub wall_us: u64,
+    pub total_fns: usize,
+    pub fe_lowered_fns: usize,
+    pub audited_safe: usize,
+    pub native_elf: usize,
+    pub avx2_offload_recommended: usize,
+    pub host_shell: usize,
+    pub rejected_fns: usize,
+    pub censored_fns: usize,
+    pub safety_discharged: usize,
+    pub safety_flagged: usize,
+    pub safety_errors: usize,
+    pub safety_warnings: usize,
+    pub ct_audited: usize,
+    pub ct_passed: usize,
+    pub ct_blocked: usize,
+    pub ct_alerts: usize,
+    pub ct_findings: Vec<String>,
+    pub l1i_cap_respected: bool,
+    pub zipf_blockers: Vec<ZipfBlockerBucket>,
+    pub records: Vec<FnOffloadRecord>,
+}
+
+/// Returns `true` when `func` contains any non-pure `HostEffect` operation.
+#[must_use]
+pub fn function_has_host_effects(func: &Function) -> bool {
+    func.nodes
+        .iter()
+        .any(|n| classify_rvsdg_op(&n.op) != EffectClass::NativePure)
+}
+
+/// Classifies a compiled pure native ELF64 kernel as `NativeElf` vs `Avx2OffloadRecommended`.
+#[must_use]
+pub fn assess_native_elf_offload(
+    func: &Function,
+    lowered: &LoweredFunction,
+    direct_insns: usize,
+    code_len: usize,
+) -> OffloadAssessment {
+    use OffloadTier::{Avx2OffloadRecommended as Avx2, NativeElf as Nat};
+    let (mut hl, mut hs) = (lowered.has_theta, lowered.packed_info.is_some());
+    let (mut mo, mut co) = (0usize, 0usize);
+    for n in &func.nodes {
+        match n.op {
+            Op::Theta { .. } => hl = true,
+            Op::Broadcast { .. } | Op::Shuffle { .. } | Op::NarrowPack { .. } => hs = true,
+            Op::Load { .. } | Op::Store { .. } => mo += 1,
+            Op::BitXor(..)
+            | Op::Shl(..)
+            | Op::Shr(..)
+            | Op::Ushr(..)
+            | Op::BitAnd(..)
+            | Op::BitOr(..) => co += 1,
+            _ => {}
+        }
+    }
+    let cr = is_crypto_or_ct_candidate(func) && co >= 6;
+    let ratio = direct_insns as f64 / MIN_LEAF_INSNS as f64;
+    let leaf = if ratio < 0.10 {
+        0.10
+    } else if ratio > 0.95 {
+        0.95
+    } else {
+        ratio
+    };
+    let has_offload_depth = hl || hs || direct_insns >= MIN_STRAIGHTLINE_OFFLOAD_INSNS;
+    let (tier, predicted_speedup, reason) = if !hl && !hs && direct_insns < MIN_LEAF_INSNS {
+        (Nat, leaf, "leaf_below_ffi_threshold")
+    } else if hs {
+        (Avx2, if hl { 2.50 } else { 1.45 }, "simd_packed_kernel")
+    } else if hl {
+        (Nat, 0.90, "scalar_loop_no_avx2_pack")
+    } else if cr && has_offload_depth {
+        (Nat, 0.95, "crypto_bitmask_scalar")
+    } else if mo >= 4 && has_offload_depth {
+        (Nat, 0.95, "bulk_memory_scalar")
+    } else {
+        (Nat, 0.85, "scalar_below_speedup_threshold")
+    };
+    OffloadAssessment {
+        tier,
+        predicted_speedup,
+        direct_insns,
+        code_len,
+        reason,
+    }
+}
+
+/// Shared SSOT pipeline: compiles, TCB-verifies, ELF64-verifies, and classifies one pure `Function`.
+pub fn compile_and_classify_native_elf(
+    func: &Function,
+) -> Result<(CertifiedFunctionBundle, ElfObjectSummary, OffloadAssessment), String> {
+    if function_has_host_effects(func) {
+        return Err(format!("{} contains HostEffect barriers", func.name));
+    }
+    let b = compile_and_verify_function(func, ArchProfile::X86_64Avx2, &CompileTarget::X86Object)?;
+    if b.lowered.reg_map.hot_spills > 0 {
+        return Err(format!("{} spilled hot registers", func.name));
+    }
+    let CertifiedArtifact::X86Object(obj) = &b.artifact else {
+        return Err(format!("expected X86Object for {}", func.name));
+    };
+    let elf = verify_elf64_object(&obj.elf_bytes).map_err(|e| format!("ELF64: {e}"))?;
+    let a = assess_native_elf_offload(
+        func,
+        &b.lowered,
+        obj.direct_insns,
+        obj.witness.layout.code_len,
+    );
+    Ok((b, elf, a))
+}
+
+/// Extracts top-level `const`/`pub const` declarations outside function bodies.
+pub(super) fn module_consts(ls: &[&str], fns: &[ScannedFn]) -> String {
+    let mut in_fn = vec![false; ls.len()];
+    for f in fns {
+        in_fn[f.doc_start_line.saturating_sub(1).min(ls.len())..f.end_line.min(ls.len())]
+            .fill(true);
+    }
+    let mut out = String::new();
+    for (i, l) in ls.iter().enumerate() {
+        let t = l.trim();
+        if !in_fn[i] && (t.starts_with("const ") || t.starts_with("pub const ")) && t.ends_with(';')
+        {
+            let _ = writeln!(out, "{t}");
+        }
+    }
+    out
+}
+
+/// Parses one scanned function into `Function`, falling back to full-module parse when `allow_mod`.
+pub(super) fn parse_scanned_fn(
+    src: &str,
+    ls: &[&str],
+    consts: &str,
+    sf: &ScannedFn,
+    allow_mod: bool,
+) -> Result<Function, String> {
+    let st = sf.doc_start_line.saturating_sub(1).min(ls.len());
+    let body = ls[st..sf.end_line.min(ls.len())].join("\n");
+    parse_rust_kernel(&format!("{consts}{body}")).or_else(|e| {
+        if allow_mod
+            && let Ok(m) = parse_rust_module(src)
+            && let Some(f) = m.functions.into_iter().find(|f| f.name == sf.short_name)
+        {
+            return Ok(f);
+        }
+        Err(format!("parse kernel `{}` failed: {e}", sf.short_name))
+    })
+}
+
+fn rehydrate_kernel_fe(src: &str, fn_name: &str, line: usize) -> Option<Function> {
+    let scan = scan_module_items(src, true);
+    let short = fn_name.rsplit("::").next().unwrap_or(fn_name);
+    let sf = scan
+        .fns
+        .iter()
+        .find(|f| (f.full_name == fn_name || f.short_name == short) && f.line == line)
+        .or_else(|| {
+            scan.fns
+                .iter()
+                .find(|f| f.full_name == fn_name || f.short_name == short)
+        })?;
+    let ls: Vec<&str> = src.lines().collect();
+    parse_scanned_fn(src, &ls, &module_consts(&ls, &scan.fns), sf, true).ok()
+}
+
+fn match_mir_fn<'a>(mir_fns: &'a [(String, Function)], fn_name: &str) -> Option<&'a Function> {
+    let (short, suf) = (
+        fn_name.rsplit("::").next().unwrap_or(fn_name),
+        format!("::{fn_name}"),
+    );
+    mir_fns
+        .iter()
+        .find(|(m, f)| m == fn_name || m.ends_with(&suf) || f.name == fn_name)
+        .or_else(|| mir_fns.iter().find(|(_, f)| f.name == short))
+        .map(|(_, f)| f)
+}
+
+fn zipf_blockers(blockers: &[BlockerEntry]) -> Vec<ZipfBlockerBucket> {
+    let mut map: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+    for b in blockers {
+        let e = map.entry(b.kind.code()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.saturating_add(b.weight);
+    }
+    let mut out: Vec<_> = map
+        .into_iter()
+        .map(|(code, (count, total_weight))| ZipfBlockerBucket {
+            code,
+            count,
+            total_weight,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.total_weight.cmp(&a.total_weight))
+            .then_with(|| a.code.cmp(b.code))
+    });
+    out.truncate(5);
+    out
+}
+
+fn verify_native(
+    cat: &CatalyzeReport,
+    src_map: &BTreeMap<String, String>,
+) -> (usize, usize, Vec<FnOffloadRecord>) {
+    let mut mir: BTreeMap<PathBuf, Vec<(String, Function)>> = BTreeMap::new();
+    let (mut nat, mut avx2, mut recs) = (0usize, 0usize, Vec::new());
+    for c in &cat.certs {
+        let cand = match c.frontend {
+            _ if c.host_effects > 0 => None,
+            FrontendTier::KernelFe => src_map
+                .get(&c.file)
+                .and_then(|s| rehydrate_kernel_fe(s, &c.fn_name, c.line)),
+            FrontendTier::RustcMir => fs::canonicalize(&c.file)
+                .ok()
+                .and_then(|cf| {
+                    cf.ancestors()
+                        .skip(1)
+                        .take(8)
+                        .find(|d| {
+                            fs::read_to_string(d.join("Cargo.toml"))
+                                .is_ok_and(|t| t.contains("[package]"))
+                        })
+                        .map(Path::to_path_buf)
+                })
+                .and_then(|r| {
+                    let list = mir
+                        .entry(r.clone())
+                        .or_insert_with(|| compile_crate_via_rustc_mir(&r).unwrap_or_default());
+                    match_mir_fn(list, &c.fn_name).cloned()
+                }),
+            FrontendTier::PermissiveSource => None,
+        };
+        let (tier, assessment) = match cand
+            .as_ref()
+            .and_then(|f| compile_and_classify_native_elf(f).ok())
+        {
+            Some((_, _, a)) => {
+                nat += 1;
+                avx2 += usize::from(a.tier == OffloadTier::Avx2OffloadRecommended);
+                (a.tier, Some(a))
+            }
+            None if c.host_effects > 0 => (OffloadTier::HostShell, None),
+            None => (OffloadTier::AuditedSafe, None),
+        };
+        recs.push(FnOffloadRecord {
+            file: c.file.clone(),
+            fn_name: c.fn_name.clone(),
+            line: c.line,
+            tier,
+            assessment,
+        });
+    }
+    (nat, avx2, recs)
+}
+
+/// Runs the unified SSOT audit across `path`, classifying every function cleanly.
+pub fn audit_crate_offload(path: &Path) -> Result<AuditOffloadSummary, String> {
+    if !path.exists() {
+        return Err(format!("missing audit target: {}", path.display()));
+    }
+    let t0 = Instant::now();
+    let lint = scan_crate_dir_with_opts(path, &[], LintOptions::external_audit())?;
+    let cl = run_soma_closed_loop_audit(path)?;
+    let cat = catalyze_dir(path, &CatalyzeOptions::external_audit())?;
+    let src_map: BTreeMap<String, String> =
+        load_crate_sources(path, &[], true)?.into_iter().collect();
+    let (native_elf, avx2_offload_recommended, mut records) = verify_native(&cat, &src_map);
+
+    let mut seen: BTreeSet<_> = records
+        .iter()
+        .map(|r| (r.file.clone(), r.fn_name.clone(), r.line))
+        .collect();
+    seen.extend(
+        cat.blockers
+            .iter()
+            .map(|b| (b.file.clone(), b.fn_name.clone(), b.line)),
+    );
+    for (file, src) in &src_map {
+        for sf in scan_module_items(src, true).fns {
+            if seen.insert((file.clone(), sf.full_name.clone(), sf.line)) {
+                records.push(FnOffloadRecord {
+                    file: file.clone(),
+                    fn_name: sf.full_name,
+                    line: sf.line,
+                    tier: OffloadTier::HostShell,
+                    assessment: None,
+                });
+            }
+        }
+    }
+    let wall_us = u64::try_from(t0.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let loc = lint
+        .lines_scanned
+        .max(cl.total_lines)
+        .max(cat.lines_scanned);
+    let loc_per_sec = if cl.zero_compile_loc_per_sec > 0 {
+        cl.zero_compile_loc_per_sec
+    } else {
+        (loc as u128 * 1_000_000 / u128::from(wall_us)) as u64
+    };
+    let host_shell = cat.host_shell_fns.max(
+        records
+            .iter()
+            .filter(|r| r.tier == OffloadTier::HostShell)
+            .count(),
+    );
+    let (se, sw) = (lint.error_count(), lint.warning_count());
+    Ok(AuditOffloadSummary {
+        path: path.display().to_string(),
+        files: lint.files_scanned.max(cat.files_scanned),
+        loc,
+        loc_per_sec,
+        wall_us,
+        total_fns: cl.total_fns.max(cat.fns_scanned),
+        fe_lowered_fns: cl.fe_lowered_fns,
+        audited_safe: cl.compiled_fns,
+        native_elf,
+        avx2_offload_recommended,
+        host_shell,
+        rejected_fns: cl.rejected_fns,
+        censored_fns: cat.censored_fns,
+        safety_discharged: cl.compiled_fns,
+        safety_flagged: se + sw,
+        safety_errors: se,
+        safety_warnings: sw,
+        ct_audited: cl.ct_auto_audited,
+        ct_passed: cl.ct_auto_audit_pass,
+        ct_blocked: cl.ct_pgo_blocked_count,
+        ct_alerts: cl.ct_auto_audit_findings.len(),
+        ct_findings: cl.ct_auto_audit_findings,
+        l1i_cap_respected: cl.l1i_cap_respected,
+        zipf_blockers: zipf_blockers(&cat.blockers),
+        records,
+    })
+}

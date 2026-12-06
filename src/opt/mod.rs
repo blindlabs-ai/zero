@@ -1,0 +1,952 @@
+//! `zero-opt`: Proof-carrying optimizer, sparse reduced-product abstract
+//! interpreter, aegraph saturation engine, chordal SSA register allocator, and
+//! deterministic counterexample PoC synthesizer over `zero-ir::RvsdgModule`.
+
+#![forbid(unsafe_code)]
+
+pub mod aegraph;
+pub mod batch_lift;
+pub mod chordal_ra;
+mod cold_spill;
+pub mod commutator;
+pub mod fixpoint;
+pub mod frontier;
+pub mod guarded_bailout;
+pub mod hot_path_split;
+pub(crate) mod ir_util;
+pub mod leaf_inline;
+pub mod monoid_vec;
+pub mod poc_synth;
+pub mod unroll;
+
+pub use aegraph::{
+    OptimizedFunction, OptimizedModule, count_bounds_checks, count_divs_rems, optimize_function,
+    optimize_module, region_count,
+};
+pub use batch_lift::batch_lift_0d_to_1d;
+pub use chordal_ra::{allocate_module_registers, allocate_registers};
+pub use commutator::{CommutatorAuditReport, run_commutator_audit};
+pub use fixpoint::{FunctionFixpoint, analyze_function, analyze_module};
+pub use frontier::*;
+pub use guarded_bailout::{
+    GUARDED_BAILOUT_HOST_TAG, GuardedBailoutReport, LEAN_GUARDED_BAILOUT_SHA256,
+    VerificationRegime, synthesize_guarded_bailout,
+};
+pub use hot_path_split::{
+    HotPathSplitReport, ThetaHotPathClass, classify_theta_hot_path,
+    split_pure_hot_path_cold_exit_thetas,
+};
+pub use monoid_vec::*;
+pub use poc_synth::{SynthesizedPoc, synthesize_poc};
+pub use unroll::{strip_mine_function, unroll_function};
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ir::{
+    ArchProfile, AxiomId, BufAccess, CmpKind, DangerSignal, Function, NodeId, Op, ProofHint,
+    RegMap, RegionId, RewriteStep, RewriteTrace, SafetyWitness, SideCondition,
+};
+
+/// Complete verified optimization and register-allocation bundle for one `Function`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOptResult {
+    pub pre_fixpoint: FunctionFixpoint,
+    pub optimized: OptimizedFunction,
+    pub post_fixpoint: FunctionFixpoint,
+    pub reg_map: RegMap,
+    pub witness: SafetyWitness,
+    pub trace: RewriteTrace,
+}
+
+/// Runs sparse reduced-product abstract interpretation on `func`.
+pub fn verify_function(func: &Function) -> Result<FunctionFixpoint, DangerSignal> {
+    fixpoint::analyze_function(func)
+}
+
+/// Verifies `func`, saturates via the aegraph, flattens/unrolls certified
+/// control flow, re-saturates when changed, re-verifies the optimized RVSDG,
+/// and allocates chordal SSA registers for `profile`.
+pub fn prove_and_optimize(
+    func: &Function,
+    profile: ArchProfile,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    optimize_verified_pipeline(func, profile, true)
+}
+
+pub(crate) fn optimize_verified_pipeline(
+    func: &Function,
+    profile: ArchProfile,
+    run_hot_split: bool,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    optimize_verified_pipeline_with_pre(func, profile, run_hot_split, None)
+}
+
+pub(crate) fn optimize_verified_pipeline_with_pre(
+    func: &Function,
+    profile: ArchProfile,
+    run_hot_split: bool,
+    pre_fix: Option<FunctionFixpoint>,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    let mut pre_fixpoint = match pre_fix {
+        Some(pf) => pf,
+        None => fixpoint::analyze_function(func)?,
+    };
+    rebase_local_dbm_hints(func, &mut pre_fixpoint.witness);
+    let split = if run_hot_split {
+        hot_path_split::try_split_for_opt_prevalidated(func)?
+    } else {
+        None
+    };
+    let (split_func, split_fix, split_to_in) = match split {
+        Some((s_fn, s_map)) => {
+            let mut s_fix = fixpoint::analyze_function_prevalidated(&s_fn)?;
+            rebase_local_dbm_hints(&s_fn, &mut s_fix.witness);
+            (Some(s_fn), Some(s_fix), Some(s_map))
+        }
+        None => (None, None, None),
+    };
+    let work_func = split_func.as_ref().unwrap_or(func);
+    let work_fix = split_fix.as_ref().unwrap_or(&pre_fixpoint);
+    let opt1 = aegraph::optimize_function_with_map_prevalidated(work_func, work_fix)?;
+    let mid1_fix = if opt1.trace.steps.is_empty()
+        && opt1.func.nodes.len() == work_func.nodes.len()
+        && opt1.func == *work_func
+    {
+        work_fix.clone()
+    } else {
+        fixpoint::analyze_function_prevalidated(&opt1.func)?
+    };
+    let has_cf = opt1.func.nodes.iter().any(|n| {
+        matches!(
+            n.op,
+            Op::Gamma { .. } | Op::Select { .. } | Op::Theta { .. }
+        )
+    });
+    if !has_cf {
+        let trace = match split_to_in.as_ref() {
+            Some(s_map) => remap_trace_to_input(func, &opt1.func, &opt1.trace, s_map),
+            None => opt1.trace,
+        };
+        let optimized = OptimizedFunction {
+            func: opt1.func,
+            trace,
+        };
+        let post_fixpoint = mid1_fix;
+        let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+        let witness = post_fixpoint.witness.clone();
+        let trace = optimized.trace.clone();
+        return Ok(VerifiedOptResult {
+            pre_fixpoint,
+            optimized,
+            post_fixpoint,
+            reg_map,
+            witness,
+            trace,
+        });
+    }
+    let unrolled = unroll::unroll_function_with_map_prevalidated(&opt1.func, &mid1_fix)?;
+
+    if !unrolled.changed || unrolled.func == opt1.func {
+        let (out_func, out_trace, post_fixpoint) = (opt1.func, opt1.trace, mid1_fix);
+        let trace = match split_to_in.as_ref() {
+            Some(s_map) => remap_trace_to_input(func, &out_func, &out_trace, s_map),
+            None => out_trace,
+        };
+        let optimized = OptimizedFunction {
+            func: out_func,
+            trace,
+        };
+        let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+        let witness = post_fixpoint.witness.clone();
+        let trace = optimized.trace.clone();
+        return Ok(VerifiedOptResult {
+            pre_fixpoint,
+            optimized,
+            post_fixpoint,
+            reg_map,
+            witness,
+            trace,
+        });
+    }
+
+    let mid2_fix = if unrolled.trace.steps.is_empty() && unrolled.func == opt1.func {
+        mid1_fix
+    } else {
+        fixpoint::analyze_function_prevalidated(&unrolled.func)?
+    };
+    let opt2 = aegraph::optimize_function_with_map_prevalidated(&unrolled.func, &mid2_fix)?;
+    let raw_composed = compose_traces(
+        work_func,
+        &unrolled.func,
+        &opt2.func,
+        &opt1.trace,
+        &unrolled.trace,
+        &opt2.trace,
+        &opt1.out_to_in_node,
+        &unrolled.in_to_out_node,
+        &unrolled.out_to_in_node,
+        &opt2.in_to_out_node,
+    );
+    let composed_trace = match split_to_in.as_ref() {
+        Some(s_map) => remap_trace_to_input(func, &opt2.func, &raw_composed, s_map),
+        None => raw_composed,
+    };
+    let opt2_unchanged = opt2.trace.steps.is_empty()
+        && opt2.func.nodes.len() == unrolled.func.nodes.len()
+        && opt2.func == unrolled.func;
+    let optimized = OptimizedFunction {
+        func: opt2.func,
+        trace: composed_trace,
+    };
+    let post_fixpoint = if opt2_unchanged {
+        mid2_fix
+    } else {
+        fixpoint::analyze_function_prevalidated(&optimized.func)?
+    };
+    let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+    let witness = post_fixpoint.witness.clone();
+    let trace = optimized.trace.clone();
+    Ok(VerifiedOptResult {
+        pre_fixpoint,
+        optimized,
+        post_fixpoint,
+        reg_map,
+        witness,
+        trace,
+    })
+}
+
+/// Shared trimmed-direct optimization finisher for `optimize_large_direct_with_pre`
+/// and `fixpoint::audit_fast::prove_audit_fast`.
+pub(crate) fn finish_trimmed_direct_with(
+    func: &Function,
+    pre_fixpoint: FunctionFixpoint,
+    profile: ArchProfile,
+    analyze_post: impl FnOnce(&Function) -> Result<FunctionFixpoint, DangerSignal>,
+    alloc_regs: impl FnOnce(&Function, ArchProfile) -> Result<RegMap, DangerSignal>,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    let mut opt_func = func.clone();
+    let mut dummy_trace = RewriteTrace::default();
+    let (_, changed) = aegraph::trim_and_compact_status(&mut opt_func, &mut dummy_trace);
+    let reg_map = alloc_regs(&opt_func, profile)?;
+    let post_fixpoint = if changed {
+        analyze_post(&opt_func)?
+    } else {
+        pre_fixpoint.clone()
+    };
+    let trace = RewriteTrace::default();
+    let witness = post_fixpoint.witness.clone();
+    Ok(VerifiedOptResult {
+        pre_fixpoint,
+        optimized: OptimizedFunction {
+            func: opt_func,
+            trace: trace.clone(),
+        },
+        post_fixpoint,
+        reg_map,
+        witness,
+        trace,
+    })
+}
+
+/// Fast verified direct pipeline for large non-compact functions (`nodes > 512 || regions > 32`):
+/// skips speculative `aegraph`/`unroll` while keeping full `fixpoint` + `chordal_ra`.
+pub(crate) fn optimize_large_direct_with_pre(
+    func: &Function,
+    profile: ArchProfile,
+    pre_fix: Option<FunctionFixpoint>,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    let mut pre_fixpoint = match pre_fix {
+        Some(pf) => pf,
+        None => fixpoint::analyze_function(func)?,
+    };
+    rebase_local_dbm_hints(func, &mut pre_fixpoint.witness);
+    finish_trimmed_direct_with(
+        func,
+        pre_fixpoint,
+        profile,
+        fixpoint::analyze_function_prevalidated,
+        chordal_ra::allocate_registers_prevalidated,
+    )
+}
+
+/// Runs `prove_and_optimize` and additionally applies certified Zen 2 AVX2
+/// strip-mining (`AxiomId::StripMineLoop`) over counted slice `Op::Theta` loops.
+pub fn prove_and_optimize_strip_mined(
+    func: &Function,
+    profile: ArchProfile,
+    vec_lanes: usize,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    prove_and_optimize_strip_mined_with_pre(func, profile, vec_lanes, None, false)
+}
+
+pub(crate) fn prove_and_optimize_strip_mined_with_pre(
+    func: &Function,
+    profile: ArchProfile,
+    vec_lanes: usize,
+    pre_fix: Option<FunctionFixpoint>,
+    require_strip_changed: bool,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    let mut pre_fixpoint = match pre_fix {
+        Some(pf) => pf,
+        None => fixpoint::analyze_function(func)?,
+    };
+    rebase_local_dbm_hints(func, &mut pre_fixpoint.witness);
+    let opt1 = aegraph::optimize_function_with_map_prevalidated(func, &pre_fixpoint)?;
+    let mid1_fix = if opt1.trace.steps.is_empty() && opt1.func == *func {
+        pre_fixpoint.clone()
+    } else {
+        fixpoint::analyze_function_prevalidated(&opt1.func)?
+    };
+    let unrolled = unroll::unroll_function_with_map_prevalidated(&opt1.func, &mid1_fix)?;
+
+    let (mid_after_unroll_func, mid_after_unroll_trace, u_in_to_out, u_out_to_in) =
+        if unrolled.changed {
+            let unrolled_trace = compose_traces(
+                func,
+                &opt1.func,
+                &unrolled.func,
+                &opt1.trace,
+                &unrolled.trace,
+                &RewriteTrace::default(),
+                &opt1.out_to_in_node,
+                &unrolled.in_to_out_node,
+                &unrolled.out_to_in_node,
+                &BTreeMap::new(),
+            );
+            (
+                unrolled.func,
+                unrolled_trace,
+                unrolled.in_to_out_node,
+                unrolled.out_to_in_node,
+            )
+        } else {
+            (
+                opt1.func.clone(),
+                opt1.trace.clone(),
+                (0..opt1.func.nodes.len()).map(|i| (i, i)).collect(),
+                (0..opt1.func.nodes.len()).map(|i| (i, i)).collect(),
+            )
+        };
+
+    let mid_fix = if !unrolled.changed {
+        mid1_fix
+    } else {
+        fixpoint::analyze_function_prevalidated(&mid_after_unroll_func)?
+    };
+    let stripped = unroll::strip_mine::strip_mine_function_with_map_prevalidated(
+        &mid_after_unroll_func,
+        &mid_fix,
+        vec_lanes,
+    )?;
+
+    if !stripped.changed {
+        if require_strip_changed {
+            return Err(DangerSignal::MalformedBinary {
+                detail: "strip-mining unchanged".to_owned(),
+            });
+        }
+        let mid_to_in: BTreeMap<NodeId, NodeId> = u_out_to_in
+            .iter()
+            .filter_map(|(&mid_id, &u_in_id)| {
+                opt1.out_to_in_node
+                    .get(&u_in_id)
+                    .map(|&in_id| (mid_id, in_id))
+            })
+            .collect();
+        let _ = (mid_to_in, u_in_to_out);
+        let optimized = OptimizedFunction {
+            func: mid_after_unroll_func,
+            trace: mid_after_unroll_trace,
+        };
+        let post_fixpoint = mid_fix;
+        let reg_map = chordal_ra::allocate_registers_prevalidated(&optimized.func, profile)?;
+        let witness = post_fixpoint.witness.clone();
+        let trace = optimized.trace.clone();
+        return Ok(VerifiedOptResult {
+            pre_fixpoint,
+            optimized,
+            post_fixpoint,
+            reg_map,
+            witness,
+            trace,
+        });
+    }
+
+    let post_strip_fix = fixpoint::analyze_function_prevalidated(&stripped.func)?;
+    let opt2 = aegraph::optimize_function_with_map_prevalidated(&stripped.func, &post_strip_fix)?;
+    let mid_to_orig: BTreeMap<NodeId, NodeId> = (0..mid_after_unroll_func.nodes.len())
+        .filter_map(|mid_id| {
+            let pre_u = u_out_to_in.get(&mid_id).copied().unwrap_or(mid_id);
+            let orig = opt1.out_to_in_node.get(&pre_u).copied()?;
+            Some((mid_id, orig))
+        })
+        .collect();
+    let composed_trace = compose_traces(
+        func,
+        &stripped.func,
+        &opt2.func,
+        &mid_after_unroll_trace,
+        &stripped.trace,
+        &opt2.trace,
+        &mid_to_orig,
+        &stripped.in_to_out_node,
+        &stripped.out_to_in_node,
+        &opt2.in_to_out_node,
+    );
+    let optimized = OptimizedFunction {
+        func: opt2.func,
+        trace: composed_trace,
+    };
+    let post_fixpoint = fixpoint::analyze_function_prevalidated(&optimized.func)?;
+    let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+    let witness = post_fixpoint.witness.clone();
+    let trace = optimized.trace.clone();
+    Ok(VerifiedOptResult {
+        pre_fixpoint,
+        optimized,
+        post_fixpoint,
+        reg_map,
+        witness,
+        trace,
+    })
+}
+
+fn compose_traces(
+    in_func: &Function,
+    mid2_func: &Function,
+    opt_func: &Function,
+    trace1: &RewriteTrace,
+    trace_unroll: &RewriteTrace,
+    trace2: &RewriteTrace,
+    mid1_to_in: &BTreeMap<NodeId, NodeId>,
+    mid1_to_mid2: &BTreeMap<NodeId, NodeId>,
+    mid2_to_mid1: &BTreeMap<NodeId, NodeId>,
+    mid2_to_opt: &BTreeMap<NodeId, NodeId>,
+) -> RewriteTrace {
+    let mut out = RewriteTrace::default();
+    let mut seen: BTreeSet<(NodeId, AxiomId)> = BTreeSet::new();
+
+    for step in &trace1.steps {
+        let Some(a2) = mid1_to_mid2.get(&step.after_node).copied() else {
+            continue;
+        };
+        let Some(a_opt) = mid2_to_opt.get(&a2).copied() else {
+            continue;
+        };
+        if step_provenance_valid(
+            in_func,
+            opt_func,
+            step.axiom,
+            step.region,
+            step.before_node,
+            a_opt,
+        ) && seen.insert((step.before_node, step.axiom))
+        {
+            out.steps.push(RewriteStep {
+                region: step.region,
+                before_node: step.before_node,
+                after_node: a_opt,
+                axiom: step.axiom,
+                side_conditions: step.side_conditions.clone(),
+            });
+        }
+    }
+
+    for step in &trace_unroll.steps {
+        let Some(&b_in) = mid1_to_in.get(&step.before_node) else {
+            continue;
+        };
+        let Some(&a_opt) = mid2_to_opt.get(&step.after_node) else {
+            continue;
+        };
+        let Some(in_region) = in_func.nodes.get(b_in).map(|n| n.region) else {
+            continue;
+        };
+        let Some(mapped_scs) =
+            remap_side_conditions(in_func, in_region, &step.side_conditions, &|id| {
+                mid1_to_in.get(&id).copied()
+            })
+        else {
+            continue;
+        };
+        if step_provenance_valid(in_func, opt_func, step.axiom, in_region, b_in, a_opt)
+            && seen.insert((b_in, step.axiom))
+        {
+            out.steps.push(RewriteStep {
+                region: in_region,
+                before_node: b_in,
+                after_node: a_opt,
+                axiom: step.axiom,
+                side_conditions: mapped_scs,
+            });
+        }
+    }
+
+    for step in &trace2.steps {
+        let Some(&b1) = mid2_to_mid1.get(&step.before_node) else {
+            continue;
+        };
+        let Some(&b_in) = mid1_to_in.get(&b1) else {
+            continue;
+        };
+        let Some(in_node) = in_func.nodes.get(b_in) else {
+            continue;
+        };
+        let Some(mid2_node) = mid2_func.nodes.get(step.before_node) else {
+            continue;
+        };
+        if std::mem::discriminant(&in_node.op) != std::mem::discriminant(&mid2_node.op) {
+            continue;
+        }
+        let in_region = in_node.region;
+        let Some(mapped_scs) =
+            remap_side_conditions(in_func, in_region, &step.side_conditions, &|id| {
+                mid2_to_mid1
+                    .get(&id)
+                    .and_then(|x| mid1_to_in.get(x))
+                    .copied()
+            })
+        else {
+            continue;
+        };
+        if step_provenance_valid(
+            in_func,
+            opt_func,
+            step.axiom,
+            in_region,
+            b_in,
+            step.after_node,
+        ) && seen.insert((b_in, step.axiom))
+        {
+            out.steps.push(RewriteStep {
+                region: in_region,
+                before_node: b_in,
+                after_node: step.after_node,
+                axiom: step.axiom,
+                side_conditions: mapped_scs,
+            });
+        }
+    }
+
+    out
+}
+
+fn remap_trace_to_input(
+    in_func: &Function,
+    opt_func: &Function,
+    trace: &RewriteTrace,
+    split_to_in: &BTreeMap<NodeId, NodeId>,
+) -> RewriteTrace {
+    let mut out = RewriteTrace::default();
+    let mut seen: BTreeSet<(NodeId, AxiomId)> = BTreeSet::new();
+    for step in &trace.steps {
+        let Some(&b_in) = split_to_in.get(&step.before_node) else {
+            continue;
+        };
+        let Some(in_region) = in_func.nodes.get(b_in).map(|n| n.region) else {
+            continue;
+        };
+        let Some(mapped_scs) =
+            remap_side_conditions(in_func, in_region, &step.side_conditions, &|id| {
+                split_to_in.get(&id).copied()
+            })
+        else {
+            continue;
+        };
+        if step_provenance_valid(
+            in_func,
+            opt_func,
+            step.axiom,
+            in_region,
+            b_in,
+            step.after_node,
+        ) && seen.insert((b_in, step.axiom))
+        {
+            out.steps.push(RewriteStep {
+                region: in_region,
+                before_node: b_in,
+                after_node: step.after_node,
+                axiom: step.axiom,
+                side_conditions: mapped_scs,
+            });
+        }
+    }
+    out
+}
+
+fn remap_side_conditions(
+    in_func: &Function,
+    in_region: RegionId,
+    scs: &[SideCondition],
+    map_node: &impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<Vec<SideCondition>> {
+    let mut mapped = Vec::with_capacity(scs.len());
+    for sc in scs {
+        match sc {
+            SideCondition::NonNeg(id) => {
+                let nid = map_node(*id)?;
+                let _ = in_func.nodes.get(nid)?;
+                mapped.push(SideCondition::NonNeg(nid));
+            }
+            SideCondition::InRange { node, lo, hi } => {
+                let nid = map_node(*node)?;
+                let _ = in_func.nodes.get(nid)?;
+                mapped.push(SideCondition::InRange {
+                    node: nid,
+                    lo: *lo,
+                    hi: *hi,
+                });
+            }
+            SideCondition::Congruent { node, modulus, rem } => {
+                let nid = map_node(*node)?;
+                let _ = in_func.nodes.get(nid)?;
+                mapped.push(SideCondition::Congruent {
+                    node: nid,
+                    modulus: *modulus,
+                    rem: *rem,
+                });
+            }
+            SideCondition::BranchPredConst { pred, val } => {
+                let nid = map_node(*pred)?;
+                if in_func.nodes.get(nid)?.region != in_region {
+                    return None;
+                }
+                mapped.push(SideCondition::BranchPredConst {
+                    pred: nid,
+                    val: *val,
+                });
+            }
+            SideCondition::DbmDiffLe { lhs, rhs, bound } => {
+                let l = map_node(*lhs)?;
+                let r = map_node(*rhs)?;
+                let _ = (in_func.nodes.get(l)?, in_func.nodes.get(r)?);
+                mapped.push(SideCondition::DbmDiffLe {
+                    lhs: l,
+                    rhs: r,
+                    bound: *bound,
+                });
+            }
+            SideCondition::NoInterveningStore {
+                mem_before,
+                mem_after,
+                buf,
+            } => {
+                let mb = map_node(*mem_before)?;
+                let ma = map_node(*mem_after)?;
+                let _ = (in_func.nodes.get(mb)?, in_func.nodes.get(ma)?);
+                mapped.push(SideCondition::NoInterveningStore {
+                    mem_before: mb,
+                    mem_after: ma,
+                    buf: *buf,
+                });
+            }
+            SideCondition::StripMineFactor {
+                vec_lanes,
+                trip_node,
+            } => {
+                let tn = map_node(*trip_node)?;
+                let _ = in_func.nodes.get(tn)?;
+                mapped.push(SideCondition::StripMineFactor {
+                    vec_lanes: *vec_lanes,
+                    trip_node: tn,
+                });
+            }
+            SideCondition::BarrettValid { .. }
+            | SideCondition::MersenneValid { .. }
+            | SideCondition::ConstTripCount { .. }
+            | SideCondition::DisjointStackSlot { .. } => {
+                mapped.push(sc.clone());
+            }
+        }
+    }
+    Some(mapped)
+}
+
+fn step_provenance_valid(
+    in_func: &Function,
+    opt_func: &Function,
+    axiom: AxiomId,
+    step_region: RegionId,
+    before_node: NodeId,
+    after_node: NodeId,
+) -> bool {
+    let (Some(before), Some(after)) = (
+        in_func.nodes.get(before_node),
+        opt_func.nodes.get(after_node),
+    ) else {
+        return false;
+    };
+    let allow_flattened = matches!(
+        axiom,
+        AxiomId::PureGammaToSelect | AxiomId::SelectBoolIdentity | AxiomId::ConstTripThetaUnroll
+    ) && step_region != in_func.root_region
+        && after.region == opt_func.root_region;
+    if before.region != step_region || (after.region != step_region && !allow_flattened) {
+        return false;
+    }
+    match axiom {
+        AxiomId::DeadBranch | AxiomId::PureGammaToSelect => {
+            matches!(before.op, Op::Gamma { .. })
+                && (axiom != AxiomId::PureGammaToSelect
+                    || (after.op.is_pure()
+                        && !matches!(
+                            after.op,
+                            Op::Gamma { .. }
+                                | Op::Theta { .. }
+                                | Op::BoundsCheck { .. }
+                                | Op::Div(..)
+                                | Op::Rem(..)
+                        )))
+        }
+        AxiomId::SelectBoolIdentity => {
+            matches!(before.op, Op::Select { .. })
+                && after.op.is_pure()
+                && !matches!(
+                    after.op,
+                    Op::Gamma { .. }
+                        | Op::Theta { .. }
+                        | Op::BoundsCheck { .. }
+                        | Op::Div(..)
+                        | Op::Rem(..)
+                )
+        }
+        AxiomId::ConstTripThetaUnroll => {
+            matches!(before.op, Op::Theta { .. }) && !matches!(after.op, Op::Theta { .. })
+        }
+        AxiomId::BarrettUnsigned | AxiomId::BarrettSigned | AxiomId::DivPow2 => {
+            matches!(before.op, Op::Div(..))
+        }
+        AxiomId::MersenneRem | AxiomId::RemPow2 => matches!(before.op, Op::Rem(..)),
+        AxiomId::AddZero => matches!(before.op, Op::Add(..)),
+        AxiomId::SubZero | AxiomId::SubSelf => matches!(before.op, Op::Sub(..)),
+        AxiomId::MulOne | AxiomId::MulZero | AxiomId::MulPow2 | AxiomId::MulSmallConstShiftAdd => {
+            matches!(before.op, Op::Mul(..))
+        }
+        AxiomId::ShiftZero | AxiomId::ShiftCoalesce => {
+            matches!(before.op, Op::Shl(..) | Op::Shr(..) | Op::Ushr(..))
+        }
+        AxiomId::XorSelf => matches!(before.op, Op::BitXor(..)),
+        AxiomId::SelectConst | AxiomId::ZigzagEncode | AxiomId::PaethAbsDiff => {
+            matches!(before.op, Op::Select { .. })
+        }
+        AxiomId::StoreForward => matches!(before.op, Op::Load { .. }),
+        AxiomId::BoundsElim | AxiomId::DbmOobDischarge => {
+            matches!(before.op, Op::BoundsCheck { .. })
+        }
+        AxiomId::HostEffectBarrier => matches!(before.op, Op::HostEffect { .. }),
+        AxiomId::StripMineLoop => matches!(before.op, Op::Theta { .. }),
+        AxiomId::ColdPathSpill | AxiomId::IsleBasisRule => true,
+        AxiomId::CrtMeet
+        | AxiomId::ShiftMask
+        | AxiomId::ShiftMaskAlign
+        | AxiomId::MaskRedundant
+        | AxiomId::VpackusdwSafe
+        | AxiomId::VpackuswbSafe
+        | AxiomId::CseIdentical
+        | AxiomId::FmaFuse
+        | AxiomId::DbmTriangle => true,
+    }
+}
+
+fn allocate_or_batch_simd_base_map(
+    func: &Function,
+    profile: ArchProfile,
+) -> Result<RegMap, DangerSignal> {
+    match chordal_ra::allocate_registers_prevalidated(func, profile) {
+        Ok(map) => Ok(map),
+        Err(err @ DangerSignal::RegisterSpill { .. })
+            if profile == ArchProfile::X86_64Avx2 && is_simd_batch_theta_func(func) =>
+        {
+            build_batch_simd_base_map(func, profile).ok_or(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_simd_batch_theta_func(func: &Function) -> bool {
+    if !func.return_tys.is_empty()
+        || func.bufs.is_empty()
+        || !func
+            .bufs
+            .iter()
+            .all(|b| b.known_len().is_none() && b.lanes == 0)
+    {
+        return false;
+    }
+    let root = &func.regions[func.root_region];
+    let theta_node = if let Some(&t) = root
+        .nodes
+        .iter()
+        .find(|&&n| matches!(func.nodes[n].op, Op::Theta { .. }))
+    {
+        if root
+            .nodes
+            .iter()
+            .any(|&n| matches!(func.nodes[n].op, Op::Gamma { .. }))
+        {
+            return false;
+        }
+        t
+    } else {
+        let gammas: Vec<NodeId> = root
+            .nodes
+            .iter()
+            .copied()
+            .filter(|&n| matches!(func.nodes[n].op, Op::Gamma { .. }))
+            .collect();
+        if gammas.len() != 1 {
+            return false;
+        }
+        let Op::Gamma { branches, .. } = &func.nodes[gammas[0]].op else {
+            return false;
+        };
+        if branches.len() != 2 {
+            return false;
+        }
+        let find_t = |br: RegionId| -> Option<NodeId> {
+            let mut found = None;
+            for &n in &func.regions[br].nodes {
+                if matches!(func.nodes[n].op, Op::Theta { .. }) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(n);
+                } else if matches!(func.nodes[n].op, Op::Gamma { .. }) {
+                    return None;
+                }
+            }
+            found
+        };
+        let loop_br = match (find_t(branches[0]), find_t(branches[1])) {
+            (Some(_), None) => branches[0],
+            (None, Some(_)) => branches[1],
+            _ => return false,
+        };
+        let Some(t) = find_t(loop_br) else {
+            return false;
+        };
+        t
+    };
+
+    let Op::Theta { body, .. } = func.nodes[theta_node].op else {
+        return false;
+    };
+    let breg = &func.regions[body];
+    let mut has_store = false;
+    for &nid in &breg.nodes {
+        match &func.nodes[nid].op {
+            Op::Gamma { .. }
+            | Op::Theta { .. }
+            | Op::Div(..)
+            | Op::Rem(..)
+            | Op::Alloc { .. }
+            | Op::Free { .. }
+            | Op::HostEffect { .. }
+            | Op::CheckGen { .. } => return false,
+            Op::Store { .. } => has_store = true,
+            _ => {}
+        }
+    }
+    if !has_store {
+        return false;
+    }
+
+    let stride_ok = match func.nodes[breg.results[0]].op {
+        Op::Cmp(CmpKind::Lt | CmpKind::Ult | CmpKind::Gt | CmpKind::Ugt, l, r) => {
+            let check_pos = match func.nodes[breg.results[0]].op {
+                Op::Cmp(CmpKind::Lt | CmpKind::Ult, _, _) => l,
+                _ => r,
+            };
+            let next_off = match func.nodes[check_pos].op {
+                Op::Add(a, _) if breg.results.iter().skip(1).any(|&x| x == a) => a,
+                Op::Add(_, b) if breg.results.iter().skip(1).any(|&x| x == b) => b,
+                _ => check_pos,
+            };
+            if let Op::Add(a, b) = func.nodes[next_off].op {
+                match (&func.nodes[a].op, &func.nodes[b].op) {
+                    (Op::RegionArg { .. }, Op::ConstInt(s))
+                    | (Op::ConstInt(s), Op::RegionArg { .. }) => *s >= 4 && *s % 4 == 0,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    stride_ok
+}
+
+fn rebase_local_dbm_hints(func: &Function, witness: &mut SafetyWitness) {
+    for ob in &mut witness.obligations {
+        let ProofHint::DbmDiff { lhs, rhs, max_diff } = ob.proof_hint else {
+            continue;
+        };
+        let Some(inv) = witness.regions.get(&ob.region) else {
+            continue;
+        };
+        let st = inv.loop_invariant.as_ref().unwrap_or(&inv.entry_state);
+        if st.dbm.diff_bound(lhs, rhs).is_some_and(|c| c <= max_diff) {
+            continue;
+        }
+        let mut cur = lhs;
+        let mut delta = 0i128;
+        for _ in 0..8 {
+            match func.nodes[cur].op {
+                Op::BoundsCheck { idx, .. } => cur = idx,
+                Op::Cast { val, .. } => cur = val,
+                Op::Add(a, b) => {
+                    if let Op::ConstInt(k) = func.nodes[b].op {
+                        let Some(next_d) = delta.checked_add(i128::from(k)) else {
+                            break;
+                        };
+                        delta = next_d;
+                        cur = a;
+                    } else if let Op::ConstInt(k) = func.nodes[a].op {
+                        let Some(next_d) = delta.checked_add(i128::from(k)) else {
+                            break;
+                        };
+                        delta = next_d;
+                        cur = b;
+                    } else {
+                        break;
+                    }
+                }
+                Op::Sub(a, b) => {
+                    if let Op::ConstInt(k) = func.nodes[b].op {
+                        let Some(next_d) = delta.checked_sub(i128::from(k)) else {
+                            break;
+                        };
+                        delta = next_d;
+                        cur = a;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            if let Some(new_max) = max_diff.checked_sub(delta)
+                && st.dbm.diff_bound(cur, rhs).is_some_and(|c| c <= new_max)
+            {
+                ob.proof_hint = ProofHint::DbmDiff {
+                    lhs: cur,
+                    rhs,
+                    max_diff: new_max,
+                };
+                break;
+            }
+        }
+    }
+}
+
+fn build_batch_simd_base_map(func: &Function, profile: ArchProfile) -> Option<RegMap> {
+    if !func
+        .bufs
+        .iter()
+        .all(|b| matches!(b.access, BufAccess::ReadOnly | BufAccess::MutNoAlias))
+    {
+        return None;
+    }
+    crate::asm::isle::packed_base_reg_map(func, profile).ok()
+}
