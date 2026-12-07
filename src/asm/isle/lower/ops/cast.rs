@@ -22,7 +22,7 @@ impl<'a> GeneralLowerCtx<'a> {
         class: SelectedClass,
     ) -> Result<(), DangerSignal> {
         let (s0, _) = self.spill_scratches();
-        let (dst, spill) = match self.resolve_dst_and_spill(nid) {
+        let (dst, spill) = match self.resolve_dst_and_spill_in_block(cur_block, nid, 0) {
             Ok(res) => res,
             Err(DangerSignal::TcbRefinementFailure { .. })
                 if matches!(self.operand_of(val), Ok(MachineOperand::Imm(_))) =>
@@ -32,9 +32,12 @@ impl<'a> GeneralLowerCtx<'a> {
             Err(err) => return Err(err),
         };
         let src = match self.operand_of(val)? {
-            MachineOperand::Reg(r) => r,
+            MachineOperand::Reg(r) => {
+                self.forbid_gpr(r);
+                r
+            }
             MachineOperand::StackSlot(slot) => {
-                let sc = s0.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                 self.emit_spill_load(cur_block, sc, slot, self.func.nodes[val].ty, val);
                 sc
             }

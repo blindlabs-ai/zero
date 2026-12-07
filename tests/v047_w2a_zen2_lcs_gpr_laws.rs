@@ -575,6 +575,7 @@ fn is_batch_0d1d_lcs_rotated(lf: &LoweredFunction) -> bool {
         }
         let mut phases = Vec::new();
         let mut load_dsts: Vec<PhysReg> = Vec::new();
+        let mut mem_alu_dsts: Vec<PhysReg> = Vec::new();
         let mut alus = 0usize;
         let mut stores = 0usize;
         for ins in &blk.instrs {
@@ -586,6 +587,15 @@ fn is_batch_0d1d_lcs_rotated(lf: &LoweredFunction) -> bool {
                 LoweredOp::LoadExtend { dst, lanes, .. } if lanes > 1 => {
                     load_dsts.push(dst);
                     phases.push(Phase::Load);
+                }
+                LoweredOp::Alu {
+                    dst,
+                    rhs: MachineOperand::Mem { .. },
+                    ..
+                } if ins.class.is_vec() => {
+                    mem_alu_dsts.push(dst);
+                    alus += 1;
+                    phases.push(Phase::Alu);
                 }
                 LoweredOp::Alu { .. }
                 | LoweredOp::Fma { .. }
@@ -612,18 +622,25 @@ fn is_batch_0d1d_lcs_rotated(lf: &LoweredFunction) -> bool {
                 _ => {}
             }
         }
-        if load_dsts.len() >= 2 && alus >= 2 && stores >= 2 {
-            let distinct_dsts: BTreeSet<u8> = load_dsts.iter().map(|r| r.index).collect();
+        if stores >= 2 && alus >= 2 && (load_dsts.len() >= 2 || mem_alu_dsts.len() >= 2) {
             let mut transitions = 0usize;
             for w in phases.windows(2) {
                 if w[0] != w[1] {
                     transitions += 1;
                 }
             }
-            return phases.first() == Some(&Phase::Load)
+            if !load_dsts.is_empty() {
+                let distinct_dsts: BTreeSet<u8> = load_dsts.iter().map(|r| r.index).collect();
+                return phases.first() == Some(&Phase::Load)
+                    && phases.last() == Some(&Phase::Store)
+                    && transitions == 2
+                    && distinct_dsts.len() == load_dsts.len();
+            }
+            let distinct_dsts: BTreeSet<u8> = mem_alu_dsts.iter().map(|r| r.index).collect();
+            return phases.first() == Some(&Phase::Alu)
                 && phases.last() == Some(&Phase::Store)
-                && transitions == 2
-                && distinct_dsts.len() == load_dsts.len();
+                && transitions == 1
+                && distinct_dsts.len() == mem_alu_dsts.len();
         }
     }
     false

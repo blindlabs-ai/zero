@@ -40,7 +40,7 @@ impl<'a> GeneralLowerCtx<'a> {
                 ),
             });
         }
-        let (dst, spill) = match self.resolve_dst_and_spill(nid) {
+        let (dst, spill) = match self.resolve_dst_and_spill_in_block(cur_block, nid, 0) {
             Ok(res) => res,
             Err(DangerSignal::TcbRefinementFailure { .. })
                 if self
@@ -110,7 +110,7 @@ impl<'a> GeneralLowerCtx<'a> {
             self.push_instr(cur_block, op, class_for_elem(elem_ty), Some(nid), w);
             return Ok(());
         }
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         let idx_op = self.operand_reg_or_imm(cur_block, idx, s1)?;
         let (idx, disp) = mem_index_disp(idx_op, elem_ty);
         let op = LoweredOp::Load {
@@ -185,7 +185,7 @@ impl<'a> GeneralLowerCtx<'a> {
             self.dead_nodes.insert(nid);
             return Ok(());
         }
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         self.materialize_into(cur_block, dst, idx, ty, Some(nid))?;
         if let Some(slot) = spill {
             self.emit_spill_store(cur_block, slot, dst, ty, nid);
@@ -208,13 +208,16 @@ impl<'a> GeneralLowerCtx<'a> {
         let trap_lhs = match self.operand_of(cond)? {
             MachineOperand::Imm(c) if c != 0 => None,
             MachineOperand::Imm(_) => {
-                let sc = s0.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                 self.materialize_into(cur_block, sc, cond, ty, None)?;
                 Some(sc)
             }
-            MachineOperand::Reg(lhs) => Some(lhs),
+            MachineOperand::Reg(lhs) => {
+                self.forbid_gpr(lhs);
+                Some(lhs)
+            }
             MachineOperand::StackSlot(slot) => {
-                let sc = s0.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                 self.emit_spill_load(cur_block, sc, slot, ty, cond);
                 Some(sc)
             }

@@ -2574,4 +2574,564 @@ theorem mutated_callee_or_aliased_buf_not_sound :
     exact h01 rfl
   . decide
 
+-- ============================================================================
+-- 19. Pigeonhole Spill Lower Bound & Chordal Simplicial 0-Spill Optimality
+-- ============================================================================
+
+def IsClique {n : Nat} (adj : Fin n -> Fin n -> Bool) (S : List (Fin n)) : Prop :=
+  S.Nodup /\
+  forall u, Membership.mem S u -> forall v, Membership.mem S v -> u != v -> adj u v = true
+
+def ValidColoring {n k : Nat} (adj : Fin n -> Fin n -> Bool)
+    (color : Fin n -> Option (Fin k)) (spilled : Fin n -> Bool) : Prop :=
+  (forall v, spilled v = false <-> (color v).isSome) /\
+  (forall u v c, adj u v = true -> color u = some c -> color v = some c -> False)
+
+theorem nodup_subset_length_le {alpha : Type} [DecidableEq alpha] :
+    forall (L pool : List alpha),
+      L.Nodup ->
+      (forall x, Membership.mem L x -> Membership.mem pool x) ->
+      L.length <= pool.length
+  | [], _pool, _hnd, _hsub => Nat.zero_le _
+  | a :: rest, pool, hnd, hsub => by
+      have ha_mem : Membership.mem pool a := hsub a (by simp)
+      have hnd_rest : rest.Nodup := (List.nodup_cons.mp hnd).2
+      have ha_notin : Not (Membership.mem rest a) := (List.nodup_cons.mp hnd).1
+      have hsub_erase : forall x, Membership.mem rest x -> Membership.mem (pool.erase a) x := by
+        intro x hx
+        have hne : x != a := by
+          by_cases hxa : x = a
+          . subst hxa
+            exact False.elim (ha_notin hx)
+          . exact bne_iff_ne.mpr hxa
+        exact List.mem_erase_of_ne (bne_iff_ne.mp hne) |>.mpr (hsub x (by simp [hx]))
+      have hle_rest : rest.length <= (pool.erase a).length :=
+        nodup_subset_length_le rest (pool.erase a) hnd_rest hsub_erase
+      have h_len_erase : (pool.erase a).length + 1 = pool.length := by
+        have h1 : (pool.erase a).length = pool.length - 1 := List.length_erase_of_mem ha_mem
+        have hpos : 0 < pool.length := List.length_pos_of_mem ha_mem
+        omega
+      simp only [List.length_cons]
+      omega
+
+theorem filter_partition_length {alpha : Type} (p : alpha -> Bool) :
+    forall (L : List alpha),
+      L.length = (L.filter p).length + (L.filter (fun x => !(p x))).length
+  | [] => rfl
+  | a :: rest => by
+      have ih := filter_partition_length p rest
+      cases hpa : p a <;> simp [hpa] <;> omega
+
+theorem nodup_filter {alpha : Type} (p : alpha -> Bool) :
+    forall {L : List alpha}, L.Nodup -> (L.filter p).Nodup
+  | [], h => h
+  | a :: rest, h => by
+      have hnd_a := List.nodup_cons.mp h
+      have ih := nodup_filter p hnd_a.2
+      cases hpa : p a
+      . simp [hpa, ih]
+      . simp only [List.filter_cons, hpa, ite_true, List.nodup_cons]
+        refine And.intro ?_ ih
+        intro hmem
+        exact hnd_a.1 (List.mem_filter.mp hmem).1
+
+theorem filterMap_length_eq_of_isSome {alpha beta : Type} (f : alpha -> Option beta) :
+    forall (L : List alpha),
+      (forall x, Membership.mem L x -> (f x).isSome = true) ->
+      (L.filterMap f).length = L.length
+  | [], _ => rfl
+  | a :: rest, hsome => by
+      have ha : (f a).isSome = true := hsome a (by simp)
+      cases hfa : f a with
+      | none => simp [hfa] at ha
+      | some _ =>
+          have ih := filterMap_length_eq_of_isSome f rest (fun x hx => hsome x (by simp [hx]))
+          simp [hfa, ih]
+
+theorem filterMap_nodup_clique
+    {n K : Nat} (adj : Fin n -> Fin n -> Bool)
+    (S : List (Fin n)) (h_clq : IsClique adj S)
+    (color : Fin n -> Option (Fin K)) (spilled : Fin n -> Bool)
+    (h_val : ValidColoring adj color spilled) :
+    forall (L : List (Fin n)),
+      L.Nodup ->
+      (forall v, Membership.mem L v -> Membership.mem S v /\ spilled v = false) ->
+      (L.filterMap color).Nodup
+  | [], _hnd, _hprop => List.nodup_nil
+  | v :: rest, hnd, hprop => by
+      have hnd_v := List.nodup_cons.mp hnd
+      have hv_prop := hprop v (by simp)
+      have hv_some : (color v).isSome = true := (h_val.1 v).mp hv_prop.2
+      cases hc : color v with
+      | none => simp [hc] at hv_some
+      | some c =>
+          have ih := filterMap_nodup_clique adj S h_clq color spilled h_val rest hnd_v.2
+            (fun w hw => hprop w (by simp [hw]))
+          simp only [List.filterMap_cons, hc, List.nodup_cons]
+          refine And.intro ?_ ih
+          intro hmem
+          cases List.mem_filterMap.mp hmem with
+          | intro w hw =>
+              have hw_mem := hw.1
+              have hw_col := hw.2
+              have hw_prop := hprop w (by simp [hw_mem])
+              have hne : v != w := by
+                by_cases hvw : v = w
+                . subst hvw
+                  exact False.elim (hnd_v.1 hw_mem)
+                . exact bne_iff_ne.mpr hvw
+              have hadj : adj v w = true := h_clq.2 v hv_prop.1 w hw_prop.1 hne
+              exact h_val.2 v w c hadj hc hw_col
+
+theorem pigeonhole_spill_lower_bound
+    {n K : Nat} (adj : Fin n -> Fin n -> Bool)
+    (S : List (Fin n)) (h_clq : IsClique adj S) (h_gt : K < S.length)
+    (color : Fin n -> Option (Fin K)) (spilled : Fin n -> Bool)
+    (h_val : ValidColoring adj color spilled) :
+    S.length - K <= (S.filter (fun v => spilled v)).length := by
+  let U := S.filter (fun v => !(spilled v))
+  have hU_nd : U.Nodup := nodup_filter _ h_clq.1
+  have hU_unspilled : forall v, Membership.mem U v -> spilled v = false := by
+    intro v hv
+    have hv' := (List.mem_filter.mp hv).2
+    cases hsp : spilled v <;> simp_all
+  have hU_some : forall v, Membership.mem U v -> (color v).isSome = true := by
+    intro v hv
+    exact (h_val.1 v).mp (hU_unspilled v hv)
+  have h_cols_len : (U.filterMap color).length = U.length :=
+    filterMap_length_eq_of_isSome color U hU_some
+  have h_cols_nd : (U.filterMap color).Nodup :=
+    filterMap_nodup_clique adj S h_clq color spilled h_val U hU_nd
+      (fun v hv => And.intro (List.mem_filter.mp hv).1 (hU_unspilled v hv))
+  have hU_le_K : U.length <= K := by
+    have h_le_fin : (U.filterMap color).length <= (List.finRange K).length :=
+      nodup_subset_length_le (U.filterMap color) (List.finRange K) h_cols_nd
+        (fun c _ => List.mem_finRange c)
+    rw [h_cols_len, List.length_finRange] at h_le_fin
+    exact h_le_fin
+  have h_part : S.length = (S.filter (fun v => spilled v)).length + U.length :=
+    filter_partition_length spilled S
+  omega
+
+def SimplicialWidthLe {n : Nat} (adj : Fin n -> Fin n -> Bool)
+    (peo : List (Fin n)) (K : Nat) : Prop :=
+  peo.length = n /\ peo.Nodup /\
+  forall i : Nat, forall v, peo[i]? = some v ->
+    ((peo.take i).filter (fun u => adj u v)).length < K
+
+def firstUnused (K : Nat) (used : List (Fin K)) : Option (Fin K) :=
+  (List.finRange K).find? (fun c => !(used.contains c))
+
+theorem firstUnused_some {K : Nat} (used : List (Fin K)) (h_lt : used.length < K) :
+    exists c : Fin K, firstUnused K used = some c /\ Not (Membership.mem used c) := by
+  by_cases h_all : forall c : Fin K, Membership.mem used c
+  . have h_le : (List.finRange K).length <= used.length :=
+      nodup_subset_length_le (List.finRange K) used (List.nodup_finRange K) (fun c _ => h_all c)
+    rw [List.length_finRange] at h_le
+    omega
+  . have h_ex : exists c : Fin K, Membership.mem (List.finRange K) c /\ !(used.contains c) = true := by
+      apply Classical.byContradiction
+      intro h_none
+      apply h_all
+      intro c
+      cases hct : used.contains c
+      . exfalso
+        apply h_none
+        refine Exists.intro c (And.intro (List.mem_finRange c) ?_)
+        rw [hct]
+        rfl
+      . exact List.contains_iff_mem.mp hct
+    have h_find_some : (firstUnused K used).isSome = true := by
+      cases h_ex with
+      | intro c hc =>
+          exact List.find?_isSome.mpr (Exists.intro c (And.intro hc.1 hc.2))
+    cases h_res : firstUnused K used with
+    | none => simp [h_res] at h_find_some
+    | some c =>
+        refine Exists.intro c (And.intro rfl ?_)
+        have h_res' : (List.finRange K).find? (fun x => !(used.contains x)) = some c := h_res
+        have hc_ok : (!(used.contains c)) = true :=
+          List.find?_some (p := fun x => !(used.contains x)) h_res'
+        intro hmem
+        have hct : used.contains c = true := List.contains_iff_mem.mpr hmem
+        rw [hct] at hc_ok
+        cases hc_ok
+
+def colorAlongPeo {n : Nat} (K : Nat) (adj : Fin n -> Fin n -> Bool)
+    (peo : List (Fin n)) (m : Nat) : Fin n -> Option (Fin K) :=
+  match m with
+  | 0 => fun _ => none
+  | m' + 1 =>
+      let prev := colorAlongPeo K adj peo m'
+      match peo[m']? with
+      | none => prev
+      | some v =>
+          let used := (peo.take m').filterMap (fun u => if adj u v then prev u else none)
+          match firstUnused K used with
+          | none => prev
+          | some c => fun w => if w == v then some c else prev w
+
+theorem filterMap_length_le_filter {alpha beta : Type} (p : alpha -> Bool) (f : alpha -> Option beta) :
+    forall (L : List alpha),
+      (L.filterMap (fun x => if p x then f x else none)).length <= (L.filter p).length
+  | [] => Nat.zero_le 0
+  | a :: rest => by
+      have ih := filterMap_length_le_filter p f rest
+      cases hpa : p a
+      . simp [hpa, ih]
+      . cases hfa : f a <;> simp [hpa, hfa] <;> omega
+
+theorem take_succ_eq_append_elem {alpha : Type} :
+    forall (xs : List alpha) (i : Nat) (h : i < xs.length),
+      xs.take (i + 1) = xs.take i ++ [xs[i]]
+  | [], i, h => by cases h
+  | x :: rest, 0, _h => rfl
+  | x :: rest, i + 1, h => by
+      have ih := take_succ_eq_append_elem rest i (Nat.lt_of_succ_lt_succ h)
+      simp only [List.take_succ_cons, List.getElem_cons_succ, List.cons_append, ih]
+
+theorem colorAlongPeo_inv {n : Nat} (K : Nat) (adj : Fin n -> Fin n -> Bool) (peo : List (Fin n))
+    (h_sym : forall u v, adj u v = adj v u)
+    (h_irrefl : forall v, adj v v = false)
+    (h_deg : forall i : Nat, forall v, peo[i]? = some v ->
+      ((peo.take i).filter (fun u => adj u v)).length < K) :
+    forall m : Nat, m <= peo.length ->
+      (forall w, Membership.mem (peo.take m) w <-> (colorAlongPeo K adj peo m w).isSome = true) /\
+      (forall u w c, adj u w = true ->
+        colorAlongPeo K adj peo m u = some c ->
+        colorAlongPeo K adj peo m w = some c -> False) := by
+  intro m
+  induction m with
+  | zero =>
+      intro _hm
+      refine And.intro ?_ ?_
+      . intro w
+        simp [colorAlongPeo]
+      . intro u w c _ hu _
+        simp [colorAlongPeo] at hu
+  | succ m' ih =>
+      intro hm_le
+      have hm'_lt : m' < peo.length := by omega
+      have ih' := ih (Nat.le_of_lt hm'_lt)
+      have hv_some : peo[m']? = some peo[m'] := List.getElem?_eq_getElem hm'_lt
+      let v := peo[m']
+      let prev := colorAlongPeo K adj peo m'
+      let used := (peo.take m').filterMap (fun u => if adj u v then prev u else none)
+      have h_used_len : used.length < K := by
+        have h1 : used.length <= ((peo.take m').filter (fun u => adj u v)).length :=
+          filterMap_length_le_filter (fun u => adj u v) prev (peo.take m')
+        have h2 := h_deg m' v hv_some
+        exact Nat.lt_of_le_of_lt h1 h2
+      cases firstUnused_some used h_used_len with
+      | intro c hc_pair =>
+          have hc_eq : firstUnused K used = some c := hc_pair.1
+          have hc_notin : Not (Membership.mem used c) := hc_pair.2
+          have h_step : colorAlongPeo K adj peo (m' + 1) =
+              fun w => if w == v then some c else prev w := by
+            funext w
+            simp [colorAlongPeo, hv_some, v, prev, used, hc_eq]
+          have h_take_succ : peo.take (m' + 1) = peo.take m' ++ [v] :=
+            take_succ_eq_append_elem peo m' hm'_lt
+          refine And.intro ?_ ?_
+          . intro w
+            rw [h_step, h_take_succ]
+            by_cases hwv : w = v
+            . subst hwv
+              simp
+            . have hne : (w == v) = false := beq_false_of_ne hwv
+              simp only [List.mem_append, List.mem_singleton, hwv, or_false, hne, ite_false,
+                Bool.false_eq_true]
+              exact ih'.1 w
+          . intro u w d hadj hu hw
+            rw [h_step] at hu hw
+            by_cases huv : u = v <;> by_cases hwv : w = v
+            . rw [huv, hwv, h_irrefl v] at hadj
+              contradiction
+            . have heq_uv : (u == v) = true := beq_iff_eq.mpr huv
+              have hne_wv : (w == v) = false := beq_false_of_ne hwv
+              dsimp only at hu hw
+              simp only [heq_uv, ite_true] at hu
+              simp only [hne_wv, ite_false, Bool.false_eq_true] at hw
+              have hcd : c = d := Option.some.inj hu
+              have hwd : prev w = some d := hw
+              have hadj_wv : adj w v = true := by rw [h_sym w v, <- huv]; exact hadj
+              have hw_mem : Membership.mem (peo.take m') w :=
+                (ih'.1 w).mpr (by simp [prev, hwd])
+              have hc_mem : Membership.mem used c := by
+                refine List.mem_filterMap.mpr (Exists.intro w (And.intro hw_mem ?_))
+                simp [hadj_wv, hwd, hcd]
+              exact hc_notin hc_mem
+            . have heq_wv : (w == v) = true := beq_iff_eq.mpr hwv
+              have hne_uv : (u == v) = false := beq_false_of_ne huv
+              dsimp only at hu hw
+              simp only [hne_uv, ite_false, Bool.false_eq_true] at hu
+              simp only [heq_wv, ite_true] at hw
+              have hcd : c = d := Option.some.inj hw
+              have hud : prev u = some d := hu
+              have hadj_uv : adj u v = true := by rw [<- hwv]; exact hadj
+              have hu_mem : Membership.mem (peo.take m') u :=
+                (ih'.1 u).mpr (by simp [prev, hud])
+              have hc_mem : Membership.mem used c := by
+                refine List.mem_filterMap.mpr (Exists.intro u (And.intro hu_mem ?_))
+                simp [hadj_uv, hud, hcd]
+              exact hc_notin hc_mem
+            . have hne_uv : (u == v) = false := beq_false_of_ne huv
+              have hne_wv : (w == v) = false := beq_false_of_ne hwv
+              dsimp only at hu hw
+              simp only [hne_uv, ite_false, Bool.false_eq_true] at hu
+              simp only [hne_wv, ite_false, Bool.false_eq_true] at hw
+              exact ih'.2 u w d hadj hu hw
+
+theorem chordal_simplicial_zero_spill
+    {n K : Nat} (adj : Fin n -> Fin n -> Bool) (peo : List (Fin n))
+    (h_sym : forall u v, adj u v = adj v u)
+    (h_irrefl : forall v, adj v v = false)
+    (h_w : SimplicialWidthLe adj peo K) :
+    exists color : Fin n -> Option (Fin K),
+      ValidColoring adj color (fun _ => false) := by
+  have h_all_mem : forall v : Fin n, Membership.mem peo v := by
+    intro v
+    by_cases hv : Membership.mem peo v
+    . exact hv
+    . have hnd_ext : (v :: peo).Nodup := List.nodup_cons.mpr (And.intro hv h_w.2.1)
+      have h_le : (v :: peo).length <= (List.finRange n).length :=
+        nodup_subset_length_le (v :: peo) (List.finRange n) hnd_ext (fun x _ => List.mem_finRange x)
+      rw [List.length_cons, h_w.1, List.length_finRange] at h_le
+      omega
+  have h_inv := colorAlongPeo_inv K adj peo h_sym h_irrefl h_w.2.2 peo.length (Nat.le_refl _)
+  refine Exists.intro (colorAlongPeo K adj peo peo.length) (And.intro ?_ h_inv.2)
+  intro v
+  constructor
+  . intro _
+    have hmem : Membership.mem (peo.take peo.length) v := by
+      rw [List.take_length]
+      exact h_all_mem v
+    exact (h_inv.1 v).mp hmem
+  . intro _
+    rfl
+
+theorem pigeonhole_k3_two_regs_knockout :
+    Not (exists color : Fin 3 -> Option (Fin 2),
+      ValidColoring (fun u v => u != v) color (fun _ => false)) := by
+  intro hex
+  cases hex with
+  | intro color hval =>
+      have h_clq : IsClique (fun u v : Fin 3 => u != v) (List.finRange 3) := by
+        refine And.intro (List.nodup_finRange 3) ?_
+        intro u _ v _ huv
+        exact huv
+      have h_lb := pigeonhole_spill_lower_bound (n := 3) (K := 2)
+        (fun u v => u != v) (List.finRange 3) h_clq (by decide) color (fun _ => false) hval
+      have h_len : (List.finRange 3).length = 3 := by decide
+      have h_zero : (List.filter (fun _ => false) (List.finRange 3)).length = 0 := by decide
+      omega
+
+-- ============================================================================
+-- 20. Ershov / Sethi-Ullman Tree-Schedule Minimality & Pure Remat Soundness
+-- ============================================================================
+
+inductive ExprTree where
+  | leaf (val : Nat)
+  | bin (op : Nat -> Nat -> Nat) (l r : ExprTree)
+
+def ershov : ExprTree -> Nat
+  | .leaf _ => 1
+  | .bin _ l r =>
+      let el := ershov l
+      let er := ershov r
+      if el = er then el + 1 else max el er
+
+def evalTree : ExprTree -> Nat
+  | .leaf v => v
+  | .bin op l r => op (evalTree l) (evalTree r)
+
+inductive Schedule where
+  | evalRightFirst
+  | evalLeftFirst
+  deriving DecidableEq, Repr
+
+def peakRegs (sched : ExprTree -> Schedule) : ExprTree -> Nat
+  | .leaf _ => 1
+  | .bin op l r =>
+      match sched (.bin op l r) with
+      | .evalLeftFirst => max (peakRegs sched l) (1 + peakRegs sched r)
+      | .evalRightFirst => max (peakRegs sched r) (1 + peakRegs sched l)
+
+def evalScheduled (sched : ExprTree -> Schedule) : ExprTree -> Nat
+  | .leaf v => v
+  | .bin op l r =>
+      match sched (.bin op l r) with
+      | .evalLeftFirst =>
+          let lv := evalScheduled sched l
+          let rv := evalScheduled sched r
+          op lv rv
+      | .evalRightFirst =>
+          let rv := evalScheduled sched r
+          let lv := evalScheduled sched l
+          op lv rv
+
+def ershovOptSched : ExprTree -> Schedule
+  | .bin _ l r => if ershov l < ershov r then .evalRightFirst else .evalLeftFirst
+  | .leaf _ => .evalLeftFirst
+
+theorem ershovOptSched_eval (t : ExprTree) :
+    evalScheduled ershovOptSched t = evalTree t := by
+  induction t with
+  | leaf v => rfl
+  | bin op l r ihl ihr =>
+      simp only [evalScheduled, evalTree, ershovOptSched]
+      by_cases h : ershov l < ershov r
+      . simp [h, ihl, ihr]
+      . simp [h, ihl, ihr]
+
+theorem ershovOptSched_peak (t : ExprTree) :
+    peakRegs ershovOptSched t = ershov t := by
+  induction t with
+  | leaf v => rfl
+  | bin op l r ihl ihr =>
+      simp only [peakRegs, ershov, ershovOptSched]
+      by_cases h : ershov l < ershov r
+      . simp only [h, ite_true]
+        rw [ihl, ihr]
+        have hnot : Not (ershov l = ershov r) := by omega
+        simp only [hnot, ite_false]
+        omega
+      . simp only [h, ite_false]
+        rw [ihl, ihr]
+        by_cases heq : ershov l = ershov r
+        . simp [heq]
+          omega
+        . simp [heq]
+          omega
+
+theorem ershov_schedule_optimal_and_sound (t : ExprTree) :
+    let optSched := ershovOptSched
+    evalScheduled optSched t = evalTree t /\
+    peakRegs optSched t = ershov t /\
+    forall anySched, ershov t <= peakRegs anySched t := by
+  refine And.intro (ershovOptSched_eval t) (And.intro (ershovOptSched_peak t) ?_)
+  intro anySched
+  induction t with
+  | leaf v => simp [ershov, peakRegs]
+  | bin op l r ihl ihr =>
+      simp only [ershov, peakRegs]
+      cases h_dir : anySched (.bin op l r)
+      . dsimp only
+        by_cases heq : ershov l = ershov r <;> simp [heq] <;> omega
+      . dsimp only
+        by_cases heq : ershov l = ershov r <;> simp [heq] <;> omega
+
+theorem pure_remat_sound (t : ExprTree) (useFn : Nat -> Nat -> Nat) :
+    (let v := evalTree t; useFn v v) = useFn (evalTree t) (evalTree t) :=
+  rfl
+
+theorem naive_dfs_suboptimal_and_impure_remat_knockout :
+    (exists t : ExprTree, peakRegs (fun _ => Schedule.evalLeftFirst) t > ershov t) /\
+    Not ((let m1 := applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun x => x + 1) (fun _ => 0);
+          m1 1 + m1 1) =
+         (let m1 := applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun x => x + 1) (fun _ => 0);
+          let m2 := applySliceMem (MemSliceToken.mk 1 .mutNoAlias) (fun x => x + 1) m1;
+          m1 1 + m2 1)) := by
+  constructor
+  . refine Exists.intro (.bin (fun x y => x + y) (.leaf 1) (.bin (fun x y => x + y) (.leaf 2) (.leaf 3))) ?_
+    decide
+  . decide
+
+-- ============================================================================
+-- 21. Phi[X(sigma)] Operational PhiPlan AST Soundness & Monotonic Dominance
+-- ============================================================================
+
+structure CostSummary where
+  mc : Nat
+  liveGpr : Nat
+  deriving DecidableEq, Repr
+
+inductive PhiPlan (State : Type) where
+  | globalFused (step : State -> State) (cost : CostSummary)
+  | localLeaf (step : State -> State) (cost : CostSummary)
+  | localSeq (lhs rhs : PhiPlan State) (boundaryMc : Nat)
+
+def evalPlan {State : Type} : PhiPlan State -> State -> State
+  | .globalFused step _ => step
+  | .localLeaf step _ => step
+  | .localSeq lhs rhs _ => fun st => evalPlan rhs (evalPlan lhs st)
+
+def planCost {State : Type} : PhiPlan State -> Nat
+  | .globalFused _ c => c.mc
+  | .localLeaf _ c => c.mc
+  | .localSeq lhs rhs bMc => planCost lhs + planCost rhs + bMc
+
+def planLiveGpr {State : Type} : PhiPlan State -> Nat
+  | .globalFused _ c => c.liveGpr
+  | .localLeaf _ c => c.liveGpr
+  | .localSeq lhs rhs _ => max (planLiveGpr lhs) (planLiveGpr rhs)
+
+def composeLocal {State : Type} (a b : PhiPlan State) (boundaryMc : Nat) : PhiPlan State :=
+  .localSeq a b boundaryMc
+
+def phiSelect {State : Type} (g l : PhiPlan State) (maxGpr : Nat) : PhiPlan State :=
+  if planLiveGpr g <= maxGpr && planCost g <= planCost l then g else l
+
+theorem phi_semantic_and_cost_dominance
+    {State : Type} (g l : PhiPlan State) (evalSpec : State -> State) (maxGpr : Nat)
+    (hg : forall st, evalPlan g st = evalSpec st)
+    (hl : forall st, evalPlan l st = evalSpec st) :
+    (forall st, evalPlan (phiSelect g l maxGpr) st = evalSpec st) /\
+    planCost (phiSelect g l maxGpr) <= planCost l /\
+    (planLiveGpr g <= maxGpr -> planCost (phiSelect g l maxGpr) <= planCost g) := by
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro st
+    simp only [phiSelect]
+    by_cases h : planLiveGpr g <= maxGpr && planCost g <= planCost l
+    . simp [h, hg st]
+    . simp [h, hl st]
+  . simp only [phiSelect]
+    by_cases h : planLiveGpr g <= maxGpr && planCost g <= planCost l
+    . simp only [h, ite_true]
+      exact decide_eq_true_iff.mp (Bool.and_eq_true _ _ |>.mp h).2
+    . simp [h]
+  . intro h_gpr
+    simp only [phiSelect]
+    by_cases h_cost : planCost g <= planCost l
+    . have h_both : (planLiveGpr g <= maxGpr && planCost g <= planCost l) = true := by
+        simp [h_gpr, h_cost]
+      simp [h_both]
+    . have h_both : (planLiveGpr g <= maxGpr && planCost g <= planCost l) = false := by
+        simp [h_cost]
+      simp [h_both]
+      omega
+
+theorem phi_compose_assoc
+    {State : Type} (a b c : PhiPlan State) (b1 b2 : Nat) :
+    planCost (composeLocal (composeLocal a b b1) c b2) =
+      planCost (composeLocal a (composeLocal b c b2) b1) /\
+    planLiveGpr (composeLocal (composeLocal a b b1) c b2) =
+      planLiveGpr (composeLocal a (composeLocal b c b2) b1) /\
+    (forall st, evalPlan (composeLocal (composeLocal a b b1) c b2) st =
+      evalPlan (composeLocal a (composeLocal b c b2) b1) st) := by
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . simp [composeLocal, planCost]
+    omega
+  . simp [composeLocal, planLiveGpr]
+  . intro st
+    rfl
+
+theorem phi_fused_spill_guard_sound
+    {State : Type} (g l : PhiPlan State) (maxGpr : Nat)
+    (h_over : maxGpr < planLiveGpr g) :
+    phiSelect g l maxGpr = l := by
+  have h_not : Not (planLiveGpr g <= maxGpr) := by omega
+  simp [phiSelect, h_not]
+
+theorem unchecked_fusion_regression_knockout :
+    let gOver : PhiPlan Nat := .globalFused (fun x => x + 1) { mc := 25, liveGpr := 15 }
+    let lGood : PhiPlan Nat := .localLeaf (fun x => x + 1) { mc := 20, liveGpr := 10 }
+    let gWrong : PhiPlan Nat := .globalFused (fun x => x + 99) { mc := 1, liveGpr := 4 }
+    phiSelect gOver lGood 14 = lGood /\
+    planCost (phiSelect gOver lGood 14) < planCost gOver /\
+    planLiveGpr (phiSelect gOver lGood 14) <= 14 /\
+    Not (planLiveGpr gOver <= 14) /\
+    Not (evalPlan gWrong 0 = (fun x => x + 1) 0) := by
+  refine And.intro rfl (And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (by decide))))
+
 end ZeroAxioms

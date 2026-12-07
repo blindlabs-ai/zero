@@ -119,7 +119,18 @@ impl X86Builder {
             if seg.first_cold_idx == Some(idx) {
                 hot_code_bytes = Some(self.code.len());
             }
-            self.begin_block(block.id, block.region, block.align16);
+            let suppress_align = Self::uses_aligned_scratch_frame(lf)
+                && self.blocks.last().is_some_and(|prev| {
+                    prev.instrs
+                        .iter()
+                        .any(|i| matches!(i.op, MachineOp::CmpBranch { .. }))
+                });
+            self.begin_block(
+                block.id,
+                block.region,
+                block.align16 && !suppress_align,
+                block.is_loop_header && !suppress_align,
+            );
             block_offsets[block.id] = Some(self.code.len());
             if idx == 0 && emit_prologue_epilogue {
                 if Self::uses_aligned_scratch_frame(lf) {

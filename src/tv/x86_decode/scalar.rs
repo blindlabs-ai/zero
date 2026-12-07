@@ -737,24 +737,27 @@ fn step_div_128_64(
         ctx.push_trap();
         return Ok(());
     }
-    let dividend = concat(
-        &state.regs[usize::from(RDX)].bv,
-        &state.regs[usize::from(RAX)].bv,
-    );
-    let (divisor, q_expr, r_expr) = if signed {
-        let d = sign_extend(64, &rhs.bv);
-        (d.clone(), bvsdiv(&dividend, &d), bvsrem(&dividend, &d))
-    } else {
-        let d = zero_extend(64, &rhs.bv);
-        (d.clone(), bvudiv(&dividend, &d), bvurem(&dividend, &d))
-    };
-    let _ = divisor;
-    let q = ctx
-        .builder
-        .define_bv(&format!("{tag}_q"), 64, &extract(63, 0, &q_expr));
-    let rem = ctx
-        .builder
-        .define_bv(&format!("{tag}_r"), 64, &extract(63, 0, &r_expr));
+    let (q_expr, r_expr) =
+        if !signed && crate::tv::sexpr::is_zero_bv_lit(&state.regs[usize::from(RDX)].bv) {
+            let rax = &state.regs[usize::from(RAX)].bv;
+            (bvudiv(rax, &rhs.bv), bvurem(rax, &rhs.bv))
+        } else {
+            let dividend = concat(
+                &state.regs[usize::from(RDX)].bv,
+                &state.regs[usize::from(RAX)].bv,
+            );
+            let (divisor, q_128, r_128) = if signed {
+                let d = sign_extend(64, &rhs.bv);
+                (d.clone(), bvsdiv(&dividend, &d), bvsrem(&dividend, &d))
+            } else {
+                let d = zero_extend(64, &rhs.bv);
+                (d.clone(), bvudiv(&dividend, &d), bvurem(&dividend, &d))
+            };
+            let _ = divisor;
+            (extract(63, 0, &q_128), extract(63, 0, &r_128))
+        };
+    let q = ctx.builder.define_bv(&format!("{tag}_q"), 64, &q_expr);
+    let rem = ctx.builder.define_bv(&format!("{tag}_r"), 64, &r_expr);
     state.regs[usize::from(RAX)] = RegVal::sym(q);
     state.regs[usize::from(RDX)] = RegVal::sym(rem);
     ctx.push_next(state);

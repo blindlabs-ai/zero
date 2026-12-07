@@ -35,6 +35,12 @@ pub(in super::super) struct GeneralLowerCtx<'a> {
     pub(in super::super) region_live_masks: Vec<(u32, u32, u32)>,
     pub(in super::super) const_vals: Vec<Option<i64>>,
     pub(in super::super) aliases: BTreeMap<NodeId, PhysReg>,
+    pub(in super::super) allow_stack_scratch: bool,
+    pub(in super::super) base_scratch_slot: u16,
+    pub(in super::super) stack_scratch_slots_used: u16,
+    pub(in super::super) region_in_theta: Vec<bool>,
+    pub(in super::super) pending_stack_restores: Vec<(PhysReg, u16)>,
+    pub(in super::super) current_op_forbidden_gprs: u32,
 }
 
 pub(in super::super) fn precompute_uses_and_projects(

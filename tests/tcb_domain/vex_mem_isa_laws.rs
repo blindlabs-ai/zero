@@ -115,21 +115,28 @@ fn mem_op(buf: u8, index: Option<PhysReg>, disp: i32, elem_bytes: u8) -> Machine
 
 #[test]
 fn positive_all_five_vex_mem_opcodes_and_sib_r12_r13_scaled() {
-    for (name, kind, opc) in [
-        ("vpor", Or, 0xEBu8),
-        ("vpxor", Xor, 0xEF),
-        ("vpand", And, 0xDB),
-        ("vpaddd", Add, 0xFE),
+    for (name, kind, opc, elem_bytes, width_bits, buf_ty) in [
+        ("vpor", Or, 0xEBu8, 1u8, 8, U8),
+        ("vpxor", Xor, 0xEF, 1, 8, U8),
+        ("vpand", And, 0xDB, 1, 8, U8),
+        ("vpaddd", Add, 0xFE, 4, 32, I32),
     ] {
         for v3 in [false, true] {
             for l in [0u8, 1] {
                 let b = enc_vex(v3, 1, 1, 0, l, opc, 0, 0, 7, None, 32);
                 let mut ops = vec![
                     zero_ymm(0),
-                    alu(kind, v(0), v(0), mem_op(0, None, 32, 1), 8, &b),
+                    alu(
+                        kind,
+                        v(0),
+                        v(0),
+                        mem_op(0, None, 32, elem_bytes),
+                        width_bits,
+                        &b,
+                    ),
                 ];
                 ops.extend(vex_end());
-                let res = vex_case(Some(64), U8, g(4), vec![], ops);
+                let res = vex_case(Some(64), buf_ty, g(4), vec![], ops);
                 assert!(res.is_ok(), "{name} v3={v3} l={l}: {res:?}");
             }
         }

@@ -346,6 +346,8 @@ pub(super) fn infer_node_domain(
                 ValueDomain::range(0, da.hi)
             } else if db.lo >= 0 && da.lo >= -1 && da.hi <= 0 {
                 ValueDomain::range(0, db.hi)
+            } else if da.lo >= 0 && db.lo >= 0 {
+                ValueDomain::range(0, da.hi.min(db.hi))
             } else if db.lo == db.hi && db.lo >= 0 {
                 ValueDomain::range(0, db.lo)
             } else if da.lo >= 0

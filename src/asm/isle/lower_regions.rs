@@ -9,6 +9,10 @@ use crate::ir::{
 
 use super::lower::types::{FusedBoolBranch, precompute_uses_and_projects};
 use super::lower::{GeneralLowerCtx, class_for_elem};
+use super::lower_moves::{
+    LoweredMoveStep, compute_region_in_theta, pick_gpr_move_scratch_for_map,
+    sequentialize_vec_moves_for_map, try_sequentialize_acyclic,
+};
 use super::patterns::{LoweredBlock, LoweredFunction, LoweredInstr, PackedSimdInfo, SelectedClass};
 use super::sequentialize_parallel_moves;
 
@@ -22,85 +26,6 @@ pub(super) struct ThetaCont {
     cont_pred: NodeId,
     back_imms: Vec<(PhysReg, NodeId, ElemTy)>,
     fused_theta: Option<FusedBoolBranch>,
-}
-
-fn try_sequentialize_acyclic(moves: &[ParallelMove]) -> Option<Vec<ParallelMove>> {
-    let mut pending: Vec<ParallelMove> = moves.iter().copied().filter(|m| m.dst != m.src).collect();
-    let mut ordered = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let pos = pending
-            .iter()
-            .position(|m| pending.iter().all(|other| other.src != m.dst))?;
-        ordered.push(pending.remove(pos));
-    }
-    Some(ordered)
-}
-
-fn pick_gpr_move_scratch_for_map(
-    func: &Function,
-    profile: ArchProfile,
-    map: &RegMap,
-    aliases: &BTreeMap<NodeId, PhysReg>,
-    s0: Option<PhysReg>,
-    s1: Option<PhysReg>,
-    scope_region: Option<RegionId>,
-    scope_live_mask: Option<u32>,
-    gpr_moves: &[ParallelMove],
-    extra_forbidden: &[PhysReg],
-) -> Option<PhysReg> {
-    let mut live_mask = GeneralLowerCtx::reserved_abi_gpr_mask(func, profile, map);
-    for m in gpr_moves {
-        if m.dst.index < 32 {
-            live_mask |= 1u32 << m.dst.index;
-        }
-        if m.src.index < 32 {
-            live_mask |= 1u32 << m.src.index;
-        }
-    }
-    for &r in extra_forbidden {
-        if r.class == RegClass::Gpr && r.index < 32 {
-            live_mask |= 1u32 << r.index;
-        }
-    }
-    if let Some(mask) = scope_live_mask {
-        live_mask |= mask;
-    } else if let Some(scope_reg) = scope_region {
-        let mut in_scope = vec![false; func.regions.len()];
-        let mut cur = Some(scope_reg);
-        while let Some(rid) = cur {
-            in_scope[rid] = true;
-            cur = func.regions[rid].parent;
-        }
-        for (&nid, &reg) in map.assignments.iter().chain(aliases.iter()) {
-            if reg.class == RegClass::Gpr
-                && reg.index < 32
-                && let Some(node) = func.nodes.get(nid)
-                && in_scope.get(node.region).copied().unwrap_or(false)
-            {
-                live_mask |= 1u32 << reg.index;
-            }
-        }
-    }
-    if let Some(sc) = [s0, s1]
-        .into_iter()
-        .flatten()
-        .find(|&c| c.class == RegClass::Gpr && c.index < 32 && (live_mask & (1u32 << c.index)) == 0)
-    {
-        return Some(sc);
-    }
-    if scope_live_mask.is_none() && scope_region.is_none() {
-        return None;
-    }
-    let max_gprs = profile.budget().max_gprs.min(32);
-    let cands = || {
-        (0..max_gprs)
-            .rev()
-            .map(|i| PhysReg::gpr(i as u8))
-            .filter(|r| (live_mask & (1u32 << r.index)) == 0)
-    };
-    cands()
-        .find(|&r| !profile.is_callee_saved(r))
-        .or_else(|| cands().next())
 }
 
 pub(super) fn sequentialize_parallel_moves_in_scope(
@@ -150,37 +75,60 @@ pub(super) fn sequentialize_parallel_moves_in_scope(
             });
         }
     }
-    if !vec_moves.is_empty() {
-        let budget = profile.budget();
-        let scratch = map
-            .scratch_vec
-            .into_iter()
-            .chain(
-                (0..budget.max_vecs.min(32))
-                    .rev()
-                    .map(|i| PhysReg::vec(i as u8)),
-            )
-            .find(|&c| {
-                !vec_moves.iter().any(|m| m.dst == c || m.src == c)
-                    && !map.assignments.values().any(|&a| a == c)
-            })
-            .or_else(|| {
-                map.scratch_vec
-                    .filter(|&c| !vec_moves.iter().any(|m| m.dst == c || m.src == c))
-            })
-            .ok_or(DangerSignal::RegisterSpill {
-                profile,
-                peak_gprs: 0,
-                max_gprs: budget.max_gprs,
-                peak_vecs: budget.max_vecs + 1,
-                max_vecs: budget.max_vecs,
-            })?;
-        ordered.extend(sequentialize_parallel_moves(&vec_moves, scratch));
-    }
+    ordered.extend(sequentialize_vec_moves_for_map(profile, map, &vec_moves)?);
     Ok(ordered)
 }
 
 impl<'a> GeneralLowerCtx<'a> {
+    fn emit_move_steps(
+        &mut self,
+        block: usize,
+        steps: &[LoweredMoveStep],
+        mov_source_node: Option<NodeId>,
+    ) {
+        for &step in steps {
+            match step {
+                LoweredMoveStep::Mov { dst, src } => {
+                    if let Some(sn) = mov_source_node {
+                        self.push_ins(
+                            block,
+                            LoweredInstr::mov(
+                                SelectedClass::Scalar64,
+                                dst,
+                                MachineOperand::Reg(src),
+                                Some(sn),
+                            ),
+                        );
+                    } else {
+                        self.blocks[block].mov_r(dst, src);
+                    }
+                }
+                LoweredMoveStep::SpillStore { slot, src } => {
+                    self.emit_spill_store_opt(block, slot, src, ElemTy::I64, None);
+                }
+                LoweredMoveStep::SpillLoad { dst, slot } => {
+                    self.emit_spill_load_opt(block, dst, slot, ElemTy::I64, None);
+                }
+                LoweredMoveStep::XorSwap(a, b) => {
+                    for (dst, rhs) in [(a, b), (b, a), (a, b)] {
+                        self.push_ins(
+                            block,
+                            LoweredInstr::alu(
+                                SelectedClass::Scalar64,
+                                crate::ir::AluKind::Xor,
+                                dst,
+                                dst,
+                                MachineOperand::Reg(rhs),
+                                ElemTy::I64,
+                                64,
+                                None,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn cmp_operands_unclobbered_except(
         &self,
         nodes: &[NodeId],
@@ -224,112 +172,6 @@ impl<'a> GeneralLowerCtx<'a> {
             }
         }
         Ok(pairs)
-    }
-
-    fn dedup_and_partition_moves(
-        moves: &[ParallelMove],
-    ) -> Result<(Vec<ParallelMove>, Vec<ParallelMove>), DangerSignal> {
-        let mut dedup: Vec<ParallelMove> = Vec::with_capacity(moves.len());
-        for &m in moves {
-            if let Some(prev) = dedup.iter().find(|p| p.dst == m.dst) {
-                if prev.src == m.src {
-                    continue;
-                }
-                return Err(DangerSignal::MalformedBinary {
-                    detail: format!(
-                        "duplicate destination {:?} in parallel moves (conflicting sources {:?} vs {:?})",
-                        m.dst, prev.src, m.src
-                    ),
-                });
-            }
-            dedup.push(m);
-        }
-        Ok(dedup
-            .into_iter()
-            .partition(|m| m.dst.class == RegClass::Gpr && m.src.class == RegClass::Gpr))
-    }
-
-    fn pick_gpr_move_scratch(
-        &self,
-        scope_live_mask: u32,
-        gpr_moves: &[ParallelMove],
-        extra_forbidden: &[PhysReg],
-    ) -> Option<PhysReg> {
-        let (s0, s1) = self.spill_scratches();
-        pick_gpr_move_scratch_for_map(
-            self.func,
-            self.profile,
-            self.map,
-            &self.aliases,
-            s0,
-            s1,
-            None,
-            Some(scope_live_mask),
-            gpr_moves,
-            extra_forbidden,
-        )
-    }
-
-    fn sequentialize_vec_moves(
-        &self,
-        vec_moves: &[ParallelMove],
-    ) -> Result<Vec<ParallelMove>, DangerSignal> {
-        if vec_moves.is_empty() {
-            return Ok(Vec::new());
-        }
-        let budget = self.profile.budget();
-        let scratch = self
-            .map
-            .scratch_vec
-            .into_iter()
-            .chain(
-                (0..budget.max_vecs.min(32))
-                    .rev()
-                    .map(|i| PhysReg::vec(i as u8)),
-            )
-            .find(|&c| {
-                !vec_moves.iter().any(|m| m.dst == c || m.src == c)
-                    && !self.map.assignments.values().any(|&a| a == c)
-            })
-            .or_else(|| {
-                self.map
-                    .scratch_vec
-                    .filter(|&c| !vec_moves.iter().any(|m| m.dst == c || m.src == c))
-            })
-            .ok_or(DangerSignal::RegisterSpill {
-                profile: self.profile,
-                peak_gprs: 0,
-                max_gprs: budget.max_gprs,
-                peak_vecs: budget.max_vecs + 1,
-                max_vecs: budget.max_vecs,
-            })?;
-        Ok(sequentialize_parallel_moves(vec_moves, scratch))
-    }
-
-    fn sequentialize_checked_in_scope(
-        &self,
-        moves: &[ParallelMove],
-        scope_live_mask: u32,
-        extra_forbidden: &[PhysReg],
-    ) -> Result<Vec<ParallelMove>, DangerSignal> {
-        if moves.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (gpr_moves, vec_moves) = Self::dedup_and_partition_moves(moves)?;
-        let mut ordered = Vec::with_capacity(moves.len() + 2);
-        if !gpr_moves.is_empty() {
-            if let Some(scratch) =
-                self.pick_gpr_move_scratch(scope_live_mask, &gpr_moves, extra_forbidden)
-            {
-                ordered.extend(sequentialize_parallel_moves(&gpr_moves, scratch));
-            } else if let Some(acyclic) = try_sequentialize_acyclic(&gpr_moves) {
-                ordered.extend(acyclic);
-            } else {
-                return Err(self.spill_signal());
-            }
-        }
-        ordered.extend(self.sequentialize_vec_moves(&vec_moves)?);
-        Ok(ordered)
     }
 
     pub(super) fn emit_parallel_arg_moves(
@@ -381,18 +223,37 @@ impl<'a> GeneralLowerCtx<'a> {
             }
             non_reg_dsts.push(dst);
         }
-        for mv in self.sequentialize_checked_in_scope(&reg_moves, scope_live_mask, &non_reg_dsts)? {
-            self.blocks[block].mov_r(mv.dst, mv.src);
-        }
+        let in_theta = self
+            .blocks
+            .get(block)
+            .and_then(|b| self.region_in_theta.get(b.region))
+            .copied()
+            .unwrap_or(true);
+        let steps = self.sequentialize_checked_in_scope(
+            in_theta,
+            &reg_moves,
+            scope_live_mask,
+            &non_reg_dsts,
+        )?;
+        self.emit_move_steps(block, &steps, None);
         for (dst, val_node, ty, src_node, _) in non_reg {
             self.materialize_into(block, dst, val_node, ty, src_node)?;
         }
         Ok(())
     }
 
-    fn collect_theta_back_moves(&self, body: RegionId) -> Result<Vec<ParallelMove>, DangerSignal> {
+    fn collect_theta_back_moves(
+        &mut self,
+        body: RegionId,
+    ) -> Result<Vec<LoweredMoveStep>, DangerSignal> {
         if let Some(explicit) = self.map.loop_back_edges.get(&body) {
-            return Ok(explicit.clone());
+            return Ok(explicit
+                .iter()
+                .map(|m| LoweredMoveStep::Mov {
+                    dst: m.dst,
+                    src: m.src,
+                })
+                .collect());
         }
         let body_reg = &self.func.regions[body];
         let mut raw = Vec::new();
@@ -406,25 +267,17 @@ impl<'a> GeneralLowerCtx<'a> {
                 }
             }
         }
-        self.sequentialize_checked_in_scope(&raw, self.region_live_masks[body].2, &[])
+        self.sequentialize_checked_in_scope(true, &raw, self.region_live_masks[body].2, &[])
     }
 
     fn emit_theta_back_copies(
         &mut self,
         blk: usize,
         theta_node: NodeId,
-        back_moves: &[ParallelMove],
+        back_moves: &[LoweredMoveStep],
         back_imms: &[(PhysReg, NodeId, ElemTy)],
     ) -> Result<(), DangerSignal> {
-        for mv in back_moves {
-            let ins = LoweredInstr::mov(
-                SelectedClass::Scalar64,
-                mv.dst,
-                MachineOperand::Reg(mv.src),
-                Some(theta_node),
-            );
-            self.push_ins(blk, ins);
-        }
+        self.emit_move_steps(blk, back_moves, Some(theta_node));
         for &(dst, next_node, ty) in back_imms {
             self.materialize_into(blk, dst, next_node, ty, Some(next_node))?;
         }
@@ -467,13 +320,13 @@ impl<'a> GeneralLowerCtx<'a> {
             }
         }
         let unclobbered_by_back =
-            |bms: &[ParallelMove], lhs_reg: PhysReg, rhs_op: MachineOperand| {
+            |bms: &[LoweredMoveStep], lhs_reg: PhysReg, rhs_op: MachineOperand| {
                 let rhs_reg = match rhs_op {
                     MachineOperand::Reg(r) => Some(r),
                     _ => None,
                 };
                 bms.iter()
-                    .all(|m| m.dst != lhs_reg && rhs_reg != Some(m.dst))
+                    .all(|m| !m.writes_reg(lhs_reg) && rhs_reg.is_none_or(|r| !m.writes_reg(r)))
                     && back_imms
                         .iter()
                         .all(|&(d, _, _)| d != lhs_reg && rhs_reg != Some(d))
@@ -564,10 +417,10 @@ impl<'a> GeneralLowerCtx<'a> {
                 let pred_reg = self.ensure_operand_reg(body_exit, cont.cont_pred)?;
                 let (s0, s1) = self.spill_scratches();
                 let is_touched = |r: PhysReg| {
-                    back_moves.iter().any(|m| m.dst == r || m.src == r)
+                    back_moves.iter().any(|m| m.touches_reg(r))
                         || cont.back_imms.iter().any(|&(d, _, _)| d == r)
                 };
-                if back_moves.iter().any(|m| m.dst == pred_reg)
+                if back_moves.iter().any(|m| m.writes_reg(pred_reg))
                     || cont.back_imms.iter().any(|&(d, _, _)| d == pred_reg)
                 {
                     if let Some(safe) = [s0, s1]
@@ -659,11 +512,12 @@ impl<'a> GeneralLowerCtx<'a> {
     }
 }
 
-pub(super) fn lower_general_rvsdg(
+pub(super) fn lower_general_rvsdg_with_stack_scratch(
     func: &Function,
     safety: Option<&SafetyWitness>,
     map: &RegMap,
     profile: ArchProfile,
+    allow_stack_scratch: bool,
 ) -> Result<LoweredFunction, DangerSignal> {
     let (use_counts, projects_by_owner) = precompute_uses_and_projects(func);
     let plan = super::lower::spc_alias::run_spc_alias(
@@ -677,6 +531,8 @@ pub(super) fn lower_general_rvsdg(
     let map = &plan.work_map;
     let cached_spill_scratches =
         GeneralLowerCtx::compute_spill_scratches(func, profile, map, &plan.aliases);
+    let base_scratch_slot = map.stack_slots.values().copied().max().map_or(0, |s| s + 1);
+    let region_in_theta = compute_region_in_theta(func);
     let mut ctx = GeneralLowerCtx {
         func,
         safety,
@@ -693,6 +549,12 @@ pub(super) fn lower_general_rvsdg(
         region_live_masks: plan.region_live_masks,
         const_vals: plan.const_vals,
         aliases: plan.aliases,
+        allow_stack_scratch,
+        base_scratch_slot,
+        stack_scratch_slots_used: 0,
+        region_in_theta,
+        pending_stack_restores: Vec::new(),
+        current_op_forbidden_gprs: 0,
     };
     let entry_block = ctx.new_block(func.root_region, false, false);
     for &(nid, imm, reg) in &map.hoisted_consts {
@@ -832,6 +694,12 @@ pub(super) fn lower_general_rvsdg(
     }
     used_cs.sort_by_key(|r| (r.class as u8, r.index));
     synced_map.callee_saved = used_cs;
+    if ctx.stack_scratch_slots_used > 0 {
+        let needed =
+            ((usize::from(ctx.base_scratch_slot) + usize::from(ctx.stack_scratch_slots_used)) * 8)
+                .next_multiple_of(16) as u32;
+        synced_map.frame_bytes = synced_map.frame_bytes.max(needed);
+    }
 
     Ok(build_lowered_function(
         func,

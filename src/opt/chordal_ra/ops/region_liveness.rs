@@ -154,7 +154,17 @@ fn collect_child_live_across<'a>(
                 out.push((br, v, cg, cv, ins));
             }
         }
-        Op::Theta { body, .. } => out.push((*body, across, cg, cv, None)),
+        Op::Theta { body, .. } => {
+            if let Some(used) = &ctx.outer_memo[*body] {
+                for &u in used {
+                    let eff = ctx.slice_len_rep.get(u).copied().flatten().unwrap_or(u);
+                    if ctx.active[eff] {
+                        mark(eff, ctx);
+                    }
+                }
+            }
+            out.push((*body, across, cg, cv, None));
+        }
         _ => {}
     }
 }

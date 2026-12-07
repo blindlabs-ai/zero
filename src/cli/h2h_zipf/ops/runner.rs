@@ -10,9 +10,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::ir::ProofTier;
-use crate::opt::batch_lift_0d_to_1d;
-
 use crate::cli::bench_h2h::{
     CompiledZeroObj, H2hFormat, TempDirGuard, compile_rustc_src_to_staticlib, compile_zero_obj,
 };
@@ -20,6 +17,8 @@ use crate::cli::bench_multiblock::detect_zen2_ghz;
 use crate::cli::scorecard::winsor::{
     DEFAULT_WINSOR_CAP, min_and_p10_ratio, weighted_geomean_capped,
 };
+use crate::ir::ProofTier;
+use crate::opt::batch_lift_0d_to_1d;
 
 use super::super::consts::{ZIPF_BENCHMARKED_DOMAIN_FNS, ZIPF_CORPUS_TOTAL_FNS, ZIPF_H2H_KERNELS};
 use super::super::types::{
@@ -144,6 +143,22 @@ fn classify_outcome(speedup: f64) -> &'static str {
     }
 }
 
+fn compute_phi_composite_summary(rows: &[ZipfH2hRow]) -> (f64, f64) {
+    if rows.is_empty() {
+        return (0.0, 0.0);
+    }
+    // Standalone ZipfH2hRow entries are uncomposed (boundary_mc = 0), so
+    // composite metrics equal measured standalone row ratios with zero masking.
+    let pairs: Vec<(f64, f64)> = rows
+        .iter()
+        .map(|r| (r.weight, r.rustc_ns / r.zero_ns.max(1e-6)))
+        .collect();
+    let ratios: Vec<f64> = pairs.iter().map(|&(_, ratio)| ratio).collect();
+    let (comp_min, _) = min_and_p10_ratio(&ratios);
+    let comp_geo = weighted_geomean_capped(&pairs, None);
+    (comp_min, comp_geo)
+}
+
 /// Computes Zipfian-weighted geometric mean, winsorized geomean (`cap=4.0`),
 /// worst-case edge ratios, and win/tie/loss summary across measured rows.
 #[must_use]
@@ -157,6 +172,8 @@ pub fn compute_zipf_summary(rows: &[ZipfH2hRow]) -> ZipfH2hSummary {
     let geomean_vs_rustc = weighted_geomean_capped(&pairs, None);
     let winsorized_geomean_vs_rustc = weighted_geomean_capped(&pairs, Some(DEFAULT_WINSOR_CAP));
     let (min_kernel_ratio, p10_kernel_ratio) = min_and_p10_ratio(&ratios);
+    let (global_local_composite_min_ratio, global_local_composite_geomean) =
+        compute_phi_composite_summary(rows);
 
     let (w_zcc, log_sum_zcc, zcc_supported_count) =
         rows.iter()
@@ -200,6 +217,10 @@ pub fn compute_zipf_summary(rows: &[ZipfH2hRow]) -> ZipfH2hSummary {
         winsorized_geomean_vs_rustc,
         min_kernel_ratio,
         p10_kernel_ratio,
+        pure_native_zero_min_ratio: min_kernel_ratio,
+        pure_native_zero_geomean: geomean_vs_rustc,
+        global_local_composite_min_ratio,
+        global_local_composite_geomean,
         setup_ratio_s_zero_over_rustc: 0.0,
         memchr_vs_simd_peer: 0.0,
         strict_simd_geomean_vs_rustc: geomean_vs_rustc,

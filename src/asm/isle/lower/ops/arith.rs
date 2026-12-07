@@ -156,7 +156,7 @@ impl<'a> GeneralLowerCtx<'a> {
         let ty = self.func.nodes[nid].ty;
         let (s0, s1) = self.spill_scratches();
         if let Some((src, poly)) = lsb_fused {
-            let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+            let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
             let op = LoweredOp::BranchlessLsbXor {
                 dst,
                 src,
@@ -191,7 +191,7 @@ impl<'a> GeneralLowerCtx<'a> {
         } else {
             raw_ak
         };
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         let (mut op_a, mut op_b) = (self.operand_of(a)?, self.operand_of(b)?);
         if ak == AluKind::Sub
             && op_a == MachineOperand::Imm(0)
@@ -199,9 +199,12 @@ impl<'a> GeneralLowerCtx<'a> {
             && !matches!(op_b, MachineOperand::Imm(_) | MachineOperand::Mem { .. })
         {
             let src = match op_b {
-                MachineOperand::Reg(r) => r,
+                MachineOperand::Reg(r) => {
+                    self.forbid_gpr(r);
+                    r
+                }
                 MachineOperand::StackSlot(slot) => {
-                    let sc = s0.ok_or_else(|| self.spill_signal())?;
+                    let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                     self.emit_spill_load(cur_block, sc, slot, self.func.nodes[b].ty, b);
                     sc
                 }
@@ -262,9 +265,12 @@ impl<'a> GeneralLowerCtx<'a> {
             }
         }
         let lhs = match op_a {
-            MachineOperand::Reg(r) => r,
+            MachineOperand::Reg(r) => {
+                self.forbid_gpr(r);
+                r
+            }
             MachineOperand::StackSlot(slot) => {
-                let sc = s0.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                 self.emit_spill_load(cur_block, sc, slot, self.func.nodes[a].ty, a);
                 sc
             }
@@ -282,8 +288,13 @@ impl<'a> GeneralLowerCtx<'a> {
                             })
                             .unwrap_or_else(|| PhysReg::vec((max_v - 1) as u8))
                     } else {
-                        (if s0 != Some(dst) { s0 } else { s1 })
-                            .ok_or_else(|| self.spill_signal())?
+                        let cand = if s0 != Some(dst) { s0 } else { s1 };
+                        let dst_bit = if dst.class == RegClass::Gpr && dst.index < 32 {
+                            1u32 << dst.index
+                        } else {
+                            0
+                        };
+                        self.borrow_or_scratch(cur_block, cand, dst_bit)?
                     }
                 } else {
                     dst
@@ -349,11 +360,14 @@ impl<'a> GeneralLowerCtx<'a> {
         }
         let ty = self.func.nodes[nid].ty;
         let (s0, _) = self.spill_scratches();
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         let src = match self.operand_of(src_id)? {
-            MachineOperand::Reg(r) => r,
+            MachineOperand::Reg(r) => {
+                self.forbid_gpr(r);
+                r
+            }
             MachineOperand::StackSlot(slot) => {
-                let sc = s0.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(cur_block, s0, 0)?;
                 self.emit_spill_load(cur_block, sc, slot, self.func.nodes[src_id].ty, src_id);
                 sc
             }
@@ -399,7 +413,7 @@ impl<'a> GeneralLowerCtx<'a> {
         build: impl FnOnce(PhysReg, PhysReg) -> (LoweredOp, MachineOp),
     ) -> Result<(), DangerSignal> {
         let (s0, _) = self.spill_scratches();
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         let src = self.load_operand_with_scratch(cur_block, val, s0)?;
         let (lop, wop) = build(dst, src);
         self.emit_dst(

@@ -298,19 +298,40 @@ pub(super) fn try_lower_cyclic_slice_acc(
         (None, None, None)
     };
 
-    // 0:entry 1:fast_preheader 2:mod_dispatch 3:fast_dispatch 4:vec16_init 5:vec16_loop
-    // 6:vec16_reduce 7:vec4_init 8:vec4_loop 9:vec4_reduce 10:scalar_tail 11:mod_pre 12:mod_loop 13:exit
     let (root_id, body_id) = (func.root_region, *body);
-    let mut blocks: Vec<LoweredBlock> = (0..14)
+    let n_dom = super::patterns::node_domain(func, _safety, root_id, n_arg);
+    if !n_dom.is_empty() && n_dom.hi <= 8 {
+        return Some(emit_cyclic_static_small_scalar(
+            func,
+            &pinned_map,
+            profile,
+            bdecl.id,
+            root_id,
+            body_id,
+            n_is_unsigned,
+            has_rem,
+            r_n,
+            r_len,
+            r_lim,
+            r_i,
+            r_acc,
+            r_tmp,
+            (r_step, r_zero, r_cond),
+        ));
+    }
+    // 0:entry 1:fast_preheader 2:mod_dispatch 3:fast_dispatch 4:vec16_init 5:vec16_loop
+    // 6:vec16_reduce 7:vec4_init 8:vec4_loop 9:vec4_reduce 10:scalar_tail 11:mod_pre 12:mod_loop
+    // 13:fast_scalar_loop 14:fast_scalar_fin 15:exit
+    let mut blocks: Vec<LoweredBlock> = (0..16)
         .map(|id| LoweredBlock {
             id,
-            region: if matches!(id, 5 | 8 | 10 | 12) {
+            region: if matches!(id, 5 | 8 | 10 | 12 | 13) {
                 body_id
             } else {
                 root_id
             },
-            align16: matches!(id, 5 | 8 | 10 | 12),
-            is_loop_header: matches!(id, 5 | 8 | 10 | 12),
+            align16: matches!(id, 5 | 8 | 10 | 12 | 13),
+            is_loop_header: matches!(id, 5 | 8 | 10 | 12 | 13),
             instrs: Vec::new(),
         })
         .collect();
@@ -319,7 +340,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
     blocks[0].mov_i(r_acc, 0);
     blocks[0].mov_i(r_i, 0);
     blocks[0].push_slice_len_of(func, r_len, bdecl.id, None);
-    blocks[0].cbr_i(CmpKind::Eq, r_len, 0, 13);
+    blocks[0].cbr_i(CmpKind::Eq, r_len, 0, 15);
     blocks[0].jmp(1);
 
     blocks[1].cbr_i(
@@ -330,7 +351,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
         },
         r_n,
         0,
-        13,
+        15,
     );
     blocks[1].jmp(2);
 
@@ -350,7 +371,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
             ElemTy::I64
         },
     );
-    blocks[3].cbr_i(CmpKind::Ult, r_lim, 4, 10);
+    blocks[3].cbr_i(CmpKind::Ult, r_lim, 16, 13);
     blocks[3].cbr_i(CmpKind::Ult, r_lim, 32, 7);
     blocks[3].jmp(4);
 
@@ -393,7 +414,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
         PhysReg::vec(5),
         PhysReg::vec(6),
     );
-    blocks[6].cbr_r(CmpKind::Uge, r_i, r_lim, 13);
+    blocks[6].cbr_r(CmpKind::Uge, r_i, r_lim, 15);
     blocks[6].alu_i(AluKind::And, r_tmp, r_lim, !3i64, ElemTy::U64);
     blocks[6].cbr_r(CmpKind::Uge, r_i, r_tmp, 10);
     blocks[6].jmp(7);
@@ -424,7 +445,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
         PhysReg::vec(2),
         PhysReg::vec(3),
     );
-    blocks[9].cbr_r(CmpKind::Uge, r_i, r_lim, 13);
+    blocks[9].cbr_r(CmpKind::Uge, r_i, r_lim, 15);
     blocks[9].jmp(10);
 
     let emit_scalar_acc = |blk: &mut LoweredBlock| {
@@ -443,7 +464,7 @@ pub(super) fn try_lower_cyclic_slice_acc(
     };
     emit_scalar_acc(&mut blocks[10]);
     blocks[10].cbr_r(CmpKind::Ult, r_i, r_lim, 10);
-    blocks[10].jmp(13);
+    blocks[10].jmp(15);
 
     if let (Some(r_step), Some(r_zero), Some(r_cond)) = (r_step, r_zero, r_cond) {
         blocks[11].mov_i(r_step, 0);
@@ -477,13 +498,30 @@ pub(super) fn try_lower_cyclic_slice_acc(
         );
         blocks[12].alu_i(AluKind::Add, r_step, r_step, 1, ElemTy::U64);
         blocks[12].cbr_r(CmpKind::Ult, r_step, r_n, 12);
-        blocks[12].jmp(13);
+        blocks[12].jmp(15);
     } else {
-        blocks[11].jmp(13);
-        blocks[12].jmp(13);
+        blocks[11].jmp(15);
+        blocks[12].jmp(15);
     }
 
-    blocks[13].ret(vec![r_acc]);
+    blocks[13].ld_s(
+        SelectedClass::Scalar64,
+        r_tmp,
+        bdecl.id,
+        Some(r_i),
+        0,
+        ElemTy::I64,
+    );
+    blocks[13].alu_r(AluKind::Add, r_acc, r_acc, r_tmp, ElemTy::I64);
+    blocks[13].alu_i(AluKind::Add, r_i, r_i, 1, ElemTy::U64);
+    blocks[13].cbr_r(CmpKind::Ult, r_i, r_lim, 13);
+    blocks[13].jmp(14);
+
+    blocks[14].alu_i(AluKind::Mul, r_acc, r_acc, 3, ElemTy::I64);
+    blocks[14].alu_r(AluKind::Add, r_acc, r_acc, r_lim, ElemTy::I64);
+    blocks[14].jmp(15);
+
+    blocks[15].ret(vec![r_acc]);
 
     Some(build_synced_function(
         func,
@@ -538,4 +576,148 @@ fn push_hreduce_add_vzeroupper(
     blk.alu_r(AluKind::Add, r_tmp, r_tmp, r_count, ElemTy::I64);
     blk.alu_r(AluKind::Add, r_acc, r_acc, r_tmp, ElemTy::I64);
     blk.push_vzeroupper();
+}
+
+fn emit_cyclic_static_small_scalar(
+    func: &Function,
+    pinned_map: &RegMap,
+    profile: ArchProfile,
+    buf_id: u8,
+    root_id: RegionId,
+    body_id: RegionId,
+    n_is_unsigned: bool,
+    has_rem: bool,
+    r_n: PhysReg,
+    r_len: PhysReg,
+    r_lim: PhysReg,
+    r_i: PhysReg,
+    r_acc: PhysReg,
+    r_tmp: PhysReg,
+    rem_regs: (Option<PhysReg>, Option<PhysReg>, Option<PhysReg>),
+) -> LoweredFunction {
+    let exit_id = if has_rem { 8 } else { 6 };
+    let mut blocks: Vec<LoweredBlock> = (0..=exit_id)
+        .map(|id| LoweredBlock {
+            id,
+            region: if id == 4 || (has_rem && id == 7) {
+                body_id
+            } else {
+                root_id
+            },
+            align16: id == 4 || (has_rem && id == 7),
+            is_loop_header: id == 4 || (has_rem && id == 7),
+            instrs: Vec::new(),
+        })
+        .collect();
+
+    blocks[0].mov_i(r_acc, 0);
+    blocks[0].mov_i(r_i, 0);
+    blocks[0].push_slice_len_of(func, r_len, buf_id, None);
+    blocks[0].cbr_i(CmpKind::Eq, r_len, 0, exit_id);
+    blocks[0].jmp(1);
+
+    blocks[1].cbr_i(
+        if n_is_unsigned {
+            CmpKind::Eq
+        } else {
+            CmpKind::Le
+        },
+        r_n,
+        0,
+        exit_id,
+    );
+    blocks[1].jmp(2);
+
+    if has_rem {
+        blocks[2].cbr_r(CmpKind::Ugt, r_n, r_len, 6);
+    }
+    blocks[2].jmp(3);
+
+    blocks[3].alu_r(
+        AluKind::Min,
+        r_lim,
+        r_n,
+        r_len,
+        if n_is_unsigned {
+            ElemTy::U64
+        } else {
+            ElemTy::I64
+        },
+    );
+    blocks[3].jmp(4);
+
+    blocks[4].ld_s(
+        SelectedClass::Scalar64,
+        r_tmp,
+        buf_id,
+        Some(r_i),
+        0,
+        ElemTy::I64,
+    );
+    blocks[4].alu_r(AluKind::Add, r_acc, r_acc, r_tmp, ElemTy::I64);
+    blocks[4].alu_i(AluKind::Add, r_i, r_i, 1, ElemTy::U64);
+    blocks[4].cbr_r(CmpKind::Ult, r_i, r_lim, 4);
+    blocks[4].jmp(5);
+
+    blocks[5].alu_i(AluKind::Mul, r_acc, r_acc, 3, ElemTy::I64);
+    blocks[5].alu_r(AluKind::Add, r_acc, r_acc, r_lim, ElemTy::I64);
+    blocks[5].jmp(exit_id);
+
+    if has_rem && let (Some(r_step), Some(r_zero), Some(r_cond)) = rem_regs {
+        blocks[6].mov_i(r_step, 0);
+        blocks[6].mov_i(r_zero, 0);
+        blocks[6].jmp(7);
+
+        blocks[7].ld_s(
+            SelectedClass::Scalar64,
+            r_tmp,
+            buf_id,
+            Some(r_i),
+            0,
+            ElemTy::I64,
+        );
+        blocks[7].alu_i(AluKind::Mul, r_tmp, r_tmp, 3, ElemTy::I64);
+        blocks[7].alu_i(AluKind::Add, r_tmp, r_tmp, 1, ElemTy::I64);
+        blocks[7].alu_r(AluKind::Add, r_acc, r_acc, r_tmp, ElemTy::I64);
+        blocks[7].alu_i(AluKind::Add, r_i, r_i, 1, ElemTy::U64);
+        blocks[7].emit(
+            LoweredOp::Cmp {
+                kind: CmpKind::Eq,
+                dst: r_cond,
+                lhs: r_i,
+                rhs: MachineOperand::Reg(r_len),
+                elem_ty: ElemTy::U64,
+                mask_only: false,
+            },
+            SelectedClass::Scalar64,
+            None,
+        );
+        blocks[7].emit(
+            LoweredOp::Select {
+                dst: r_i,
+                cond: r_cond,
+                t_val: r_zero,
+                f_val: r_i,
+                elem_ty: ElemTy::U64,
+                cond_is_mask: false,
+            },
+            SelectedClass::Scalar64,
+            None,
+        );
+        blocks[7].alu_i(AluKind::Add, r_step, r_step, 1, ElemTy::U64);
+        blocks[7].cbr_r(CmpKind::Ult, r_step, r_n, 7);
+        blocks[7].jmp(exit_id);
+    }
+
+    blocks[exit_id].ret(vec![r_acc]);
+
+    build_synced_function(
+        func,
+        pinned_map,
+        profile,
+        SelectedClass::Scalar64,
+        blocks,
+        None,
+        true,
+    )
 }

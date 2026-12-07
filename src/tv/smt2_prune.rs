@@ -87,7 +87,7 @@ fn parse_bv_array_sort(sort: &SExpr<'_>) -> Option<(u16, String)> {
     Some((idx_bits, val_sort))
 }
 
-fn parse_bv_sort_bits(sort: &SExpr<'_>) -> Option<u16> {
+pub(crate) fn parse_bv_sort_bits(sort: &SExpr<'_>) -> Option<u16> {
     let SExpr::List(items) = sort else {
         return None;
     };

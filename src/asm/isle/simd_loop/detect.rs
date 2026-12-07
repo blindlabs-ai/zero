@@ -78,7 +78,7 @@ fn make_root_ctx(loop_region: RegionId) -> SimdOuterCtx {
     })
 }
 
-pub(super) fn detect_counted_loop_chain(func: &Function) -> Option<CountedLoopChain> {
+pub(in crate::asm::isle) fn detect_counted_loop_chain(func: &Function) -> Option<CountedLoopChain> {
     let root = &func.regions[func.root_region];
     let non_mem_rets = root
         .results

@@ -19,6 +19,9 @@ fn check_x86_64_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String> {
     if slice.is_empty() {
         return Err("empty instruction".to_owned());
     }
+    if matches!(op, MachineOp::NopMarker) && super::scratch_frame::is_x86_multibyte_nop(slice) {
+        return Ok(());
+    }
     if matches!(slice[0], 0xC5 | 0xC4 | 0x62) {
         return check_vex_insn(op, slice);
     }

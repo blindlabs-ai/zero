@@ -1,6 +1,6 @@
 //! Low-level `x86_64` REX, VEX, EVEX, ModR/M, SIB, and branch-patch encoding primitives.
 
-use crate::asm::backend_common::{begin_witness_block, mal_bin, record_witness_insn};
+use crate::asm::backend_common::{begin_witness_block_x86, mal_bin, record_witness_insn};
 use crate::asm::isle::{LoweredFunction, SelectedClass};
 use crate::ir::{
     BlockLoweringWitness, CmpKind, DangerSignal, ElemTy, MachineOp, MachineOperand, NodeId,
@@ -279,16 +279,27 @@ impl X86Builder {
         }
     }
 
-    pub(super) fn begin_block(&mut self, block_id: usize, region: usize, align16: bool) {
-        let pad: &[u8] = if align16 { &[0x90] } else { &[] };
-        begin_witness_block(
+    pub(super) fn begin_block(
+        &mut self,
+        block_id: usize,
+        region: usize,
+        align16: bool,
+        is_loop_header: bool,
+    ) {
+        let align_bytes = if is_loop_header {
+            32
+        } else if align16 {
+            16
+        } else {
+            0
+        };
+        begin_witness_block_x86(
             &mut self.code,
             &mut self.blocks,
             &mut self.cur_block_idx,
             block_id,
             region,
-            pad,
-            1,
+            align_bytes,
         );
     }
 

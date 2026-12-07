@@ -449,6 +449,17 @@ pub(super) fn patch_template_copy(
         let eb = usize::from(func.bufs[usize::from(buf)].elem_ty.bytes());
         (batch_offset * m_batches * spec.groups[g].stride * eb) as i32
     };
+    let patch_mem = |op: &mut crate::ir::MachineOperand| {
+        if let crate::ir::MachineOperand::Mem {
+            buf, index, disp, ..
+        } = op
+            && *buf != u8::MAX
+            && let Some(&g) = spec.buf_group.get(buf)
+        {
+            *index = Some(r_offs[g]);
+            *disp += elem_disp_delta(*buf);
+        }
+    };
     let mut copy: Vec<LoweredInstr> = Vec::with_capacity(template.len());
     for orig in template {
         let mut instr = orig.clone();
@@ -474,6 +485,22 @@ pub(super) fn patch_template_copy(
                 *idx = Some(r_offs[spec.buf_group[buf]]);
                 *disp += elem_disp_delta(*buf);
             }
+            LoweredOp::Alu { rhs, .. }
+            | LoweredOp::Cmp { rhs, .. }
+            | LoweredOp::CmpBranch { rhs, .. }
+            | LoweredOp::TrapIf { rhs, .. } => {
+                patch_mem(rhs);
+            }
+            LoweredOp::Mov { src, .. } | LoweredOp::Broadcast { src, .. } => {
+                patch_mem(src);
+            }
+            _ => {}
+        }
+        match &mut instr.witness_op {
+            MachineOp::Alu { rhs, .. }
+            | MachineOp::Cmp { rhs, .. }
+            | MachineOp::CmpBranch { rhs, .. } => patch_mem(rhs),
+            MachineOp::Mov { src, .. } => patch_mem(src),
             _ => {}
         }
         copy.push(instr);

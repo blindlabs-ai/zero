@@ -258,7 +258,7 @@ impl X86Builder {
         let (lf, spec) = (layout.lf, layout.spec);
         let batch_blocks = spec.batch_blocks.max(1);
         let entry_off = self.code.len();
-        self.begin_block(10_000, 0, false);
+        self.begin_block(10_000, 0, false, false);
 
         let (exec_args, vec_args) = Self::collect_exec_abi_args(
             lf,

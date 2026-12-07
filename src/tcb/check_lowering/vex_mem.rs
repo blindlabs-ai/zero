@@ -67,14 +67,17 @@ pub(super) fn check_vex_alu_mem_header(
             kind,
             dst,
             lhs,
-            rhs: MachineOperand::Mem { .. },
+            rhs: MachineOperand::Mem { elem_bytes, .. },
             ..
         } => {
-            let opc = match kind {
-                AluKind::Or => 0xEB,
-                AluKind::Xor => 0xEF,
-                AluKind::And => 0xDB,
-                AluKind::Add => 0xFE,
+            let opc = match (kind, elem_bytes) {
+                (AluKind::Or, _) => 0xEB,
+                (AluKind::Xor, _) => 0xEF,
+                (AluKind::And, _) => 0xDB,
+                (AluKind::Add, 8) => 0xD4,
+                (AluKind::Add, 4) => 0xFE,
+                (AluKind::Sub, 8) => 0xFB,
+                (AluKind::Sub, 4) => 0xFA,
                 _ => {
                     return Err(format!("Alu::{kind:?} disallowed with VEX memory operand"));
                 }

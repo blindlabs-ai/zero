@@ -173,7 +173,7 @@ impl<'a> GeneralLowerCtx<'a> {
             return Ok(());
         }
         let (s0, s1) = self.spill_scratches();
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         let (kind, ca, cb) = if matches!(self.operand_of(a)?, MachineOperand::Imm(_))
             && !matches!(self.operand_of(b)?, MachineOperand::Imm(_))
         {
@@ -221,7 +221,7 @@ impl<'a> GeneralLowerCtx<'a> {
         }
         let elem_ty = self.func.nodes[nid].ty;
         let (s0, s1) = self.spill_scratches();
-        let (dst, spill) = self.resolve_dst_and_spill(nid)?;
+        let (dst, spill) = self.resolve_dst_and_spill_in_block(cur_block, nid, 0)?;
         if let MachineOperand::Imm(c) = self.operand_of(cond)? {
             let chosen = if c != 0 { t_val } else { f_val };
             self.materialize_into(cur_block, dst, chosen, elem_ty, Some(nid))?;
@@ -373,7 +373,13 @@ impl<'a> GeneralLowerCtx<'a> {
         let cond = self.load_operand_with_scratch(cur_block, cond, s0)?;
         let vt =
             self.load_operand_with_scratch(cur_block, t_val, if cond_spilled { s1 } else { s0 })?;
-        let f_scratch = if Some(vt) == s1 { s0 } else { s1 };
+        let f_scratch = if Some(vt) != s1 && Some(cond) != s1 {
+            s1
+        } else if Some(vt) != s0 && Some(cond) != s0 {
+            s0
+        } else {
+            None
+        };
         let vf = if t_val == f_val && self.is_spilled(t_val) {
             vt
         } else if f_scratch.is_none()
@@ -416,6 +422,7 @@ impl<'a> GeneralLowerCtx<'a> {
         rc: PhysReg,
         dst: PhysReg,
     ) -> Result<usize, DangerSignal> {
+        self.flush_stack_restores(cur_block);
         let elem_ty = self.func.nodes[nid].ty;
         let Op::Select { t_val, f_val, .. } = self.func.nodes[nid].op else {
             return Err(self.spill_signal());
@@ -462,6 +469,7 @@ impl<'a> GeneralLowerCtx<'a> {
         f_val: NodeId,
         branch: FusedBoolBranch,
     ) -> Result<usize, DangerSignal> {
+        self.flush_stack_restores(cur_block);
         let elem_ty = self.func.nodes[nid].ty;
         let (op_t, op_f) = (self.operand_of(t_val)?, self.operand_of(f_val)?);
         let sn = Some(nid);

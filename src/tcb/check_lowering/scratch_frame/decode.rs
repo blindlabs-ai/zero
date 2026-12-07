@@ -434,15 +434,30 @@ pub(super) fn decode_sub_rsp_imm(slice: &[u8]) -> Option<u32> {
     }
 }
 
-pub(super) fn is_allowed_body_nop_marker(slice: &[u8]) -> bool {
-    if slice == [0x90] || slice == [0xC5, 0xF8, 0x77] {
-        return true;
+/// Returns `true` if `slice` is a standard x86-64 single- or multi-byte NOP
+/// (`90`, `66+ 90`, or `[66]* [2E] 0F 1F /0`, max 15 bytes).
+pub(in crate::tcb::check_lowering) fn is_x86_multibyte_nop(slice: &[u8]) -> bool {
+    if slice.is_empty() || slice.len() > 15 {
+        return false;
     }
-    if slice.len() >= 3
-        && slice[0] == 0x0F
-        && slice[1] == 0x1F
-        && modrm_tail_len(&slice[2..]).is_ok_and(|tail| 2 + tail == slice.len())
-    {
+    let mut pos = 0usize;
+    while slice.get(pos) == Some(&0x66) {
+        pos += 1;
+    }
+    if slice.get(pos) == Some(&0x90) {
+        return pos + 1 == slice.len();
+    }
+    if slice.get(pos) == Some(&0x2E) {
+        pos += 1;
+    }
+    slice.get(pos) == Some(&0x0F)
+        && slice.get(pos + 1) == Some(&0x1F)
+        && slice.get(pos + 2).is_some_and(|m| ((m >> 3) & 7) == 0)
+        && modrm_tail_len(&slice[pos + 2..]).is_ok_and(|tail| pos + 2 + tail == slice.len())
+}
+
+pub(super) fn is_allowed_body_nop_marker(slice: &[u8]) -> bool {
+    if slice == [0xC5, 0xF8, 0x77] || is_x86_multibyte_nop(slice) {
         return true;
     }
     is_prefetch_t0_bytes(slice) && check_prefetch_t0_slice(slice).is_ok()

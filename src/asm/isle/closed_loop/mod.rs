@@ -631,13 +631,27 @@ pub(super) fn try_select_packed_simd_for_cpu(
     profile: ArchProfile,
     cpu: TargetCpu,
 ) -> Option<LoweredFunction> {
+    let zipf = SccCallContext::default_zipf();
+    if super::simd_loop_scalar::chain_has_static_small8(func, safety)
+        && let Some(lf) = select_packed_simd_with_order(
+            func,
+            safety,
+            map,
+            profile,
+            cpu,
+            &zipf,
+            &[LoopSelectorId::ThetaSimdLoop],
+        )
+    {
+        return Some(lf);
+    }
     select_packed_simd_with_order(
         func,
         safety,
         map,
         profile,
         cpu,
-        &SccCallContext::default_zipf(),
+        &zipf,
         &DEFAULT_LOOP_SELECTOR_ORDER,
     )
 }

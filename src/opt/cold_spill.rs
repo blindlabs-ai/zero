@@ -112,8 +112,7 @@ pub(crate) fn precompute_remat_costs(func: &Function) -> Vec<Option<u8>> {
                 if func
                     .bufs
                     .get(usize::from(buf))
-                    .and_then(|b| b.known_len())
-                    .is_some() =>
+                    .is_some_and(|b| b.known_len().is_some() || b.lanes > 0) =>
             {
                 Some(0)
             }
@@ -613,8 +612,7 @@ fn is_const_imm_chain(func: &Function, nid: NodeId, requires_reg: &[bool]) -> bo
                     && func
                         .bufs
                         .get(usize::from(buf))
-                        .and_then(|b| b.known_len())
-                        .is_some();
+                        .is_some_and(|b| b.known_len().is_some() || b.lanes > 0);
             }
             Op::Cast { val, to, .. } => {
                 if requires_reg[cur] || func.nodes[val].ty == ElemTy::F32 || to == ElemTy::F32 {

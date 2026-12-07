@@ -144,11 +144,17 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
             Some(s_map) => remap_trace_to_input(func, &opt1.func, &opt1.trace, s_map),
             None => opt1.trace,
         };
+        let mut out_func = opt1.func;
+        let collapsed = pre_ra_collapse_for_trace(&mut out_func, &trace);
         let optimized = OptimizedFunction {
-            func: opt1.func,
+            func: out_func,
             trace,
         };
-        let post_fixpoint = mid1_fix;
+        let post_fixpoint = if collapsed {
+            fixpoint::analyze_function_prevalidated(&optimized.func)?
+        } else {
+            mid1_fix
+        };
         let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
         let witness = post_fixpoint.witness.clone();
         let trace = optimized.trace.clone();
@@ -164,10 +170,16 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
     let unrolled = unroll::unroll_function_with_map_prevalidated(&opt1.func, &mid1_fix)?;
 
     if !unrolled.changed || unrolled.func == opt1.func {
-        let (out_func, out_trace, post_fixpoint) = (opt1.func, opt1.trace, mid1_fix);
+        let (mut out_func, out_trace) = (opt1.func, opt1.trace);
         let trace = match split_to_in.as_ref() {
             Some(s_map) => remap_trace_to_input(func, &out_func, &out_trace, s_map),
             None => out_trace,
+        };
+        let collapsed = pre_ra_collapse_for_trace(&mut out_func, &trace);
+        let post_fixpoint = if collapsed {
+            fixpoint::analyze_function_prevalidated(&out_func)?
+        } else {
+            mid1_fix
         };
         let optimized = OptimizedFunction {
             func: out_func,
@@ -208,14 +220,16 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
         Some(s_map) => remap_trace_to_input(func, &opt2.func, &raw_composed, s_map),
         None => raw_composed,
     };
+    let mut opt2_func = opt2.func;
     let opt2_unchanged = opt2.trace.steps.is_empty()
-        && opt2.func.nodes.len() == unrolled.func.nodes.len()
-        && opt2.func == unrolled.func;
+        && opt2_func.nodes.len() == unrolled.func.nodes.len()
+        && opt2_func == unrolled.func;
+    let collapsed = pre_ra_collapse_for_trace(&mut opt2_func, &composed_trace);
     let optimized = OptimizedFunction {
-        func: opt2.func,
+        func: opt2_func,
         trace: composed_trace,
     };
-    let post_fixpoint = if opt2_unchanged {
+    let post_fixpoint = if opt2_unchanged && !collapsed {
         mid2_fix
     } else {
         fixpoint::analyze_function_prevalidated(&optimized.func)?
@@ -245,8 +259,9 @@ pub(crate) fn finish_trimmed_direct_with(
     let mut opt_func = func.clone();
     let mut dummy_trace = RewriteTrace::default();
     let (_, changed) = aegraph::trim_and_compact_status(&mut opt_func, &mut dummy_trace);
+    let collapsed = chordal_ra::apply_pre_ra_collapse_status(&mut opt_func, None, None);
     let reg_map = alloc_regs(&opt_func, profile)?;
-    let post_fixpoint = if changed {
+    let post_fixpoint = if changed || collapsed {
         analyze_post(&opt_func)?
     } else {
         pre_fixpoint.clone()
@@ -788,6 +803,24 @@ fn step_provenance_valid(
         | AxiomId::FmaFuse
         | AxiomId::DbmTriangle => true,
     }
+}
+
+fn pre_ra_collapse_for_trace(func: &mut Function, trace: &RewriteTrace) -> bool {
+    if trace.steps.is_empty() {
+        return chordal_ra::apply_pre_ra_collapse_status(func, None, None);
+    }
+    let mut pn = vec![false; func.nodes.len()];
+    let mut pr = vec![false; func.regions.len()];
+    for step in &trace.steps {
+        if step.after_node < pn.len() {
+            pn[step.after_node] = true;
+            let r = func.nodes[step.after_node].region;
+            if r < pr.len() {
+                pr[r] = true;
+            }
+        }
+    }
+    chordal_ra::apply_pre_ra_collapse_status(func, Some(&pn), Some(&pr))
 }
 
 fn allocate_or_batch_simd_base_map(

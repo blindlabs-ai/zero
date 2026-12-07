@@ -10,7 +10,16 @@ const MAX_PROBED_STACK_BYTES: u32 = 131_072;
 
 impl X86Builder {
     pub(super) fn uses_aligned_scratch_frame(lf: &LoweredFunction) -> bool {
-        lf.reg_map.frame_bytes > 0 && lf.reg_map.stack_slots.is_empty()
+        if lf.reg_map.frame_bytes == 0 || !lf.reg_map.stack_slots.is_empty() {
+            return false;
+        }
+        lf.blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .any(|ins| match ins.witness_op {
+                MachineOp::Load { buf, .. } | MachineOp::Store { buf, .. } => buf == u8::MAX,
+                _ => false,
+            })
     }
 
     pub(super) fn emit_aligned_scratch_prologue(

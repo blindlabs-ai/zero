@@ -217,9 +217,30 @@ fn cold_spill_rsp_frame_proves_unsat_and_stack_slot_flip_is_sat() {
         },
     );
     let b = build_ir(&f, None);
-    let rm = &b.opt.reg_map;
+    assert_eq!((b.opt.reg_map.spills, b.opt.reg_map.hot_spills), (0, 0));
+    assert_eq!(chk_b(&b, false).proof_scope, Z3ProofScope::UniversalQFBV);
+
+    let mut clique_src = String::from(
+        "pub fn clique16_spill(xs: &mut [u64], k: u64) -> u64 {\n    if xs.len() >= 17 {\n",
+    );
+    for i in 0..16usize {
+        clique_src.push_str(&format!(
+            "        let v{i} = xs[{i}].wrapping_add(k ^ {});\n",
+            (i as u64) * 0x13 + 7
+        ));
+    }
+    clique_src.push_str("        xs[16] = v0 ^ v15;\n        let mut acc = v0;\n");
+    for i in 1..16usize {
+        clique_src.push_str(&format!(
+            "        acc = (acc.wrapping_add(v{i} ^ {})).wrapping_add(v{i} ^ (acc << 1));\n",
+            (i as u64) * 17 + 3
+        ));
+    }
+    clique_src.push_str("        acc\n    } else {\n        0\n    }\n}\n");
+    let (_, cb_built) = build_src(&clique_src);
+    let rm = &cb_built.opt.reg_map;
     assert!(rm.spills > 0 && rm.hot_spills == 0 && rm.frame_bytes % 16 == 0);
-    let cb = &b.compiled.code_bytes;
+    let cb = &cb_built.compiled.code_bytes;
     let is_sp = |w: &[u8]| {
         (0x48..=0x4F).contains(&w[0])
             && matches!(w[1], 0x89 | 0x8B)
@@ -233,13 +254,16 @@ fn cold_spill_rsp_frame_proves_unsat_and_stack_slot_flip_is_sat() {
         .map(|(i, w)| (i + 4, w[1] == 0x8B))
         .collect();
     assert!(sites.iter().any(|s| s.1) && sites.iter().any(|s| !s.1));
-    assert_eq!(chk_b(&b, false).proof_scope, Z3ProofScope::UniversalQFBV);
+    assert_eq!(
+        chk_b(&cb_built, false).proof_scope,
+        Z3ProofScope::UniversalQFBV
+    );
     let loads: Vec<_> = sites
         .iter()
         .filter(|s| s.1)
         .map(|&(p, _)| (p, 0x08u8))
         .collect();
-    flip_sat("cold_spill_20", &b, &loads);
+    flip_sat("clique16_spill", &cb_built, &loads);
 }
 
 #[test]

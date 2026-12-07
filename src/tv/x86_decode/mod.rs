@@ -1,6 +1,7 @@
 //! Bit-accurate `QF_BV`/`QF_ABV` symbolic decoder for raw emitted `x86_64`
 //! machine-code bytes with concrete-counter and bounded symbolic loop unrolling.
 
+pub(crate) mod cutpoint;
 pub(crate) mod decode;
 mod decode_evex;
 mod decode_vex;
@@ -904,7 +905,7 @@ fn encode_decoded_bytes(
             arms[0].0.clone()
         } else {
             let cs: Vec<String> = arms.iter().map(|(c, _)| c.clone()).collect();
-            smt_or(&cs)
+            builder.define_bool(&format!("byte_pc{pc}_{decoded_insns}_pc"), &smt_or(&cs))
         };
         let state = merge_exec_states(builder, &format!("byte_pc{pc}_{decoded_insns}"), &arms)?;
         let insn = decode::decode_insn(code_bytes, pc)?;
@@ -988,15 +989,26 @@ fn encode_decoded_bytes(
                             .push((path_cond, state));
                     }
                     None => {
-                        let taken_cond = if path_cond == "true" {
+                        let raw_tk = if path_cond == "true" {
                             cond_sym.clone()
                         } else {
                             smt_and(&[path_cond.clone(), cond_sym.clone()])
                         };
-                        let fall_cond = if path_cond == "true" {
-                            smt_not(&cond_sym)
+                        let taken_cond = if raw_tk == "true" || raw_tk == "false" {
+                            raw_tk
                         } else {
-                            smt_and(&[path_cond, smt_not(&cond_sym)])
+                            builder.define_bool(&format!("{tag}_tk"), &raw_tk)
+                        };
+                        let not_cond = smt_not(&cond_sym);
+                        let raw_fl = if path_cond == "true" {
+                            not_cond
+                        } else {
+                            smt_and(&[path_cond, not_cond])
+                        };
+                        let fall_cond = if raw_fl == "true" || raw_fl == "false" {
+                            raw_fl
+                        } else {
+                            builder.define_bool(&format!("{tag}_fl"), &raw_fl)
                         };
                         let probe = prober.should_probe(target, pc, &back_edge_counts);
                         if fall_cond != "false"

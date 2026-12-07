@@ -27,7 +27,8 @@ pub(super) use cold_prefix::empty_guard_matches_compound;
 pub(in crate::asm::isle) use const_copy::{emit_pack_lane, emit_shuf_tag, emit_widening_load};
 pub(crate) use detect::region_any_op;
 pub(in crate::asm::isle) use detect::{
-    find_outer_loop_gamma, is_discharged_safety_assert, node_range_in_region,
+    detect_counted_loop_chain, find_outer_loop_gamma, is_discharged_safety_assert,
+    node_range_in_region,
 };
 pub(in crate::asm::isle) use empty_guard::{empty_guard_matches, match_empty_skip_gamma};
 pub(in crate::asm::isle) use lcs_emit::{

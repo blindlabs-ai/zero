@@ -375,10 +375,18 @@ fn law_live_signed_barrett_4block_batches_u8_theta_and_gamma_cycles() {
             .assignments
             .insert(b1a[i], PhysReg::gpr(((i + 1) % 14) as u8));
     }
-    assert!(matches!(
-        select_function(&fg, None, Some(&rm_all), arch),
-        Err(DangerSignal::RegisterSpill { .. })
-    ));
+    let with_scratch = select_function(&fg, None, Some(&rm_all), arch);
+    let without_scratch =
+        zero::asm::isle::select_scalar_without_stack_scratch(&fg, None, Some(&rm_all), arch);
+    assert!(
+        matches!(&with_scratch, Ok(lf) if !lf.blocks.is_empty()),
+        "StackScratch must lower 14-GPR gamma cycle without spill: {with_scratch:?}"
+    );
+    assert!(
+        matches!(without_scratch, Err(DangerSignal::RegisterSpill { .. })),
+        "without StackScratch must still fail with RegisterSpill: {without_scratch:?}"
+    );
+    assert_ne!(with_scratch.is_ok(), without_scratch.is_ok());
     let mut rm_dup = rm_ok;
     rm_dup.assignments.insert(b0a[1], PhysReg::gpr(1));
     rm_dup.assignments.insert(b0a[2], PhysReg::gpr(1));

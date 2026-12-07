@@ -1,5 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::cli::closed_loop::phi_compose::{
+    DEFAULT_CALL_BOUNDARY_MC, ElemLayout, PHI_MAX_FUSED_GPRS, PHI_MAX_FUSED_VECS, PhiBudget,
+    PhiPlanKind, PhiPolicy, PhiSubspace, estimate_function_phi_kernel, select_phi_subspace,
+};
+use crate::ir::closed_loop::MODULE_MULTI_VERSION_L1I_CAP_BYTES;
 use crate::ir::{DangerSignal, ElemTy, Function, Node, NodeId, Op, RegionId, RegionKind};
 use crate::opt::ir_util::{remap_op_ids, resolve_subst_slice, try_clone_op_mapped};
 
@@ -283,6 +288,118 @@ pub(crate) struct CallerRewriteResult {
     pub host_effects_dissolved: usize,
 }
 
+fn count_live_across_site(caller: &Function, rid: RegionId, call_node: NodeId) -> usize {
+    let nodes = &caller.regions[rid].nodes;
+    let Some(call_pos) = nodes.iter().position(|&nid| nid == call_node) else {
+        return 0;
+    };
+    let n = caller.nodes.len();
+    let mut last_use = vec![0usize; n];
+    let mut ops_buf = Vec::new();
+    for (pos, &nid) in nodes.iter().enumerate() {
+        ops_buf.clear();
+        caller.nodes[nid].op.operands(&mut ops_buf);
+        for &inp in &ops_buf {
+            if inp < n {
+                last_use[inp] = last_use[inp].max(pos);
+            }
+        }
+    }
+    for &res in &caller.regions[rid].results {
+        if res < n {
+            last_use[res] = nodes.len();
+        }
+    }
+    let mut live = BTreeSet::new();
+    for &nid in &nodes[..call_pos] {
+        let node = &caller.nodes[nid];
+        let ty = node.ty;
+        if !matches!(node.op, Op::ConstInt(_) | Op::ConstF32(_) | Op::MemInit)
+            && !ty.is_mem_token()
+            && ty != ElemTy::Bool
+            && !ty.is_float()
+            && last_use[nid] > call_pos
+        {
+            live.insert(nid);
+        }
+    }
+    live.len().saturating_sub(caller.params.len().min(6))
+}
+
+fn phi_allows_site(
+    caller: &Function,
+    callee: &Function,
+    site: &ResolvedCallSite,
+    budget: &InlineBudget,
+    used_module_nodes: usize,
+    used_caller_nodes: usize,
+) -> bool {
+    let mut caller_spec = estimate_function_phi_kernel(0, caller, None, None, None);
+    let mut callee_spec = estimate_function_phi_kernel(site.callee_fid, callee, None, None, None);
+    caller_spec.touches_host_io = false;
+    caller_spec.tokens.clear();
+    if caller_spec.layout == ElemLayout::Scalar && callee_spec.layout != ElemLayout::Scalar {
+        caller_spec.layout = callee_spec.layout;
+    } else if callee_spec.layout == ElemLayout::Scalar && caller_spec.layout != ElemLayout::Scalar {
+        callee_spec.layout = caller_spec.layout;
+    }
+    let fused_layout = caller_spec.layout;
+    let shuffle_mc = if caller_spec.layout == callee_spec.layout {
+        0
+    } else {
+        DEFAULT_CALL_BOUNDARY_MC + 4
+    };
+    let live_across = count_live_across_site(caller, site.region, site.call_node);
+    // Only trigger G2 pre-inline rejection when fusion is genuinely superadditive;
+    // final exact post-Ershov <= 14 enforcement runs in O_1 + verify_inline_tcb_boundary.
+    let gpr_overflow = callee_spec.peak_gprs > 0
+        && live_across.saturating_add(callee_spec.peak_gprs) > PHI_MAX_FUSED_GPRS;
+    let fused_peak_gprs = if gpr_overflow {
+        live_across.saturating_add(callee_spec.peak_gprs)
+    } else {
+        live_across
+            .saturating_add(callee_spec.peak_gprs)
+            .min(PHI_MAX_FUSED_GPRS)
+    };
+    let vec_overflow = callee_spec.peak_vecs > 0
+        && caller_spec.peak_vecs.saturating_add(callee_spec.peak_vecs) > PHI_MAX_FUSED_VECS;
+    let fused_peak_vecs = if vec_overflow {
+        caller_spec.peak_vecs.saturating_add(callee_spec.peak_vecs)
+    } else {
+        caller_spec
+            .peak_vecs
+            .saturating_add(callee_spec.peak_vecs)
+            .min(PHI_MAX_FUSED_VECS)
+    };
+    let rem_nodes = budget
+        .max_module_growth
+        .saturating_sub(used_module_nodes)
+        .min(budget.max_caller_growth.saturating_sub(used_caller_nodes));
+    let phi_budget = PhiBudget {
+        remaining_l1i_bytes: rem_nodes.saturating_mul(16),
+        l1i_cap_bytes: MODULE_MULTI_VERSION_L1I_CAP_BYTES
+            .max(budget.max_module_growth.saturating_mul(16)),
+    };
+    let fused_est_mc = caller_spec.est_mc.saturating_add(callee_spec.est_mc);
+    let subspace = PhiSubspace {
+        kernels: vec![caller_spec, callee_spec],
+        boundary_mc: DEFAULT_CALL_BOUNDARY_MC,
+        fused_est_mc,
+        fused_peak_gprs,
+        fused_peak_vecs,
+        fused_hot_spills: 0,
+        fused_cold_spills: 0,
+        fused_l1i_bytes: callee.nodes.len().saturating_mul(16),
+        fused_layout,
+        shuffle_mc,
+        l1_store_fwd_stall_mc: 0,
+        touches_host_io: false,
+        host_fallback_mc: None,
+    };
+    select_phi_subspace(&subspace, &PhiPolicy::default(), &phi_budget).kind
+        == PhiPlanKind::GlobalFused
+}
+
 pub(crate) fn apply_sites_to_caller(
     caller: &mut Function,
     funcs_snapshot: &[Function],
@@ -299,6 +416,16 @@ pub(crate) fn apply_sites_to_caller(
         if caller_added + cost > budget.max_caller_growth
             || module_added + caller_added + cost > budget.max_module_growth
         {
+            continue;
+        }
+        if !phi_allows_site(
+            caller,
+            &funcs_snapshot[site.callee_fid],
+            &site,
+            budget,
+            module_added + caller_added,
+            caller_added,
+        ) {
             continue;
         }
         caller_added += cost;

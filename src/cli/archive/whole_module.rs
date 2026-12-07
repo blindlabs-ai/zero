@@ -188,6 +188,36 @@ fn certify_adt_pack_width(func: &Function) -> Result<u8, String> {
     Ok(plan.total_bits)
 }
 
+fn collect_inline_protected(
+    func: &Function,
+    trace: &crate::ir::RewriteTrace,
+) -> (Vec<bool>, Vec<bool>) {
+    let mut pn = vec![false; func.nodes.len()];
+    let mut pr = vec![false; func.regions.len()];
+    for step in &trace.steps {
+        if step.after_node < pn.len() {
+            pn[step.after_node] = true;
+        }
+        for sc in &step.side_conditions {
+            if let Some(site) = sc.as_pure_callee_site() {
+                if site.target_region < pr.len() {
+                    pr[site.target_region] = true;
+                }
+                for &(_, an) in site.node_map {
+                    if an < pn.len() {
+                        pn[an] = true;
+                        let r = func.nodes[an].region;
+                        if r < pr.len() && r != site.target_region {
+                            pr[r] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (pn, pr)
+}
+
 fn verify_inline_tcb_boundary(
     orig: &RvsdgModule,
     inlined: &RvsdgModule,
@@ -533,7 +563,11 @@ fn try_compile_at_depth(
         )
     })?;
     if !witness.trace.steps.is_empty() {
+        let (pn, pr) = collect_inline_protected(&work_mod.functions[fid], &witness.trace);
+        chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], Some(&pn), Some(&pr));
         verify_inline_tcb_boundary(orig_mod, &work_mod, fid, &witness.trace)?;
+    } else {
+        chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], None, None);
     }
     let mut cur_fn = work_mod.functions[fid].clone();
     if function_has_host_effects(&cur_fn) {
@@ -566,6 +600,25 @@ fn try_compile_at_depth(
                 alive_ok = verify_elab_with_alive_slice(&cur_fn, &elab.func)?;
             }
             cur_fn = elab.func;
+        }
+    }
+    chordal_ra::apply_pre_ra_collapse(&mut cur_fn, None, None);
+    if chordal_ra::allocate_registers(&cur_fn, ArchProfile::X86_64Avx2).is_err() {
+        let mut split_fn = cur_fn.clone();
+        let _ =
+            chordal_ra::split_theta_boundary_live_ranges(&mut split_fn, ArchProfile::X86_64Avx2);
+        let theta_ids: Vec<usize> = split_fn
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::Theta { .. }))
+            .map(|n| n.id)
+            .collect();
+        for tid in theta_ids {
+            let _ = chordal_ra::pack_theta_u32_invariants(&mut split_fn, tid, None);
+        }
+        chordal_ra::apply_pre_ra_collapse(&mut split_fn, None, None);
+        if chordal_ra::allocate_registers(&split_fn, ArchProfile::X86_64Avx2).is_ok() {
+            cur_fn = split_fn;
         }
     }
     let fb = fallbacks.get(&cur_fn.name).cloned().unwrap_or_default();

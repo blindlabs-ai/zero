@@ -229,7 +229,18 @@ fn lower_evex_body(
     let mut block_offsets = vec![None; max_blk_id + 1];
     b.blocks.reserve(seg.blocks.len());
     for (idx, block) in seg.blocks.iter().enumerate() {
-        b.begin_block(block.id, block.region, block.align16);
+        let suppress_align = X86Builder::uses_aligned_scratch_frame(lf)
+            && b.blocks.last().is_some_and(|prev| {
+                prev.instrs
+                    .iter()
+                    .any(|i| matches!(i.op, MachineOp::CmpBranch { .. }))
+            });
+        b.begin_block(
+            block.id,
+            block.region,
+            block.align16 && !suppress_align,
+            block.is_loop_header && !suppress_align,
+        );
         block_offsets[block.id] = Some(b.code.len());
         if idx == 0 {
             if X86Builder::uses_aligned_scratch_frame(lf) {

@@ -22,7 +22,10 @@ use super::simd_loop::{
     emit_pack_lane, emit_shuf_tag, emit_unrolled_loop_body, match_f32_minmax_select,
     resolve_vec_operand,
 };
-use super::simd_loop_scalar::{emit_scalar_epilogue, eval_root_target_masked};
+use super::simd_loop_scalar::{
+    emit_cyclic_runtime_small_loop, emit_scalar_epilogue, emit_static_small8_loop,
+    eval_root_target_masked, match_cyclic_fast_info,
+};
 
 pub(super) fn emit_vec_guard(
     blk: &mut LoweredBlock,
@@ -470,6 +473,22 @@ fn emit_single_loop_blocks(
     } else {
         plan.i_init
     };
+    let cyclic_fast = match_cyclic_fast_info(env, normalize_idx);
+    if let Some(cf) = &cyclic_fast
+        && cf.static_small8
+    {
+        return emit_static_small8_loop(
+            env,
+            outer_blk_region,
+            blocks,
+            base,
+            b_pre,
+            &mut root_cache,
+            aliases,
+            &mut prelude_tmp,
+        );
+    }
+
     eval_root_target_masked(
         func,
         &mut blocks[b_pre],
@@ -482,6 +501,12 @@ fn emit_single_loop_blocks(
     )?;
     blocks[b_pre].jmp(b_vec_guard);
 
+    let vec_miss_target = if let Some(cf) = &cyclic_fast {
+        emit_cyclic_runtime_small_loop(env, cf, blocks, b_epi_guard)
+    } else {
+        b_epi_guard
+    };
+
     emit_vec_guard_ext(
         &mut blocks[b_vec_guard],
         plan.cmp_kind,
@@ -489,7 +514,7 @@ fn emit_single_loop_blocks(
         plan.r_lim,
         plan.r_vec_lim,
         plan.unroll_k,
-        b_epi_guard,
+        vec_miss_target,
         b_vec_pre,
         init_target == InvariantRef::Const(0),
     );

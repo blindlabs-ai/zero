@@ -22,6 +22,7 @@ pub(crate) struct SmtNormalizer {
     aliases: HashMap<String, String>,
     widths: HashMap<String, u16>,
     bv_cse: HashMap<(u16, String), String>,
+    bool_cse: HashMap<String, String>,
     arr_cse: HashMap<String, String>,
     arr_stores: HashMap<String, (String, String, String)>,
     sign_masks: HashMap<String, (String, u16)>,
@@ -91,6 +92,14 @@ impl SmtNormalizer {
             self.arr_stores.insert(name.clone(), (base, idx, val));
         }
         self.arr_cse.insert(canonical, name);
+    }
+
+    pub(crate) fn prepare_bool(&self, expr: &str) -> DefinePlan {
+        self.prepare_cse(expr, None, |c| self.bool_cse.get(c))
+    }
+
+    pub(crate) fn commit_bool(&mut self, name: String, canonical: String) {
+        self.bool_cse.insert(canonical, name);
     }
 
     pub(crate) fn normalize_assertion(&mut self, pred: &str) -> Option<String> {
@@ -652,6 +661,26 @@ fn unwrap_double_ext<'a>(
     signed: bool,
     norm: &SmtNormalizer,
 ) -> Option<SExpr<'a>> {
+    if let Some((val, w)) = parse_sexpr_bv_lit(node)
+        && w == target_w * 2
+        && target_w <= 64
+    {
+        if !signed && (val >> target_w) == 0 {
+            return Some(SExpr::owned(bv_u128(val, target_w)));
+        }
+        if signed {
+            let mask = bv_mask(target_w);
+            let low = val & mask;
+            let expected_hi = if (low >> (target_w - 1)) & 1 == 1 {
+                mask
+            } else {
+                0
+            };
+            if (val >> target_w) == expected_hi {
+                return Some(SExpr::owned(bv_u128(low, target_w)));
+            }
+        }
+    }
     let SExpr::List(items) = node else {
         return None;
     };
@@ -756,13 +785,29 @@ fn make_extend(is_sign: bool, extra: u16, arg: SExpr<'_>) -> SExpr<'_> {
     make_indexed_app(op, [extra.to_string()], arg)
 }
 
+pub(crate) fn parse_extract_parts(op: &str, hi_s: &str, lo_s: &str) -> Option<(u16, u16)> {
+    if op != "extract" {
+        return None;
+    }
+    let hi = hi_s.parse::<u16>().ok()?;
+    let lo = lo_s.parse::<u16>().ok()?;
+    (hi >= lo).then_some((hi, lo))
+}
+
 fn parse_extract_op(parts: &[SExpr<'_>]) -> Option<(u16, u16)> {
     match parts {
-        [p0, p1, p2, p3] if p0.is_atom("_") && p1.is_atom("extract") => {
-            let hi = p2.as_atom()?.parse::<u16>().ok()?;
-            let lo = p3.as_atom()?.parse::<u16>().ok()?;
-            (hi >= lo).then_some((hi, lo))
+        [p0, p1, p2, p3] if p0.is_atom("_") => {
+            parse_extract_parts(p1.as_atom()?, p2.as_atom()?, p3.as_atom()?)
         }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_extend_parts(op: &str, amt_str: &str) -> Option<(bool, u16)> {
+    let amt = amt_str.parse::<u16>().ok()?;
+    match op {
+        "sign_extend" => Some((true, amt)),
+        "zero_extend" => Some((false, amt)),
         _ => None,
     }
 }
@@ -771,10 +816,5 @@ fn parse_extend_op(parts: &[SExpr<'_>]) -> Option<(bool, u16)> {
     if parts.len() != 3 || !parts[0].is_atom("_") {
         return None;
     }
-    let amt = parts[2].as_atom()?.parse::<u16>().ok()?;
-    match parts[1].as_atom()? {
-        "sign_extend" => Some((true, amt)),
-        "zero_extend" => Some((false, amt)),
-        _ => None,
-    }
+    parse_extend_parts(parts[1].as_atom()?, parts[2].as_atom()?)
 }

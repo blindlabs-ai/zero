@@ -15,6 +15,7 @@ struct GammaThenCont {
     else_br: RegionId,
     guard_blocks: Vec<usize>,
     proj_regs: Vec<Option<PhysReg>>,
+    pred_restores: Vec<(PhysReg, u16)>,
 }
 
 struct GammaElseCont {
@@ -22,6 +23,7 @@ struct GammaElseCont {
     else_br: RegionId,
     proj_regs: Vec<Option<PhysReg>>,
     then_exit: usize,
+    pred_restores: Vec<(PhysReg, u16)>,
 }
 
 enum RegionCont {
@@ -131,6 +133,11 @@ impl<'a> GeneralLowerCtx<'a> {
             },
             None => unreachable!(),
         };
+        let pred_restores = std::mem::take(&mut self.pending_stack_restores);
+        self.current_op_forbidden_gprs = 0;
+        for &(reg, slot) in pred_restores.iter().rev() {
+            self.emit_spill_load_opt(then_entry, reg, slot, ElemTy::I64, None);
+        }
         self.emit_gamma_entry_moves(then_br, then_entry, inputs)?;
         Ok((
             then_entry,
@@ -140,6 +147,7 @@ impl<'a> GeneralLowerCtx<'a> {
                 else_br,
                 guard_blocks,
                 proj_regs,
+                pred_restores,
             },
         ))
     }
@@ -196,6 +204,9 @@ impl<'a> GeneralLowerCtx<'a> {
                 }
             }
         }
+        for &(reg, slot) in cont.pred_restores.iter().rev() {
+            self.emit_spill_load_opt(else_entry, reg, slot, ElemTy::I64, None);
+        }
         self.emit_gamma_entry_moves(cont.else_br, else_entry, inputs)?;
         Ok((
             else_entry,
@@ -204,6 +215,7 @@ impl<'a> GeneralLowerCtx<'a> {
                 else_br: cont.else_br,
                 proj_regs: cont.proj_regs,
                 then_exit,
+                pred_restores: cont.pred_restores,
             },
         ))
     }
@@ -224,6 +236,7 @@ impl<'a> GeneralLowerCtx<'a> {
             &cont.proj_regs,
             cont.gamma_node,
         )?;
+        let _ = &cont.pred_restores;
         let region_id = func.nodes[cont.gamma_node].region;
         let sn = Some(cont.gamma_node);
         let join_block = self.new_block(region_id, false, false);
@@ -560,6 +573,7 @@ impl<'a> GeneralLowerCtx<'a> {
                 _ => {}
             }
         }
+        self.flush_stack_restores(cur_block);
         Ok(cur_block)
     }
 }

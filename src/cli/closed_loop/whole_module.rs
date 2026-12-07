@@ -31,6 +31,10 @@ use crate::tv::alive_slice::{
     verify_pass_boundary,
 };
 
+use super::phi_compose::{
+    DEFAULT_CALL_BOUNDARY_MC, ElemLayout, PhiBudget, PhiDecision, PhiPlanKind, PhiPolicy,
+    PhiSubspace, detect_function_elem_layout, estimate_function_phi_kernel, select_phi_subspace,
+};
 use super::{CompiledModuleReport, compile_module_scc_inner};
 
 /// Configuration for [`run_whole_module_closed_loop`].
@@ -78,6 +82,8 @@ pub struct WholeModuleTelemetry {
     pub alive_slices_checked: usize,
     pub tcb_verified: bool,
     pub conserved: bool,
+    pub phi_global_fused_count: usize,
+    pub phi_local_seq_count: usize,
 }
 
 impl WholeModuleTelemetry {
@@ -94,6 +100,11 @@ impl WholeModuleTelemetry {
             (&mut self.soa_fields_rewritten, other.soa_fields_rewritten),
             (&mut self.adts_packed, other.adts_packed),
             (&mut self.alive_slices_checked, other.alive_slices_checked),
+            (
+                &mut self.phi_global_fused_count,
+                other.phi_global_fused_count,
+            ),
+            (&mut self.phi_local_seq_count, other.phi_local_seq_count),
         ] {
             *dst += src;
         }
@@ -124,6 +135,7 @@ pub struct WholeModuleResult {
     pub entry_equiv: EquivWitness,
     pub report: CompiledModuleReport,
     pub telemetry: WholeModuleTelemetry,
+    pub phi_decision: PhiDecision,
 }
 
 fn tcb_fail(detail: impl Into<String>) -> DangerSignal {
@@ -466,6 +478,18 @@ pub fn run_whole_module_closed_loop(
         .entry_equiv
         .ok_or_else(|| tcb_fail("whole_module entry missing verified EquivWitness"))?;
 
+    let phi_decision = evaluate_whole_module_phi(
+        &orig_mod,
+        &work_mod,
+        &compiled.report,
+        &telemetry,
+        inlined_entry_equiv.is_none() && telemetry.calls_eliminated > 0,
+    );
+    match phi_decision.kind {
+        PhiPlanKind::GlobalFused => telemetry.phi_global_fused_count += 1,
+        PhiPlanKind::LocalSeq | PhiPlanKind::HostFallback => telemetry.phi_local_seq_count += 1,
+    }
+
     let expected_fns = work_mod.functions.len();
     let tv_satisfied = !config.alive_slice_tv
         || telemetry.alive_slice_verified
@@ -487,7 +511,61 @@ pub fn run_whole_module_closed_loop(
         entry_equiv,
         report: compiled.report,
         telemetry,
+        phi_decision,
     })
+}
+
+fn evaluate_whole_module_phi(
+    orig_mod: &RvsdgModule,
+    work_mod: &RvsdgModule,
+    report: &CompiledModuleReport,
+    telemetry: &WholeModuleTelemetry,
+    inlined_spill_rejected: bool,
+) -> PhiDecision {
+    let entry = work_mod.entry;
+    let entry_rec = report.receipts.get(entry);
+    let entry_sum = report.callee_summaries.get(entry);
+    let fused_est_mc = entry_rec.map_or(1, |r| r.est_mc.max(1));
+    let fused_peak_gprs = entry_sum.map_or(0, |s| usize::from(s.clobbered_gprs));
+    let fused_peak_vecs = entry_sum.map_or(0, |s| usize::from(s.clobbered_vecs));
+    let fused_hot_spills =
+        entry_rec.map_or(0, |r| r.hot_spills) + usize::from(inlined_spill_rejected);
+    let fused_layout = if telemetry.soa_fields_rewritten > 0 {
+        ElemLayout::SoA { width: 4 }
+    } else {
+        detect_function_elem_layout(&work_mod.functions[entry])
+    };
+    let mut entry_local = estimate_function_phi_kernel(
+        entry,
+        &orig_mod.functions[entry],
+        entry_rec,
+        entry_sum,
+        Some(fused_layout),
+    );
+    // In pure-DAG composition, entry_local models the local baseline prior to call fusion.
+    entry_local.touches_host_io = false;
+    entry_local.tokens.clear();
+    entry_local.est_mc = fused_est_mc;
+
+    let boundary_mc = (telemetry.calls_eliminated as u64)
+        .saturating_mul(DEFAULT_CALL_BOUNDARY_MC)
+        .saturating_mul(1_000);
+    let subspace = PhiSubspace {
+        kernels: vec![entry_local],
+        boundary_mc,
+        fused_est_mc,
+        fused_peak_gprs,
+        fused_peak_vecs,
+        fused_hot_spills,
+        fused_cold_spills: 0,
+        fused_l1i_bytes: report.total_multi_version_bytes,
+        fused_layout,
+        shuffle_mc: 0,
+        l1_store_fwd_stall_mc: 0,
+        touches_host_io: has_unresolved_host_effect(&work_mod.functions[entry]),
+        host_fallback_mc: None,
+    };
+    select_phi_subspace(&subspace, &PhiPolicy::default(), &PhiBudget::default())
 }
 
 /// Runs fast advisory whole-module basis passes (`scc_inline`, `struct_soa`,

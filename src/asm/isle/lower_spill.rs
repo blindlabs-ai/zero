@@ -195,6 +195,18 @@ impl<'a> GeneralLowerCtx<'a> {
         }
     }
 
+    pub(super) fn emit_spill_load_opt(
+        &mut self,
+        block: usize,
+        dst: PhysReg,
+        slot: u16,
+        elem_ty: ElemTy,
+        source_node: Option<NodeId>,
+    ) {
+        let op = LoweredOp::SpillLoad { dst, slot, elem_ty };
+        self.blocks[block].emit(op, class_for_elem(elem_ty), source_node);
+    }
+
     pub(super) fn emit_spill_load(
         &mut self,
         block: usize,
@@ -203,8 +215,19 @@ impl<'a> GeneralLowerCtx<'a> {
         elem_ty: ElemTy,
         operand_nid: NodeId,
     ) {
-        let op = LoweredOp::SpillLoad { dst, slot, elem_ty };
-        self.blocks[block].emit(op, class_for_elem(elem_ty), Some(operand_nid));
+        self.emit_spill_load_opt(block, dst, slot, elem_ty, Some(operand_nid));
+    }
+
+    pub(super) fn emit_spill_store_opt(
+        &mut self,
+        block: usize,
+        slot: u16,
+        src: PhysReg,
+        elem_ty: ElemTy,
+        source_node: Option<NodeId>,
+    ) {
+        let op = LoweredOp::SpillStore { slot, src, elem_ty };
+        self.blocks[block].emit(op, class_for_elem(elem_ty), source_node);
     }
 
     pub(super) fn emit_spill_store(
@@ -215,8 +238,7 @@ impl<'a> GeneralLowerCtx<'a> {
         elem_ty: ElemTy,
         def_nid: NodeId,
     ) {
-        let op = LoweredOp::SpillStore { slot, src, elem_ty };
-        self.blocks[block].emit(op, class_for_elem(elem_ty), Some(def_nid));
+        self.emit_spill_store_opt(block, slot, src, elem_ty, Some(def_nid));
     }
 
     pub(super) fn emit_dst(
@@ -234,18 +256,240 @@ impl<'a> GeneralLowerCtx<'a> {
         Ok(())
     }
 
-    pub(super) fn resolve_dst_and_spill(
-        &self,
+    pub(super) fn resolve_dst_and_spill_in_block(
+        &mut self,
+        block: usize,
         nid: NodeId,
+        avoid_mask: u32,
     ) -> Result<(PhysReg, Option<u16>), DangerSignal> {
         if let Some(slot) = self.spill_slot(nid) {
-            let scratch = self
-                .cached_spill_scratches
-                .0
-                .ok_or_else(|| self.spill_signal())?;
-            return Ok((scratch, Some(slot)));
+            let sc = match self.cached_spill_scratches.0 {
+                Some(r) => r,
+                None => self.borrow_stack_scratch(block, avoid_mask)?,
+            };
+            return Ok((sc, Some(slot)));
         }
-        Ok((self.reg_of(nid)?, None))
+        let reg = self.reg_of(nid)?;
+        self.forbid_gpr(reg);
+        Ok((reg, None))
+    }
+
+    pub(super) fn forbid_gpr(&mut self, reg: PhysReg) {
+        if reg.class == RegClass::Gpr && reg.index < 32 {
+            self.current_op_forbidden_gprs |= 1u32 << reg.index;
+        }
+    }
+
+    pub(super) fn borrow_or_scratch(
+        &mut self,
+        block: usize,
+        scratch: Option<PhysReg>,
+        extra_forbidden: u32,
+    ) -> Result<PhysReg, DangerSignal> {
+        let reg = match scratch {
+            Some(r)
+                if r.class != RegClass::Gpr
+                    || (r.index < 32
+                        && (self.current_op_forbidden_gprs & (1u32 << r.index)) == 0
+                        && (extra_forbidden & (1u32 << r.index)) == 0) =>
+            {
+                r
+            }
+            _ => self.borrow_stack_scratch(block, extra_forbidden)?,
+        };
+        self.forbid_gpr(reg);
+        Ok(reg)
+    }
+
+    pub(super) fn alloc_stack_scratch_slot(&mut self) -> u16 {
+        let slot = self.base_scratch_slot + self.stack_scratch_slots_used;
+        self.stack_scratch_slots_used += 1;
+        slot
+    }
+
+    fn definitely_init_gpr_mask(&self, target_block: usize) -> u32 {
+        let mut entry_mask = 0u32;
+        let bit_of = |r: PhysReg| -> u32 {
+            if r.class == RegClass::Gpr && r.index < 14 {
+                1u32 << r.index
+            } else {
+                0
+            }
+        };
+        for &r in self
+            .map
+            .buf_regs
+            .values()
+            .chain(self.map.buf_len_regs.values())
+        {
+            entry_mask |= bit_of(r);
+        }
+        let root_region = &self.func.regions[self.func.root_region];
+        for (i, &arg_id) in root_region.arguments.iter().enumerate() {
+            let is_buf = self.func.params.get(i).and_then(|p| p.buf).is_some()
+                || self.func.nodes[arg_id].ty.is_mem_token();
+            if !is_buf && let Some(&r) = self.map.assignments.get(&arg_id) {
+                entry_mask |= bit_of(r);
+            }
+        }
+        let n = self.blocks.len();
+        if target_block >= n {
+            return entry_mask;
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let mut falls_through = true;
+            for instr in &blk.instrs {
+                match instr.witness_op {
+                    crate::ir::MachineOp::BranchIf { target_block, .. }
+                    | crate::ir::MachineOp::CmpBranch { target_block, .. } => {
+                        if target_block < n && !preds[target_block].contains(&i) {
+                            preds[target_block].push(i);
+                        }
+                    }
+                    crate::ir::MachineOp::Jump { target_block } => {
+                        if target_block < n && !preds[target_block].contains(&i) {
+                            preds[target_block].push(i);
+                        }
+                        falls_through = false;
+                    }
+                    crate::ir::MachineOp::Ret { .. } => falls_through = false,
+                    _ => {}
+                }
+            }
+            if falls_through && i + 1 < n && !preds[i + 1].contains(&i) {
+                preds[i + 1].push(i);
+            }
+        }
+        let blk_gen = |bi: usize| -> u32 {
+            let mut g = 0u32;
+            for instr in &self.blocks[bi].instrs {
+                use crate::ir::MachineOp::*;
+                let dst = match &instr.witness_op {
+                    Mov { dst, .. }
+                    | Alu { dst, .. }
+                    | Cmp { dst, .. }
+                    | Select { dst, .. }
+                    | Load { dst, .. }
+                    | SpillLoad { dst, .. }
+                    | SimdPack { dst, .. }
+                    | SimdBroadcast { dst, .. }
+                    | SimdBroadcastConst { dst, .. }
+                    | SimdShuffle { dst, .. }
+                    | BarrettMulShift { dst, .. }
+                    | MersenneFold { dst, .. }
+                    | SimdFma { dst, .. }
+                    | SimdConstMask { dst, .. }
+                    | StackArgLoad { dst, .. } => Some(*dst),
+                    HostBarrier { dst, .. } => *dst,
+                    _ => None,
+                };
+                if let Some(d) = dst {
+                    g |= bit_of(d);
+                }
+            }
+            g
+        };
+        let blk_defs: Vec<u32> = (0..n).map(blk_gen).collect();
+        let mut in_sets: Vec<Option<u32>> = vec![None; n];
+        let mut out_sets: Vec<Option<u32>> = vec![None; n];
+        in_sets[0] = Some(entry_mask);
+        out_sets[0] = Some(entry_mask | blk_defs[0]);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 0..n {
+                let mut acc = if b == 0 { Some(entry_mask) } else { None };
+                for &p in &preds[b] {
+                    if let Some(po) = out_sets[p] {
+                        acc = Some(acc.map_or(po, |a| a & po));
+                    }
+                }
+                if let Some(ni) = acc
+                    && in_sets[b] != Some(ni)
+                {
+                    in_sets[b] = Some(ni);
+                    out_sets[b] = Some(ni | blk_defs[b]);
+                    changed = true;
+                }
+            }
+        }
+        out_sets[target_block].unwrap_or(0)
+    }
+
+    fn non_borrowable_gpr_mask(&self) -> u32 {
+        let mut mask = Self::reserved_abi_gpr_mask(self.func, self.profile, self.map)
+            | self.current_op_forbidden_gprs;
+        for &r in self
+            .map
+            .buf_regs
+            .values()
+            .chain(self.map.buf_len_regs.values())
+        {
+            if r.class == RegClass::Gpr && r.index < 32 {
+                mask |= 1u32 << r.index;
+            }
+        }
+        for &(r, _) in &self.pending_stack_restores {
+            if r.class == RegClass::Gpr && r.index < 32 {
+                mask |= 1u32 << r.index;
+            }
+        }
+        mask
+    }
+
+    pub(super) fn borrow_stack_scratch(
+        &mut self,
+        block: usize,
+        extra_forbidden: u32,
+    ) -> Result<PhysReg, DangerSignal> {
+        let in_theta = self
+            .blocks
+            .get(block)
+            .and_then(|b| self.region_in_theta.get(b.region))
+            .copied()
+            .unwrap_or(true);
+        let has_alloc = self
+            .func
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Alloc { .. }));
+        if !self.allow_stack_scratch || in_theta || has_alloc {
+            return Err(self.spill_signal());
+        }
+        let max_gprs = self.profile.budget().max_gprs.min(14);
+        let forbidden = self.non_borrowable_gpr_mask() | extra_forbidden;
+        let init_mask = self.definitely_init_gpr_mask(block);
+        let pick = |need_init: bool| -> Option<PhysReg> {
+            let cands = || {
+                (0..max_gprs).map(|i| PhysReg::gpr(i as u8)).filter(|&r| {
+                    let bit = 1u32 << r.index;
+                    (forbidden & bit) == 0 && (!need_init || (init_mask & bit) != 0)
+                })
+            };
+            cands()
+                .find(|&r| !self.profile.is_callee_saved(r))
+                .or_else(|| cands().next())
+        };
+        if let Some(reg) = pick(true) {
+            let slot = self.alloc_stack_scratch_slot();
+            self.emit_spill_store_opt(block, slot, reg, ElemTy::I64, None);
+            self.pending_stack_restores.push((reg, slot));
+            self.forbid_gpr(reg);
+            return Ok(reg);
+        }
+        if let Some(reg) = pick(false) {
+            self.forbid_gpr(reg);
+            return Ok(reg);
+        }
+        Err(self.spill_signal())
+    }
+
+    pub(super) fn flush_stack_restores(&mut self, block: usize) {
+        self.current_op_forbidden_gprs = 0;
+        while let Some((reg, slot)) = self.pending_stack_restores.pop() {
+            self.emit_spill_load_opt(block, reg, slot, ElemTy::I64, None);
+        }
     }
 
     pub(super) fn load_operand_with_scratch(
@@ -255,19 +499,26 @@ impl<'a> GeneralLowerCtx<'a> {
         scratch: Option<PhysReg>,
     ) -> Result<PhysReg, DangerSignal> {
         if let Some(&(_, _, reg)) = self.map.hoisted_consts.iter().find(|&&(h, _, _)| h == node) {
+            self.forbid_gpr(reg);
             return Ok(reg);
         }
         match self.operand_of(node)? {
-            MachineOperand::Reg(r) => Ok(r),
+            MachineOperand::Reg(r) => {
+                self.forbid_gpr(r);
+                Ok(r)
+            }
             MachineOperand::StackSlot(slot) => {
-                let sc = scratch.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(block, scratch, 0)?;
                 self.emit_spill_load(block, sc, slot, self.func.nodes[node].ty, node);
                 Ok(sc)
             }
             MachineOperand::Imm(_) | MachineOperand::Mem { .. } => {
                 let (dst, sn) = match self.reg_of(node) {
-                    Ok(r) => (r, Some(node)),
-                    Err(_) => (scratch.ok_or_else(|| self.spill_signal())?, None),
+                    Ok(r) => {
+                        self.forbid_gpr(r);
+                        (r, Some(node))
+                    }
+                    Err(_) => (self.borrow_or_scratch(block, scratch, 0)?, None),
                 };
                 self.materialize_into(block, dst, node, self.func.nodes[node].ty, sn)?;
                 Ok(dst)
@@ -283,9 +534,13 @@ impl<'a> GeneralLowerCtx<'a> {
     ) -> Result<MachineOperand, DangerSignal> {
         match self.operand_of(node)? {
             MachineOperand::StackSlot(slot) => {
-                let sc = scratch.ok_or_else(|| self.spill_signal())?;
+                let sc = self.borrow_or_scratch(block, scratch, 0)?;
                 self.emit_spill_load(block, sc, slot, self.func.nodes[node].ty, node);
                 Ok(MachineOperand::Reg(sc))
+            }
+            MachineOperand::Reg(r) => {
+                self.forbid_gpr(r);
+                Ok(MachineOperand::Reg(r))
             }
             other => Ok(other),
         }
@@ -372,6 +627,7 @@ impl<'a> GeneralLowerCtx<'a> {
             let op = self.operand_of(arg_id)?;
             let (key, slot_opt) = match op {
                 MachineOperand::Reg(r) => {
+                    self.forbid_gpr(r);
                     arg_regs.push(r);
                     continue;
                 }
@@ -401,7 +657,7 @@ impl<'a> GeneralLowerCtx<'a> {
         let (dst, spill) = if node_ty.is_mem_token() {
             (None, None)
         } else {
-            let (d, sp) = self.resolve_dst_and_spill(nid)?;
+            let (d, sp) = self.resolve_dst_and_spill_in_block(block, nid, 0)?;
             (Some(d), sp)
         };
         let op = LoweredOp::HostBarrier {
@@ -413,6 +669,7 @@ impl<'a> GeneralLowerCtx<'a> {
         if let (Some(slot), Some(src)) = (spill, dst) {
             self.emit_spill_store(block, slot, src, node_ty, nid);
         }
+        self.flush_stack_restores(block);
         Ok(())
     }
 }

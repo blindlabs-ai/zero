@@ -735,6 +735,51 @@ fn match_vec_load(
     Some(out_reg)
 }
 
+fn try_match_vec_mem_load(
+    func: &crate::ir::Function,
+    ids: &[NodeId],
+    class: SelectedClass,
+    lane_base: usize,
+) -> Option<MachineOperand> {
+    if class != SelectedClass::VecI64x4 || ids.len() != 4 {
+        return None;
+    }
+    let Op::Load { buf, idx, .. } = func.nodes[*ids.first()?].op else {
+        return None;
+    };
+    let bdecl = func.bufs.get(usize::from(buf))?;
+    if buf == u8::MAX || bdecl.access != BufAccess::ReadOnly || bdecl.elem_ty.bytes() != 8 {
+        return None;
+    }
+    let Op::ConstInt(first_lane) = func.nodes[idx].op else {
+        return None;
+    };
+    if first_lane != lane_base as i64 {
+        return None;
+    }
+    for (offset, &id) in ids.iter().enumerate() {
+        let Op::Load {
+            buf: ob, idx: oi, ..
+        } = func.nodes[id].op
+        else {
+            return None;
+        };
+        let Op::ConstInt(lane) = func.nodes[oi].op else {
+            return None;
+        };
+        if ob != buf || lane != (lane_base + offset) as i64 {
+            return None;
+        }
+    }
+    let disp = (lane_base * usize::from(bdecl.elem_ty.bytes())) as i32;
+    Some(MachineOperand::Mem {
+        buf,
+        index: None,
+        disp,
+        elem_bytes: bdecl.elem_ty.bytes(),
+    })
+}
+
 fn match_vec_binary(
     env: SimdLowerEnv<'_>,
     ctx: &mut VecBuildCtx,
@@ -800,6 +845,22 @@ fn match_vec_binary(
         env.map.profile,
         crate::ir::ArchProfile::X86_64Avx2 | crate::ir::ArchProfile::X86_64Avx512
     );
+    if crate::asm::x86_64::ENABLE_VEC_I64X4_MEM_FOLD
+        && is_x86
+        && class == SelectedClass::VecI64x4
+        && matches!(ak, AluKind::Add | AluKind::Sub)
+    {
+        if let Some(mem_op) = try_match_vec_mem_load(func, &rhs_ids, class, lane_base) {
+            let vl = match_vec_group(env, ctx, &lhs_ids, class, lane_base, false)?;
+            return push_vec_alu(ctx, class, vec_elem, ak, vl, mem_op, Some(ids[0]));
+        }
+        if ak == AluKind::Add
+            && let Some(mem_op) = try_match_vec_mem_load(func, &lhs_ids, class, lane_base)
+        {
+            let vr = match_vec_group(env, ctx, &rhs_ids, class, lane_base, false)?;
+            return push_vec_alu(ctx, class, vec_elem, ak, vr, mem_op, Some(ids[0]));
+        }
+    }
     if ak == AluKind::And
         && is_x86
         && matches!(

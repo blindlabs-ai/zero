@@ -157,7 +157,7 @@ impl X86Builder {
         let pop_r11 = [REX_B, 0x58 + (R11 & 7)];
 
         let save_id = self.blocks.len();
-        self.begin_block(save_id, 0, false);
+        self.begin_block(save_id, 0, false, false);
         let save_off = self.code.len();
         self.raw(&pop_r11, &wop, None);
         if !aligned_16 {
@@ -175,7 +175,7 @@ impl X86Builder {
         self.raw(&[0xC3], &wop, None);
 
         let restore_id = self.blocks.len();
-        self.begin_block(restore_id, 0, false);
+        self.begin_block(restore_id, 0, false, false);
         let restore_off = self.code.len();
         self.raw(&pop_r11, &wop, None);
         for &hw in CALLER_SAVED_GPRS.iter().rev() {

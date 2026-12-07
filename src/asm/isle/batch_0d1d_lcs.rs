@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 use crate::ir::PhysReg;
 use crate::ir::{
-    BufAccess, EffectAccess, Function, MemSliceToken, effects_commute, node_slice_token,
+    BufAccess, EffectAccess, Function, MachineOperand, MemSliceToken, effects_commute,
+    node_slice_token,
 };
 
 use super::batch_0d1d::BatchLoopSpec;
@@ -104,6 +105,39 @@ pub(super) fn can_use_batch_lcs(
                 }
             }
             _ => {
+                let mut check_mem_read = |op: &MachineOperand| -> bool {
+                    if let MachineOperand::Mem { buf, .. } = op {
+                        saw_load = true;
+                        let Some(in_decl) = func.bufs.get(usize::from(*buf)) else {
+                            return false;
+                        };
+                        if *buf == out_buf
+                            || !effects_commute(
+                                MemSliceToken::from_buf_decl(in_decl, false),
+                                write_tok,
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                match &instr.op {
+                    LoweredOp::Alu { rhs, .. }
+                    | LoweredOp::Cmp { rhs, .. }
+                    | LoweredOp::CmpBranch { rhs, .. }
+                    | LoweredOp::TrapIf { rhs, .. } => {
+                        if !check_mem_read(rhs) {
+                            return false;
+                        }
+                    }
+                    LoweredOp::Mov { src, .. } | LoweredOp::Broadcast { src, .. } => {
+                        if !check_mem_read(src) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
                 if !is_lcs_alu(&instr.op) {
                     return false;
                 }

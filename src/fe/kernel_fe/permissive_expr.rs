@@ -22,6 +22,17 @@ impl<'a> PermLowerer<'a> {
         min_bp: u8,
         allow_struct: bool,
     ) -> Result<PVal, FrontendError> {
+        self.expr_tagged(reg, c, min_bp, allow_struct)
+            .map(|(v, _)| v)
+    }
+
+    fn expr_tagged(
+        &mut self,
+        reg: RegionId,
+        c: &mut Cur<'_>,
+        min_bp: u8,
+        allow_struct: bool,
+    ) -> Result<(PVal, bool), FrontendError> {
         self.with_depth(|me| me.expr_impl(reg, c, min_bp, allow_struct))
     }
 
@@ -31,9 +42,10 @@ impl<'a> PermLowerer<'a> {
         c: &mut Cur<'_>,
         min_bp: u8,
         allow_struct: bool,
-    ) -> Result<PVal, FrontendError> {
-        let mut lhs = self.prefix(reg, c, allow_struct)?;
+    ) -> Result<(PVal, bool), FrontendError> {
+        let (mut lhs, mut lhs_untyped) = self.prefix(reg, c, allow_struct)?;
         while c.eat_k("as") {
+            lhs_untyped = false;
             let (n, _) = lhs.as_scalar_or_push(self.func, reg);
             let to = match analyze_type_tokens(&c.read_cast_type()) {
                 PTy::Scalar(e) => e,
@@ -50,6 +62,7 @@ impl<'a> PermLowerer<'a> {
             }
             c.pos += 1;
             if op == "&&" || op == "||" {
+                lhs_untyped = false;
                 if is_pure_bool_rhs(c.toks, c.pos, r_bp, true) {
                     let (ln_raw, lt) = lhs.as_scalar_or_push(self.func, reg);
                     let ln = self.to_bool(reg, ln_raw, lt);
@@ -68,19 +81,34 @@ impl<'a> PermLowerer<'a> {
                 }
                 continue;
             }
-            let (ln, lty) = lhs.as_scalar_or_push(self.func, reg);
-            let rn = self
-                .expr(reg, c, r_bp, allow_struct)?
-                .as_scalar_or_push(self.func, reg)
-                .0;
-            let ot = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
-                ElemTy::Bool
+            let (mut ln, lty) = lhs.as_scalar_or_push(self.func, reg);
+            let (rn, rty) = self
+                .expr_tagged(reg, c, r_bp, allow_struct)?
+                .0
+                .as_scalar_or_push(self.func, reg);
+            let eff_ty = if lhs_untyped
+                && !matches!(op.as_str(), "<<" | ">>")
+                && rty.is_int()
+                && rty != ElemTy::I64
+                && rty != ElemTy::Bool
+            {
+                ln = match self.func.nodes[ln].op {
+                    Op::ConstInt(v) => self.push(reg, rty, Op::ConstInt(v)),
+                    _ => self.coerce(reg, ln, rty),
+                };
+                rty
             } else {
                 lty
             };
-            lhs = PVal::Scalar(self.binop(reg, &op, ln, rn, lty), ot);
+            let ot = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                ElemTy::Bool
+            } else {
+                eff_ty
+            };
+            lhs = PVal::Scalar(self.binop(reg, &op, ln, rn, eff_ty), ot);
+            lhs_untyped = false;
         }
-        Ok(lhs)
+        Ok((lhs, lhs_untyped))
     }
 
     fn lower_short_circuit(
@@ -454,7 +482,7 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         c: &mut Cur<'_>,
         allow_struct: bool,
-    ) -> Result<PVal, FrontendError> {
+    ) -> Result<(PVal, bool), FrontendError> {
         enum PrefixOp {
             Neg,
             Not,
@@ -485,18 +513,22 @@ impl<'a> PermLowerer<'a> {
                 ops.push(k);
             }
         }
-        let mut val = self.postfix(reg, c, allow_struct)?;
+        let (mut val, mut untyped) = self.postfix(reg, c, allow_struct)?;
         for op in ops.into_iter().rev() {
             let (n, ty) = val.as_scalar_or_push(self.func, reg);
             let id = match op {
                 PrefixOp::Neg => {
                     let node_op = match self.func.nodes[n].op {
                         Op::ConstInt(v) => Op::ConstInt(v.wrapping_neg()),
-                        _ => Op::Neg(n),
+                        _ => {
+                            untyped = false;
+                            Op::Neg(n)
+                        }
                     };
                     self.push(reg, ty, node_op)
                 }
                 PrefixOp::Not => {
+                    untyped = false;
                     if ty == ElemTy::Bool {
                         let z = self.push(reg, ElemTy::Bool, Op::ConstInt(0));
                         self.push(reg, ElemTy::Bool, Op::Cmp(CmpKind::Eq, n, z))
@@ -507,7 +539,7 @@ impl<'a> PermLowerer<'a> {
             };
             val = PVal::Scalar(id, ty);
         }
-        Ok(val)
+        Ok((val, untyped))
     }
 
     fn postfix(
@@ -515,21 +547,24 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         c: &mut Cur<'_>,
         allow_struct: bool,
-    ) -> Result<PVal, FrontendError> {
-        let mut lhs = self.primary(reg, c, allow_struct)?;
+    ) -> Result<(PVal, bool), FrontendError> {
+        let (mut lhs, mut untyped) = self.primary(reg, c, allow_struct)?;
         loop {
             if c.eat_s(".") {
+                untyped = false;
                 lhs = self.postfix_dot(reg, c, lhs)?;
             } else if c.eat_s("[") {
+                untyped = false;
                 lhs = self.postfix_index(reg, c, lhs)?;
             } else if c.eat_s("?") {
+                untyped = false;
                 let (n, t) = lhs.as_scalar_or_push(self.func, reg);
                 lhs = PVal::Scalar(self.emit_host_effect(reg, "try_op", vec![n], t), t);
             } else {
                 break;
             }
         }
-        Ok(lhs)
+        Ok((lhs, untyped))
     }
 
     fn primary(
@@ -537,25 +572,27 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         c: &mut Cur<'_>,
         allow_struct: bool,
-    ) -> Result<PVal, FrontendError> {
+    ) -> Result<(PVal, bool), FrontendError> {
         if c.at_k("if") {
-            return self.lower_if(reg, c);
+            return self.lower_if(reg, c).map(|v| (v, false));
         }
         if c.at_k("match") {
-            return self.lower_match(reg, c);
+            return self.lower_match(reg, c).map(|v| (v, false));
         }
         if (c.eat_k("unsafe") && c.at_s("{")) || c.at_s("{") {
             let b = c.block()?;
-            return self.lower_block(reg, &mut Cur::new(&b), true);
+            return self
+                .lower_block(reg, &mut Cur::new(&b), true)
+                .map(|v| (v, false));
         }
         if c.eat_k("move") || c.at_s("|") || c.at_s("||") {
-            return self.lower_closure(reg, c);
+            return self.lower_closure(reg, c).map(|v| (v, false));
         }
         if c.eat_s("(") {
             if c.eat_s(")") {
-                return Ok(PVal::Unit);
+                return Ok((PVal::Unit, false));
             }
-            let first = self.expr(reg, c, 0, true)?;
+            let (first, first_untyped) = self.expr_tagged(reg, c, 0, true)?;
             if c.eat_s(",") {
                 let mut items = vec![first];
                 while !c.at_s(")") && c.pos < c.toks.len() {
@@ -565,10 +602,10 @@ impl<'a> PermLowerer<'a> {
                     }
                 }
                 c.req_s(")")?;
-                return Ok(PVal::Tuple(items));
+                return Ok((PVal::Tuple(items), false));
             }
             c.req_s(")")?;
-            return Ok(first);
+            return Ok((first, first_untyped));
         }
         if c.eat_s("[") {
             let (mut elems, mut repeat_len, mut is_repeat) = (Vec::new(), None, false);
@@ -604,34 +641,44 @@ impl<'a> PermLowerer<'a> {
             let (b, e, l) =
                 self.ensure_buf_with_len(&format!("arr_{}", self.func.bufs.len()), ty, slen);
             self.init_local_array_buf(reg, b, e, l, &elems, is_repeat);
-            return Ok(PVal::Buf(b, e, l));
+            return Ok((PVal::Buf(b, e, l), false));
         }
         match c.peek().cloned() {
             Some(Tok::Int(v, opt)) => {
                 c.pos += 1;
                 let ty = opt.unwrap_or(ElemTy::I64);
-                Ok(PVal::Scalar(self.push(reg, ty, Op::ConstInt(v)), ty))
+                Ok((
+                    PVal::Scalar(self.push(reg, ty, Op::ConstInt(v)), ty),
+                    opt.is_none(),
+                ))
             }
             Some(Tok::F32(b)) => {
                 c.pos += 1;
-                Ok(PVal::Scalar(self.cf32(reg, b), ElemTy::F32))
+                Ok((PVal::Scalar(self.cf32(reg, b), ElemTy::F32), false))
             }
             Some(Tok::Str) => {
                 c.pos += 1;
-                Ok(PVal::Scalar(
-                    self.emit_host_effect(reg, "str_lit", Vec::new(), ElemTy::I64),
-                    ElemTy::I64,
+                Ok((
+                    PVal::Scalar(
+                        self.emit_host_effect(reg, "str_lit", Vec::new(), ElemTy::I64),
+                        ElemTy::I64,
+                    ),
+                    false,
                 ))
             }
             Some(Tok::Id(name)) => {
                 c.pos += 1;
                 self.lower_ident_prefix(reg, c, name, allow_struct)
+                    .map(|v| (v, false))
             }
             _ => {
                 c.pos += 1;
-                Ok(PVal::Scalar(
-                    self.emit_host_effect(reg, "opaque_expr", Vec::new(), ElemTy::I64),
-                    ElemTy::I64,
+                Ok((
+                    PVal::Scalar(
+                        self.emit_host_effect(reg, "opaque_expr", Vec::new(), ElemTy::I64),
+                        ElemTy::I64,
+                    ),
+                    false,
                 ))
             }
         }

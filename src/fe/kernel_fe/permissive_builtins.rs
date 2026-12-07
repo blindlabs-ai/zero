@@ -5,8 +5,8 @@ use crate::ir::{CmpKind, ElemTy, NodeId, Op, RegionId};
 
 use super::super::lexer::{Cur, Tok, parse_nonzero_name};
 use super::super::shared::{
-    PartialOp, RvsdgEmit, const_int_through_cast, emit_guarded_partial_gamma, emit_saturating_op,
-    new_gamma_pair,
+    PartialOp, RvsdgEmit, const_int_through_cast, emit_euclid_div_rem, emit_guarded_partial_gamma,
+    emit_saturating_op, new_gamma_pair,
 };
 use super::{PBind, PVal, PermLowerer};
 
@@ -107,12 +107,10 @@ impl<'a> PermLowerer<'a> {
                 );
                 Some((Op::Fma(rn, b, c), ElemTy::F32))
             }
-            "wrapping_div" | "div_euclid" | "wrapping_rem" | "rem_euclid"
-                if !arg_nodes.is_empty() =>
-            {
+            "wrapping_div" | "wrapping_rem" if !arg_nodes.is_empty() => {
                 let d = self.coerce(reg, a0(0), rty);
                 let g = self.resolve_partial_guard(reg, true, d, rty);
-                let is_div = matches!(name, "wrapping_div" | "div_euclid");
+                let is_div = name == "wrapping_div";
                 let id = self.push(
                     reg,
                     rty,
@@ -125,6 +123,12 @@ impl<'a> PermLowerer<'a> {
                 if let Some(g) = g {
                     self.bind_guard_if_valid(reg, id, g);
                 }
+                return Some(PVal::Scalar(id, rty));
+            }
+            "div_euclid" | "rem_euclid" if !arg_nodes.is_empty() => {
+                let d = self.coerce(reg, a0(0), rty);
+                let g = self.resolve_partial_guard(reg, true, d, rty);
+                let id = emit_euclid_div_rem(self.func, reg, rty, rn, d, name == "div_euclid", g);
                 return Some(PVal::Scalar(id, rty));
             }
             _ => None,

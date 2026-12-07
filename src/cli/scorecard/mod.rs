@@ -18,10 +18,10 @@ pub use dudect::{
 };
 pub use funnel::{compute_corpus_funnel, format_corpus_funnel};
 pub use runner::{
-    MIN_MONOID_SUPPORT_P_SUP, MonoidFuzzEvalInput, UNVERIFIED_ZERO_SUPPORT_BANNER,
-    evaluate_monoid_fuzz_support, evaluate_zero_scorecard_gates, execute_zero_scorecard,
-    format_commutator_audit_report, format_monoid_fuzz_report, format_zero_scorecard,
-    monoid_support_banner,
+    DualHonestScorecardMetrics, MIN_MONOID_SUPPORT_P_SUP, MonoidFuzzEvalInput,
+    UNVERIFIED_ZERO_SUPPORT_BANNER, dual_honest_scorecard_metrics, evaluate_monoid_fuzz_support,
+    evaluate_zero_scorecard_gates, execute_zero_scorecard, format_commutator_audit_report,
+    format_monoid_fuzz_report, format_zero_scorecard, monoid_support_banner,
 };
 pub use tri_regime::{
     classify_tri_regime_functions, evaluate_tri_regime_holdout, format_soma_exec_slice,

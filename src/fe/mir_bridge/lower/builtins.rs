@@ -10,7 +10,7 @@ use super::place::{resolve_operand_buf, write_place};
 use super::{LowerState, MirCtx, MirVal};
 use crate::fe::FrontendError;
 use crate::fe::kernel_fe::shared::{
-    PartialOp, coerce_node, emit_guarded_partial_gamma, emit_saturating_op,
+    PartialOp, coerce_node, emit_euclid_div_rem, emit_guarded_partial_gamma, emit_saturating_op,
     emit_subslice_bound_assert,
 };
 
@@ -355,24 +355,23 @@ fn lower_scalar_builtin(
         "wrapping_shl" | "wrapping_shr" if ev.len() >= 2 => {
             emit_masked_shift(f, r, ty, ev[0], ev[1], m == "wrapping_shl", &mut st.mem)
         }
-        "wrapping_div" | "div_euclid" | "wrapping_rem" | "rem_euclid" if ev.len() >= 2 => {
-            let op = if m.contains("div") {
-                Op::Div(ev[0], ev[1])
+        "wrapping_div" | "wrapping_rem" if ev.len() >= 2 => {
+            let rhs = coerce_node(f, r, ev[1], ty);
+            let op = if m == "wrapping_div" {
+                Op::Div(ev[0], rhs)
             } else {
-                Op::Rem(ev[0], ev[1])
+                Op::Rem(ev[0], rhs)
             };
             let id = f.op(r, ty, op);
-            if let Some(g) = st
-                .nonzero_guards
-                .get(&ev[1])
-                .copied()
-                .or(st.div_assert)
-                .or(st.branch_guard)
-                .filter(|&g| crate::fe::is_guard_candidate(f, g))
-            {
+            if let Some(g) = resolve_div_rem_guard(f, ev[1], rhs, st) {
                 f.bind_proof_guard(r, id, g);
             }
             id
+        }
+        "div_euclid" | "rem_euclid" if ev.len() >= 2 => {
+            let rhs = coerce_node(f, r, ev[1], ty);
+            let guard = resolve_div_rem_guard(f, ev[1], rhs, st);
+            emit_euclid_div_rem(f, r, ty, ev[0], rhs, m == "div_euclid", guard)
         }
         "saturating_add" | "saturating_sub" | "saturating_mul" if ev.len() >= 2 => {
             emit_saturating_op(f, r, m, ty, ev[0], ev[1])
@@ -406,6 +405,21 @@ fn emit_masked_shift(
     mem: &mut NodeId,
 ) -> NodeId {
     f.emit_masked_shift(r, mem, ty, lhs, rhs, is_shl)
+}
+
+fn resolve_div_rem_guard(
+    f: &Function,
+    raw_rhs: NodeId,
+    rhs: NodeId,
+    st: &LowerState,
+) -> Option<NodeId> {
+    st.nonzero_guards
+        .get(&raw_rhs)
+        .copied()
+        .or_else(|| st.nonzero_guards.get(&rhs).copied())
+        .or(st.div_assert)
+        .or(st.branch_guard)
+        .filter(|&g| crate::fe::is_guard_candidate(f, g))
 }
 
 fn try_checked_builtin(

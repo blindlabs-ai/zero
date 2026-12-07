@@ -8,6 +8,9 @@ use crate::ir::{
 
 use super::encode::{R11, X86Builder, emit_vex_alu_mem_scaled, map_gpr, map_vec, modrm, rex_byte};
 
+/// Enables `VecI64x4` `Add` (`0xD4`) / `Sub` (`0xFB`) VEX memory-operand folding, backed by TCB `vex_mem` `{4, 8}` width-aware checks.
+pub const ENABLE_VEC_I64X4_MEM_FOLD: bool = true;
+
 const fn cls_idx(c: SelectedClass) -> usize {
     match c {
         SelectedClass::VecU8x32 => 0,
@@ -202,6 +205,8 @@ impl X86Builder {
                 (AluKind::Xor, _) => 0xEF,
                 (AluKind::And, _) => 0xDB,
                 (AluKind::Add, SelectedClass::VecI32x8) => 0xFE,
+                (AluKind::Add, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xD4,
+                (AluKind::Sub, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xFB,
                 _ => {
                     return Err(mal_bin(format!(
                         "unsupported fused VEX Mem ALU ({kind:?}, {class:?})"
@@ -709,5 +714,21 @@ impl X86Builder {
             sn,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_i64x4_mem_fold_emits_exact_0xd4_0xfb_vex_bytes() {
+        let mut add_bytes = Vec::new();
+        emit_vex_alu_mem_scaled(&mut add_bytes, 0xD4, 2, 1, 7, None, 32, true);
+        assert_eq!(add_bytes, vec![0xC5, 0xF5, 0xD4, 0x57, 0x20]);
+
+        let mut sub_bytes = Vec::new();
+        emit_vex_alu_mem_scaled(&mut sub_bytes, 0xFB, 3, 2, 6, None, 0, true);
+        assert_eq!(sub_bytes, vec![0xC5, 0xED, 0xFB, 0x1E]);
     }
 }

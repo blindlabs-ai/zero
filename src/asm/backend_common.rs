@@ -33,6 +33,74 @@ pub(crate) fn slice_len_imm(lf: &LoweredFunction, buf: u8, wop: &MachineOp) -> O
     None
 }
 
+pub(crate) fn x86_multibyte_nop(len: usize) -> &'static [u8] {
+    match len {
+        1 => &[0x90],
+        3 => &[0x0F, 0x1F, 0x00],
+        4 => &[0x0F, 0x1F, 0x40, 0x00],
+        5 => &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        7 => &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+        _ => &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+pub(crate) fn begin_witness_block_x86(
+    code: &mut Vec<u8>,
+    blocks: &mut Vec<BlockLoweringWitness>,
+    cur_block_idx: &mut Option<usize>,
+    block_id: usize,
+    region: usize,
+    align_bytes: usize,
+) {
+    if align_bytes > 1 && !code.len().is_multiple_of(align_bytes) {
+        let mut rem = align_bytes - (code.len() % align_bytes);
+        let pad_start = code.len();
+        let added = rem;
+        let mut pad_instrs = Vec::with_capacity(rem.div_ceil(8) + 1);
+        while rem > 0 {
+            let chunk = match rem {
+                1 | 2 => 1,
+                3 => 3,
+                4 => 4,
+                5 => 5,
+                6 => 3,
+                7 => 7,
+                9 => 5,
+                10 => 7,
+                _ => 8,
+            };
+            let nop = x86_multibyte_nop(chunk);
+            code.extend_from_slice(nop);
+            pad_instrs.push(MachineInstr {
+                op: MachineOp::NopMarker,
+                source_node: None,
+                byte_len: nop.len() as u8,
+            });
+            rem -= nop.len();
+        }
+        if let Some(prev) = blocks.last_mut() {
+            prev.byte_len += added;
+            prev.instrs.extend(pad_instrs);
+        } else {
+            blocks.push(BlockLoweringWitness {
+                block_id: 9000 + blocks.len(),
+                region,
+                byte_offset: pad_start,
+                byte_len: added,
+                instrs: pad_instrs,
+            });
+        }
+    }
+    blocks.push(BlockLoweringWitness {
+        block_id,
+        region,
+        byte_offset: code.len(),
+        byte_len: 0,
+        instrs: Vec::new(),
+    });
+    *cur_block_idx = Some(blocks.len() - 1);
+}
+
 pub(crate) fn begin_witness_block(
     code: &mut Vec<u8>,
     blocks: &mut Vec<BlockLoweringWitness>,

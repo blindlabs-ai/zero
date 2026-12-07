@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+pub mod phi_compose;
 mod pool;
 mod scc_domains;
 mod waterfill;
@@ -19,6 +20,13 @@ pub use crate::cli::audit_fmt::{format_closed_loop_audit_report, has_crypto_name
 pub use budget::{
     compute_throughput_metrics, hot_bytes_for_candidate, is_crypto_or_ct_candidate,
     remap_secret_mask_for_batch_lift,
+};
+pub use phi_compose::{
+    DEFAULT_CALL_BOUNDARY_MC, ElemLayout, PHI_MAX_FUSED_GPRS, PHI_MAX_FUSED_VECS, PhiBudget,
+    PhiCostSummary, PhiDecision, PhiKernelSpec, PhiPlan, PhiPlanKind, PhiPolicy, PhiRejectReason,
+    PhiSubspace, check_phi_g1_disjoint, check_phi_g2_reg_spill, check_phi_g3_layout,
+    check_phi_g4_l1i_budget, compose_local, compose_local_plans, detect_function_elem_layout,
+    estimate_function_phi_kernel, select_phi_subspace,
 };
 pub use whole_module::{
     ModuleRewriteTrace, WholeModuleConfig, WholeModuleResult, WholeModuleTelemetry,

@@ -11,6 +11,7 @@ mod closed_loop;
 mod cost;
 mod gpr_plan;
 mod lower;
+mod lower_moves;
 mod lower_regions;
 mod lower_spill;
 pub mod monoid_avx2;
@@ -62,7 +63,7 @@ pub use vec_0d::{
 };
 
 use closed_loop::try_select_packed_simd_for_cpu;
-use lower_regions::lower_general_rvsdg;
+use lower_regions::lower_general_rvsdg_with_stack_scratch;
 pub(crate) use sgemm_detect::build_sgemm_f32_const_ir;
 
 fn check_reg_map(map: &RegMap) -> Result<(), DangerSignal> {
@@ -79,20 +80,46 @@ fn check_reg_map(map: &RegMap) -> Result<(), DangerSignal> {
     Ok(())
 }
 
+fn select_scalar_inner_with_scratch(
+    func: &Function,
+    safety: Option<&SafetyWitness>,
+    reg_map: Option<&RegMap>,
+    profile: ArchProfile,
+    allow_stack_scratch: bool,
+) -> Result<LoweredFunction, DangerSignal> {
+    func.validate()?;
+    if let Some(map) = reg_map {
+        check_reg_map(map)?;
+        return lower_general_rvsdg_with_stack_scratch(
+            func,
+            safety,
+            map,
+            profile,
+            allow_stack_scratch,
+        );
+    }
+    let owned_map = default_reg_map(func, profile)?;
+    check_reg_map(&owned_map)?;
+    lower_general_rvsdg_with_stack_scratch(func, safety, &owned_map, profile, allow_stack_scratch)
+}
+
 fn select_scalar_inner(
     func: &Function,
     safety: Option<&SafetyWitness>,
     reg_map: Option<&RegMap>,
     profile: ArchProfile,
 ) -> Result<LoweredFunction, DangerSignal> {
-    func.validate()?;
-    if let Some(map) = reg_map {
-        check_reg_map(map)?;
-        return lower_general_rvsdg(func, safety, map, profile);
-    }
-    let owned_map = default_reg_map(func, profile)?;
-    check_reg_map(&owned_map)?;
-    lower_general_rvsdg(func, safety, &owned_map, profile)
+    select_scalar_inner_with_scratch(func, safety, reg_map, profile, true)
+}
+
+/// Scalar instruction selection with `StackScratch` explicitly disabled (for negative knockouts).
+pub fn select_scalar_without_stack_scratch(
+    func: &Function,
+    safety: Option<&SafetyWitness>,
+    reg_map: Option<&RegMap>,
+    profile: ArchProfile,
+) -> Result<LoweredFunction, DangerSignal> {
+    select_scalar_inner_with_scratch(func, safety, reg_map, profile, false)
 }
 
 fn select_function_inner(

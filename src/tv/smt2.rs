@@ -2,9 +2,9 @@
 //! expression builder and deterministic Z3 subprocess oracle.
 
 use std::fmt;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::ir::{CmpKind, ElemTy, ValueDomain};
 
@@ -141,6 +141,18 @@ impl SmtBuilder {
         self.finish_define(prefix, expr, Some(bits))
     }
 
+    /// Defines a named boolean SSA binding (`declare-const ... Bool` + `assert (= ...)`).
+    pub fn define_bool(&mut self, prefix: &str, expr: &str) -> String {
+        match self.tactics.prepare_bool(expr) {
+            DefinePlan::Reuse(existing) => existing,
+            DefinePlan::Emit { canonical } => {
+                let name = self.emit_binding(prefix, "Bool", &canonical);
+                self.tactics.commit_bool(name.clone(), canonical);
+                name
+            }
+        }
+    }
+
     /// Declares an unconstrained symbolic array `(Array (_ BitVec 64) (_ BitVec 64))`.
     pub fn declare_array(&mut self, prefix: &str) -> String {
         self.uses_arrays = true;
@@ -166,6 +178,14 @@ impl SmtBuilder {
     #[must_use]
     pub fn normalize_term(&self, expr: &str, bits: Option<u16>) -> String {
         self.tactics.normalize_term(expr, bits)
+    }
+
+    pub(crate) fn declarations(&self) -> &[String] {
+        &self.declarations
+    }
+
+    pub(crate) fn assertions(&self) -> &[String] {
+        &self.assertions
     }
 
     /// Appends a boolean assertion to the script.
@@ -791,14 +811,138 @@ pub(crate) fn invoke_z3_with(z3_bin: &str, script: &str) -> Result<String, TvErr
             stderr.trim()
         )));
     }
-    if stdout.contains("(error ") || stderr.contains("(error ") {
+    sanitize_z3_output(stdout, &stderr)
+}
+
+fn is_z3_canceled_err(line: &str) -> bool {
+    let t = line.trim();
+    t == "(error \"tactic failed: canceled\")" || t == "(error \"canceled\")"
+}
+
+fn sanitize_z3_output(stdout: String, stderr: &str) -> Result<String, TvError> {
+    let has_other_err = |s: &str| {
+        s.lines()
+            .any(|l| l.contains("(error ") && !is_z3_canceled_err(l))
+    };
+    if has_other_err(&stdout) || has_other_err(stderr) {
         return Err(TvError::Z3Protocol(format!(
             "Z3 reported SMT-LIB2 error: stdout=`{}` stderr=`{}`",
             stdout.trim(),
             stderr.trim()
         )));
     }
-    Ok(stdout)
+    if !stdout.contains("(error ") {
+        return Ok(stdout);
+    }
+    let mut cleaned = String::with_capacity(stdout.len());
+    for line in stdout.lines() {
+        cleaned.push_str(if is_z3_canceled_err(line) {
+            "unknown"
+        } else {
+            line
+        });
+        cleaned.push('\n');
+    }
+    Ok(cleaned)
+}
+
+const Z3_DONE_MARKER: &str = "__Z3_DONE__";
+
+/// Persistent `z3 -smt2 -in` child process supporting `(reset)`-delimited queries
+/// without process-spawn overhead.
+pub(crate) struct Z3Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    queries: usize,
+}
+
+impl Z3Session {
+    pub(crate) fn spawn(z3_bin: &str) -> Result<Self, TvError> {
+        let mut child = Command::new(z3_bin)
+            .arg("-smt2")
+            .arg("-in")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| TvError::Z3Unavailable(format!("failed to spawn `{z3_bin}`: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TvError::Z3Protocol("missing stdin pipe".to_owned()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| TvError::Z3Protocol("missing stdout pipe".to_owned()))?;
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            queries: 0,
+        })
+    }
+
+    pub(crate) fn run_query(&mut self, script: &str) -> Result<String, TvError> {
+        self.exec_internal(script, true)
+    }
+
+    pub(crate) fn run_raw_no_reset(&mut self, script: &str) -> Result<String, TvError> {
+        self.exec_internal(script, false)
+    }
+
+    fn exec_internal(&mut self, script: &str, reset: bool) -> Result<String, TvError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| TvError::Z3Protocol("Z3 session closed".to_owned()))?;
+        if reset && self.queries > 0 {
+            stdin
+                .write_all(b"(reset)\n")
+                .map_err(|e| TvError::Z3Protocol(format!("failed writing Z3 reset: {e}")))?;
+        }
+        self.queries += 1;
+        stdin
+            .write_all(script.as_bytes())
+            .and_then(|()| {
+                if !script.ends_with('\n') {
+                    stdin.write_all(b"\n")?;
+                }
+                stdin.write_all(b"(echo \"__Z3_DONE__\")\n")?;
+                stdin.flush()
+            })
+            .map_err(|e| TvError::Z3Protocol(format!("failed writing Z3 query: {e}")))?;
+
+        let mut out = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| TvError::Z3Protocol(format!("failed reading Z3 stdout: {e}")))?;
+            if n == 0 {
+                return Err(TvError::Z3Protocol(format!(
+                    "Z3 session exited unexpectedly (partial output: `{}`)",
+                    out.trim()
+                )));
+            }
+            if line.trim() == Z3_DONE_MARKER {
+                break;
+            }
+            out.push_str(&line);
+        }
+        sanitize_z3_output(out, "")
+    }
+}
+
+impl Drop for Z3Session {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.wait();
+        }
+    }
 }
 
 /// Runs `(check-sat)` on `body` using `ZERO_TV_Z3` or `resolve_z3_executable()`,
@@ -821,48 +965,38 @@ fn check_sat_cmd_for_body(body: &str, simd_bv: bool) -> String {
     check_sat_tactic_cmd(body, extract_timeout_ms(body), simd_bv)
 }
 
-pub(crate) fn probe_unsat(z3_path: Option<&Path>, body: &str) -> Option<bool> {
-    let z3_bin = resolve_z3_bin(z3_path).ok()?;
-    let prepared = crate::tv::smt2_prune::prune_and_ackermannize(body);
-    let check_cmd = check_sat_cmd_for_body(&prepared, false);
-    let script = format!("{prepared}{check_cmd}");
-    let stdout = invoke_z3_with(&z3_bin, &script).ok()?;
-    match stdout.lines().next().map(str::trim) {
-        Some("unsat") => Some(true),
-        Some("sat") => Some(false),
-        _ => None,
-    }
-}
-
 /// Runs `(check-sat)` on `body` against an explicit Z3 binary path or command name,
 /// and extracts `(get-model)` when `sat`.
 pub fn run_z3_query_with(z3_bin: &str, body: &str) -> Result<TvVerdict, TvError> {
     run_z3_query_with_mode(z3_bin, body, false)
 }
 
-fn fetch_z3_model(z3_bin: &str, prepared: &str, check_cmd: &str) -> Result<TvVerdict, TvError> {
-    let out = invoke_z3_with(z3_bin, &format!("{prepared}{check_cmd}(get-model)\n"))?;
-    let body = out.strip_prefix("sat").unwrap_or(&out).trim().to_owned();
-    if body.is_empty() {
-        Err(TvError::Z3Protocol(
-            "Z3 returned sat without a model".to_owned(),
-        ))
-    } else {
-        Ok(TvVerdict::Counterexample(body))
-    }
-}
-
 fn run_z3_query_with_mode(z3_bin: &str, body: &str, simd_bv: bool) -> Result<TvVerdict, TvError> {
     let prepared = crate::tv::smt2_prune::prune_and_ackermannize(body);
     let check_cmd = check_sat_cmd_for_body(&prepared, simd_bv);
-    let stdout = invoke_z3_with(
-        z3_bin,
-        &format!("{prepared}{check_cmd}(get-info :reason-unknown)\n"),
-    )?;
+    let mut sess = Z3Session::spawn(z3_bin)?;
+    let stdout = sess.run_raw_no_reset(&format!("{prepared}{check_cmd}"))?;
     match stdout.lines().next().map(str::trim).unwrap_or("") {
         "unsat" => Ok(TvVerdict::ProvenEquivalent),
-        "sat" => fetch_z3_model(z3_bin, &prepared, &check_cmd),
-        "unknown" => Ok(TvVerdict::Unknown(stdout.trim().to_owned())),
+        "sat" => {
+            let model = sess.run_raw_no_reset("(get-model)\n")?;
+            let trimmed = model.trim().to_owned();
+            if trimmed.is_empty() {
+                Err(TvError::Z3Protocol(
+                    "Z3 returned sat without a model".to_owned(),
+                ))
+            } else {
+                Ok(TvVerdict::Counterexample(trimmed))
+            }
+        }
+        "unknown" => {
+            let reason = sess
+                .run_raw_no_reset("(get-info :reason-unknown)\n")
+                .unwrap_or_default();
+            Ok(TvVerdict::Unknown(
+                format!("unknown {}", reason.trim()).trim().to_owned(),
+            ))
+        }
         other => Err(TvError::Z3Protocol(format!(
             "unexpected Z3 status `{other}` (full output: `{}`)",
             stdout.trim()
@@ -918,15 +1052,7 @@ fn run_z3_slices_with_mode(
         )));
     }
     if let Some(i) = statuses.iter().position(|s| *s == "sat") {
-        let prepared = crate::tv::smt2_prune::prune_and_ackermannize(&format!(
-            "{body}(assert {})\n",
-            slices[i]
-        ));
-        return fetch_z3_model(
-            z3_bin,
-            &prepared,
-            &check_sat_cmd_for_body(&prepared, simd_bv),
-        );
+        return run_z3_query_with_mode(z3_bin, &format!("{body}(assert {})\n", slices[i]), simd_bv);
     }
     if let Some(i) = statuses.iter().position(|s| *s == "unknown") {
         return Ok(TvVerdict::Unknown(format!("slice {i}: unknown")));

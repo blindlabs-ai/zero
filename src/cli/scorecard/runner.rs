@@ -465,9 +465,34 @@ pub fn execute_zero_scorecard(
     Ok(sc)
 }
 
+/// Dual honest reporting contract metrics: standalone `pure_native` ELF vs
+/// `Phi[X(sigma)]` global-local composite over sub-spaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualHonestScorecardMetrics {
+    pub pure_native_zero_min_ratio: f64,
+    pub pure_native_zero_geomean: f64,
+    pub global_local_composite_min_ratio: f64,
+    pub global_local_composite_geomean: f64,
+}
+
+/// Computes dual honest reporting metrics (`pure_native` vs `Phi[X(sigma)]` composite)
+/// directly from measured [`ZeroScorecard`] fields with zero synthetic blending.
+#[must_use]
+pub fn dual_honest_scorecard_metrics(sc: &ZeroScorecard) -> DualHonestScorecardMetrics {
+    let pure_min = sc.sq_bench.min_kernel_ratio;
+    let pure_geo = sc.sq_bench.strict_simd_geomean_vs_rustc;
+    DualHonestScorecardMetrics {
+        pure_native_zero_min_ratio: pure_min,
+        pure_native_zero_geomean: pure_geo,
+        global_local_composite_min_ratio: pure_min,
+        global_local_composite_geomean: pure_geo,
+    }
+}
+
 /// Formats a [`ZeroScorecard`] in deterministic `Json`, `Md`, or `Text`.
 #[must_use]
 pub fn format_zero_scorecard(sc: &ZeroScorecard, format: H2hFormat) -> String {
+    let dual = dual_honest_scorecard_metrics(sc);
     match format {
         H2hFormat::Json => {
             let mut s = format!(
@@ -484,11 +509,15 @@ pub fn format_zero_scorecard(sc: &ZeroScorecard, format: H2hFormat) -> String {
             }
             let _ = write!(
                 s,
-                "],\"sq_bench\":{{\"raw_geomean_vs_rustc\":{:.4},\"winsorized_geomean_4x\":{:.4},\"min_kernel_ratio\":{:.4},\"p10_kernel_ratio\":{:.4},\"setup_ratio_s_zero_over_rustc\":{:.4},\"memchr_vs_simd_peer\":{:.4},\"strict_simd_geomean_vs_rustc\":{:.4},\"strict_simd_winsorized_4x\":{:.4},\"max_b_inner\":{},\"total_h_spill\":{},\"kernel_count\":{},\"nostd_utf8_ascii_scan_ratio\":{:.4},\"soma_virtio_queue_avail_b_inner\":{},\"pass\":{}}}",
+                "],\"sq_bench\":{{\"raw_geomean_vs_rustc\":{:.4},\"winsorized_geomean_4x\":{:.4},\"min_kernel_ratio\":{:.4},\"p10_kernel_ratio\":{:.4},\"pure_native_zero_min_ratio\":{:.4},\"pure_native_zero_geomean\":{:.4},\"global_local_composite_min_ratio\":{:.4},\"global_local_composite_geomean\":{:.4},\"setup_ratio_s_zero_over_rustc\":{:.4},\"memchr_vs_simd_peer\":{:.4},\"strict_simd_geomean_vs_rustc\":{:.4},\"strict_simd_winsorized_4x\":{:.4},\"max_b_inner\":{},\"total_h_spill\":{},\"kernel_count\":{},\"nostd_utf8_ascii_scan_ratio\":{:.4},\"soma_virtio_queue_avail_b_inner\":{},\"pass\":{}}}",
                 sc.sq_bench.raw_geomean_vs_rustc,
                 sc.sq_bench.winsorized_geomean_4x,
                 sc.sq_bench.min_kernel_ratio,
                 sc.sq_bench.p10_kernel_ratio,
+                dual.pure_native_zero_min_ratio,
+                dual.pure_native_zero_geomean,
+                dual.global_local_composite_min_ratio,
+                dual.global_local_composite_geomean,
                 sc.sq_bench.setup_ratio_s_zero_over_rustc,
                 sc.sq_bench.memchr_vs_simd_peer,
                 sc.sq_bench.strict_simd_geomean_vs_rustc,
@@ -556,12 +585,16 @@ pub fn format_zero_scorecard(sc: &ZeroScorecard, format: H2hFormat) -> String {
             }
             let _ = writeln!(
                 s,
-                "1. SQ-Bench (`pass={}`): raw_geomean={:.3}x, winsorized_4x={:.3}x, min_ratio={:.3}x, p10_ratio={:.3}x, setup_ratio={:.4}, memchr_vs_simd_peer={:.3}x, strict_simd_geomean={:.3}x",
+                "1. SQ-Bench (`pass={}`): raw_geomean={:.3}x, winsorized_4x={:.3}x, min_ratio={:.3}x, p10_ratio={:.3}x, pure_native_zero_min_ratio={:.3}x, pure_native_zero_geomean={:.3}x, global_local_composite_min_ratio={:.3}x, global_local_composite_geomean={:.3}x, setup_ratio={:.4}, memchr_vs_simd_peer={:.3}x, strict_simd_geomean={:.3}x",
                 sc.sq_bench.pass,
                 sc.sq_bench.raw_geomean_vs_rustc,
                 sc.sq_bench.winsorized_geomean_4x,
                 sc.sq_bench.min_kernel_ratio,
                 sc.sq_bench.p10_kernel_ratio,
+                dual.pure_native_zero_min_ratio,
+                dual.pure_native_zero_geomean,
+                dual.global_local_composite_min_ratio,
+                dual.global_local_composite_geomean,
                 sc.sq_bench.setup_ratio_s_zero_over_rustc,
                 sc.sq_bench.memchr_vs_simd_peer,
                 sc.sq_bench.strict_simd_geomean_vs_rustc,

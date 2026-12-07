@@ -7,14 +7,14 @@
 //! forwarding false aliasing. Any aliasing hazard or `ymm` register exhaustion
 //! fails closed to standard interleaved `LOAD(c) -> ALU(c) -> STORE(c)` emission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    AluKind, BufAccess, EffectAccess, ElemTy, Function, MemSliceToken, NodeId, Op, PhysReg, RegMap,
-    SafetyWitness, effects_commute, node_slice_token,
+    AluKind, BufAccess, EffectAccess, ElemTy, Function, MachineOperand, MemSliceToken, NodeId, Op,
+    PhysReg, RegClass, RegMap, SafetyWitness, effects_commute, node_slice_token,
 };
 
-use super::super::patterns::LoweredBlock;
+use super::super::patterns::{LoweredBlock, LoweredOp, op_to_alu};
 use super::super::simd_loop_emit::{emit_non_load_dag_node, emit_stride2_stores};
 use super::{
     CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_VEC, REDUCE_TMP0, StoreSpec,
@@ -354,6 +354,82 @@ fn compute_body_last_use(env: &LoopEmitCtx<'_>) -> BTreeMap<NodeId, usize> {
     last_use
 }
 
+fn collect_folded_mem_loads(
+    env: &LoopEmitCtx<'_>,
+    lane_bytes: i32,
+) -> (BTreeMap<NodeId, (NodeId, NodeId)>, BTreeSet<NodeId>) {
+    let (func, plan) = (env.func, env.plan);
+    let mut folded_alu = BTreeMap::new();
+    let mut folded_loads = BTreeSet::new();
+    if plan.elem_ty.is_float() {
+        return (folded_alu, folded_loads);
+    }
+    let mut use_count: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut ops = Vec::new();
+    for &nid in &plan.body_eval_order {
+        ops.clear();
+        func.nodes[nid].op.operands(&mut ops);
+        for &op_id in &ops {
+            *use_count.entry(op_id).or_default() += 1;
+        }
+    }
+    if let LoopKind::Map { stores, .. } = &plan.kind {
+        for st in stores {
+            *use_count.entry(st.val_node).or_default() += 1;
+        }
+    }
+    let max_chunk_disp = ((plan.unroll_factor.saturating_sub(1)) as i32).saturating_mul(lane_bytes);
+    let can_fold = |op_nid: NodeId, folded: &BTreeSet<NodeId>| -> bool {
+        let Some((load_nid, buf, false)) = load_source_node(func, plan.elem_ty, op_nid) else {
+            return false;
+        };
+        if load_nid != op_nid
+            || folded.contains(&op_nid)
+            || use_count.get(&op_nid).copied().unwrap_or(0) != 1
+            || buf == u8::MAX
+            || eff_load_buf(env.spec, plan, load_nid, buf) != buf
+        {
+            return false;
+        }
+        let Some(bdecl) = func.bufs.get(usize::from(buf)) else {
+            return false;
+        };
+        if bdecl.access != BufAccess::ReadOnly || bdecl.elem_ty.bytes() != plan.elem_ty.bytes() {
+            return false;
+        }
+        let base_ok = env
+            .map
+            .buf_regs
+            .get(&buf)
+            .is_some_and(|r| r.class == RegClass::Gpr && r.index != 9 && r.index < 14);
+        let extra = env
+            .spec
+            .load_byte_offsets
+            .get(&load_nid)
+            .copied()
+            .unwrap_or(0);
+        base_ok && extra >= 0 && max_chunk_disp.checked_add(extra).is_some()
+    };
+    for &nid in &plan.body_eval_order {
+        let (a, b) = match func.nodes[nid].op {
+            Op::BitXor(a, b) | Op::BitOr(a, b) | Op::BitAnd(a, b) => (a, b),
+            Op::Add(a, b) if plan.class == super::SelectedClass::VecI32x8 => (a, b),
+            _ => continue,
+        };
+        if a == b {
+            continue;
+        }
+        if can_fold(b, &folded_loads) {
+            folded_loads.insert(b);
+            folded_alu.insert(nid, (a, b));
+        } else if can_fold(a, &folded_loads) {
+            folded_loads.insert(a);
+            folded_alu.insert(nid, (b, a));
+        }
+    }
+    (folded_alu, folded_loads)
+}
+
 fn try_emit_lcs_map_batch(
     env: &LoopEmitCtx<'_>,
     blk: &mut LoweredBlock,
@@ -366,10 +442,13 @@ fn try_emit_lcs_map_batch(
     let (func, plan) = (env.func, env.plan);
     let k = plan.unroll_factor;
     let safe_cap = safe_vec_cap(&plan.kind);
+    let (folded_alu, folded_loads) = collect_folded_mem_loads(env, lane_bytes);
     let load_count = plan
         .body_eval_order
         .iter()
-        .filter(|&&nid| load_source_node(func, plan.elem_ty, nid).is_some())
+        .filter(|&&nid| {
+            !folded_loads.contains(&nid) && load_source_node(func, plan.elem_ty, nid).is_some()
+        })
         .count();
     let store_count = match &plan.kind {
         LoopKind::Map { stores, .. } => stores.len(),
@@ -398,15 +477,51 @@ fn try_emit_lcs_map_batch(
         for (c, regs) in chunk_regs.iter_mut().enumerate() {
             let disp = (c as i32) * lane_bytes;
             for &nid in &plan.body_eval_order {
-                if load_source_node(func, plan.elem_ty, nid).is_some() {
+                if !folded_loads.contains(&nid)
+                    && load_source_node(func, plan.elem_ty, nid).is_some()
+                {
                     let dst = emit_load_dag_node(env, &mut scratch_blk, disp, nid, &mut alloc)?;
                     regs.insert(nid, dst);
                 }
             }
         }
-        for regs in &mut chunk_regs {
+        for (c, regs) in chunk_regs.iter_mut().enumerate() {
+            let disp = (c as i32) * lane_bytes;
             for (step, &nid) in plan.body_eval_order.iter().enumerate() {
-                if load_source_node(func, plan.elem_ty, nid).is_none() {
+                if let Some(&(other_nid, load_nid)) = folded_alu.get(&nid) {
+                    let dst = alloc.alloc()?;
+                    let vl = resolve_vec_operand(env.spec, plan, other_nid, regs)?;
+                    let Op::Load { buf, .. } = func.nodes[load_nid].op else {
+                        return None;
+                    };
+                    let extra = env
+                        .spec
+                        .load_byte_offsets
+                        .get(&load_nid)
+                        .copied()
+                        .unwrap_or(0);
+                    let mem_disp = disp.checked_add(extra).filter(|&d| d >= 0)?;
+                    let (ak, _, _) = op_to_alu(&func.nodes[nid].op)?;
+                    scratch_blk.emit(
+                        LoweredOp::Alu {
+                            kind: ak,
+                            dst,
+                            lhs: vl,
+                            rhs: MachineOperand::Mem {
+                                buf,
+                                index: Some(plan.r_idx),
+                                disp: mem_disp,
+                                elem_bytes: plan.elem_ty.bytes(),
+                            },
+                            elem_ty: plan.elem_ty,
+                        },
+                        plan.class,
+                        None,
+                    );
+                    regs.insert(nid, dst);
+                } else if !folded_loads.contains(&nid)
+                    && load_source_node(func, plan.elem_ty, nid).is_none()
+                {
                     emit_non_load_dag_node(env, &mut scratch_blk, nid, regs, &mut alloc)?;
                 }
                 let candidates: Vec<PhysReg> = regs.values().copied().collect();

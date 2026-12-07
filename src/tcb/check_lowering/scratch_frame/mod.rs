@@ -11,7 +11,7 @@ pub(super) const NUM_LOGICAL_GPRS: usize = 14;
 pub(super) use check::check_scratch_frame;
 pub(in crate::tcb::check_lowering) use decode::{
     check_prefetch_t0_slice, decode_modrm_sib_disp, decode_prefetch_t0_regs, is_prefetch_t0_bytes,
-    scan_legacy_rex,
+    is_x86_multibyte_nop, scan_legacy_rex,
 };
 
 /// Inverse of `X86_GPR_TABLE` in `zero-asm`: maps hardware x86-64 GPR encoding `0..15`

@@ -387,13 +387,39 @@ pub(crate) fn setup_abi_and_pools(
         }
     }
 
-    let needs_parallel_scratch = func.regions.iter().any(|r| {
-        matches!(
-            r.kind,
-            RegionKind::ThetaBody { .. } | RegionKind::GammaBranch { .. }
-        )
+    let has_theta_gpr_cycle_risk = func.regions.iter().any(|r| {
+        if !matches!(r.kind, RegionKind::ThetaBody { .. }) {
+            return false;
+        }
+        let non_inv_gprs = r
+            .arguments
+            .iter()
+            .enumerate()
+            .filter(|&(slot, &arg_id)| {
+                node_reg_class(func, arg_id) == Some(RegClass::Gpr)
+                    && r.results.get(slot + 1) != Some(&arg_id)
+            })
+            .count();
+        non_inv_gprs >= 2
     });
-
+    let has_gamma_gpr_cycle_risk = func.nodes.iter().any(|n| {
+        if let Op::Gamma {
+            inputs, output_tys, ..
+        } = &n.op
+        {
+            let gpr_in = inputs
+                .iter()
+                .filter(|&&id| node_reg_class(func, id) == Some(RegClass::Gpr))
+                .count();
+            let gpr_out = output_tys
+                .iter()
+                .filter(|ty| !ty.is_mem_token() && **ty != ElemTy::F32)
+                .count();
+            gpr_in >= 2 || gpr_out >= 2
+        } else {
+            false
+        }
+    });
     let mut gpr_pool: Vec<PhysReg> = gpr_pool_full
         .iter()
         .copied()
@@ -406,7 +432,8 @@ pub(crate) fn setup_abi_and_pools(
     } else {
         0
     };
-    let need_s0 = needs_parallel_scratch || required_host_scratches >= 1;
+    let need_s0 =
+        has_theta_gpr_cycle_risk || has_gamma_gpr_cycle_risk || required_host_scratches >= 1;
 
     // Reserve scratch GPRs up front for Theta/Gamma cycle-breaking and HostEffect
     // non-register operand materialization so zero-asm never spuriously runs out.
@@ -428,7 +455,13 @@ pub(crate) fn setup_abi_and_pools(
     } else {
         None
     };
-    let scratch_vec = if needs_parallel_scratch && vec_pool.len() > 1 {
+    let needs_vec_scratch = func.regions.iter().any(|r| {
+        matches!(
+            r.kind,
+            RegionKind::ThetaBody { .. } | RegionKind::GammaBranch { .. }
+        )
+    });
+    let scratch_vec = if needs_vec_scratch && vec_pool.len() > 1 {
         vec_pool.pop()
     } else {
         vec_pool.last().copied()

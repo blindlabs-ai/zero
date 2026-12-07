@@ -256,8 +256,36 @@ pub fn good_shift_ext(x: u64, s: u32) -> u64 { external_call(); if s < 64 { x <<
     assert_5tier_conservation("spill_probe", &spill_rep);
     assert_eq!(spill_rep.tcb_compiled_fns, 1);
     let cert = &spill_rep.certs[0];
-    assert_eq!((cert.spill_count, cert.hot_spills), (0, 0));
-    assert!(cert.cold_spills > 0);
+    assert_eq!(
+        (cert.spill_count, cert.hot_spills, cert.cold_spills),
+        (0, 0, 0)
+    );
+    let mut clique_src = String::from(
+        "pub fn clique16_spill(xs: &mut [u64], k: u64) -> u64 {\n    if xs.len() >= 17 {\n",
+    );
+    for i in 0..16usize {
+        let _ = writeln!(
+            clique_src,
+            "        let v{i} = xs[{i}].wrapping_add(k ^ {});",
+            (i as u64) * 0x13 + 7
+        );
+    }
+    let _ = writeln!(clique_src, "        xs[16] = v0 ^ v15;");
+    let _ = writeln!(clique_src, "        let mut acc = v0;");
+    for i in 1..16usize {
+        let _ = writeln!(
+            clique_src,
+            "        acc = (acc.wrapping_add(v{i} ^ {})).wrapping_add(v{i} ^ (acc << 1));",
+            (i as u64) * 17 + 3
+        );
+    }
+    clique_src.push_str("        acc\n    } else {\n        0\n    }\n}\n");
+    let clique_rep = catalyze_source("clique16_probe.rs", &clique_src, &opts);
+    assert_5tier_conservation("clique16_probe", &clique_rep);
+    assert_eq!(clique_rep.tcb_compiled_fns, 1);
+    let ccert = &clique_rep.certs[0];
+    assert_eq!((ccert.spill_count, ccert.hot_spills), (0, 0));
+    assert!(ccert.cold_spills > 0);
     let mut big_fn =
         String::from("pub fn oversized_rvsdg(x: u64) -> u64 {\n    let mut acc = x;\n");
     for i in 0..170 {

@@ -391,3 +391,52 @@ pub(crate) fn bitmask_shift_guard(
 ) -> Option<NodeId> {
     func.bitmask_shift_guard(region, mem, shift_node, lhs_ty)
 }
+
+/// Emits Euclidean division or remainder (`div_euclid` / `rem_euclid`), coercing
+/// both operands to `ty` and preserving `guard` on emitted `Op::Div`/`Op::Rem` nodes.
+pub(crate) fn emit_euclid_div_rem(
+    f: &mut Function,
+    r: RegionId,
+    ty: ElemTy,
+    lhs_raw: NodeId,
+    rhs_raw: NodeId,
+    is_div: bool,
+    guard: Option<NodeId>,
+) -> NodeId {
+    let lhs = coerce_node(f, r, lhs_raw, ty);
+    let rhs = coerce_node(f, r, rhs_raw, ty);
+    let emit_guarded = |f: &mut Function, op: Op| -> NodeId {
+        let id = f.op(r, ty, op);
+        if let Some(g) = guard {
+            f.bind_guard_if_valid(r, id, g);
+        }
+        id
+    };
+    if ty.is_unsigned() || !ty.is_int() {
+        return emit_guarded(
+            f,
+            if is_div {
+                Op::Div(lhs, rhs)
+            } else {
+                Op::Rem(lhs, rhs)
+            },
+        );
+    }
+    let rem_id = emit_guarded(f, Op::Rem(lhs, rhs));
+    let zero = f.ci(r, ty, 0);
+    let r_neg = f.cmp(r, CmpKind::Lt, rem_id, zero);
+    let b_neg = f.cmp(r, CmpKind::Lt, rhs, zero);
+    if is_div {
+        let div_id = emit_guarded(f, Op::Div(lhs, rhs));
+        let one = f.ci(r, ty, 1);
+        let q_minus_1 = f.op(r, ty, Op::Sub(div_id, one));
+        let q_plus_1 = f.op(r, ty, Op::Add(div_id, one));
+        let adj = f.sel(r, ty, b_neg, q_plus_1, q_minus_1);
+        f.sel(r, ty, r_neg, adj, div_id)
+    } else {
+        let r_plus_b = f.op(r, ty, Op::Add(rem_id, rhs));
+        let r_minus_b = f.op(r, ty, Op::Sub(rem_id, rhs));
+        let adj = f.sel(r, ty, b_neg, r_minus_b, r_plus_b);
+        f.sel(r, ty, r_neg, adj, rem_id)
+    }
+}
