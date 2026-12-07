@@ -1046,6 +1046,13 @@ pub(super) fn emit_cyclic_runtime_small_loop(
             );
         }
     }
-    blocks[b_small_fin].jmp(b_epi_guard);
+    let (b_epi_hdr, b_exit) = (b_epi_guard + 1, b_epi_guard + 2);
+    let exit_cmp = if plan.cmp_kind == CmpKind::Lt {
+        CmpKind::Ge
+    } else {
+        CmpKind::Uge
+    };
+    blocks[b_small_fin].cbr_r(exit_cmp, plan.r_idx, plan.r_lim, b_exit);
+    blocks[b_small_fin].jmp(b_epi_hdr);
     b_small_pre
 }

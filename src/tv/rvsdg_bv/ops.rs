@@ -12,14 +12,52 @@ use crate::tv::smt2::{
 };
 
 use super::EncodeCtx;
+use crate::tv::smt2_fp_mem::{encode_ir_f32_cmp, encode_ir_f32_op};
 
 impl<'a> EncodeCtx<'a> {
     pub(super) fn encode_scalar_op(&mut self, node: &Node) -> Result<String, TvError> {
         let nid = node.id;
         let get = |id: NodeId| lookup_env(&self.env, id, nid);
+        if node.ty == ElemTy::F32
+            && matches!(
+                node.op,
+                Op::Add(..)
+                    | Op::Sub(..)
+                    | Op::Mul(..)
+                    | Op::Div(..)
+                    | Op::Fma(..)
+                    | Op::FSqrt(_)
+                    | Op::Neg(_)
+                    | Op::Abs(_)
+                    | Op::Min(..)
+                    | Op::Max(..)
+            )
+        {
+            let (a, b, c) = match &node.op {
+                Op::Add(a, b)
+                | Op::Sub(a, b)
+                | Op::Mul(a, b)
+                | Op::Div(a, b)
+                | Op::Min(a, b)
+                | Op::Max(a, b) => (get(*a)?, Some(get(*b)?), None),
+                Op::Fma(a, b, c) => (get(*a)?, Some(get(*b)?), Some(get(*c)?)),
+                Op::FSqrt(a) | Op::Neg(a) | Op::Abs(a) => (get(*a)?, None, None),
+                _ => unreachable!(),
+            };
+            return encode_ir_f32_op(
+                self.builder,
+                &self.prefix,
+                nid,
+                &node.op,
+                &a,
+                b.as_deref(),
+                c.as_deref(),
+            );
+        }
         match &node.op {
             Op::ConstInt(c) => Ok(bv_i64(*c, 64)),
-            Op::ConstF32(_) | Op::FSqrt(_) => Err(TvError::UnsupportedIr(format!(
+            Op::ConstF32(bits) => Ok(bv_u64(u64::from(*bits), 64)),
+            Op::FSqrt(_) => Err(TvError::UnsupportedIr(format!(
                 "floating-point op at node {nid} is outside QF_BV"
             ))),
             Op::MemInit
@@ -161,7 +199,13 @@ impl<'a> EncodeCtx<'a> {
             Op::Popcnt(a) => Ok(bv_popcnt64(self.builder, &get(*a)?)),
             Op::Tzcnt(a) => Ok(bv_tzcnt64(self.builder, &get(*a)?)),
             Op::Lzcnt(a) => Ok(bv_lzcnt64(self.builder, &get(*a)?)),
-            Op::Cmp(k, a, b) => Ok(bv_cmp_u64(*k, &get(*a)?, &get(*b)?)),
+            Op::Cmp(k, a, b) => {
+                if self.func.nodes[*a].ty == ElemTy::F32 {
+                    Ok(encode_ir_f32_cmp(self.builder, *k, &get(*a)?, &get(*b)?))
+                } else {
+                    Ok(bv_cmp_u64(*k, &get(*a)?, &get(*b)?))
+                }
+            }
             Op::Select { cond, t_val, f_val } => Ok(smt_ite(
                 &crate::tv::smt2::bvne(&get(*cond)?, &bv_u64(0, 64)),
                 &get(*t_val)?,
@@ -243,6 +287,12 @@ impl<'a> EncodeCtx<'a> {
 
     pub(super) fn eval_concrete_op(&self, node: &Node) -> Option<i64> {
         let c = |id: NodeId| self.concrete.get(&id).copied();
+        if node.ty.is_float() {
+            return match &node.op {
+                Op::ConstF32(bits) => Some(i64::from(*bits)),
+                _ => None,
+            };
+        }
         match &node.op {
             Op::ConstInt(v) => Some(*v),
             Op::SliceLen(buf) => self
@@ -313,6 +363,9 @@ impl<'a> EncodeCtx<'a> {
                 Some(va.max(vb) as i64)
             }
             Op::Cmp(k, a, b) => {
+                if self.func.nodes[*a].ty.is_float() {
+                    return None;
+                }
                 let (x, y) = (c(*a)?, c(*b)?);
                 let hit = match k {
                     CmpKind::Eq => x == y,

@@ -440,3 +440,36 @@ pub(crate) fn emit_euclid_div_rem(
         f.sel(r, ty, r_neg, adj, rem_id)
     }
 }
+
+/// Lowers IEEE-754 `f32`/`f64` `min`/`max` matching Rust (`minNum`/`maxNum`: `NaN` on LHS picks RHS, `(-0.0, +0.0)` preserves LHS).
+pub(super) fn emit_float_minmax(
+    func: &mut Function,
+    reg: RegionId,
+    a: NodeId,
+    b: NodeId,
+    ty: ElemTy,
+    is_min: bool,
+) -> NodeId {
+    let cmp_k = if is_min { CmpKind::Lt } else { CmpKind::Gt };
+    let ord = func.op(reg, ElemTy::Bool, Op::Cmp(cmp_k, b, a));
+    let nan = func.op(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ne, a, a));
+    let pick_b = func.op(reg, ElemTy::Bool, Op::BitOr(ord, nan));
+    func.sel(reg, ty, pick_b, b, a)
+}
+
+/// Lowers IEEE-754 `f32`/`f64` `clamp(x, lo, hi)` matching Rust (`NaN` input propagates `NaN`, `-0.0` vs `+0.0` preserves `x`).
+pub(super) fn emit_float_clamp(
+    func: &mut Function,
+    reg: RegionId,
+    x: NodeId,
+    lo: NodeId,
+    hi: NodeId,
+    ty: ElemTy,
+) -> NodeId {
+    [(CmpKind::Gt, hi), (CmpKind::Lt, lo)]
+        .into_iter()
+        .fold(x, |acc, (k, bound)| {
+            let cond = func.cmp(reg, k, x, bound);
+            func.sel(reg, ty, cond, bound, acc)
+        })
+}

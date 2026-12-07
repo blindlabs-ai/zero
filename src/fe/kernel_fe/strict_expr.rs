@@ -349,6 +349,12 @@ impl<'a> Lowerer<'a> {
                 self.func.coerce(reg, args[0], rty),
                 self.func.coerce(reg, args[1], rty),
             );
+            if rty.is_float() {
+                return Ok(ExprVal::Scalar(
+                    super::shared::emit_float_clamp(self.func, reg, rn, lo, hi, rty),
+                    rty,
+                ));
+            }
             let clamped = self.min_or_max(reg, rn, lo, rty, false);
             return Ok(ExprVal::Scalar(
                 self.min_or_max(reg, clamped, hi, rty, true),
@@ -401,21 +407,7 @@ impl<'a> Lowerer<'a> {
         is_min: bool,
     ) -> NodeId {
         if ty.is_float() {
-            let ck = if is_min {
-                crate::ir::CmpKind::Lt
-            } else {
-                crate::ir::CmpKind::Gt
-            };
-            let cond = self.push(reg, ElemTy::Bool, Op::Cmp(ck, a, b));
-            return self.push(
-                reg,
-                ty,
-                Op::Select {
-                    cond,
-                    t_val: a,
-                    f_val: b,
-                },
-            );
+            return super::shared::emit_float_minmax(self.func, reg, a, b, ty, is_min);
         }
         self.push(reg, ty, if is_min { Op::Min(a, b) } else { Op::Max(a, b) })
     }

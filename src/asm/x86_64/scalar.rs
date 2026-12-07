@@ -280,6 +280,7 @@ impl X86Builder {
                     let total = usize::from(*vec_lanes) * usize::from(elem_ty.bytes());
                     if matches!(instr.class, SelectedClass::VecF32x16)
                         || (*elem_ty == ElemTy::F32 && matches!(total, 4 | 16 | 32))
+                        || total == 4
                     {
                         self.emit_f32_vec_mem(
                             0x10,
@@ -339,6 +340,7 @@ impl X86Builder {
                     let total = usize::from(*vec_lanes) * usize::from(elem_ty.bytes());
                     if matches!(instr.class, SelectedClass::VecF32x16)
                         || (*elem_ty == ElemTy::F32 && matches!(total, 4 | 16 | 32))
+                        || total == 4
                     {
                         self.emit_f32_vec_mem(
                             0x11,
@@ -542,6 +544,23 @@ impl X86Builder {
                     }
                     self.op_rr2(true, 0x0F, 0x45, d, t, &wop, sn);
                 }
+            }
+            LoweredOp::Cast { dst, src, to, .. }
+                if src.class == RegClass::Vec && dst.class == RegClass::Gpr =>
+            {
+                let w = u8::from(matches!(to, ElemTy::I64 | ElemTy::U64));
+                self.emit_vex_rrr(
+                    1,
+                    1,
+                    0,
+                    w,
+                    0x7E,
+                    map_vec(*src, self.max_vecs),
+                    0,
+                    map_gpr(*dst),
+                    wop,
+                    sn,
+                );
             }
             LoweredOp::Cast {
                 dst, src, from, to, ..

@@ -366,7 +366,23 @@ impl<'a> GeneralLowerCtx<'a> {
     ) -> Result<usize, DangerSignal> {
         {
             let node = &self.func.nodes[nid];
-            let class = class_for_elem(node.ty);
+            let mut class = class_for_elem(node.ty);
+            if self.map.peak_vecs > 0
+                && !node.ty.is_float()
+                && !self.is_spilled(nid)
+                && self
+                    .map
+                    .assignments
+                    .get(&nid)
+                    .or_else(|| self.project_vals.get(&nid))
+                    .is_some_and(|r| r.class == crate::ir::RegClass::Vec)
+            {
+                class = match node.ty {
+                    ElemTy::U32 | ElemTy::I32 => SelectedClass::VecI32x8,
+                    ElemTy::U64 | ElemTy::I64 => SelectedClass::VecI64x4,
+                    _ => class,
+                };
+            }
             let is_folded_const = self.const_vals.get(nid).copied().flatten().is_some()
                 && !self.map.assignments.contains_key(&nid)
                 && !self.is_spilled(nid)

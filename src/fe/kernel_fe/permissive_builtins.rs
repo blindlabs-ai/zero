@@ -91,10 +91,41 @@ impl<'a> PermLowerer<'a> {
             }
             "abs" => Some((Op::Abs(rn), rty)),
             "min" if !arg_nodes.is_empty() => {
-                Some((Op::Min(rn, self.coerce(reg, a0(0), rty)), rty))
+                let b = self.coerce(reg, a0(0), rty);
+                if rty.is_float() {
+                    return Some(PVal::Scalar(
+                        crate::fe::kernel_fe::shared::emit_float_minmax(
+                            self.func, reg, rn, b, rty, true,
+                        ),
+                        rty,
+                    ));
+                }
+                Some((Op::Min(rn, b), rty))
             }
             "max" if !arg_nodes.is_empty() => {
-                Some((Op::Max(rn, self.coerce(reg, a0(0), rty)), rty))
+                let b = self.coerce(reg, a0(0), rty);
+                if rty.is_float() {
+                    return Some(PVal::Scalar(
+                        crate::fe::kernel_fe::shared::emit_float_minmax(
+                            self.func, reg, rn, b, rty, false,
+                        ),
+                        rty,
+                    ));
+                }
+                Some((Op::Max(rn, b), rty))
+            }
+            "clamp" if arg_nodes.len() >= 2 => {
+                let (lo, hi) = (self.coerce(reg, a0(0), rty), self.coerce(reg, a0(1), rty));
+                if rty.is_float() {
+                    return Some(PVal::Scalar(
+                        crate::fe::kernel_fe::shared::emit_float_clamp(
+                            self.func, reg, rn, lo, hi, rty,
+                        ),
+                        rty,
+                    ));
+                }
+                let lo_c = self.push(reg, rty, Op::Max(rn, lo));
+                Some((Op::Min(lo_c, hi), rty))
             }
             "count_ones" => Some((Op::Popcnt(rn), ElemTy::U32)),
             "trailing_zeros" => Some((Op::Tzcnt(rn), ElemTy::U32)),

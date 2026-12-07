@@ -24,7 +24,7 @@ use crate::tv::rvsdg_bv::{
     allocate_shared_inputs, encode_function_bv_bounded_with_partition,
 };
 use crate::tv::smt2::{
-    SmtBuilder, TvError, TvVerdict, bv_u64, bveq, bvne, smt_and, smt_ite, smt_not, smt_or,
+    SmtBuilder, TvError, TvVerdict, bv_u64, bveq, bvne, extract, smt_and, smt_ite, smt_not, smt_or,
     zero_extend,
 };
 
@@ -37,7 +37,7 @@ pub(crate) const RDI: u8 = 7;
 pub(crate) const RSI: u8 = 6;
 pub(crate) const R8: u8 = 8;
 pub(crate) const R9: u8 = 9;
-const X86_ABI_ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+pub(crate) const X86_ABI_ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 
 /// Maximum concrete backward-edge unrolling iterations per loop back-edge.
 pub const DEFAULT_BYTE_MAX_UNROLL: usize = DEFAULT_MAX_THETA_UNROLL;
@@ -154,8 +154,8 @@ impl FlagsState {
             0x7 => smt_not(&smt_or(&[self.cf.clone(), self.zf.clone()])),
             0x8 => self.sf.clone(),
             0x9 => smt_not(&self.sf),
-            0xA => "false".to_owned(),
-            0xB => "true".to_owned(),
+            0xA => smt_and(&[self.zf.clone(), self.cf.clone()]),
+            0xB => smt_not(&smt_and(&[self.zf.clone(), self.cf.clone()])),
             0xC => bvne(&self.sf, &self.of),
             0xD => bveq(&self.sf, &self.of),
             0xE => smt_or(&[self.zf.clone(), bvne(&self.sf, &self.of)]),
@@ -172,8 +172,8 @@ impl FlagsState {
             0x7 => Some(!(self.conc_cf? || self.conc_zf?)),
             0x8 => self.conc_sf,
             0x9 => self.conc_sf.map(|v| !v),
-            0xA => Some(false),
-            0xB => Some(true),
+            0xA => Some(self.conc_zf? && self.conc_cf?),
+            0xB => Some(!(self.conc_zf? && self.conc_cf?)),
             0xC => Some(self.conc_sf? != self.conc_of?),
             0xD => Some(self.conc_sf? == self.conc_of?),
             0xE => Some(self.conc_zf? || (self.conc_sf? != self.conc_of?)),
@@ -194,6 +194,7 @@ pub(super) struct ExecState {
     pub vec_stack: BTreeMap<i64, String>,
     pub mems: Vec<String>,
     pub store_slots: StoreSlots,
+    pub back_edge_counts: BTreeMap<usize, usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -564,7 +565,12 @@ pub(crate) enum X86Op {
         rm: RmOperand,
         l: u8,
     },
+    VexFp(crate::tv::smt2_fp_mem::VexFpOp),
     Evex(decode_evex::EvexOp),
+}
+
+pub(crate) fn decode_one_insn(bytes: &[u8], pc: usize) -> Result<DecodedInsn, TvError> {
+    decode::decode_insn(bytes, pc)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -746,6 +752,15 @@ fn merge_exec_states(
         };
         zmms.insert(zreg, v);
     }
+    let mut back_edge_counts = first.back_edge_counts.clone();
+    for (_, st) in &arms[1..] {
+        for (&target, &cnt) in &st.back_edge_counts {
+            let entry = back_edge_counts.entry(target).or_insert(0);
+            if cnt > *entry {
+                *entry = cnt;
+            }
+        }
+    }
     Ok(ExecState {
         regs,
         ymms,
@@ -756,6 +771,7 @@ fn merge_exec_states(
         vec_stack,
         mems,
         store_slots,
+        back_edge_counts,
     })
 }
 
@@ -765,6 +781,9 @@ fn init_exec_state(
     equiv: &EquivWitness,
     inputs: &SharedBvInputs,
 ) -> Result<ExecState, TvError> {
+    if ir.nodes.iter().any(|n| n.ty == ElemTy::F32) || ir.return_tys.contains(&ElemTy::F32) {
+        builder.mark_uses_fp();
+    }
     let mut regs_vec = Vec::with_capacity(16);
     for r in 0..16 {
         let sym = builder.declare_bv(&format!("byte_init_r{r}"), 64);
@@ -808,8 +827,10 @@ fn init_exec_state(
         }
     }
 
+    let mut ymms: [String; 16] =
+        std::array::from_fn(|r| builder.declare_bv(&format!("byte_init_ymm{r}"), 256));
     let root = &ir.regions[ir.root_region];
-    let mut s_idx = 0usize;
+    let (mut s_idx, mut xmm_idx) = (0usize, 0usize);
     for (idx, &arg_id) in root.arguments.iter().enumerate() {
         let node = &ir.nodes[arg_id];
         let is_buf = ir.params.get(idx).and_then(|p| p.buf).is_some() || node.ty.is_mem_token();
@@ -821,6 +842,21 @@ fn init_exec_state(
             .get(s_idx)
             .cloned()
             .ok_or_else(|| TvError::InvalidIr("missing scalar input".to_owned()))?;
+        if node.ty == ElemTy::F32 {
+            if xmm_idx >= 8 {
+                return Err(TvError::UnsupportedIr(
+                    "more than 8 scalar f32 arguments unsupported".to_owned(),
+                ));
+            }
+            ymms[xmm_idx] = builder.define_bv(
+                &format!("byte_init_xmm{xmm_idx}"),
+                256,
+                &zero_extend(224, &extract(31, 0, &sym)),
+            );
+            xmm_idx += 1;
+            s_idx += 1;
+            continue;
+        }
         let mut dom = node.ty.natural_domain();
         if let Some(p) = ir.params.get(idx) {
             dom = dom.meet(p.domain);
@@ -844,8 +880,6 @@ fn init_exec_state(
     }
 
     let regs: [RegVal; 16] = regs_vec.try_into().expect("16 GPRs");
-    let ymms: [String; 16] =
-        std::array::from_fn(|r| builder.declare_bv(&format!("byte_init_ymm{r}"), 256));
     Ok(ExecState {
         regs,
         ymms,
@@ -856,6 +890,7 @@ fn init_exec_state(
         vec_stack: BTreeMap::new(),
         mems: inputs.initial_mems.clone(),
         store_slots: StoreSlots::new(ir.bufs.len()),
+        back_edge_counts: BTreeMap::new(),
     })
 }
 
@@ -868,6 +903,7 @@ fn encode_decoded_bytes(
     max_unroll: usize,
     has_ir_bounds: bool,
     z3_path: Option<&Path>,
+    probe_budget_ms: Option<u64>,
 ) -> Result<
     (
         EncodedFunctionBv,
@@ -889,8 +925,10 @@ fn encode_decoded_bytes(
     let mut worklist: BTreeMap<usize, Vec<(String, ExecState)>> = BTreeMap::new();
     worklist.insert(0, vec![("true".to_owned(), init_state)]);
 
-    let mut prober = feasibility::FeasibilityProber::new(z3_path, has_ir_bounds);
-    let mut back_edge_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut prober = match probe_budget_ms {
+        Some(ms) => feasibility::FeasibilityProber::with_budget(z3_path, has_ir_bounds, ms),
+        None => feasibility::FeasibilityProber::new(z3_path, has_ir_bounds),
+    };
     let mut ret_arms: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
     let mut ret_store_slots = StoreSlots::new(ir.bufs.len());
     let mut trap_conds: Vec<String> = Vec::new();
@@ -898,7 +936,13 @@ fn encode_decoded_bytes(
     let mut has_symbolic_back_edge = false;
     let mut decoded_insns = 0usize;
     let mut loop_unrolls = 0usize;
-    let non_mem_rets = ir.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    let ret_tys: Vec<ElemTy> = ir
+        .return_tys
+        .iter()
+        .copied()
+        .filter(|t| !t.is_mem_token())
+        .collect();
+    let non_mem_rets = ret_tys.len();
 
     while let Some((pc, arms)) = worklist.pop_first() {
         let path_cond = if arms.len() == 1 {
@@ -907,7 +951,7 @@ fn encode_decoded_bytes(
             let cs: Vec<String> = arms.iter().map(|(c, _)| c.clone()).collect();
             builder.define_bool(&format!("byte_pc{pc}_{decoded_insns}_pc"), &smt_or(&cs))
         };
-        let state = merge_exec_states(builder, &format!("byte_pc{pc}_{decoded_insns}"), &arms)?;
+        let mut state = merge_exec_states(builder, &format!("byte_pc{pc}_{decoded_insns}"), &arms)?;
         let insn = decode::decode_insn(code_bytes, pc)?;
         decoded_insns += 1;
         if decoded_insns > MAX_DECODE_STEPS {
@@ -932,11 +976,35 @@ fn encode_decoded_bytes(
                     )));
                 }
                 let mut rets = Vec::with_capacity(non_mem_rets);
-                if non_mem_rets >= 1 {
-                    rets.push(state.regs[usize::from(RAX)].bv.clone());
-                }
-                if non_mem_rets >= 2 {
-                    rets.push(state.regs[usize::from(RDX)].bv.clone());
+                if ret_tys.len() >= 2 && ret_tys[0] == ElemTy::F32 && ret_tys[1] == ElemTy::F32 {
+                    let xmm0 = &state.ymms[0];
+                    rets.push(builder.define_bv(
+                        &format!("{tag}_ret0_z64"),
+                        64,
+                        &zero_extend(32, &extract(31, 0, xmm0)),
+                    ));
+                    rets.push(builder.define_bv(
+                        &format!("{tag}_ret1_z64"),
+                        64,
+                        &zero_extend(32, &extract(63, 32, xmm0)),
+                    ));
+                } else {
+                    for (slot, &rty) in ret_tys.iter().take(2).enumerate() {
+                        if rty == ElemTy::F32 {
+                            rets.push(builder.define_bv(
+                                &format!("{tag}_ret{slot}_z64"),
+                                64,
+                                &zero_extend(32, &extract(31, 0, &state.ymms[0])),
+                            ));
+                        } else {
+                            let gpr = if slot == 0 || ret_tys[0] == ElemTy::F32 {
+                                RAX
+                            } else {
+                                RDX
+                            };
+                            rets.push(state.regs[usize::from(gpr)].bv.clone());
+                        }
+                    }
                 }
                 ret_store_slots.merge_from(&state.store_slots);
                 ret_arms.push((path_cond, rets, state.mems));
@@ -945,13 +1013,13 @@ fn encode_decoded_bytes(
                 if target <= pc {
                     if path_cond != "true" {
                         has_symbolic_back_edge = true;
-                        if prober.should_probe(target, pc, &back_edge_counts)
+                        if prober.should_probe(target, pc, &state.back_edge_counts)
                             && !prober.is_feasible(builder, &path_cond, target)
                         {
                             continue;
                         }
                     }
-                    let cnt = back_edge_counts.entry(target).or_insert(0);
+                    let cnt = state.back_edge_counts.entry(target).or_insert(0);
                     *cnt += 1;
                     loop_unrolls += 1;
                     if *cnt >= max_unroll {
@@ -971,7 +1039,7 @@ fn encode_decoded_bytes(
                 match cond_conc {
                     Some(true) => {
                         if target <= pc {
-                            let cnt = back_edge_counts.entry(target).or_insert(0);
+                            let cnt = state.back_edge_counts.entry(target).or_insert(0);
                             *cnt += 1;
                             loop_unrolls += 1;
                             if *cnt >= max_unroll {
@@ -1010,7 +1078,7 @@ fn encode_decoded_bytes(
                         } else {
                             builder.define_bool(&format!("{tag}_fl"), &raw_fl)
                         };
-                        let probe = prober.should_probe(target, pc, &back_edge_counts);
+                        let probe = prober.should_probe(target, pc, &state.back_edge_counts);
                         if fall_cond != "false"
                             && (!probe || prober.is_feasible(builder, &fall_cond, target))
                         {
@@ -1026,7 +1094,7 @@ fn encode_decoded_bytes(
                             && (!probe || prober.is_feasible(builder, &taken_cond, target))
                         {
                             if target <= pc {
-                                let cnt = back_edge_counts.entry(target).or_insert(0);
+                                let cnt = state.back_edge_counts.entry(target).or_insert(0);
                                 *cnt += 1;
                                 loop_unrolls += 1;
                                 if *cnt >= max_unroll {
@@ -1062,6 +1130,8 @@ fn encode_decoded_bytes(
                 };
                 if let X86Op::Evex(evex_op) = op {
                     decode_evex::step_evex(evex_op, state, &mut ctx)?;
+                } else if let X86Op::VexFp(fp_op) = op {
+                    decode_vex::exec_vex_fp_op(&mut ctx, state, fp_op)?;
                 } else if vex::is_vex_op(&op) {
                     let prev_ymms = state.ymms.clone();
                     let next_pc = ctx.next_pc;
@@ -1155,6 +1225,19 @@ pub fn verify_emitted_kernel_bytes(
     z3_path: Option<&Path>,
     timeout_ms: u64,
 ) -> Result<ByteTvReport, TvError> {
+    verify_emitted_kernel_bytes_with_probe_budget(
+        func, equiv, code_bytes, z3_path, timeout_ms, None,
+    )
+}
+
+pub fn verify_emitted_kernel_bytes_with_probe_budget(
+    func: &Function,
+    equiv: &EquivWitness,
+    code_bytes: &[u8],
+    z3_path: Option<&Path>,
+    timeout_ms: u64,
+    probe_budget_ms: Option<u64>,
+) -> Result<ByteTvReport, TvError> {
     func.validate()
         .map_err(|sig| TvError::InvalidIr(sig.to_string()))?;
     if !matches!(
@@ -1203,6 +1286,7 @@ pub fn verify_emitted_kernel_bytes(
         DEFAULT_BYTE_MAX_UNROLL,
         has_ir_bounds,
         z3_path,
+        probe_budget_ms,
     )?;
     let proof_scope = if has_ir_bounds || has_symbolic_back_edge || !loop_overflow_conds.is_empty()
     {

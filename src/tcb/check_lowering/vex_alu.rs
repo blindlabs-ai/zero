@@ -56,7 +56,8 @@ fn is_unary_xor_helper(v: VexInsn, vd: Option<u8>, vl: Option<u8>) -> bool {
             || (matches!(v.opc, 0xF8..=0xFB) && reg_ok)
             || (vd.is_none() && (v.opc == 0x70 || (v.opc == 0x72 && v.reg3 == 4)))))
         || (vex_int(v, 2) && matches!(v.opc, 0x1C..=0x1E) && reg_ok && op_ok)
-        || (is_evex_fp(v, 0x51) && reg_ok && op_ok)
+        || ((is_evex_fp(v, 0x51) || is_packed_f32x8_vex(v, 0x51)) && reg_ok && op_ok)
+        || (is_scalar_f32_vex(v, 0x51) && reg_ok && vl.is_none_or(|l| v.vvvv == l && v.rm == l))
 }
 
 pub(super) fn matches_alu_group_primary(

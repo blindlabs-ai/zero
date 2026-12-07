@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ir::{Function, Op};
 
@@ -39,6 +39,7 @@ struct IncrementalNonDef {
 pub(super) struct FeasibilityProber<'a> {
     z3_path: Option<&'a Path>,
     has_ir_bounds: bool,
+    budget_ms: u64,
     spent_ms: u64,
     disabled_targets: BTreeSet<usize>,
     seen_decls: usize,
@@ -52,10 +53,15 @@ pub(super) struct FeasibilityProber<'a> {
 }
 
 impl<'a> FeasibilityProber<'a> {
-    pub(super) fn new(z3_path: Option<&'a Path>, has_ir_bounds: bool) -> Self {
+    pub(super) fn with_budget(
+        z3_path: Option<&'a Path>,
+        has_ir_bounds: bool,
+        budget_ms: u64,
+    ) -> Self {
         Self {
             z3_path,
             has_ir_bounds,
+            budget_ms,
             spent_ms: 0,
             disabled_targets: BTreeSet::new(),
             seen_decls: 0,
@@ -67,6 +73,10 @@ impl<'a> FeasibilityProber<'a> {
             non_defs: Vec::new(),
             session: None,
         }
+    }
+
+    pub(super) fn new(z3_path: Option<&'a Path>, has_ir_bounds: bool) -> Self {
+        Self::with_budget(z3_path, has_ir_bounds, TOTAL_BUDGET_MS)
     }
 
     pub(super) fn should_probe(
@@ -234,7 +244,7 @@ impl<'a> FeasibilityProber<'a> {
             return false;
         }
         if cond == "true"
-            || self.spent_ms >= TOTAL_BUDGET_MS
+            || self.spent_ms >= self.budget_ms
             || self.disabled_targets.contains(&target)
         {
             return true;
@@ -267,6 +277,15 @@ impl<'a> FeasibilityProber<'a> {
     }
 }
 
+fn rem_deadline_ms(deadline: Instant) -> u32 {
+    u32::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 /// Checks `slices` against `builder`, decomposing via `partition` only after
 /// Slice 0 (`(not (or P_0 ... P_m))`) proves `unsat` in Z3. Falls back to the
 /// monolithic `slices` query if Slice 0 is `sat` or `unknown`. When a cell
@@ -283,35 +302,34 @@ pub(crate) fn check_sat_with_partition(
         return builder.check_sat_slices_with_z3(z3_path, effective_ms, slices);
     }
 
+    let deadline = Instant::now() + Duration::from_millis(u64::from(effective_ms));
+
     // Slice 0: self-certifying exhaustiveness proof over input domains and IR bounds.
     let exhaust_guard = smt_not(&smt_or(partition));
     let exhaust_verdict = builder.check_sat_slices_with_z3(
         z3_path,
-        effective_ms.min(4_000),
+        rem_deadline_ms(deadline).min(4_000).max(1),
         std::slice::from_ref(&exhaust_guard),
     )?;
     if exhaust_verdict != TvVerdict::ProvenEquivalent {
-        return builder.check_sat_slices_with_z3(z3_path, effective_ms, slices);
+        let rem = rem_deadline_ms(deadline);
+        if rem <= 5 {
+            return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        }
+        return builder.check_sat_slices_with_z3(z3_path, rem, slices);
     }
 
     let goal = smt_or(slices);
-    let mut active_ms = effective_ms;
     if partition.len() > 4 {
-        let cut_ms = if effective_ms > 4_000 {
-            effective_ms.min(3_500)
-        } else {
-            effective_ms
-        };
-        let t_cut = Instant::now();
+        let rem = rem_deadline_ms(deadline);
+        if rem <= 5 {
+            return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        }
+        let cut_ms = if rem > 4_000 { rem.min(3_500) } else { rem };
         let cut_verdict = super::cutpoint::solve_partition_with_cutpoints(
             builder, z3_path, cut_ms, partition, &goal,
         )?;
-        if !matches!(cut_verdict, TvVerdict::Unknown(_)) || effective_ms <= 4_000 {
-            return Ok(cut_verdict);
-        }
-        let elapsed_ms = u32::try_from(t_cut.elapsed().as_millis()).unwrap_or(u32::MAX);
-        active_ms = effective_ms.saturating_sub(elapsed_ms);
-        if active_ms <= 5 {
+        if !matches!(cut_verdict, TvVerdict::Unknown(_)) || rem_deadline_ms(deadline) <= 5 {
             return Ok(cut_verdict);
         }
     }
@@ -320,31 +338,55 @@ pub(crate) fn check_sat_with_partition(
         .map(|cell| smt_and(&[cell.clone(), goal.clone()]))
         .collect();
 
-    let probe_ms = active_ms.min(PARTITION_FAST_PROBE_MS);
     let mut pos = 0usize;
     let mut step_idx = 0usize;
+    let skip_unrefined_probe = partition.len() > 8
+        && effective_ms > 4_000
+        && builder.render_body(PARTITION_FAST_PROBE_MS).len() + part_slices[0].len() > 128 * 1024;
     while pos < part_slices.len() {
-        let chunk_len = match step_idx {
-            0 => 2,
-            1 => 1,
-            _ => 4,
+        let rem = rem_deadline_ms(deadline);
+        if rem <= 5 {
+            return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        }
+        let probe_ms = rem.min(PARTITION_FAST_PROBE_MS);
+        let end = (pos
+            + match step_idx {
+                0 => 2,
+                1 => 1,
+                _ => 4,
+            })
+        .min(part_slices.len());
+        let probe_verdict = if skip_unrefined_probe {
+            TvVerdict::Unknown("skip unrefined".to_owned())
+        } else {
+            builder.check_sat_slices_with_z3(z3_path, probe_ms, &part_slices[pos..end])?
         };
-        let end = (pos + chunk_len).min(part_slices.len());
-        match builder.check_sat_slices_with_z3(z3_path, probe_ms, &part_slices[pos..end])? {
+        match probe_verdict {
             TvVerdict::ProvenEquivalent => {
                 pos = end;
                 step_idx += 1;
             }
             TvVerdict::Counterexample(model) => return Ok(TvVerdict::Counterexample(model)),
             TvVerdict::Unknown(_) => {
-                let refined = build_refined_partition_slices(
+                let rem_ms = rem_deadline_ms(deadline);
+                if rem_ms <= 5 {
+                    return Ok(TvVerdict::Unknown("timeout".to_owned()));
+                }
+                let refined = match build_refined_partition_slices_with_deadline(
                     builder,
                     z3_path,
-                    active_ms,
+                    rem_ms,
+                    deadline,
                     &partition[pos..],
                     &goal,
-                )?;
-                return builder.check_sat_slices_with_z3(z3_path, active_ms, &refined);
+                ) {
+                    Ok(r) => r,
+                    Err(TvError::Z3Protocol(msg)) if msg.contains("`unknown`") => {
+                        return Ok(TvVerdict::Unknown("timeout".to_owned()));
+                    }
+                    Err(e) => return Err(e),
+                };
+                return builder.check_sat_slices_monotone(z3_path, deadline, &refined);
             }
         }
     }
@@ -419,7 +461,9 @@ fn extract_pure_bv_context(builder: &SmtBuilder, timeout_ms: u32) -> PureBvConte
 
     let mut depends_on_arr: HashSet<String> = decls
         .iter()
-        .filter(|(_, sort)| sort.contains("Array"))
+        .filter(|(_, sort)| {
+            sort.contains("Array") || sort.contains("FloatingPoint") || sort == "Float32"
+        })
         .map(|(name, _)| name.clone())
         .collect();
 
@@ -488,7 +532,7 @@ fn extract_pure_bv_context(builder: &SmtBuilder, timeout_ms: u32) -> PureBvConte
         }
     }
     for a in &other_asserts {
-        if !expr_refs_any(a, &depends_on_arr) {
+        if !expr_refs_any(a, &depends_on_arr) && !a.contains("fp.") && !a.contains("to_fp") {
             header.push_str(a);
             header.push('\n');
         }
@@ -501,14 +545,35 @@ fn extract_pure_bv_context(builder: &SmtBuilder, timeout_ms: u32) -> PureBvConte
     }
 }
 
+fn split_z3_statuses<'a>(
+    out: &'a str,
+    expected: usize,
+    step: &str,
+) -> Result<Vec<&'a str>, TvError> {
+    let st: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if st.len() != expected {
+        return Err(TvError::Z3Protocol(format!(
+            "certify_partition_lemmas {step} expected {expected} statuses, got {} (`{}`)",
+            st.len(),
+            out.trim()
+        )));
+    }
+    Ok(st)
+}
+
 /// Discovers and Z3-certifies pure-BV cell lemmas (`(= sym val)` and `(distinct inp 0)`)
 /// in `QF_BV`. Returns `None` for any cell proved `unsat` by `bv_base /\ P_k` alone,
 /// or `Some(lemmas)` preserving exact equisatisfiability for both UNSAT and SAT.
-fn certify_partition_lemmas(
+fn certify_partition_lemmas_with_deadline(
     builder: &SmtBuilder,
     z3_path: Option<&Path>,
     cells: &[String],
     timeout_ms: u32,
+    deadline: Instant,
 ) -> Result<Vec<Option<Vec<String>>>, TvError> {
     if timeout_ms == 0 {
         return Err(TvError::InvalidIr(
@@ -528,8 +593,17 @@ fn certify_partition_lemmas(
     }
 
     let z3_bin = resolve_z3_bin(z3_path)?;
+    let check_budget = |dl: Instant| -> Result<(), TvError> {
+        if timeout_ms > 1 && rem_deadline_ms(dl) <= 5 {
+            return Err(TvError::Z3Protocol(
+                "certify_partition_lemmas timeout: `unknown`".to_owned(),
+            ));
+        }
+        Ok(())
+    };
+    check_budget(deadline)?;
 
-    // Step 1a: check pure-BV feasibility of each cell in one Z3 session.
+    // Step 1a: check pure-BV feasibility of each cell in one batched Z3 run.
     let mut q1a = ctx.script_header.clone();
     for &idx in &active {
         q1a.push_str(&format!(
@@ -538,19 +612,7 @@ fn certify_partition_lemmas(
         ));
     }
     let out1a = invoke_z3_with(&z3_bin, &q1a)?;
-    let st1a: Vec<&str> = out1a
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if st1a.len() != active.len() {
-        return Err(TvError::Z3Protocol(format!(
-            "certify_partition_lemmas step 1a expected {} statuses, got {} (`{}`)",
-            active.len(),
-            st1a.len(),
-            out1a.trim()
-        )));
-    }
+    let st1a = split_z3_statuses(&out1a, active.len(), "step 1a")?;
 
     let mut sat_indices = Vec::new();
     for (&cell_idx, &status) in active.iter().zip(st1a.iter()) {
@@ -567,8 +629,9 @@ fn certify_partition_lemmas(
     if sat_indices.is_empty() || ctx.candidates.is_empty() {
         return Ok(results);
     }
+    check_budget(deadline)?;
 
-    // Step 1b: extract one concrete model per feasible cell.
+    // Step 1b: extract one concrete model per feasible cell in one batched Z3 run.
     let cand_names: Vec<&str> = ctx.candidates.iter().map(|c| c.name.as_str()).collect();
     let get_val_list = cand_names.join(" ");
     let mut q1b = ctx.script_header.clone();
@@ -609,8 +672,9 @@ fn certify_partition_lemmas(
             out1b.trim()
         )));
     }
+    check_budget(deadline)?;
 
-    // Step 2: certify each candidate lemma by proving its negation is `unsat`.
+    // Step 2: certify each candidate lemma by proving its negation is `unsat` in one batch.
     let mut q2 = ctx.script_header;
     let mut probes: Vec<(usize, String)> = Vec::new();
     for (&cell_idx, model) in sat_indices.iter().zip(models.iter()) {
@@ -639,19 +703,7 @@ fn certify_partition_lemmas(
     }
 
     let out2 = invoke_z3_with(&z3_bin, &q2)?;
-    let st2: Vec<&str> = out2
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if st2.len() != probes.len() {
-        return Err(TvError::Z3Protocol(format!(
-            "certify_partition_lemmas step 2 expected {} statuses, got {} (`{}`)",
-            probes.len(),
-            st2.len(),
-            out2.trim()
-        )));
-    }
+    let st2 = split_z3_statuses(&out2, probes.len(), "step 2")?;
     for ((cell_idx, lemma), status) in probes.into_iter().zip(st2.into_iter()) {
         match status {
             "unsat" => {
@@ -670,14 +722,27 @@ fn certify_partition_lemmas(
     Ok(results)
 }
 
-fn build_refined_partition_slices(
+#[cfg(test)]
+fn certify_partition_lemmas(
+    builder: &SmtBuilder,
+    z3_path: Option<&Path>,
+    cells: &[String],
+    timeout_ms: u32,
+) -> Result<Vec<Option<Vec<String>>>, TvError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    certify_partition_lemmas_with_deadline(builder, z3_path, cells, timeout_ms, deadline)
+}
+
+fn build_refined_partition_slices_with_deadline(
     builder: &SmtBuilder,
     z3_path: Option<&Path>,
     timeout_ms: u32,
+    deadline: Instant,
     cells: &[String],
     goal: &str,
 ) -> Result<Vec<String>, TvError> {
-    let certified = certify_partition_lemmas(builder, z3_path, cells, timeout_ms)?;
+    let certified =
+        certify_partition_lemmas_with_deadline(builder, z3_path, cells, timeout_ms, deadline)?;
     let mut refined = Vec::new();
     for (cell, maybe_lemmas) in cells.iter().zip(certified.into_iter()) {
         let Some(lemmas) = maybe_lemmas else {
@@ -690,6 +755,20 @@ fn build_refined_partition_slices(
         refined.push(smt_and(&terms));
     }
     Ok(refined)
+}
+
+#[cfg(test)]
+fn build_refined_partition_slices(
+    builder: &SmtBuilder,
+    z3_path: Option<&Path>,
+    timeout_ms: u32,
+    cells: &[String],
+    goal: &str,
+) -> Result<Vec<String>, TvError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    build_refined_partition_slices_with_deadline(
+        builder, z3_path, timeout_ms, deadline, cells, goal,
+    )
 }
 
 pub(super) fn solve_tv_with_partition(

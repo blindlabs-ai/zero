@@ -43,7 +43,11 @@ pub(crate) fn pick_scratch_gpr(profile: ArchProfile, available: &[PhysReg]) -> P
 }
 
 pub(crate) fn node_reg_class(func: &Function, nid: NodeId) -> Option<RegClass> {
-    let node = &func.nodes[nid];
+    node_reg_class_depth(func, nid, 0)
+}
+
+fn node_reg_class_depth(func: &Function, nid: NodeId, depth: u8) -> Option<RegClass> {
+    let node = func.nodes.get(nid)?;
     if node.ty.is_mem_token() {
         return None;
     }
@@ -53,9 +57,57 @@ pub(crate) fn node_reg_class(func: &Function, nid: NodeId) -> Option<RegClass> {
             Op::Broadcast { .. } | Op::Shuffle { .. } | Op::NarrowPack { .. }
         )
     {
-        Some(RegClass::Vec)
-    } else {
-        Some(RegClass::Gpr)
+        return Some(RegClass::Vec);
+    }
+    if depth >= 4 {
+        return Some(RegClass::Gpr);
+    }
+    match &node.op {
+        Op::RegionArg { region, index } => {
+            let in_id = match func.regions.get(*region)?.kind {
+                RegionKind::ThetaBody { theta_node } => {
+                    if let Op::Theta { inputs, .. } = &func.nodes.get(theta_node)?.op {
+                        inputs.get(*index).copied()
+                    } else {
+                        None
+                    }
+                }
+                RegionKind::GammaBranch { gamma_node, .. } => {
+                    if let Op::Gamma { inputs, .. } = &func.nodes.get(gamma_node)?.op {
+                        inputs.get(*index).copied()
+                    } else {
+                        None
+                    }
+                }
+                RegionKind::Root => None,
+            };
+            match in_id {
+                Some(src) => node_reg_class_depth(func, src, depth + 1),
+                None => Some(RegClass::Gpr),
+            }
+        }
+        Op::Project { owner, index } => match &func.nodes.get(*owner)?.op {
+            Op::Theta { inputs, .. } => match inputs.get(*index).copied() {
+                Some(src) => node_reg_class_depth(func, src, depth + 1),
+                None => Some(RegClass::Gpr),
+            },
+            Op::Gamma { branches, .. }
+                if !branches.is_empty()
+                    && branches.len() <= 4
+                    && branches.iter().all(|&br| {
+                        func.regions
+                            .get(br)
+                            .and_then(|r| r.results.get(*index))
+                            .is_some_and(|&rid| {
+                                node_reg_class_depth(func, rid, depth + 1) == Some(RegClass::Vec)
+                            })
+                    }) =>
+            {
+                Some(RegClass::Vec)
+            }
+            _ => Some(RegClass::Gpr),
+        },
+        _ => Some(RegClass::Gpr),
     }
 }
 
@@ -404,7 +456,10 @@ pub(crate) fn setup_abi_and_pools(
     });
     let has_gamma_gpr_cycle_risk = func.nodes.iter().any(|n| {
         if let Op::Gamma {
-            inputs, output_tys, ..
+            inputs,
+            branches,
+            output_tys,
+            ..
         } = &n.op
         {
             let gpr_in = inputs
@@ -413,7 +468,21 @@ pub(crate) fn setup_abi_and_pools(
                 .count();
             let gpr_out = output_tys
                 .iter()
-                .filter(|ty| !ty.is_mem_token() && **ty != ElemTy::F32)
+                .enumerate()
+                .filter(|&(idx, ty)| {
+                    !ty.is_mem_token()
+                        && *ty != ElemTy::F32
+                        && !(!branches.is_empty()
+                            && branches.len() <= 4
+                            && branches.iter().all(|&br| {
+                                func.regions
+                                    .get(br)
+                                    .and_then(|r| r.results.get(idx))
+                                    .is_some_and(|&rid| {
+                                        node_reg_class(func, rid) == Some(RegClass::Vec)
+                                    })
+                            }))
+                })
                 .count();
             gpr_in >= 2 || gpr_out >= 2
         } else {

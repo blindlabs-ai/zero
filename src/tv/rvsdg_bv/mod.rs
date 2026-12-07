@@ -14,7 +14,7 @@ pub use ops::return_values_equal;
 
 use crate::tv::smt2::{
     SmtBuilder, TvError, TvVerdict, bv_u64, bveq, bvne, cast_bv64_to_elem_ty, combine_smt_and,
-    smt_and, smt_ite, smt_not,
+    smt_and, smt_ite, smt_not, zero_extend,
 };
 
 /// Shared symbolic input carriers allocated once per equivalence query so that
@@ -92,12 +92,27 @@ pub fn allocate_shared_inputs(
     func.validate()
         .map_err(|sig| TvError::InvalidIr(sig.to_string()))?;
 
+    if func.nodes.iter().any(|n| n.ty == ElemTy::F32) || func.return_tys.contains(&ElemTy::F32) {
+        builder.mark_uses_fp();
+    }
+
     let root = &func.regions[func.root_region];
     let mut scalar_args = Vec::new();
     for (idx, &arg_id) in root.arguments.iter().enumerate() {
         let node = &func.nodes[arg_id];
         let is_buf = func.params.get(idx).and_then(|p| p.buf).is_some() || node.ty.is_mem_token();
         if is_buf {
+            continue;
+        }
+        if node.ty == ElemTy::F32 {
+            builder.mark_uses_fp();
+            let fp32 = builder.declare_bv(&format!("in_arg_{}", scalar_args.len()), 32);
+            let sym = builder.define_bv(
+                &format!("in_arg_{}_z64", scalar_args.len()),
+                64,
+                &zero_extend(32, &fp32),
+            );
+            scalar_args.push(sym);
             continue;
         }
         if node.ty.is_float() {
@@ -262,6 +277,10 @@ pub fn encode_function_bv_bounded_with_partition(
 ) -> Result<(EncodedFunctionBv, StoreSlots, Vec<String>, Vec<String>), TvError> {
     func.validate()
         .map_err(|sig| TvError::InvalidIr(sig.to_string()))?;
+
+    if func.nodes.iter().any(|n| n.ty == ElemTy::F32) || func.return_tys.contains(&ElemTy::F32) {
+        builder.mark_uses_fp();
+    }
 
     let mut env: BTreeMap<NodeId, String> = BTreeMap::new();
     let mut concrete: BTreeMap<NodeId, i64> = BTreeMap::new();
@@ -670,7 +689,7 @@ impl<'a> EncodeCtx<'a> {
         let region = &self.func.regions[region_id];
         for &nid in &region.nodes {
             let node = &self.func.nodes[nid];
-            if node.ty.is_float() {
+            if node.ty.is_float() && node.ty != ElemTy::F32 {
                 return Err(TvError::UnsupportedIr(format!(
                     "floating-point node {nid} is outside QF_BV"
                 )));

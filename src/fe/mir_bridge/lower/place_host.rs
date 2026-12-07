@@ -1,5 +1,7 @@
 //! `Op::HostEffect` lowering and typed opaque-value construction for MIR places and calls.
 
+use std::collections::BTreeMap;
+
 use super::FnEmit;
 use crate::ir::host_effect::{
     MIR_DROP, MIR_OPAQUE_TOP_ADT, MIR_OPAQUE_TOP_BORROWED, MIR_OPAQUE_TOP_OPTION,
@@ -361,6 +363,123 @@ pub(super) fn emit_host_effect_drop(
     let _ = ctx.hfx(region, &mut state.mem, MIR_DROP, args);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MirCallPurity {
+    ModuleLocalPure,
+    ImpureHostEffect,
+}
+
+fn is_external_std_or_sys_path(callee: &str) -> bool {
+    let c = callee.trim();
+    c.starts_with("core::")
+        || c.starts_with("std::")
+        || c.starts_with("alloc::")
+        || c.starts_with("libc::")
+        || c.contains("<core::")
+        || c.contains("<std::")
+        || c.contains("<alloc::")
+        || c.contains("<libc::")
+}
+
+fn has_impure_host_segment(callee: &str) -> bool {
+    let c = callee.trim();
+    let base = match c.rsplit_once("::<") {
+        Some((head, tail)) if tail.ends_with('>') => head,
+        _ => c,
+    };
+    base.split("::").any(|seg| {
+        matches!(
+            seg,
+            "println"
+                | "eprintln"
+                | "print"
+                | "eprint"
+                | "_print"
+                | "_eprint"
+                | "panic"
+                | "begin_panic"
+                | "panic_fmt"
+                | "drop_in_place"
+        )
+    })
+}
+
+fn is_impure_host_callee(callee: &str) -> bool {
+    let c = callee.trim();
+    if c.is_empty() {
+        return true;
+    }
+    const PATH_MARKERS: [&str; 20] = [
+        "std::io::",
+        "std::fs::",
+        "std::net::",
+        "std::env::",
+        "std::process::",
+        "std::thread::",
+        "std::sync::",
+        "std::alloc::",
+        "std::panicking::",
+        "std::ffi::",
+        "std::mem::drop",
+        "core::panicking::",
+        "core::intrinsics::",
+        "core::sync::",
+        "::atomic::",
+        "core::ffi::",
+        "core::mem::drop",
+        "alloc::",
+        "libc::",
+        "UnsafeCell",
+    ];
+    PATH_MARKERS.iter().any(|m| c.contains(m)) || has_impure_host_segment(c)
+}
+
+pub(super) fn classify_mir_call_purity(
+    callee: &str,
+    args: &[MirOperand],
+    dest: &MirPlace,
+    mir_fn: &MirFn,
+    fn_index: &BTreeMap<String, usize>,
+) -> MirCallPurity {
+    let has_impure_ty = |local: usize| {
+        mir_fn.locals.get(local).is_some_and(|d| {
+            let r = d.raw_ty.trim();
+            r.starts_with("*const ") || r.starts_with("*mut ") || r.contains("UnsafeCell")
+        })
+    };
+    if has_impure_ty(dest.local) {
+        return MirCallPurity::ImpureHostEffect;
+    }
+    for a in args {
+        if let MirOperand::Copy(p) | MirOperand::Move(p) = a
+            && has_impure_ty(p.local)
+        {
+            return MirCallPurity::ImpureHostEffect;
+        }
+    }
+    let c = callee.trim();
+    if c.is_empty() || c.contains("UnsafeCell") {
+        return MirCallPurity::ImpureHostEffect;
+    }
+    let method = super::iter::mir_callee_method(c);
+    let in_module = fn_index.contains_key(c)
+        || (!is_external_std_or_sys_path(c)
+            && (fn_index.contains_key(method)
+                || fn_index
+                    .keys()
+                    .any(|k| super::iter::mir_callee_method(k) == method)));
+    if in_module {
+        return MirCallPurity::ModuleLocalPure;
+    }
+    if is_impure_host_callee(c) {
+        MirCallPurity::ImpureHostEffect
+    } else if !c.contains("::") {
+        MirCallPurity::ModuleLocalPure
+    } else {
+        MirCallPurity::ImpureHostEffect
+    }
+}
+
 pub(super) fn emit_host_effect_call(
     ctx: &mut MirCtx<'_>,
     mir_fn: &MirFn,
@@ -371,14 +490,8 @@ pub(super) fn emit_host_effect_call(
     state: &mut LowerState,
 ) -> Result<(), FrontendError> {
     let mut fx_args = Vec::with_capacity(args.len());
-    let method = super::iter::mir_callee_method(callee);
-    let preserve_float_args = (!callee.is_empty() && !callee.contains("::"))
-        || ctx.fn_index.contains_key(callee)
-        || ctx.fn_index.contains_key(method)
-        || ctx
-            .fn_index
-            .keys()
-            .any(|k| super::iter::mir_callee_method(k) == method);
+    let purity = classify_mir_call_purity(callee, args, dest, mir_fn, ctx.fn_index);
+    let preserve_all_scalars = purity == MirCallPurity::ModuleLocalPure;
     for a in args {
         if let Ok(buf_id) = resolve_operand_buf(a, state) {
             fx_args.push(ctx.op(region, ElemTy::Ptr, Op::BufPtr(buf_id)));
@@ -394,12 +507,14 @@ pub(super) fn emit_host_effect_call(
                 _ => {
                     let mut nodes = Vec::new();
                     val.collect_nodes(&mut nodes);
-                    for (nid, _) in nodes
-                        .into_iter()
-                        .filter(|(_, ty)| preserve_float_args || !ty.is_float())
-                        .take(2)
-                    {
-                        fx_args.push(nid);
+                    if preserve_all_scalars {
+                        for (nid, _) in nodes {
+                            fx_args.push(nid);
+                        }
+                    } else {
+                        for (nid, _) in nodes.into_iter().filter(|(_, ty)| !ty.is_float()).take(2) {
+                            fx_args.push(nid);
+                        }
                     }
                 }
             }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::asm::{compile_x86_64_object, select_function};
 use crate::audit::scanner::collect_rust_files;
+use crate::cli::closed_loop::whole_module::{FnPurity, classify_module_fn_purity};
 use crate::cli::offload_tier::function_has_host_effects;
 use crate::cli::scorecard::verify_workspace_lean_digests;
 use crate::fe::{
@@ -19,7 +20,7 @@ use crate::fe::{
     parse_rust_module,
 };
 use crate::ir::closed_loop::MODULE_MULTI_VERSION_L1I_CAP_BYTES;
-use crate::ir::{ArchProfile, ElemTy, Function, Op, RvsdgModule};
+use crate::ir::{ArchProfile, DangerSignal, ElemTy, Function, Op, RvsdgModule};
 use crate::opt::adt_pack::{
     AdtSchema, FieldSchema, MAX_ADT_VARIANTS, MAX_SCALAR_BITS, MAX_VARIANT_FIELDS, VariantSchema,
     solve_adt_packing, validate_plan,
@@ -28,7 +29,7 @@ use crate::opt::aegraph_elab::{ElabConfig, elaborate_function_with_config};
 use crate::opt::scc_inline::{InlineBudget, inline_pure_dag};
 use crate::opt::struct_soa::detect_strided_aos;
 use crate::opt::{chordal_ra, verify_function};
-use crate::tcb::verify_all;
+use crate::tcb::{check_rewrites, check_safety, verify_all};
 use crate::tv::alive_slice::{AliveSliceConfig, SliceOutcome, verify_pass_boundary};
 use crate::tv::smt2::TvError;
 
@@ -230,15 +231,26 @@ fn verify_inline_tcb_boundary(
         .map_err(|s| format!("pre-inline verify_function: {s}"))?;
     let f = &opt_mod.functions[fid];
     let f_fix = verify_function(f).map_err(|s| format!("post-inline verify_function: {s}"))?;
-    let ra = chordal_ra::allocate_registers(f, ArchProfile::X86_64Avx2)
-        .map_err(|s| format!("post-inline allocate_registers: {s}"))?;
-    let lowered = select_function(f, Some(&f_fix.witness), Some(&ra), ArchProfile::X86_64Avx2)
-        .map_err(|s| format!("post-inline select_function: {s}"))?;
-    let obj = compile_x86_64_object(&lowered)
-        .map_err(|s| format!("post-inline compile_x86_64_object: {s}"))?;
-    verify_all(&o_mod, &opt_mod, &o_fix.witness, trace, &obj.witness)
-        .map(|_| ())
-        .map_err(|s| format!("unified TCB verify_all failed on PureDagInline: {s}"))
+    match chordal_ra::allocate_registers(f, ArchProfile::X86_64Avx2) {
+        Ok(ra) => {
+            let lowered =
+                select_function(f, Some(&f_fix.witness), Some(&ra), ArchProfile::X86_64Avx2)
+                    .map_err(|s| format!("post-inline select_function: {s}"))?;
+            let obj = compile_x86_64_object(&lowered)
+                .map_err(|s| format!("post-inline compile_x86_64_object: {s}"))?;
+            verify_all(&o_mod, &opt_mod, &o_fix.witness, trace, &obj.witness)
+                .map(|_| ())
+                .map_err(|s| format!("unified TCB verify_all failed on PureDagInline: {s}"))
+        }
+        Err(DangerSignal::RegisterSpill { .. }) => {
+            check_safety(&o_mod, &o_fix.witness)
+                .map_err(|s| format!("post-inline check_safety: {s}"))?;
+            check_rewrites(&o_mod, &opt_mod, &o_fix.witness, trace)
+                .map_err(|s| format!("post-inline check_rewrites: {s}"))?;
+            Ok(())
+        }
+        Err(s) => Err(format!("post-inline allocate_registers: {s}")),
+    }
 }
 
 fn split_mir_chunks(mir_text: &str) -> Vec<String> {
@@ -641,6 +653,8 @@ fn compile_fid_with_spill_rollback(
     consts: &str,
     fid: usize,
     explicit_filter: bool,
+    is_pure_fid: bool,
+    first_pure_spill: &mut Option<String>,
 ) -> Result<Option<CompiledEntry>, String> {
     let start_depth = if cfg.interproc_inline {
         cfg.max_inline_depth
@@ -659,17 +673,34 @@ fn compile_fid_with_spill_rollback(
             explicit_filter,
         ) {
             Ok(Some(res)) => return Ok(Some(res)),
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                if let Some(spill) = last_spill.take() {
+                    if first_pure_spill.is_none() {
+                        *first_pure_spill = Some(spill);
+                    }
+                    return Ok(None);
+                }
+                return Ok(None);
+            }
             Err(err) if depth > 0 && is_spill_err(&err) => {
                 last_spill = Some(err);
                 continue;
             }
             Err(err) => {
                 return Err(match last_spill {
+                    Some(spill) if is_pure_fid => spill,
                     Some(spill) => format!("{spill}; depth=0 fallback failed: {err}"),
                     None => err,
                 });
             }
+        }
+    }
+    if let Some(spill) = last_spill {
+        if explicit_filter {
+            return Err(spill);
+        }
+        if first_pure_spill.is_none() {
+            *first_pure_spill = Some(spill);
         }
     }
     Ok(None)
@@ -686,13 +717,16 @@ fn emit_whole_module_inner(
     let target_indices = resolve_target_indices(orig_mod, &cfg.base.fn_filter, selected_names)?;
     ensure!(!target_indices.is_empty(), "no matching kernels to emit");
 
+    let purities = classify_module_fn_purity(orig_mod);
     let explicit_filter = !cfg.base.fn_filter.is_empty();
     let (mut entries, mut calls_elim, mut host_dissolved, mut fused) =
         (Vec::new(), 0usize, 0usize, 0usize);
     let (mut cb_sum, mut ca_sum, mut soa_sum, mut adt_max) = (0u64, 0u64, 0usize, 0u8);
     let (mut any_alive, mut all_tcb) = (false, true);
+    let mut first_pure_spill: Option<String> = None;
 
     for fid in target_indices {
+        let is_pure_fid = purities.get(fid).copied() == Some(FnPurity::Pure);
         let Some((mut entry, witness, cb, ca, soa, adt)) = compile_fid_with_spill_rollback(
             cfg,
             orig_mod,
@@ -700,6 +734,8 @@ fn emit_whole_module_inner(
             consts,
             fid,
             explicit_filter,
+            is_pure_fid,
+            &mut first_pure_spill,
         )?
         else {
             continue;
@@ -721,10 +757,12 @@ fn emit_whole_module_inner(
         entries.push(entry);
     }
 
-    ensure!(
-        !entries.is_empty(),
-        "no pure native kernels to emit (unresolved HostEffect barriers)"
-    );
+    if entries.is_empty() {
+        if let Some(spill) = first_pure_spill {
+            return Err(spill);
+        }
+        return Err("no pure native kernels to emit (unresolved HostEffect barriers)".to_owned());
+    }
 
     let total_code_bytes: usize = entries
         .iter()

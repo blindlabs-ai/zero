@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use crate::tv::sexpr::{SExpr, parse_all_sexprs};
+
 use super::eval::{Expr, ScriptData, collect_expr_refs};
+use super::fp_cut;
 use super::probe::BoolFacts;
 
 impl Expr {
@@ -72,29 +75,48 @@ impl Expr {
 }
 
 fn emit_frontier_skolem_decl(out: &mut String, script: &ScriptData, idx: usize) {
-    if script.decls[idx].bv_width == Some(64) && (1..64).contains(&script.zext_bits[idx]) {
-        let lo = 64 - script.zext_bits[idx];
-        let _ = writeln!(out, "(declare-const __cp_lo_{idx} (_ BitVec {lo}))");
+    if let Some(w) = script.decls[idx].bv_width
+        && (1..=128).contains(&w)
+    {
+        let zb = script.zext_bits[idx].min(w);
+        let sb = if zb == 0 {
+            script.sext_bits[idx].min(w - 1)
+        } else {
+            0
+        };
+        let ext = if zb > 0 { zb } else { sb };
+        if (1..w).contains(&ext) {
+            let lo = w - ext;
+            let _ = writeln!(out, "(declare-const __cp_lo_{idx} (_ BitVec {lo}))");
+        }
     }
 }
 
 fn emit_frontier_skolem_assert(out: &mut String, script: &ScriptData, idx: usize) {
-    if script.decls[idx].bv_width != Some(64) {
+    let Some(w) = script.decls[idx].bv_width else {
+        return;
+    };
+    if w == 0 || w > 128 {
         return;
     }
-    let zb = script.zext_bits[idx];
-    if zb == 64 {
-        let _ = writeln!(
-            out,
-            "(assert (= {} #x0000000000000000))",
-            script.decls[idx].name
-        );
-    } else if zb > 0 && zb < 64 {
+    let zb = script.zext_bits[idx].min(w);
+    if zb == w {
+        let _ = writeln!(out, "(assert (= {} (_ bv0 {w})))", script.decls[idx].name);
+    } else if zb > 0 {
         let _ = writeln!(
             out,
             "(assert (= {} ((_ zero_extend {zb}) __cp_lo_{idx})))",
             script.decls[idx].name
         );
+    } else {
+        let sb = script.sext_bits[idx].min(w - 1);
+        if sb > 0 {
+            let _ = writeln!(
+                out,
+                "(assert (= {} ((_ sign_extend {sb}) __cp_lo_{idx})))",
+                script.decls[idx].name
+            );
+        }
     }
 }
 
@@ -159,8 +181,7 @@ fn render_cutpoint_prefix(
     subst: &HashMap<usize, usize>,
     frontier: &HashSet<usize>,
     cell_guard: Option<&Expr>,
-    timeout_ms: u32,
-) -> (String, bool, bool) {
+) -> (&'static str, String, bool, bool, bool, bool) {
     let n = script.decls.len();
     let mut needed = vec![false; n];
     let mut expanded = vec![false; n];
@@ -179,16 +200,15 @@ fn render_cutpoint_prefix(
     needed_list.sort_unstable();
 
     let uses_arr = needed_list.iter().any(|&i| script.decls[i].is_array);
-    let logic = if uses_arr { "QF_ABV" } else { "QF_BV" };
-    let mut out = format!("(set-logic {logic})\n(set-option :timeout {timeout_ms})\n");
+    let mut body = String::new();
     for &i in &needed_list {
         let _ = writeln!(
-            out,
+            body,
             "(declare-const {} {})",
             script.decls[i].name, script.decls[i].sort_str
         );
         if frontier.contains(&i) {
-            emit_frontier_skolem_decl(&mut out, script, i);
+            emit_frontier_skolem_decl(&mut body, script, i);
         }
     }
     for nd in &script.non_defs {
@@ -198,9 +218,9 @@ fn render_cutpoint_prefix(
                 .iter()
                 .all(|&r| needed[subst.get(&r).copied().unwrap_or(r)])
         {
-            out.push_str("(assert ");
-            nd.expr.fmt_no_distinct(&mut out, subst, script);
-            out.push_str(")\n");
+            body.push_str("(assert ");
+            nd.expr.fmt_no_distinct(&mut body, subst, script);
+            body.push_str(")\n");
         }
     }
     needed_list.sort_unstable_by_key(|&d| script.def_rank[d]);
@@ -208,30 +228,30 @@ fn render_cutpoint_prefix(
         if expanded[d_idx]
             && let Some(def) = &script.defs[d_idx]
         {
-            out.push_str("(assert (= ");
-            out.push_str(&script.decls[d_idx].name);
-            out.push(' ');
-            def.rhs.fmt_no_distinct(&mut out, subst, script);
-            out.push_str("))\n");
+            body.push_str("(assert (= ");
+            body.push_str(&script.decls[d_idx].name);
+            body.push(' ');
+            def.rhs.fmt_no_distinct(&mut body, subst, script);
+            body.push_str("))\n");
         } else if frontier.contains(&d_idx) {
-            emit_frontier_skolem_assert(&mut out, script, d_idx);
+            emit_frontier_skolem_assert(&mut body, script, d_idx);
         }
     }
     if let Some(cg) = cell_guard {
-        out.push_str("(assert ");
-        cg.fmt_no_distinct(&mut out, subst, script);
-        out.push_str(")\n");
+        body.push_str("(assert ");
+        cg.fmt_no_distinct(&mut body, subst, script);
+        body.push_str(")\n");
     }
     for e in extra {
-        out.push_str("(assert ");
-        e.fmt_no_distinct(&mut out, subst, script);
-        out.push_str(")\n");
+        body.push_str("(assert ");
+        e.fmt_no_distinct(&mut body, subst, script);
+        body.push_str(")\n");
     }
-    let has_div_rem = out.contains("bvurem")
-        || out.contains("bvudiv")
-        || out.contains("bvsrem")
-        || out.contains("bvsdiv");
-    (out, uses_arr, has_div_rem)
+    let uses_fp = script.uses_fp && super::fp_cut::is_fp_query(&body);
+    let logic = super::fp_cut::smt_logic_for(uses_arr, uses_fp);
+    let has_sdiv_rem = body.contains("bvsrem") || body.contains("bvsdiv");
+    let has_udiv_rem = body.contains("bvurem") || body.contains("bvudiv");
+    (logic, body, uses_arr, has_sdiv_rem, has_udiv_rem, uses_fp)
 }
 
 pub(super) fn build_cutpoint_query(
@@ -242,15 +262,47 @@ pub(super) fn build_cutpoint_query(
     frontier: &HashSet<usize>,
     cell_guard: Option<&Expr>,
     timeout_ms: u32,
+    max_rem_ms: u32,
 ) -> String {
-    let (mut out, uses_arr, has_div_rem) = render_cutpoint_prefix(
-        script, roots, extra, subst, frontier, cell_guard, timeout_ms,
-    );
-    let t1 = timeout_ms.max(1);
-    if timeout_ms <= 5 {
+    let (logic, body, uses_arr, has_sdiv_rem, has_udiv_rem, uses_fp) =
+        render_cutpoint_prefix(script, roots, extra, subst, frontier, cell_guard);
+    let is_expanded = script.uses_fp || script.has_vec128 || script.has_sdiv_rem;
+    let cap_ms = max_rem_ms.max(1);
+    let eff_ms = if uses_fp || (uses_arr && is_expanded) {
+        timeout_ms.max(180).min(cap_ms)
+    } else if (has_sdiv_rem || (is_expanded && has_udiv_rem)) && !uses_fp && !uses_arr {
+        timeout_ms.max(850).min(cap_ms)
+    } else {
+        timeout_ms.min(cap_ms)
+    }
+    .max(1);
+    let mut out = format!("(set-logic {logic})\n(set-option :timeout {eff_ms})\n{body}");
+    if eff_ms <= 5 || timeout_ms <= 5 {
         out.push_str("(check-sat)\n");
-    } else if uses_arr || has_div_rem {
-        let t_fast = if uses_arr { t1.min(25) } else { t1.min(5) };
+    } else if (has_sdiv_rem || (is_expanded && has_udiv_rem)) && !uses_fp && !uses_arr {
+        let t_qfbv = eff_ms.min(260).max(5);
+        let t_bb = eff_ms.saturating_sub(t_qfbv).max(5);
+        let _ = writeln!(
+            out,
+            "(check-sat-using (or-else (try-for (then simplify propagate-values solve-eqs qfbv) {t_qfbv}) (try-for (then simplify propagate-values solve-eqs reduce-bv-size bit-blast sat) {t_bb}) default))"
+        );
+    } else if uses_fp || (uses_arr && is_expanded) {
+        let t_fast = (eff_ms / 2).max(5);
+        let tactic = if uses_fp || has_sdiv_rem || has_udiv_rem {
+            "(then simplify propagate-values solve-eqs smt)"
+        } else {
+            "(then simplify propagate-values solve-eqs ackermannize_bv smt)"
+        };
+        let _ = writeln!(
+            out,
+            "(check-sat-using (or-else (try-for {tactic} {t_fast}) default))"
+        );
+    } else if uses_arr || has_udiv_rem {
+        let t_fast = if uses_arr {
+            eff_ms.min(25)
+        } else {
+            eff_ms.min(5)
+        };
         let _ = writeln!(
             out,
             "(check-sat-using (or-else (try-for (then simplify solve-eqs smt) {t_fast}) default))"
@@ -261,6 +313,41 @@ pub(super) fn build_cutpoint_query(
     out
 }
 
+pub(super) fn cell_check_cmd(prepared: &str, ms: u32) -> String {
+    if super::fp_cut::is_fp_query(prepared) {
+        if ms <= 5 {
+            return "(check-sat)\n".to_owned();
+        }
+        let t1 = (ms / 2).max(5);
+        return format!(
+            "(check-sat-using (or-else (try-for (then simplify propagate-values solve-eqs smt) {t1}) default))\n"
+        );
+    }
+    if (6..350).contains(&ms) {
+        let t1 = (ms / 2).max(5);
+        let tactic = if prepared.contains("(set-logic QF_ABV)") {
+            "(then simplify propagate-values solve-eqs ackermannize_bv smt)"
+        } else {
+            "(then simplify propagate-values solve-eqs bit-blast sat)"
+        };
+        format!("(check-sat-using (or-else (try-for {tactic} {t1}) default))\n")
+    } else {
+        crate::tv::smt2_tactics::check_sat_tactic_cmd(prepared, Some(ms), false)
+    }
+}
+
+pub(super) fn collect_free_syms(script: &ScriptData, smt_src: &str) -> Vec<usize> {
+    smt_src
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("(declare-const ")?;
+            let name = rest.split_whitespace().next()?;
+            let &idx = script.decl_map.get(name)?;
+            script.defs[idx].is_none().then_some(idx)
+        })
+        .collect()
+}
+
 pub(super) fn build_cutpoint_batch_queries(
     script: &ScriptData,
     pairs: &[(usize, usize)],
@@ -268,13 +355,15 @@ pub(super) fn build_cutpoint_batch_queries(
     frontier: &HashSet<usize>,
     cell_guard: Option<&Expr>,
     timeout_ms: u32,
+    max_rem_ms: u32,
 ) -> Option<Vec<String>> {
-    if timeout_ms <= 5 || pairs.is_empty() {
+    if timeout_ms <= 5 || max_rem_ms <= 5 || pairs.is_empty() {
         return None;
     }
     let mut tmp_subst = subst.clone();
     let mut tmp_frontier = frontier.clone();
     let mut queries = Vec::with_capacity(pairs.len());
+    let batch_cap_ms = max_rem_ms.min(900);
     for &(ir_idx, b_idx) in pairs {
         let ir_name = script.decls.get(ir_idx)?.name.clone();
         let b_name = script.decls.get(b_idx)?.name.clone();
@@ -291,6 +380,7 @@ pub(super) fn build_cutpoint_batch_queries(
             &tmp_frontier,
             cell_guard,
             timeout_ms,
+            batch_cap_ms,
         ));
         tmp_subst.insert(b_idx, ir_idx);
         tmp_frontier.insert(ir_idx);
@@ -310,7 +400,7 @@ fn is_bool_cmp_op(op: &str) -> bool {
             | "bvsle"
             | "bvsgt"
             | "bvsge"
-    )
+    ) || super::fp_cut::is_fp_cmp_op(op)
 }
 
 fn eval_known_bool(
@@ -642,13 +732,12 @@ pub(super) fn render_cell_script(
     }
 
     let uses_arr = (0..n).any(|i| needed[i] && script.decls[i].is_array);
-    let logic = if uses_arr { "QF_ABV" } else { "QF_BV" };
-    let mut out = format!("(set-logic {logic})\n(set-option :timeout {timeout_ms})\n");
+    let mut body = String::new();
     for (idx, d) in script.decls.iter().enumerate() {
         if needed[idx] {
-            let _ = writeln!(out, "(declare-const {} {})", d.name, d.sort_str);
+            let _ = writeln!(body, "(declare-const {} {})", d.name, d.sort_str);
             if frontier.contains(&idx) {
-                emit_frontier_skolem_decl(&mut out, script, idx);
+                emit_frontier_skolem_decl(&mut body, script, idx);
             }
         }
     }
@@ -658,27 +747,126 @@ pub(super) fn render_cell_script(
         {
             if frontier.contains(&d_idx) {
                 skipped_any_nd = true;
-                emit_frontier_skolem_assert(&mut out, script, d_idx);
+                emit_frontier_skolem_assert(&mut body, script, d_idx);
             } else {
-                out.push_str("(assert (= ");
-                out.push_str(&script.decls[d_idx].name);
-                out.push(' ');
-                rewrite_with_facts(&def.rhs, subst, bool_facts, script, &mut out);
-                out.push_str("))\n");
+                body.push_str("(assert (= ");
+                body.push_str(&script.decls[d_idx].name);
+                body.push(' ');
+                rewrite_with_facts(&def.rhs, subst, bool_facts, script, &mut body);
+                body.push_str("))\n");
             }
         }
     }
     for (ni, nd) in script.non_defs.iter().enumerate() {
         if kept_nd[ni] {
-            out.push_str("(assert ");
-            rewrite_with_facts(&nd.expr, subst, &empty_facts, script, &mut out);
-            out.push_str(")\n");
+            body.push_str("(assert ");
+            rewrite_with_facts(&nd.expr, subst, &empty_facts, script, &mut body);
+            body.push_str(")\n");
         }
     }
-    out.push_str("(assert (and ");
-    rewrite_with_facts(cell_expr, subst, &empty_facts, script, &mut out);
-    out.push(' ');
-    rewrite_with_facts(goal_expr, subst, bool_facts, script, &mut out);
-    out.push_str("))\n");
+    body.push_str("(assert (and ");
+    rewrite_with_facts(cell_expr, subst, &empty_facts, script, &mut body);
+    body.push(' ');
+    rewrite_with_facts(goal_expr, subst, bool_facts, script, &mut body);
+    body.push_str("))\n");
+    let uses_fp = script.uses_fp && super::fp_cut::is_fp_query(&body);
+    let logic = super::fp_cut::smt_logic_for(uses_arr, uses_fp);
+    let mut out = format!("(set-logic {logic})\n(set-option :timeout {timeout_ms})\n");
+    out.push_str(&body);
     (out, skipped_any_nd)
+}
+
+fn ground_sort_val(sort: &SExpr<'_>, fill_byte: u8) -> Option<String> {
+    match sort {
+        SExpr::Atom(a) if a.as_ref() == "Bool" => {
+            Some(if fill_byte == 0 { "false" } else { "true" }.to_owned())
+        }
+        SExpr::List(items)
+            if items.len() == 4
+                && items[0].is_atom("_")
+                && items[1].is_atom("FloatingPoint")
+                && items[2].is_atom("8")
+                && items[3].is_atom("24") =>
+        {
+            Some(fp_cut::fp32_ground_val(fill_byte))
+        }
+        SExpr::List(items)
+            if items.len() == 3 && items[0].is_atom("_") && items[1].is_atom("BitVec") =>
+        {
+            let w: u16 = items[2].as_atom()?.parse().ok()?;
+            if w == 0 || w > 128 {
+                return None;
+            }
+            let val: u128 = if fill_byte == 0 {
+                0
+            } else {
+                let mut v = 0u128;
+                for _ in 0..usize::from(w).div_ceil(8) {
+                    v = (v << 8) | u128::from(fill_byte);
+                }
+                if w < 128 { v & ((1u128 << w) - 1) } else { v }
+            };
+            Some(format!("(_ bv{val} {w})"))
+        }
+        _ => None,
+    }
+}
+
+fn bv_sort_width(sort: &SExpr<'_>) -> Option<u16> {
+    match sort {
+        SExpr::List(items)
+            if items.len() == 3 && items[0].is_atom("_") && items[1].is_atom("BitVec") =>
+        {
+            let w: u16 = items[2].as_atom()?.parse().ok()?;
+            (1..=128).contains(&w).then_some(w)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn ground_array_const(sort_str: &str, fill_byte: u8) -> Option<String> {
+    let sexprs = parse_all_sexprs(sort_str)?;
+    if sexprs.len() != 1 {
+        return None;
+    }
+    let SExpr::List(items) = &sexprs[0] else {
+        return None;
+    };
+    if items.len() != 3 || !items[0].is_atom("Array") {
+        return None;
+    }
+    let elem = ground_sort_val(&items[2], fill_byte)?;
+    Some(format!("((as const {sort_str}) {elem})"))
+}
+
+pub(super) fn ground_array_splitmix(sort_str: &str, seed_salt: u64) -> Option<String> {
+    let sexprs = parse_all_sexprs(sort_str)?;
+    if sexprs.len() != 1 {
+        return None;
+    }
+    let SExpr::List(items) = &sexprs[0] else {
+        return None;
+    };
+    if items.len() != 3 || !items[0].is_atom("Array") {
+        return None;
+    }
+    let idx_w = bv_sort_width(&items[1])?;
+    let elem_w = bv_sort_width(&items[2])?;
+    let mask = if elem_w < 128 {
+        (1u128 << elem_w) - 1
+    } else {
+        u128::MAX
+    };
+    let mut expr = format!("((as const {sort_str}) (_ bv0 {elem_w}))");
+    let mut s = seed_salt ^ 0x9e37_79b9_7f4a_7c15;
+    for i in 0..32u64 {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let val = u128::from(z) & mask;
+        expr = format!("(store {expr} (_ bv{i} {idx_w}) (_ bv{val} {elem_w}))");
+    }
+    Some(expr)
 }

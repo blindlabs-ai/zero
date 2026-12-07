@@ -2,13 +2,14 @@
 //! expression builder and deterministic Z3 subprocess oracle.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Instant;
 
 use crate::ir::{CmpKind, ElemTy, ValueDomain};
 
 use crate::tv::sexpr::is_zero_bv_lit;
+use crate::tv::smt2_fp_mem::fp_cse::FpCseState;
+use crate::tv::smt2_fp_mem::{Z3SessionIo, invoke_z3_io};
 use crate::tv::smt2_tactics::{DefinePlan, SmtNormalizer, check_sat_tactic_cmd};
 
 /// Default Z3 executable name resolved on `PATH` (overridable via `ZERO_TV_Z3`).
@@ -56,12 +57,14 @@ impl std::error::Error for TvError {}
 /// Incremental SMT-LIB2 script builder for quantifier-free bitvector queries.
 #[derive(Clone, Debug)]
 pub struct SmtBuilder {
-    declarations: Vec<String>,
+    pub(crate) declarations: Vec<String>,
     assertions: Vec<String>,
     uses_arrays: bool,
+    uses_fp: bool,
     simd_bv_tactic: bool,
     next_id: usize,
     tactics: SmtNormalizer,
+    pub(crate) fp: FpCseState,
 }
 
 impl Default for SmtBuilder {
@@ -78,9 +81,11 @@ impl SmtBuilder {
             declarations: Vec::new(),
             assertions: Vec::new(),
             uses_arrays: false,
+            uses_fp: false,
             simd_bv_tactic: false,
             next_id: 0,
             tactics: SmtNormalizer::new(),
+            fp: Default::default(),
         }
     }
 
@@ -102,10 +107,13 @@ impl SmtBuilder {
         self.declarations
             .push(format!("(declare-const {name} {})", bv_sort(bits)));
         self.tactics.register_bv_const(&name, bits);
+        if self.uses_fp {
+            self.fp.on_declare(bits, &name);
+        }
         name
     }
 
-    fn emit_binding(&mut self, prefix: &str, sort: &str, canonical: &str) -> String {
+    pub(crate) fn emit_binding(&mut self, prefix: &str, sort: &str, canonical: &str) -> String {
         let name = self.fresh_name(prefix);
         self.declarations
             .push(format!("(declare-const {name} {sort})"));
@@ -127,7 +135,12 @@ impl SmtBuilder {
             DefinePlan::Emit { canonical } => {
                 let name = self.emit_binding(prefix, &sort, &canonical);
                 match bits {
-                    Some(w) => self.tactics.commit_bv(name.clone(), w, canonical),
+                    Some(w) => {
+                        if self.uses_fp {
+                            self.fp.on_define(w, &name, &canonical);
+                        }
+                        self.tactics.commit_bv(name.clone(), w, canonical);
+                    }
                     None => self.tactics.commit_array(name.clone(), canonical),
                 }
                 name
@@ -147,6 +160,9 @@ impl SmtBuilder {
             DefinePlan::Reuse(existing) => existing,
             DefinePlan::Emit { canonical } => {
                 let name = self.emit_binding(prefix, "Bool", &canonical);
+                if self.uses_fp {
+                    self.fp.on_bool(&name, &canonical);
+                }
                 self.tactics.commit_bool(name.clone(), canonical);
                 name
             }
@@ -172,6 +188,11 @@ impl SmtBuilder {
     /// Marks the query as requiring array theory (`QF_ABV`).
     pub fn mark_uses_arrays(&mut self) {
         self.uses_arrays = true;
+    }
+
+    /// Marks the query as using IEEE-754 FP (`QF_BVFP` / `ALL`).
+    pub fn mark_uses_fp(&mut self) {
+        self.uses_fp = true;
     }
 
     /// Normalizes a term using the builder's hash-consed alias and concrete-store cache.
@@ -290,7 +311,13 @@ impl SmtBuilder {
     /// Renders the complete SMT-LIB2 query without `(check-sat)`.
     #[must_use]
     pub fn render_body(&self, timeout_ms: u32) -> String {
-        let logic = if self.uses_arrays { "QF_ABV" } else { "QF_BV" };
+        let logic = match (self.uses_arrays, self.uses_fp) {
+            // Z3 4.15.1 rejects QF_ABVFP.
+            (true, true) => "ALL",
+            (false, true) => "QF_BVFP",
+            (true, false) => "QF_ABV",
+            (false, false) => "QF_BV",
+        };
         let mut out = String::new();
         out.push_str(&format!("(set-logic {logic})\n"));
         out.push_str(&format!("(set-option :timeout {timeout_ms})\n"));
@@ -337,17 +364,41 @@ impl SmtBuilder {
         timeout_ms: u32,
         slices: &[String],
     ) -> Result<TvVerdict, TvError> {
+        self.check_sat_slices_impl(z3_path, None, timeout_ms, slices)
+    }
+
+    pub(crate) fn check_sat_slices_monotone(
+        &self,
+        z3_path: Option<&Path>,
+        deadline: Instant,
+        slices: &[String],
+    ) -> Result<TvVerdict, TvError> {
+        self.check_sat_slices_impl(z3_path, Some(deadline), 0, slices)
+    }
+
+    fn check_sat_slices_impl(
+        &self,
+        z3_path: Option<&Path>,
+        deadline: Option<Instant>,
+        timeout_ms: u32,
+        slices: &[String],
+    ) -> Result<TvVerdict, TvError> {
         let z3_bin = resolve_z3_bin(z3_path)?;
         let norm_slices: Vec<String> = slices
             .iter()
             .map(|s| self.tactics.normalize_term(s, None))
             .collect();
-        run_z3_slices_with_mode(
-            &z3_bin,
-            &self.render_body(timeout_ms),
-            &norm_slices,
-            self.simd_bv_tactic,
-        )
+        let body = self.render_body(timeout_ms);
+        match deadline {
+            Some(dl) => crate::tv::smt2_fp_mem::run_z3_slices_monotone(
+                &z3_bin,
+                &body,
+                dl,
+                &norm_slices,
+                self.simd_bv_tactic,
+            ),
+            None => run_z3_slices_with_mode(&z3_bin, &body, &norm_slices, self.simd_bv_tactic),
+        }
     }
 }
 
@@ -777,36 +828,10 @@ pub(crate) fn resolve_z3_bin(z3_path: Option<&Path>) -> Result<String, TvError> 
 }
 
 pub(crate) fn invoke_z3_with(z3_bin: &str, script: &str) -> Result<String, TvError> {
-    let mut child = Command::new(z3_bin)
-        .arg("-smt2")
-        .arg("-in")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| TvError::Z3Unavailable(format!("failed to spawn `{z3_bin}`: {e}")))?;
-
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| TvError::Z3Protocol("missing stdin pipe".to_owned()))?;
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| TvError::Z3Protocol(format!("failed writing SMT-LIB2 script: {e}")))?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| TvError::Z3Protocol(format!("failed waiting on Z3: {e}")))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    if !output.status.success() {
+    let (status, stdout, stderr) = invoke_z3_io(z3_bin, script)?;
+    if !status.success() {
         return Err(TvError::Z3Protocol(format!(
-            "Z3 exited {:?}: stdout=`{}` stderr=`{}`",
-            output.status,
+            "Z3 exited {status:?}: stdout=`{}` stderr=`{}`",
             stdout.trim(),
             stderr.trim()
         )));
@@ -816,7 +841,9 @@ pub(crate) fn invoke_z3_with(z3_bin: &str, script: &str) -> Result<String, TvErr
 
 fn is_z3_canceled_err(line: &str) -> bool {
     let t = line.trim();
-    t == "(error \"tactic failed: canceled\")" || t == "(error \"canceled\")"
+    t == "(error \"tactic failed: canceled\")"
+        || t == "(error \"canceled\")"
+        || (t.starts_with("(error \"line ") && t.ends_with("canceled\")"))
 }
 
 fn sanitize_z3_output(stdout: String, stderr: &str) -> Result<String, TvError> {
@@ -851,97 +878,24 @@ const Z3_DONE_MARKER: &str = "__Z3_DONE__";
 /// Persistent `z3 -smt2 -in` child process supporting `(reset)`-delimited queries
 /// without process-spawn overhead.
 pub(crate) struct Z3Session {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    queries: usize,
+    io: Z3SessionIo,
 }
 
 impl Z3Session {
     pub(crate) fn spawn(z3_bin: &str) -> Result<Self, TvError> {
-        let mut child = Command::new(z3_bin)
-            .arg("-smt2")
-            .arg("-in")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| TvError::Z3Unavailable(format!("failed to spawn `{z3_bin}`: {e}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| TvError::Z3Protocol("missing stdin pipe".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| TvError::Z3Protocol("missing stdout pipe".to_owned()))?;
         Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-            queries: 0,
+            io: Z3SessionIo::spawn(z3_bin)?,
         })
     }
 
     pub(crate) fn run_query(&mut self, script: &str) -> Result<String, TvError> {
-        self.exec_internal(script, true)
+        let out = self.io.exec(script, true, Z3_DONE_MARKER)?;
+        sanitize_z3_output(out, "")
     }
 
     pub(crate) fn run_raw_no_reset(&mut self, script: &str) -> Result<String, TvError> {
-        self.exec_internal(script, false)
-    }
-
-    fn exec_internal(&mut self, script: &str, reset: bool) -> Result<String, TvError> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| TvError::Z3Protocol("Z3 session closed".to_owned()))?;
-        if reset && self.queries > 0 {
-            stdin
-                .write_all(b"(reset)\n")
-                .map_err(|e| TvError::Z3Protocol(format!("failed writing Z3 reset: {e}")))?;
-        }
-        self.queries += 1;
-        stdin
-            .write_all(script.as_bytes())
-            .and_then(|()| {
-                if !script.ends_with('\n') {
-                    stdin.write_all(b"\n")?;
-                }
-                stdin.write_all(b"(echo \"__Z3_DONE__\")\n")?;
-                stdin.flush()
-            })
-            .map_err(|e| TvError::Z3Protocol(format!("failed writing Z3 query: {e}")))?;
-
-        let mut out = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| TvError::Z3Protocol(format!("failed reading Z3 stdout: {e}")))?;
-            if n == 0 {
-                return Err(TvError::Z3Protocol(format!(
-                    "Z3 session exited unexpectedly (partial output: `{}`)",
-                    out.trim()
-                )));
-            }
-            if line.trim() == Z3_DONE_MARKER {
-                break;
-            }
-            out.push_str(&line);
-        }
+        let out = self.io.exec(script, false, Z3_DONE_MARKER)?;
         sanitize_z3_output(out, "")
-    }
-}
-
-impl Drop for Z3Session {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -952,7 +906,7 @@ pub fn run_z3_query(body: &str) -> Result<TvVerdict, TvError> {
     run_z3_query_with(&z3_bin, body)
 }
 
-fn extract_timeout_ms(body: &str) -> Option<u32> {
+pub(crate) fn extract_timeout_ms(body: &str) -> Option<u32> {
     body.lines().find_map(|line| {
         line.trim()
             .strip_prefix("(set-option :timeout ")
@@ -961,7 +915,7 @@ fn extract_timeout_ms(body: &str) -> Option<u32> {
     })
 }
 
-fn check_sat_cmd_for_body(body: &str, simd_bv: bool) -> String {
+pub(crate) fn check_sat_cmd_for_body(body: &str, simd_bv: bool) -> String {
     check_sat_tactic_cmd(body, extract_timeout_ms(body), simd_bv)
 }
 
@@ -971,12 +925,16 @@ pub fn run_z3_query_with(z3_bin: &str, body: &str) -> Result<TvVerdict, TvError>
     run_z3_query_with_mode(z3_bin, body, false)
 }
 
-fn run_z3_query_with_mode(z3_bin: &str, body: &str, simd_bv: bool) -> Result<TvVerdict, TvError> {
-    let prepared = crate::tv::smt2_prune::prune_and_ackermannize(body);
-    let check_cmd = check_sat_cmd_for_body(&prepared, simd_bv);
-    let mut sess = Z3Session::spawn(z3_bin)?;
-    let stdout = sess.run_raw_no_reset(&format!("{prepared}{check_cmd}"))?;
-    match stdout.lines().next().map(str::trim).unwrap_or("") {
+pub(crate) fn interpret_z3_status_in_session(
+    sess: &mut Z3Session,
+    stdout: &str,
+) -> Result<TvVerdict, TvError> {
+    match stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+    {
         "unsat" => Ok(TvVerdict::ProvenEquivalent),
         "sat" => {
             let model = sess.run_raw_no_reset("(get-model)\n")?;
@@ -1002,6 +960,14 @@ fn run_z3_query_with_mode(z3_bin: &str, body: &str, simd_bv: bool) -> Result<TvV
             stdout.trim()
         ))),
     }
+}
+
+fn run_z3_query_with_mode(z3_bin: &str, body: &str, simd_bv: bool) -> Result<TvVerdict, TvError> {
+    let prepared = crate::tv::smt2_prune::prune_and_ackermannize(body);
+    let check_cmd = check_sat_cmd_for_body(&prepared, simd_bv);
+    let mut sess = Z3Session::spawn(z3_bin)?;
+    let stdout = sess.run_raw_no_reset(&format!("{prepared}{check_cmd}"))?;
+    interpret_z3_status_in_session(&mut sess, &stdout)
 }
 
 /// Checks each SMT-LIB2 boolean predicate in `slices` incrementally over `body`

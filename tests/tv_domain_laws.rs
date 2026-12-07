@@ -312,3 +312,110 @@ fn one_bit_flips_in_rex_vex_and_branch_bytes_are_sat() {
         .collect();
     flip_sat("cyclic Jcc", &cyc, &jcc);
 }
+
+#[test]
+fn cyclic_slice_acc_five_way_differential_bisection_budget_0_vs_2000() {
+    let orig = zero::fe::parse_rust_module(CYCLIC_SLICE_ACC_SRC)
+        .unwrap()
+        .functions[0]
+        .clone();
+    let built = build_ir(&orig, None);
+    let opt = &built.opt.optimized.func;
+    let witness_xs = vec![0i64; 9];
+    let witness_n = 0xc834_f414_dc07_6571u64 as i64;
+    let mut b_orig = vec![witness_xs.clone()];
+    let mut b_opt = vec![witness_xs.clone()];
+    let orig_eval = orig.eval(&[witness_n], &mut b_orig).unwrap();
+    let opt_eval = opt.eval(&[witness_n], &mut b_opt).unwrap();
+    let low = zero::asm::select_function(
+        opt,
+        Some(&built.opt.witness),
+        Some(&built.opt.reg_map),
+        PROF,
+    )
+    .unwrap();
+    let spec = zero::asm::ExecSpec {
+        scalar_args: vec![witness_n],
+        buf_inputs: vec![vec![0u8; 9 * 8]],
+        ..Default::default()
+    };
+    let exe = zero::asm::compile_x86_64_exec(&low, &spec).unwrap();
+    let (stdout, _) = zero::cli::run_elf_exec_atomic("cyc_bisect", &exe.elf_bytes).unwrap();
+    let live_exec = i64::from_le_bytes(stdout[..8].try_into().unwrap());
+    let rep_2000 = zero::tv::x86_decode::verify_emitted_kernel_bytes_with_probe_budget(
+        opt,
+        &built.compiled.witness,
+        &built.compiled.code_bytes,
+        None,
+        20_000,
+        Some(2_000),
+    )
+    .unwrap();
+    let rep_0 = zero::tv::x86_decode::verify_emitted_kernel_bytes_with_probe_budget(
+        opt,
+        &built.compiled.witness,
+        &built.compiled.code_bytes,
+        None,
+        20_000,
+        Some(0),
+    )
+    .unwrap();
+    eprintln!(
+        "5WAY: orig={orig_eval:?} opt={opt_eval:?} live_exec={live_exec} b2000=({:?}, insns={}, unrolls={}) b0=({:?}, insns={}, unrolls={})",
+        match &rep_2000.verdict {
+            zero::tv::TvVerdict::ProvenEquivalent => "ProvenEquivalent".to_string(),
+            zero::tv::TvVerdict::Unknown(s) => format!("Unknown({s})"),
+            zero::tv::TvVerdict::Counterexample(m) => format!("Counterexample(len={})", m.len()),
+        },
+        rep_2000.decoded_insns,
+        rep_2000.loop_unrolls,
+        match &rep_0.verdict {
+            zero::tv::TvVerdict::ProvenEquivalent => "ProvenEquivalent".to_string(),
+            zero::tv::TvVerdict::Unknown(s) => format!("Unknown({s})"),
+            zero::tv::TvVerdict::Counterexample(m) => format!("Counterexample(len={})", m.len()),
+        },
+        rep_0.decoded_insns,
+        rep_0.loop_unrolls,
+    );
+    assert_eq!(orig_eval, vec![9]);
+    assert_eq!(opt_eval, vec![9]);
+    assert_eq!(live_exec, 9);
+    assert_eq!(rep_2000.verdict, zero::tv::TvVerdict::ProvenEquivalent);
+    assert_eq!(rep_0.verdict, zero::tv::TvVerdict::ProvenEquivalent);
+
+    // Counterfactual 1-byte Jcc mutation must return Counterexample under BOTH budgets.
+    let mut bad_bytes = built.compiled.code_bytes.clone();
+    let jcc_pos = bad_bytes
+        .windows(2)
+        .position(|w| w[0] == 0x0F && (0x80..=0x8F).contains(&w[1]))
+        .expect("jcc opcode");
+    bad_bytes[jcc_pos + 1] ^= 0x01;
+    let bad_2000 = zero::tv::x86_decode::verify_emitted_kernel_bytes_with_probe_budget(
+        opt,
+        &built.compiled.witness,
+        &bad_bytes,
+        None,
+        20_000,
+        Some(2_000),
+    )
+    .unwrap();
+    let bad_0 = zero::tv::x86_decode::verify_emitted_kernel_bytes_with_probe_budget(
+        opt,
+        &built.compiled.witness,
+        &bad_bytes,
+        None,
+        20_000,
+        Some(0),
+    )
+    .unwrap();
+    assert!(
+        matches!(bad_2000.verdict, zero::tv::TvVerdict::Counterexample(ref m) if !m.is_empty()),
+        "expected SAT under budget=2000, got {:?}",
+        bad_2000.verdict
+    );
+    assert!(
+        matches!(bad_0.verdict, zero::tv::TvVerdict::Counterexample(ref m) if !m.is_empty()),
+        "expected SAT under budget=0, got {:?}",
+        bad_0.verdict
+    );
+}

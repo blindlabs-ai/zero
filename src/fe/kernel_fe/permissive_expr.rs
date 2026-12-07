@@ -632,6 +632,9 @@ impl<'a> PermLowerer<'a> {
                 }
             }
             c.req_s("]")?;
+            if let Some(inline) = self.try_inline_indexed_array(c, &elems, is_repeat) {
+                return Ok((inline, false));
+            }
             let ty = elems.first().map_or(ElemTy::I64, |x| x.1);
             let slen = if is_repeat {
                 repeat_len

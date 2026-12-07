@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use crate::ir::closed_loop::{
     CalleeSummary, CompiledPathReceipt, MODULE_MULTI_VERSION_L1I_CAP_BYTES,
@@ -15,6 +16,7 @@ use crate::ir::closed_loop::{
 use crate::ir::rvsdg::effect_slice::{EffectAccess, MemSliceToken, effects_commute};
 use crate::ir::{ElemTy, Function, Op, RegionId};
 use crate::opt::struct_soa::detect_strided_aos;
+use crate::tv::fuzz_rvsdg::SplitMix64;
 
 /// Hard GPR register-pressure ceiling for `GlobalFused` sub-spaces (`G2`).
 pub const PHI_MAX_FUSED_GPRS: usize = 14;
@@ -672,4 +674,200 @@ pub fn estimate_function_phi_kernel(
         touches_host_io,
         tokens,
     }
+}
+
+/// Stable kernel index inside a benchmark/module catalog `K`.
+pub type KernelId = usize;
+
+/// Real linked-ELF execution and resource measurement for one sub-space `S <= K`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubspaceExecMeasurement {
+    pub kernel_ids: Vec<KernelId>,
+    pub pure_native_ns: Vec<(KernelId, f64)>,
+    pub rustc_native_ns: Vec<(KernelId, f64)>,
+    pub local_seq_ns: u64,
+    pub measured_boundary_ns: u64,
+    pub global_fused_ns: Option<u64>,
+    pub rustc_subspace_ns: u64,
+    pub fused_gprs: usize,
+    pub fused_vecs: usize,
+    pub fused_hot_spills: usize,
+    pub fused_l1i_bytes: usize,
+}
+
+/// Verified dominance and dual-honest reporting receipt for one linked-ELF sub-space `S`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubspaceReceipt {
+    pub subset: Vec<KernelId>,
+    pub selected_kind: PhiPlanKind,
+    pub phi_ns: u64,
+    pub global_ns: u64,
+    pub local_seq_ns: u64,
+    pub local_sum_ns: u64,
+    pub boundary_ns: u64,
+    pub rustc_subspace_ns: u64,
+    pub dominates: bool,
+    pub pure_native_ratios: Vec<(KernelId, f64)>,
+    pub phi_subspace_ratio: f64,
+    pub min_pure_native_ratio: f64,
+}
+
+impl SubspaceReceipt {
+    /// Formats all raw measured timings and independent standalone vs. sub-space ratios side-by-side.
+    #[must_use]
+    pub fn format_side_by_side(&self) -> String {
+        let mut out = String::new();
+        let gf = if self.global_ns == u64::MAX {
+            "none".to_owned()
+        } else {
+            format!("{}ns", self.global_ns)
+        };
+        let _ = write!(
+            out,
+            "S={:?} kind={:?} local_seq_ns={} global_fused_ns={} phi_ns={} rustc_subspace_ns={} local_sum_ns={} boundary_ns={} min_pure_native_ratio={:.4} phi_subspace_ratio={:.4} dominates={}",
+            self.subset,
+            self.selected_kind,
+            self.local_seq_ns,
+            gf,
+            self.phi_ns,
+            self.rustc_subspace_ns,
+            self.local_sum_ns,
+            self.boundary_ns,
+            self.min_pure_native_ratio,
+            self.phi_subspace_ratio,
+            self.dominates
+        );
+        out
+    }
+}
+
+/// Verifies `Cost(Phi(S)) <= min(Cost_global(S), sum_{k in S} Cost_local(k) + Cost_boundary(S))`
+/// from real linked-ELF execution measurements with zero synthetic ratio blending.
+#[must_use]
+pub fn verify_subspace_linked_dominance(
+    subset: &[KernelId],
+    plan: &PhiPlan,
+    meas: &SubspaceExecMeasurement,
+) -> SubspaceReceipt {
+    let selected_kind = plan.kind();
+    let global_ns = meas.global_fused_ns.unwrap_or(u64::MAX);
+    let phi_ns = match selected_kind {
+        PhiPlanKind::GlobalFused => meas.global_fused_ns.unwrap_or(meas.local_seq_ns),
+        PhiPlanKind::LocalSeq | PhiPlanKind::HostFallback => meas.local_seq_ns,
+    };
+
+    let active_ids: Vec<KernelId> = if subset.is_empty() {
+        meas.kernel_ids.clone()
+    } else {
+        subset.to_vec()
+    };
+    let mut sum_f64 = 0.0f64;
+    let mut pure_native_ratios = Vec::with_capacity(active_ids.len());
+    for &kid in &active_ids {
+        let z_ns = meas
+            .pure_native_ns
+            .iter()
+            .find(|&&(id, _)| id == kid)
+            .map_or(0.0, |&(_, ns)| ns);
+        let r_ns = meas
+            .rustc_native_ns
+            .iter()
+            .find(|&&(id, _)| id == kid)
+            .map_or(0.0, |&(_, ns)| ns);
+        if z_ns.is_finite() && z_ns > 0.0 {
+            sum_f64 += z_ns;
+        }
+        let ratio = if z_ns.is_finite() && z_ns > 0.0 && r_ns.is_finite() && r_ns > 0.0 {
+            r_ns / z_ns
+        } else {
+            0.0
+        };
+        pure_native_ratios.push((kid, ratio));
+    }
+
+    let local_sum_ns = sum_f64.round().max(0.0) as u64;
+    let boundary_ns = meas.measured_boundary_ns;
+    let upper_bound = global_ns.min(local_sum_ns.saturating_add(boundary_ns));
+    let fused_missing = selected_kind == PhiPlanKind::GlobalFused && meas.global_fused_ns.is_none();
+    let dominates = !active_ids.is_empty() && !fused_missing && phi_ns <= upper_bound;
+
+    let min_pure_native_ratio = pure_native_ratios
+        .iter()
+        .map(|&(_, r)| r)
+        .reduce(f64::min)
+        .unwrap_or(0.0);
+    let phi_subspace_ratio = if meas.rustc_subspace_ns > 0 && phi_ns > 0 {
+        (meas.rustc_subspace_ns as f64) / (phi_ns as f64)
+    } else {
+        0.0
+    };
+
+    SubspaceReceipt {
+        subset: active_ids,
+        selected_kind,
+        phi_ns,
+        global_ns,
+        local_seq_ns: meas.local_seq_ns,
+        local_sum_ns,
+        boundary_ns,
+        rustc_subspace_ns: meas.rustc_subspace_ns,
+        dominates,
+        pure_native_ratios,
+        phi_subspace_ratio,
+        min_pure_native_ratio,
+    }
+}
+
+/// Generates all exhaustive pairs `C(num_kernels, 2)` plus up to `count` deterministic
+/// SplitMix64-sampled subsets of cardinality `|S| in {2, 3, 4}`.
+#[must_use]
+pub fn sample_splitmix64_subspaces(
+    num_kernels: usize,
+    seed: u64,
+    count: usize,
+) -> Vec<Vec<KernelId>> {
+    if num_kernels < 2 {
+        return Vec::new();
+    }
+    let mut seen: BTreeSet<Vec<KernelId>> = BTreeSet::new();
+    let mut out = Vec::new();
+    for i in 0..num_kernels {
+        for j in (i + 1)..num_kernels {
+            let pair = vec![i, j];
+            if seen.insert(pair.clone()) {
+                out.push(pair);
+            }
+        }
+    }
+    if count == 0 {
+        return out;
+    }
+    let mut rng = SplitMix64::new(seed);
+    let mut pool: Vec<KernelId> = (0..num_kernels).collect();
+    let k_choices = if num_kernels >= 4 {
+        3
+    } else if num_kernels == 3 {
+        2
+    } else {
+        1
+    };
+    let mut added = 0usize;
+    let max_attempts = count.saturating_mul(12).max(32);
+    for _ in 0..max_attempts {
+        if added >= count {
+            break;
+        }
+        let card = 2 + rng.gen_range(k_choices);
+        for step in 0..card {
+            let pick = step + rng.gen_range(num_kernels - step);
+            pool.swap(step, pick);
+        }
+        let mut sub = pool[..card].to_vec();
+        sub.sort_unstable();
+        if seen.insert(sub.clone()) {
+            out.push(sub);
+            added += 1;
+        }
+    }
+    out
 }

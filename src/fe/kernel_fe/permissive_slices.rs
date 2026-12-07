@@ -9,6 +9,7 @@ use crate::ir::{
 
 use super::super::lexer::{
     Cur, PTy, Tok, analyze_type_tokens, find_top_level_sym, split_top_level, split_top_level_limit,
+    split_top_level_range,
 };
 use super::super::shared::{
     RvsdgEmit, emit_subslice_bound_assert, emit_theta_projs, new_gamma_pair, push_load_guarded,
@@ -817,6 +818,26 @@ impl<'a> PermLowerer<'a> {
             items.push(PVal::Scalar(byte, ElemTy::U8));
         }
         Some(PVal::Tuple(items))
+    }
+
+    /// Lowers immediate fixed-array indexing `[e0, e1, ...][idx]` to a pure `PVal::Tuple` (`0` `BufDecl`).
+    pub(super) fn try_inline_indexed_array(
+        &mut self,
+        c: &Cur<'_>,
+        elems: &[(NodeId, ElemTy)],
+        is_repeat: bool,
+    ) -> Option<PVal> {
+        if is_repeat || elems.is_empty() || elems.len() > 8 || !c.at_s("[") {
+            return None;
+        }
+        let mut peek = Cur::new(&c.toks[c.pos + 1..]);
+        let idx_toks = peek.read_until_top(&["]"], &[]);
+        if split_top_level_range(&idx_toks).is_some() {
+            return None;
+        }
+        Some(PVal::Tuple(
+            elems.iter().map(|&(n, t)| PVal::Scalar(n, t)).collect(),
+        ))
     }
 
     /// Indexes a small scalar `PVal::Tuple` (such as `to_le_bytes()`) cleanly without `BufDecl`.

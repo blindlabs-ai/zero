@@ -3,14 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use crate::tv::fuzz_rvsdg::SplitMix64;
 use crate::tv::sexpr::{SExpr, bv_mask, parse_all_sexprs};
 use crate::tv::smt2::{TvError, Z3Session, smt_and, smt_or};
 
 use super::eval::{
-    EvalVal, Expr, ScriptData, collect_expr_refs, eval_expr, expr_has_any_op, parse_expr_bv_lit,
+    DeclInfo, EvalVal, Expr, ScriptData, collect_expr_refs, eval_expr, expr_has_any_op,
+    parse_expr_bv_lit,
 };
+use super::render::{cell_check_cmd, collect_free_syms, ground_array_const, ground_array_splitmix};
 
 const MAX_CELL_BOOL_PROBES: usize = 256;
 
@@ -33,11 +36,11 @@ pub(super) fn build_eval_envs(
     timeout_ms: u32,
 ) -> Result<Option<Vec<Vec<EvalVal>>>, TvError> {
     let n = script.decls.len();
-    let free_bvs: Vec<usize> = (0..n)
+    let free_scalars: Vec<usize> = (0..n)
         .filter(|&i| {
             script.defs[i].is_none()
                 && !script.decls[i].is_array
-                && script.decls[i].bv_width.is_some_and(|w| w <= 128)
+                && (script.decls[i].bv_width.is_some_and(|w| w <= 128) || script.decls[i].is_fp32)
         })
         .collect();
     let mut needed = vec![false; n];
@@ -78,9 +81,19 @@ pub(super) fn build_eval_envs(
     let mut m0: Vec<EvalVal> = (0..n)
         .map(|i| {
             if script.decls[i].is_array {
-                EvalVal::Arr(HashMap::new(), 0x1234_5678_9abc_def0 ^ (i as u64))
+                EvalVal::Arr(
+                    HashMap::new(),
+                    0x1234_5678_9abc_def0 ^ (i as u64),
+                    script.decls[i].arr_elem_width.unwrap_or(64),
+                )
+            } else if script.decls[i].is_fp32 {
+                EvalVal::Fp32(0)
             } else if let Some(w) = script.decls[i].bv_width {
-                EvalVal::Bv(0, w)
+                if w <= 128 {
+                    EvalVal::Bv(0, w)
+                } else {
+                    EvalVal::BvWide([0; 4], w)
+                }
             } else if script.decls[i].is_bool {
                 EvalVal::Bv(0, 1)
             } else {
@@ -89,10 +102,22 @@ pub(super) fn build_eval_envs(
         })
         .collect();
 
-    let query_free: Vec<usize> = free_bvs.iter().copied().filter(|&i| needed[i]).collect();
+    let query_free: Vec<usize> = free_scalars
+        .iter()
+        .copied()
+        .filter(|&i| needed[i])
+        .collect();
     if !query_free.is_empty() || extra_guard.is_some() {
         let uses_arr = (0..n).any(|i| needed[i] && script.decls[i].is_array);
-        let logic = if uses_arr { "QF_ABV" } else { "QF_BV" };
+        let uses_fp = script.uses_fp
+            && ((0..n).any(|i| {
+                needed[i]
+                    && (script.decls[i].is_fp32
+                        || script.defs[i]
+                            .as_ref()
+                            .is_some_and(|d| super::fp_cut::expr_uses_fp(&d.rhs)))
+            }) || extra_guard.is_some_and(super::fp_cut::expr_uses_fp));
+        let logic = super::fp_cut::smt_logic_for(uses_arr, uses_fp);
         let mut q = format!("(set-logic {logic})\n(set-option :timeout {timeout_ms})\n");
         for i in 0..n {
             if needed[i] {
@@ -152,9 +177,15 @@ pub(super) fn build_eval_envs(
                                 && kv.len() == 2
                                 && let Some(name) = kv[0].as_atom()
                                 && let Some(&idx) = script.decl_map.get(name)
-                                && let Some((val, w)) = parse_expr_bv_lit(&Expr::from_sexpr(&kv[1]))
                             {
-                                m0[idx] = EvalVal::Bv(val, w);
+                                let val_expr = Expr::from_sexpr(&kv[1]);
+                                if script.decls[idx].is_fp32 {
+                                    if let Some(bits) = super::fp_cut::fp32_from_sexpr(&val_expr) {
+                                        m0[idx] = EvalVal::Fp32(bits);
+                                    }
+                                } else if let Some((val, w)) = parse_expr_bv_lit(&val_expr) {
+                                    m0[idx] = EvalVal::Bv(val, w);
+                                }
                             }
                         }
                     }
@@ -201,33 +232,66 @@ pub(super) fn build_eval_envs(
         let mut env = m0.clone();
         for i in 0..n {
             if script.decls[i].is_array {
-                env[i] = EvalVal::Arr(HashMap::new(), sm.next_u64());
+                env[i] = EvalVal::Arr(
+                    HashMap::new(),
+                    sm.next_u64(),
+                    script.decls[i].arr_elem_width.unwrap_or(64),
+                );
             }
         }
-        for &fi in &free_bvs {
+        for &fi in &free_scalars {
             if v_idx == 0 && needed[fi] {
                 continue;
             }
-            let w = script.decls[fi].bv_width.unwrap_or(64);
-            let mask = bv_mask(w);
-            let r = u128::from(sm.next_u64()) & mask;
             let prev = env[fi].clone();
-            let cands = [
-                r,
-                r & 0xffff_ffff,
-                (r & 0xffff) | 32,
-                (r & 0x7f) + 32,
-                r & 0xff,
-                (r & 0x1f) + 1,
-                (r & 0x7) + 1,
-                32,
-            ];
             let mut ok = false;
-            for cand in cands {
-                env[fi] = EvalVal::Bv(cand & mask, w);
-                if check_constraints(&mut env) {
-                    ok = true;
-                    break;
+            if script.decls[fi].is_fp32 {
+                for bits in super::fp_cut::fp32_splitmix_cands(&mut sm) {
+                    env[fi] = EvalVal::Fp32(bits);
+                    if check_constraints(&mut env) {
+                        ok = true;
+                        break;
+                    }
+                }
+            } else {
+                let w = script.decls[fi].bv_width.unwrap_or(64);
+                let mask = bv_mask(w);
+                let r = if w > 64 {
+                    (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64())
+                } else {
+                    u128::from(sm.next_u64())
+                } & mask;
+                let fp_bits = u128::from(super::fp_cut::fp32_splitmix_cands(&mut sm)[0]);
+                let m0_val = match m0[fi] {
+                    EvalVal::Bv(v, _) => v,
+                    _ => 0,
+                };
+                let delta = (r & 0x1f) + 1;
+                let sext_neg32 = (i128::from(((r as u32) | 0x8000_0000) as i32) as u128) & mask;
+                let cands = [
+                    r,
+                    fp_bits & mask,
+                    r & 0xffff_ffff,
+                    (r & 0xffff) | 32,
+                    (r & 0x7f) + 32,
+                    r & 0xff,
+                    (r & 0x1f) + 1,
+                    (r & 0x7) + 1,
+                    32,
+                    (!(r & 0xffff)) & mask,
+                    (!(r & 0xff)) & mask,
+                    (!(r & 0x1f)) & mask,
+                    sext_neg32,
+                    m0_val.wrapping_add(delta) & mask,
+                    m0_val.wrapping_sub(delta) & mask,
+                    (m0_val ^ delta) & mask,
+                ];
+                for cand in cands {
+                    env[fi] = EvalVal::Bv(cand & mask, w);
+                    if check_constraints(&mut env) {
+                        ok = true;
+                        break;
+                    }
                 }
             }
             if !ok {
@@ -245,11 +309,17 @@ pub(super) fn build_eval_envs(
 }
 
 fn expr_has_mul_div(e: &Expr) -> bool {
-    expr_has_any_op(e, &["bvmul", "bvurem", "bvudiv", "bvsrem", "bvsdiv"])
+    expr_has_any_op(
+        e,
+        &[
+            "bvmul", "bvurem", "bvudiv", "bvsrem", "bvsdiv", "fp.mul", "fp.div", "fp.fma",
+            "fp.sqrt",
+        ],
+    )
 }
 
 fn expr_pure_ctrl(e: &Expr, script: &ScriptData, pure_ctrl: &[bool]) -> bool {
-    if expr_has_mul_div(e) {
+    if expr_has_mul_div(e) || super::fp_cut::expr_uses_fp(e) {
         return false;
     }
     let mut refs = Vec::new();
@@ -317,7 +387,8 @@ fn collect_cond_leaves(
                 | "bvsle"
                 | "bvsgt"
                 | "bvsge"
-        ) {
+        ) || super::fp_cut::is_fp_cmp_op(op)
+        {
             push_bool_cand(cond, None, script, pure_ctrl, seen, out);
         }
     }
@@ -353,11 +424,14 @@ fn probe_bool_side(
     cands: &[usize],
     all_cands: &[BoolCand],
     negate: bool,
+    probe_deadline: Instant,
+    rem_ms: &dyn Fn() -> u32,
     facts: &mut BoolFacts,
 ) -> Result<(), TvError> {
     if cands.is_empty() {
         return Ok(());
     }
+    let expired = || rem_ms() <= 5 || Instant::now() >= probe_deadline;
     let mk_clause = |slice: &[usize]| -> String {
         let terms: Vec<String> = slice.iter().map(|&i| all_cands[i].sym.clone()).collect();
         if negate {
@@ -369,7 +443,7 @@ fn probe_bool_side(
     let mut rem: Vec<usize> = cands.to_vec();
     let flip_atom = if negate { "false" } else { "true" };
     for _ in 0..4 {
-        if rem.len() <= 4 {
+        if rem.len() <= 4 || expired() {
             break;
         }
         let mut q = format!("(push 1)\n(assert {})\n(check-sat)\n", mk_clause(&rem));
@@ -382,9 +456,12 @@ fn probe_bool_side(
             }
             return Ok(());
         }
-        if st != Some("sat") {
+        if st != Some("sat") || expired() {
             session.run_raw_no_reset("(pop 1)\n")?;
-            break;
+            if st != Some("sat") {
+                break;
+            }
+            return Ok(());
         }
         q.clear();
         q.push_str("(get-value (");
@@ -417,39 +494,47 @@ fn probe_bool_side(
             break;
         }
     }
-    if rem.is_empty() {
+    if rem.is_empty() || expired() {
         return Ok(());
     }
     let mut suspect = Vec::new();
     if rem.len() <= 8 {
         suspect.extend_from_slice(&rem);
     } else {
-        let mut q_chunks = String::new();
         let chunks: Vec<&[usize]> = rem.chunks(8).collect();
-        for ch in &chunks {
-            let _ = writeln!(
-                q_chunks,
-                "(push 1)\n(assert {})\n(check-sat)\n(pop 1)",
-                mk_clause(ch)
-            );
-        }
-        let out = session.run_raw_no_reset(&q_chunks)?;
-        for (ch, st) in chunks
-            .iter()
-            .zip(out.lines().map(str::trim).filter(|l| !l.is_empty()))
-        {
-            if st == "unsat" {
-                for &ci in *ch {
-                    record_bool_fact(&all_cands[ci], negate, facts);
+        for sub in chunks.chunks(4) {
+            if expired() {
+                return Ok(());
+            }
+            let mut q_chunks = String::new();
+            for ch in sub {
+                let _ = writeln!(
+                    q_chunks,
+                    "(push 1)\n(assert {})\n(check-sat)\n(pop 1)",
+                    mk_clause(ch)
+                );
+            }
+            let out = session.run_raw_no_reset(&q_chunks)?;
+            for (ch, st) in sub
+                .iter()
+                .zip(out.lines().map(str::trim).filter(|l| !l.is_empty()))
+            {
+                if st == "unsat" {
+                    for &ci in *ch {
+                        record_bool_fact(&all_cands[ci], negate, facts);
+                    }
+                } else {
+                    suspect.extend_from_slice(ch);
                 }
-            } else {
-                suspect.extend_from_slice(ch);
             }
         }
     }
-    if !suspect.is_empty() {
+    for sub in suspect.chunks(4) {
+        if expired() {
+            return Ok(());
+        }
         let mut q_ind = String::new();
-        for &ci in &suspect {
+        for &ci in sub {
             let cond = if negate {
                 format!("(not {})", all_cands[ci].sym)
             } else {
@@ -458,7 +543,7 @@ fn probe_bool_side(
             let _ = writeln!(q_ind, "(push 1)\n(assert {cond})\n(check-sat)\n(pop 1)");
         }
         let out_ind = session.run_raw_no_reset(&q_ind)?;
-        for (&ci, st) in suspect
+        for (&ci, st) in sub
             .iter()
             .zip(out_ind.lines().map(str::trim).filter(|l| !l.is_empty()))
         {
@@ -535,7 +620,9 @@ pub(super) fn probe_all_cells_bool_facts(
     for &d_idx in &script.defs_order {
         if let Some(def) = &script.defs[d_idx]
             && !script.depends_on_arr[d_idx]
+            && !script.decls[d_idx].is_fp32
             && !expr_has_mul_div(&def.rhs)
+            && !super::fp_cut::expr_uses_fp(&def.rhs)
             && def.deps.iter().all(|&dep| no_mul_div[dep])
         {
             no_mul_div[d_idx] = true;
@@ -625,6 +712,7 @@ pub(super) fn probe_all_cells_bool_facts(
         for (ni, nd) in script.non_defs.iter().enumerate() {
             if !b_nd[ni]
                 && !nd.refs.iter().any(|&r| script.depends_on_arr[r])
+                && !super::fp_cut::expr_uses_fp(&nd.expr)
                 && (nd.refs.is_empty() || nd.refs.iter().any(|&r| b_need[r]))
             {
                 b_nd[ni] = true;
@@ -648,11 +736,24 @@ pub(super) fn probe_all_cells_bool_facts(
     }
     let empty = HashMap::new();
     let uses_arr = (0..n).any(|i| b_need[i] && script.decls[i].is_array);
-    let logic = if uses_arr { "QF_ABV" } else { "QF_BV" };
-    let mut base = format!(
-        "(set-logic {logic})\n(set-option :timeout {})\n",
-        left.min(300)
-    );
+    let uses_fp = script.uses_fp
+        && (0..n).any(|i| {
+            b_need[i]
+                && (script.decls[i].is_fp32
+                    || script.defs[i]
+                        .as_ref()
+                        .is_some_and(|d| super::fp_cut::expr_uses_fp(&d.rhs)))
+        });
+    let logic = super::fp_cut::smt_logic_for(uses_arr, uses_fp);
+    let expanded = super::is_expanded_profile(script);
+    let probe_ms = if expanded {
+        u64::from((left / 3).max(40))
+    } else {
+        (u64::from(left) * 2 / 3).max(40)
+    };
+    let probe_deadline = Instant::now() + Duration::from_millis(probe_ms);
+    let cell_timeout = left.min(if expanded { 100 } else { 250 });
+    let mut base = format!("(set-logic {logic})\n(set-option :timeout {cell_timeout})\n");
     for i in 0..n {
         if b_need[i] {
             let _ = writeln!(
@@ -712,6 +813,10 @@ pub(super) fn probe_all_cells_bool_facts(
                 session.run_raw_no_reset("(pop 1)\n")?;
             }
             return Ok(None);
+        }
+        if Instant::now() >= probe_deadline {
+            out_all.push(Some(BoolFacts::default()));
+            continue;
         }
         let mut q1 = String::from(if need_pop {
             "(pop 1)\n(push 1)\n(assert "
@@ -774,8 +879,30 @@ pub(super) fn probe_all_cells_bool_facts(
                     }
                 }
             }
-            probe_bool_side(session, &model_false, &bool_cands, false, &mut facts)?;
-            probe_bool_side(session, &model_true, &bool_cands, true, &mut facts)?;
+            probe_bool_side(
+                session,
+                &model_false,
+                &bool_cands,
+                false,
+                probe_deadline,
+                rem_ms,
+                &mut facts,
+            )?;
+            if rem_ms() <= 5 {
+                session.run_raw_no_reset("(pop 1)\n")?;
+                return Ok(None);
+            }
+            if Instant::now() < probe_deadline {
+                probe_bool_side(
+                    session,
+                    &model_true,
+                    &bool_cands,
+                    true,
+                    probe_deadline,
+                    rem_ms,
+                    &mut facts,
+                )?;
+            }
         }
         need_pop = true;
         out_all.push(Some(facts));
@@ -784,4 +911,199 @@ pub(super) fn probe_all_cells_bool_facts(
         session.run_raw_no_reset("(pop 1)\n")?;
     }
     Ok(Some(out_all))
+}
+
+fn format_scalar_fallback(decl: &DeclInfo, env_val: Option<&EvalVal>) -> Option<String> {
+    if decl.is_bool {
+        let b = matches!(env_val, Some(EvalVal::Bv(v, _)) if *v != 0);
+        return Some(if b { "true" } else { "false" }.to_owned());
+    }
+    if decl.is_fp32 {
+        let bits = match env_val {
+            Some(EvalVal::Fp32(b)) => *b,
+            _ => 0,
+        };
+        return Some(format!("((_ to_fp 8 24) (_ bv{bits} 32))"));
+    }
+    let w = decl.bv_width?;
+    if w == 0 || w > 128 {
+        return None;
+    }
+    let v = match env_val {
+        Some(EvalVal::Bv(val, _)) => *val,
+        _ => 0,
+    };
+    let masked = if w < 128 { v & ((1u128 << w) - 1) } else { v };
+    Some(format!("(_ bv{masked} {w})"))
+}
+
+pub(super) fn try_pinned_full(
+    script: &ScriptData,
+    full_prep: &str,
+    full_free: &[usize],
+    prep_vals: Option<&HashMap<String, String>>,
+    env: Option<&[EvalVal]>,
+    session: &mut Z3Session,
+) -> Result<Option<String>, TvError> {
+    let mut scalar_pins = String::new();
+    let mut array_idxs = Vec::new();
+    for &idx in full_free {
+        let decl = &script.decls[idx];
+        if decl.is_array {
+            array_idxs.push(idx);
+        } else if let Some(val) = prep_vals.and_then(|m| m.get(&decl.name)) {
+            scalar_pins.push_str("(assert (= ");
+            scalar_pins.push_str(&decl.name);
+            scalar_pins.push(' ');
+            scalar_pins.push_str(val);
+            scalar_pins.push_str("))\n");
+        } else if let Some(val) = format_scalar_fallback(decl, env.and_then(|e| e.get(idx))) {
+            scalar_pins.push_str("(assert (= ");
+            scalar_pins.push_str(&decl.name);
+            scalar_pins.push(' ');
+            scalar_pins.push_str(&val);
+            scalar_pins.push_str("))\n");
+        }
+    }
+    if scalar_pins.is_empty() && array_idxs.is_empty() {
+        return Ok(None);
+    }
+    let check_cmd = "(check-sat-using (then simplify propagate-values solve-eqs smt))\n";
+    let fills: &[Option<u8>] = if array_idxs.is_empty() {
+        &[Some(0x00)]
+    } else {
+        &[Some(0x00), Some(0x5a), None]
+    };
+    for &fill_opt in fills {
+        let mut pinned = String::with_capacity(full_prep.len() + scalar_pins.len() + 256);
+        pinned.push_str(full_prep);
+        pinned.push_str(&scalar_pins);
+        for &idx in &array_idxs {
+            let decl = &script.decls[idx];
+            let arr_const = match fill_opt {
+                Some(fb) => ground_array_const(&decl.sort_str, fb),
+                None => ground_array_splitmix(&decl.sort_str, idx as u64),
+            };
+            let Some(arr_const) = arr_const else {
+                return Ok(None);
+            };
+            pinned.push_str("(assert (= ");
+            pinned.push_str(&decl.name);
+            pinned.push(' ');
+            pinned.push_str(&arr_const);
+            pinned.push_str("))\n");
+        }
+        let check_out = session.run_query(&format!("{pinned}{check_cmd}"))?;
+        match check_out.lines().next().map(str::trim) {
+            Some("sat") => {
+                let model_out = session.run_query(&format!("{pinned}{check_cmd}(get-model)\n"))?;
+                let model = model_out
+                    .strip_prefix("sat")
+                    .unwrap_or(&model_out)
+                    .trim()
+                    .to_owned();
+                return Ok(Some(model));
+            }
+            Some("unsat") => continue,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn validate_sat_model_on_full(
+    script: &ScriptData,
+    envs: Option<&[Vec<EvalVal>]>,
+    cell_expr: &Expr,
+    (prepared, full_prep): (&str, &str),
+    (prep_timeout_ms, deadline): (u32, Instant),
+    session: &mut Z3Session,
+) -> Result<Option<String>, TvError> {
+    let val_dl = if prep_timeout_ms <= 60 {
+        deadline.min(Instant::now() + Duration::from_millis(200))
+    } else {
+        deadline
+    };
+    let prep_scalars: Vec<&str> = collect_free_syms(script, prepared)
+        .into_iter()
+        .filter(|&idx| !script.decls[idx].is_array)
+        .map(|idx| script.decls[idx].name.as_str())
+        .collect();
+    let mut prep_vals: HashMap<String, String> = HashMap::new();
+    if !prep_scalars.is_empty() {
+        let cmd = cell_check_cmd(prepared, prep_timeout_ms);
+        let val_query = format!("{prepared}{cmd}(get-value ({}))\n", prep_scalars.join(" "));
+        let val_out = session.run_query(&val_query)?;
+        let mut lines = val_out.lines().map(str::trim).filter(|l| !l.is_empty());
+        if lines.next() != Some("sat") {
+            return Ok(None);
+        }
+        let rest: String = lines.collect::<Vec<_>>().join(" ");
+        let Some(SExpr::List(pairs)) = parse_all_sexprs(&rest).and_then(|mut v| v.pop()) else {
+            return Ok(None);
+        };
+        let empty = HashMap::new();
+        for pair in pairs {
+            if let SExpr::List(kv) = pair
+                && kv.len() == 2
+                && let Some(sym) = kv[0].as_atom()
+            {
+                let mut val_str = String::new();
+                Expr::from_sexpr(&kv[1]).fmt_into(&mut val_str, &empty, script);
+                prep_vals.insert(sym.to_owned(), val_str);
+            }
+        }
+    }
+
+    let full_free = collect_free_syms(script, full_prep);
+    if full_free.is_empty() {
+        return Ok(None);
+    }
+    let env0 = envs.and_then(|e| e.first()).map(Vec::as_slice);
+    if let Some(model) = try_pinned_full(
+        script,
+        full_prep,
+        &full_free,
+        Some(&prep_vals),
+        env0,
+        session,
+    )? {
+        return Ok(Some(model));
+    }
+    if Instant::now() >= val_dl {
+        return Ok(None);
+    }
+    if let Some(cell_envs) =
+        build_eval_envs(script, session, Some(cell_expr), prep_timeout_ms.max(120))?
+    {
+        for env in &cell_envs {
+            if Instant::now() >= val_dl {
+                break;
+            }
+            if let Some(model) = try_pinned_full(
+                script,
+                full_prep,
+                &full_free,
+                Some(&prep_vals),
+                Some(env.as_slice()),
+                session,
+            )? {
+                return Ok(Some(model));
+            }
+            if Instant::now() >= val_dl {
+                break;
+            }
+            if let Some(model) = try_pinned_full(
+                script,
+                full_prep,
+                &full_free,
+                None,
+                Some(env.as_slice()),
+                session,
+            )? {
+                return Ok(Some(model));
+            }
+        }
+    }
+    Ok(None)
 }

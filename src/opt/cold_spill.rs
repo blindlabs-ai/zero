@@ -398,6 +398,8 @@ pub(crate) struct ClassColorPlan {
     pub(crate) peo: Vec<NodeId>,
     pub(crate) soft_abi_prefs: Vec<Option<usize>>,
     pub(crate) node_pref_mask: Vec<u64>,
+    pub(crate) hard_pref_mask: Vec<u64>,
+    pub(crate) root_param_pins: Vec<(NodeId, PhysReg)>,
 }
 
 pub(crate) fn prepare_class_color_plan(
@@ -410,22 +412,41 @@ pub(crate) fn prepare_class_color_plan(
     let peo = maximum_cardinality_peo(liveness.num_nodes, nodes, &liveness.adj);
     let soft_abi_prefs = propagate_return_abi_prefs(func, liveness, abi_prefs);
     let mut node_pref_mask = vec![0u64; liveness.num_nodes];
+    let mut hard_pref_mask = vec![0u64; liveness.num_nodes];
     for &u in nodes {
-        let mut mask = 0u64;
+        let mut hard_mask = 0u64;
         for &r in &abi_prefs[u] {
-            mask |= reg_bit(r);
+            hard_mask |= reg_bit(r);
         }
+        let mut mask = hard_mask;
         if let Some(seed) = soft_abi_prefs[u] {
             for &r in &abi_prefs[seed] {
                 mask |= reg_bit(r);
             }
         }
+        hard_pref_mask[u] = hard_mask;
         node_pref_mask[u] = mask;
+    }
+    let mut root_param_pins = Vec::new();
+    if class == RegClass::Vec {
+        for &arg_id in &func.regions[func.root_region].arguments {
+            if let Op::RegionArg { index, .. } = func.nodes[arg_id].op
+                && func.params.get(index).and_then(|p| p.buf).is_none()
+                && node_reg_class(func, arg_id) == Some(RegClass::Vec)
+                && let Some(&home) = abi_prefs.get(arg_id).and_then(|p| p.first())
+                && home.class == RegClass::Vec
+                && home.index < 8
+            {
+                root_param_pins.push((arg_id, home));
+            }
+        }
     }
     ClassColorPlan {
         peo,
         soft_abi_prefs,
         node_pref_mask,
+        hard_pref_mask,
+        root_param_pins,
     }
 }
 
@@ -436,6 +457,39 @@ pub(crate) fn reg_pool_mask(pool: &[PhysReg]) -> u64 {
         pool_mask |= reg_bit(r);
     }
     pool_mask
+}
+
+fn pick_coalesce_or_soft_reg(
+    liveness: &LivenessGraph,
+    plan: &ClassColorPlan,
+    abi_prefs: &[Vec<PhysReg>],
+    colors: &[Option<PhysReg>],
+    v: NodeId,
+    masks: [u64; 3],
+    respect_reserved: bool,
+) -> Option<PhysReg> {
+    let [forbidden_mask, pool_mask, reserved_mask] = masks;
+    let ok = |reg: PhysReg| -> bool {
+        let bit = reg_bit(reg);
+        (forbidden_mask & bit) == 0
+            && (pool_mask & bit) != 0
+            && (!respect_reserved || (reserved_mask & bit) == 0)
+    };
+    for &p in &liveness.coalesce_prefs[v] {
+        if let Some(pref_reg) = colors[p]
+            && ok(pref_reg)
+        {
+            return Some(pref_reg);
+        }
+    }
+    if let Some(seed) = plan.soft_abi_prefs[v] {
+        for &pref_reg in &abi_prefs[seed] {
+            if ok(pref_reg) {
+                return Some(pref_reg);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn try_pick_reg_for_node(
@@ -451,6 +505,7 @@ pub(crate) fn try_pick_reg_for_node(
 ) -> Option<PhysReg> {
     let mut forbidden_mask = 0u64;
     let mut reserved_mask = 0u64;
+    let mut hard_reserved_mask = 0u64;
     for &u in &liveness.adj[v] {
         if excluded[u] {
             continue;
@@ -459,6 +514,7 @@ pub(crate) fn try_pick_reg_for_node(
             forbidden_mask |= reg_bit(c);
         } else {
             reserved_mask |= plan.node_pref_mask[u];
+            hard_reserved_mask |= plan.hard_pref_mask[u];
         }
     }
 
@@ -468,33 +524,26 @@ pub(crate) fn try_pick_reg_for_node(
             return Some(pref_reg);
         }
     }
-    for &p in &liveness.coalesce_prefs[v] {
-        if let Some(pref_reg) = colors[p] {
-            let bit = reg_bit(pref_reg);
-            if (forbidden_mask & bit) == 0 && (pool_mask & bit) != 0 {
-                return Some(pref_reg);
-            }
-        }
+    let soft_masks = [forbidden_mask, pool_mask, hard_reserved_mask];
+    if let Some(reg) =
+        pick_coalesce_or_soft_reg(liveness, plan, abi_prefs, colors, v, soft_masks, true)
+    {
+        return Some(reg);
     }
-    if let Some(seed) = plan.soft_abi_prefs[v] {
-        for &pref_reg in &abi_prefs[seed] {
-            let bit = reg_bit(pref_reg);
-            if (forbidden_mask & bit) == 0 && (pool_mask & bit) != 0 {
-                return Some(pref_reg);
-            }
-        }
+    if let Some(reg) = pool.iter().copied().find(|&r| {
+        let bit = reg_bit(r);
+        (forbidden_mask & bit) == 0 && !profile.is_callee_saved(r) && (reserved_mask & bit) == 0
+    }) {
+        return Some(reg);
+    }
+    if let Some(reg) =
+        pick_coalesce_or_soft_reg(liveness, plan, abi_prefs, colors, v, soft_masks, false)
+    {
+        return Some(reg);
     }
     pool.iter()
         .copied()
-        .find(|&r| {
-            let bit = reg_bit(r);
-            (forbidden_mask & bit) == 0 && !profile.is_callee_saved(r) && (reserved_mask & bit) == 0
-        })
-        .or_else(|| {
-            pool.iter()
-                .copied()
-                .find(|&r| (forbidden_mask & reg_bit(r)) == 0)
-        })
+        .find(|&r| (forbidden_mask & reg_bit(r)) == 0)
 }
 
 pub(crate) fn collect_conflict_clique(
@@ -524,8 +573,25 @@ pub(crate) fn color_class_with_plan(
     let mut colored_pairs = Vec::with_capacity(plan.peo.len());
     let pool_mask = reg_pool_mask(pool);
 
+    for &(v, home) in &plan.root_param_pins {
+        if v >= excluded.len() || excluded[v] || colors[v].is_some() {
+            continue;
+        }
+        let bit = reg_bit(home);
+        if (pool_mask & bit) == 0 {
+            continue;
+        }
+        let conflict = liveness.adj[v]
+            .iter()
+            .any(|&u| !excluded[u] && colors[u] == Some(home));
+        if !conflict {
+            colors[v] = Some(home);
+            colored_pairs.push((v, home));
+        }
+    }
+
     for &v in &plan.peo {
-        if excluded[v] {
+        if excluded[v] || colors[v].is_some() {
             continue;
         }
         if let Some(reg) = try_pick_reg_for_node(
@@ -641,4 +707,47 @@ pub(crate) fn pick_remat_candidate(
         allow_global_fallback,
         |n| (!excluded[n]).then(|| remat_costs[n]).flatten(),
     )
+}
+
+/// Pins up to 8 root scalar `Vec` parameter nodes onto their SysV `xmm0..xmm7` homes.
+#[cfg(test)]
+pub(crate) fn assign_root_vec_homes(params: &[NodeId], reg_map: &mut RegMap) -> bool {
+    if params.is_empty() {
+        return false;
+    }
+    let limit = params.len().min(8);
+    for (i, &nid) in params[..limit].iter().enumerate() {
+        if params[..i].contains(&nid) {
+            return false;
+        }
+    }
+    for (i, &nid) in params[..limit].iter().enumerate() {
+        reg_map.assignments.insert(nid, PhysReg::vec(i as u8));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_vec_home_assignment_laws() {
+        let mut rm = RegMap::default();
+        assert!(!assign_root_vec_homes(&[], &mut rm));
+        assert!(!assign_root_vec_homes(&[1, 2, 1], &mut rm));
+        let params5 = [10, 11, 12, 13, 14];
+        assert!(assign_root_vec_homes(&params5, &mut rm));
+        for (i, &nid) in params5.iter().enumerate() {
+            assert_eq!(rm.assignments.get(&nid), Some(&PhysReg::vec(i as u8)));
+        }
+        let mut rm10 = RegMap::default();
+        let params10: Vec<NodeId> = (0..10).collect();
+        assert!(assign_root_vec_homes(&params10, &mut rm10));
+        for i in 0..8 {
+            assert_eq!(rm10.assignments.get(&i), Some(&PhysReg::vec(i as u8)));
+        }
+        assert!(!rm10.assignments.contains_key(&8));
+        assert!(!rm10.assignments.contains_key(&9));
+    }
 }

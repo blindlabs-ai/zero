@@ -140,10 +140,24 @@ fn knockout_c_qf_fp_single_rounding_fma_and_double_rounding_sat() {
         )
     };
     let (fp, fi) = (mk("f32_fma", F32), mk("i64_fma", I64));
-    assert!(matches!(
-        validate_ir_refinement(&fp, &fp),
-        Err(TvError::UnsupportedIr(_))
-    ));
+    assert_eq!(
+        validate_ir_refinement(&fp, &fp).expect("ElemTy::F32 IR refinement must succeed"),
+        TvVerdict::ProvenEquivalent
+    );
+    let fp_double_round = mk_fn(
+        "f32_mul_add",
+        &[
+            ("a", F32, F32.natural_domain()),
+            ("b", F32, F32.natural_domain()),
+            ("c", F32, F32.natural_domain()),
+        ],
+        F32,
+        |b, p| {
+            let ab = b.op(F32, Op::Mul(p[0], p[1]));
+            b.op(F32, Op::Add(ab, p[2]))
+        },
+    );
+    chk_ir(&fp, &fp_double_round, true);
     chk_ir(&fi, &fi, false);
     let mut sb = Vec::new();
     push_v3(&mut sb, 1, 0, 0, 0, 0, 0x10, 3, 0, None);
@@ -919,20 +933,28 @@ fn z3_qf_bv_rejects_scalar_f32_vex_and_tcb_check_lowering_rejects_forged_encodin
         |b, p| b.op(F32, Op::Add(p[0], p[1])),
     );
     let (_, _, add_obj) = opt_sel(&f_add);
-    let err_add =
+    let rep_add =
         verify_emitted_kernel_bytes(&f_add, &add_obj.witness, &add_obj.code_bytes, None, 15_000)
-            .unwrap_err();
+            .expect("scalar f32 add TV must succeed under ElemTy::F32");
+    assert_eq!(rep_add.verdict, TvVerdict::ProvenEquivalent);
+    let mut bad_add = add_obj.code_bytes.clone();
+    let add_opc_pos = bad_add
+        .iter()
+        .position(|&b| b == 0x58)
+        .expect("vaddss opcode 0x58");
+    bad_add[add_opc_pos] = 0x5C;
+    let bad_rep = verify_emitted_kernel_bytes(&f_add, &add_obj.witness, &bad_add, None, 15_000)
+        .expect("mutated scalar f32 add TV must succeed");
     assert!(
-        matches!(&err_add, TvError::UnsupportedIr(msg) if msg.contains("outside QF_BV")),
-        "expected QF_BV rejection for scalar f32 IR, got {err_add:?}"
+        matches!(bad_rep.verdict, TvVerdict::Counterexample(_)),
+        "expected SAT Counterexample on 1-byte vaddss->vsubss mutation, got {:?}",
+        bad_rep.verdict
     );
-    let err_decode = decode_x86_stream(&add_obj.code_bytes).unwrap_err();
-    assert!(
-        matches!(&err_decode, TvError::UnsupportedIr(msg) if msg.contains("requires QF_FP")),
-        "expected QF_FP rejection for scalar f32 add VEX bytes, got {err_decode:?}"
-    );
+    let decoded_add = decode_x86_stream(&add_obj.code_bytes)
+        .expect("decode_x86_stream must decode scalar f32 add VEX bytes");
+    assert!(!decoded_add.is_empty());
 
-    // 2. Baseline valid scalar f32 add and fma pass TCB check_lowering, and QF_BV decoder rejects scalar FMA bytes.
+    // 2. Baseline valid scalar f32 add and fma pass TCB check_lowering, and decode_x86_stream decodes scalar FMA bytes.
     let add_mod = RvsdgModule::single(opt_sel(&f_add).0.optimized.func);
     let (_, _, add_comp) = opt_sel(&f_add);
     assert!(check_lowering(&add_mod, &add_comp.witness).is_ok());
@@ -944,11 +966,9 @@ fn z3_qf_bv_rejects_scalar_f32_vex_and_tcb_check_lowering_rejects_forged_encodin
         |b, p| b.op(F32, Op::Fma(p[0], p[1], p[2])),
     );
     let (fma_opt, _, fma_comp) = opt_sel(&f_fma);
-    let err_fma_decode = decode_x86_stream(&fma_comp.code_bytes).unwrap_err();
-    assert!(
-        matches!(&err_fma_decode, TvError::UnsupportedIr(msg) if msg.contains("requires QF_FP")),
-        "expected QF_FP rejection for scalar f32 FMA VEX bytes, got {err_fma_decode:?}"
-    );
+    let decoded_fma = decode_x86_stream(&fma_comp.code_bytes)
+        .expect("decode_x86_stream must decode scalar f32 FMA VEX bytes");
+    assert!(!decoded_fma.is_empty());
     let fma_mod = RvsdgModule::single(fma_opt.optimized.func);
     assert!(check_lowering(&fma_mod, &fma_comp.witness).is_ok());
 

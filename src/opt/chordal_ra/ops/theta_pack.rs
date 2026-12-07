@@ -295,7 +295,13 @@ pub fn pack_theta_u32_invariants(
             for &op_id in &ops {
                 if !sub_set.contains(&func.nodes[op_id].region)
                     && func.nodes[op_id].ty == ElemTy::U32
-                    && !matches!(func.nodes[op_id].op, Op::ConstInt(_))
+                    && !matches!(
+                        func.nodes[op_id].op,
+                        Op::ConstInt(_)
+                            | Op::Broadcast { .. }
+                            | Op::Shuffle { .. }
+                            | Op::NarrowPack { .. }
+                    )
                     && !outer_u32.contains(&op_id)
                 {
                     outer_u32.push(op_id);

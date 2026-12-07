@@ -2,9 +2,21 @@
 
 use super::decode::{decode_insn, decode_modrm_opt, read_u8};
 use super::decode_evex::DecodedMem;
-use super::{DecodedInsn, RmOperand, ShiftOp, VecAluKind, VexPrefix, X86Op};
+use super::mem::{read_rm, read_vec_rm_bits, write_vec_rm_bits};
+use super::{
+    DecodedInsn, ExecState, FlagsState, RegVal, RmOperand, ShiftOp, StepCtx, VecAluKind, VexPrefix,
+    X86Op,
+};
 use crate::ir::ElemTy;
-use crate::tv::smt2::TvError;
+use crate::tv::smt2::{
+    TvError, bv_u64, bvand, bvor, bvxor, concat, extract, sign_extend, zero_extend,
+};
+use crate::tv::smt2_fp::{FP32_RNE, FP32_SORT};
+use crate::tv::smt2_fp_mem::{
+    ScalarFpAlu, ScalarFpBitwise, ScalarFpCvtKind, ScalarFpFmaKind, VexFpOp,
+    build_vex_scalar_alu_bv32, build_vex_scalar_fma_bv32, build_vucomiss_flags, bv32_to_fp32,
+    define_fp32, fp_cse::resolve_lo32, fp32_to_ieee_bv,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodedVexAluInsn {
@@ -129,7 +141,26 @@ pub(super) fn decode_vex_body(
     if matches!(rm, RmOperand::RipConst { .. }) {
         let rip_ok = (v.w == 0)
             && (((v.map, v.pp, opc) == (2, 1, 0x58) && v.vvvv == 0)
-                || (v.map, v.pp) == (1, 1) && matches!(opc, 0xDB | 0xEB));
+                || (v.map, v.pp) == (1, 1) && matches!(opc, 0xDB | 0xEB)
+                || (v.map, v.pp) == (1, 2)
+                    && matches!(opc, 0x10 | 0x51 | 0x58 | 0x59 | 0x5C..=0x5F)
+                || (v.map, v.pp) == (1, 0)
+                    && matches!(opc, 0x10 | 0x28 | 0x2E | 0x2F | 0x54 | 0x56 | 0x57)
+                || (v.map, v.pp) == (2, 1)
+                    && matches!(
+                        opc,
+                        0x99 | 0xA9
+                            | 0xB9
+                            | 0x9B
+                            | 0xAB
+                            | 0xBB
+                            | 0x9D
+                            | 0xAD
+                            | 0xBD
+                            | 0x9F
+                            | 0xAF
+                            | 0xBF
+                    ));
         if !rip_ok {
             return Err(TvError::UnsupportedIr(format!(
                 "RIP-relative addressing disallowed for VEX opcode map={} pp={} w={} vvvv={} opc={opc:#04x} at offset {pc}",
@@ -407,15 +438,74 @@ pub(super) fn decode_vex_body(
             mask_reg: (imm()? >> 4) & 0xF,
             l,
         },
-        (1, 2, 0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F) => {
-            return Err(TvError::UnsupportedIr(format!(
-                "scalar f32 VEX opc={opc:#04x} requires QF_FP verifier, not QF_BV at offset {pc}"
-            )));
+        (1, 2, 0x10) => X86Op::VexFp(VexFpOp::MovssLoad { dst, lhs, rm }),
+        (1, 2, 0x11) => X86Op::VexFp(VexFpOp::MovssStore { src: dst, lhs, rm }),
+        (1, 0, 0x10 | 0x28) => X86Op::VexFp(VexFpOp::MovVec { dst, rm, l }),
+        (1, 0, 0x11 | 0x29) => X86Op::VexFp(VexFpOp::MovVecStore { src: dst, rm, l }),
+        (1, 0, 0x14) => X86Op::VexFp(VexFpOp::Unpcklps { dst, lhs, rm, l }),
+        (1, 0, 0x2E | 0x2F) if v.l == 0 && v.w == 0 => {
+            X86Op::VexFp(VexFpOp::Ucomiss { lhs: dst, rm })
         }
-        (2, 1, 0x99 | 0xA9 | 0xB9) => {
-            return Err(TvError::UnsupportedIr(format!(
-                "scalar f32 VEX FMA opc={opc:#04x} requires QF_FP verifier, not QF_BV at offset {pc}"
-            )));
+        (1, 0, 0x54 | 0x56 | 0x57) => {
+            let op = match opc {
+                0x54 => ScalarFpBitwise::And,
+                0x56 => ScalarFpBitwise::Or,
+                _ => ScalarFpBitwise::Xor,
+            };
+            X86Op::VexFp(VexFpOp::BitwisePs {
+                op,
+                dst,
+                lhs,
+                rm,
+                l,
+            })
+        }
+        (1, 2, 0x2A | 0x2C | 0x2D) => {
+            let kind = match opc {
+                0x2A => ScalarFpCvtKind::Si2Ss,
+                0x2C => ScalarFpCvtKind::TtSs2Si,
+                _ => ScalarFpCvtKind::Ss2Si,
+            };
+            X86Op::VexFp(VexFpOp::Cvt {
+                kind,
+                dst,
+                lhs,
+                rm,
+                is_64: v.w != 0,
+            })
+        }
+        (1, 2, 0x51 | 0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F) => {
+            let op = match opc {
+                0x58 => ScalarFpAlu::Add,
+                0x5C => ScalarFpAlu::Sub,
+                0x59 => ScalarFpAlu::Mul,
+                0x5E => ScalarFpAlu::Div,
+                0x5D => ScalarFpAlu::Min,
+                0x5F => ScalarFpAlu::Max,
+                _ => ScalarFpAlu::Sqrt,
+            };
+            X86Op::VexFp(VexFpOp::ScalarAlu { op, dst, lhs, rm })
+        }
+        (
+            2,
+            1,
+            0x99 | 0xA9 | 0xB9 | 0x9B | 0xAB | 0xBB | 0x9D | 0xAD | 0xBD | 0x9F | 0xAF | 0xBF,
+        ) if v.w == 0 => {
+            let kind = match opc {
+                0x99 => ScalarFpFmaKind::Fmadd132,
+                0xA9 => ScalarFpFmaKind::Fmadd213,
+                0xB9 => ScalarFpFmaKind::Fmadd231,
+                0x9B => ScalarFpFmaKind::Fmsub132,
+                0xAB => ScalarFpFmaKind::Fmsub213,
+                0xBB => ScalarFpFmaKind::Fmsub231,
+                0x9D => ScalarFpFmaKind::Fnmadd132,
+                0xAD => ScalarFpFmaKind::Fnmadd213,
+                0xBD => ScalarFpFmaKind::Fnmadd231,
+                0x9F => ScalarFpFmaKind::Fnmsub132,
+                0xAF => ScalarFpFmaKind::Fnmsub213,
+                _ => ScalarFpFmaKind::Fnmsub231,
+            };
+            X86Op::VexFp(VexFpOp::ScalarFma { kind, dst, lhs, rm })
         }
         _ => {
             return Err(TvError::UnsupportedIr(format!(
@@ -425,4 +515,285 @@ pub(super) fn decode_vex_body(
         }
     };
     Ok(DecodedInsn { op, next_pc: nxt })
+}
+
+fn read_scalar_f32_rm(
+    ctx: &mut StepCtx<'_>,
+    state: &ExecState,
+    rm: RmOperand,
+    tag: &str,
+) -> Result<(String, bool), TvError> {
+    if let RmOperand::Reg(r) = rm {
+        return Ok((
+            resolve_lo32(ctx.builder, &state.ymms[usize::from(r)]),
+            false,
+        ));
+    }
+    let (bv32, trapped) = read_vec_rm_bits(
+        ctx.builder,
+        state,
+        ctx.ir,
+        rm,
+        4,
+        Some((ctx.code_bytes, ctx.code_len)),
+        tag,
+    )?;
+    if trapped {
+        return Ok((bv32, true));
+    }
+    let f32_sym = ctx.builder.define_bv(&format!("{tag}_f32"), 32, &bv32);
+    let _z64 = ctx
+        .builder
+        .define_bv(&format!("{tag}_z64"), 64, &zero_extend(32, &f32_sym));
+    Ok((f32_sym, false))
+}
+
+fn write_scalar_f32_ymm(
+    ctx: &mut StepCtx<'_>,
+    state: &mut ExecState,
+    dst: u8,
+    preserve_from: Option<u8>,
+    val32: &str,
+    tag: &str,
+) {
+    let ymm = match preserve_from {
+        Some(src_reg) => concat(
+            &bv_u64(0, 128),
+            &concat(&extract(127, 32, &state.ymms[usize::from(src_reg)]), val32),
+        ),
+        None => zero_extend(224, val32),
+    };
+    state.ymms[usize::from(dst)] = ctx.builder.define_bv(tag, 256, &ymm);
+    state.zmms.remove(&dst);
+}
+
+pub(super) fn exec_vex_fp_op(
+    ctx: &mut StepCtx<'_>,
+    mut state: ExecState,
+    op: VexFpOp,
+) -> Result<(), TvError> {
+    let tag = ctx.tag.clone();
+    let rip = Some((ctx.code_bytes, ctx.code_len));
+    match op {
+        VexFpOp::MovssLoad { dst, lhs, rm } => {
+            let (f32_sym, trapped) = read_scalar_f32_rm(ctx, &state, rm, &tag)?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            if matches!(rm, RmOperand::Reg(_)) {
+                write_scalar_f32_ymm(ctx, &mut state, dst, Some(lhs), &f32_sym, &tag);
+            } else {
+                let _xmm =
+                    ctx.builder
+                        .define_bv(&format!("{tag}_xmm"), 128, &zero_extend(96, &f32_sym));
+                write_scalar_f32_ymm(ctx, &mut state, dst, None, &f32_sym, &tag);
+            }
+        }
+        VexFpOp::MovssStore { src, lhs, rm } => {
+            let v32 = resolve_lo32(ctx.builder, &state.ymms[usize::from(src)]);
+            if let RmOperand::Reg(r) = rm {
+                write_scalar_f32_ymm(ctx, &mut state, r, Some(lhs), &v32, &tag);
+            } else if write_vec_rm_bits(ctx.builder, &mut state, ctx.ir, rm, &v32, 4, &tag)? {
+                ctx.push_trap();
+                return Ok(());
+            }
+        }
+        VexFpOp::MovVec { dst, rm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let (bv, trapped) =
+                read_vec_rm_bits(ctx.builder, &state, ctx.ir, rm, bytes, rip, &tag)?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let ymm = if bytes == 16 {
+                zero_extend(128, &bv)
+            } else {
+                bv
+            };
+            state.ymms[usize::from(dst)] = ctx.builder.define_bv(&tag, 256, &ymm);
+            state.zmms.remove(&dst);
+        }
+        VexFpOp::MovVecStore { src, rm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let bv = if bytes == 32 {
+                state.ymms[usize::from(src)].clone()
+            } else {
+                extract(127, 0, &state.ymms[usize::from(src)])
+            };
+            if write_vec_rm_bits(ctx.builder, &mut state, ctx.ir, rm, &bv, bytes, &tag)? {
+                ctx.push_trap();
+                return Ok(());
+            }
+            if let RmOperand::Reg(r) = rm {
+                state.zmms.remove(&r);
+            }
+        }
+        VexFpOp::Unpcklps { dst, lhs, rm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let (rbv, trapped) =
+                read_vec_rm_bits(ctx.builder, &state, ctx.ir, rm, bytes, rip, &tag)?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let lbv = &state.ymms[usize::from(lhs)];
+            let lo128 = concat(
+                &extract(63, 32, &rbv),
+                &concat(
+                    &extract(63, 32, lbv),
+                    &concat(
+                        &resolve_lo32(ctx.builder, &rbv),
+                        &resolve_lo32(ctx.builder, lbv),
+                    ),
+                ),
+            );
+            let ymm = if l == 0 {
+                zero_extend(128, &lo128)
+            } else {
+                let hi128 = concat(
+                    &extract(191, 160, &rbv),
+                    &concat(
+                        &extract(191, 160, lbv),
+                        &concat(&extract(159, 128, &rbv), &extract(159, 128, lbv)),
+                    ),
+                );
+                concat(&hi128, &lo128)
+            };
+            state.ymms[usize::from(dst)] = ctx.builder.define_bv(&tag, 256, &ymm);
+            state.zmms.remove(&dst);
+        }
+        VexFpOp::ScalarAlu { op, dst, lhs, rm } => {
+            let (b32, trapped) = read_scalar_f32_rm(ctx, &state, rm, &format!("{tag}_rm"))?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let a32 = resolve_lo32(ctx.builder, &state.ymms[usize::from(lhs)]);
+            let res32 = build_vex_scalar_alu_bv32(ctx.builder, &tag, op, &a32, &b32);
+            let res32_sym = ctx.builder.define_bv(&format!("{tag}_f32"), 32, &res32);
+            write_scalar_f32_ymm(ctx, &mut state, dst, Some(lhs), &res32_sym, &tag);
+        }
+        VexFpOp::ScalarFma { kind, dst, lhs, rm } => {
+            let (r32, trapped) = read_scalar_f32_rm(ctx, &state, rm, &format!("{tag}_rm"))?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let d32 = resolve_lo32(ctx.builder, &state.ymms[usize::from(dst)]);
+            let l32 = resolve_lo32(ctx.builder, &state.ymms[usize::from(lhs)]);
+            let res32 = build_vex_scalar_fma_bv32(ctx.builder, &tag, kind, &d32, &l32, &r32);
+            let res32_sym = ctx.builder.define_bv(&format!("{tag}_f32"), 32, &res32);
+            // Intel SDM: VFMADD*SS preserves DEST[127:32] (dst, not lhs/vvvv).
+            write_scalar_f32_ymm(ctx, &mut state, dst, Some(dst), &res32_sym, &tag);
+        }
+        VexFpOp::Ucomiss { lhs, rm } => {
+            let (b32, trapped) = read_scalar_f32_rm(ctx, &state, rm, &format!("{tag}_rm"))?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let a32 = resolve_lo32(ctx.builder, &state.ymms[usize::from(lhs)]);
+            let (zf, cf) = build_vucomiss_flags(ctx.builder, &tag, &a32, &b32);
+            state.flags = FlagsState {
+                zf,
+                sf: "false".to_owned(),
+                cf,
+                of: "false".to_owned(),
+                conc_zf: None,
+                conc_sf: Some(false),
+                conc_cf: None,
+                conc_of: Some(false),
+            };
+        }
+        VexFpOp::BitwisePs {
+            op,
+            dst,
+            lhs,
+            rm,
+            l,
+        } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let (rbv, trapped) =
+                read_vec_rm_bits(ctx.builder, &state, ctx.ir, rm, bytes, rip, &tag)?;
+            if trapped {
+                ctx.push_trap();
+                return Ok(());
+            }
+            let lbv = if bytes == 32 {
+                state.ymms[usize::from(lhs)].clone()
+            } else {
+                extract(127, 0, &state.ymms[usize::from(lhs)])
+            };
+            let res = match op {
+                ScalarFpBitwise::And => bvand(&lbv, &rbv),
+                ScalarFpBitwise::Or => bvor(&lbv, &rbv),
+                ScalarFpBitwise::Xor => bvxor(&lbv, &rbv),
+            };
+            let ymm = if bytes == 16 {
+                zero_extend(128, &res)
+            } else {
+                res
+            };
+            state.ymms[usize::from(dst)] = ctx.builder.define_bv(&tag, 256, &ymm);
+            state.zmms.remove(&dst);
+        }
+        VexFpOp::Cvt {
+            kind,
+            dst,
+            lhs,
+            rm,
+            is_64,
+        } => {
+            let w: u16 = if is_64 { 64 } else { 32 };
+            match kind {
+                ScalarFpCvtKind::Si2Ss => {
+                    let (rv, trapped) = read_rm(
+                        ctx.builder,
+                        &state,
+                        ctx.ir,
+                        ctx.inputs,
+                        rm,
+                        (w / 8) as u8,
+                        true,
+                        &tag,
+                    )?;
+                    if trapped {
+                        ctx.push_trap();
+                        return Ok(());
+                    }
+                    let src_bv = if is_64 { rv.bv } else { extract(31, 0, &rv.bv) };
+                    let fp_sym = define_fp32(
+                        ctx.builder,
+                        &format!("{tag}_fp"),
+                        &format!("((_ to_fp 8 24) {FP32_RNE} {src_bv})"),
+                    );
+                    let res32 = fp32_to_ieee_bv(&fp_sym);
+                    write_scalar_f32_ymm(ctx, &mut state, dst, Some(lhs), &res32, &tag);
+                }
+                ScalarFpCvtKind::TtSs2Si | ScalarFpCvtKind::Ss2Si => {
+                    let (b32, trapped) = read_scalar_f32_rm(ctx, &state, rm, &format!("{tag}_rm"))?;
+                    if trapped {
+                        ctx.push_trap();
+                        return Ok(());
+                    }
+                    let mode = if matches!(kind, ScalarFpCvtKind::TtSs2Si) {
+                        "RTZ"
+                    } else {
+                        FP32_RNE
+                    };
+                    let fp_sym =
+                        define_fp32(ctx.builder, &format!("{tag}_fp"), &bv32_to_fp32(&b32));
+                    let sbv = format!("((_ fp.to_sbv {w}) {mode} {fp_sym})");
+                    let val64 = if is_64 { sbv } else { zero_extend(32, &sbv) };
+                    let sym64 = ctx.builder.define_bv(&tag, 64, &val64);
+                    state.regs[usize::from(dst)] = RegVal::sym(sym64);
+                }
+            }
+            let _ = (FP32_SORT, sign_extend(1, "#b0"));
+        }
+    }
+    ctx.push_next(state);
+    Ok(())
 }

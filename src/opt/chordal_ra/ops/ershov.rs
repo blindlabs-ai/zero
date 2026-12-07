@@ -687,6 +687,13 @@ pub(crate) fn apply_pre_ra_collapse_status(
             }
         }
     }
+    if super::simd_lane_pack::offload_high_pressure_scalars_to_vec(
+        func,
+        protected_nodes,
+        protected_regions,
+    ) {
+        changed = true;
+    }
     changed
 }
 

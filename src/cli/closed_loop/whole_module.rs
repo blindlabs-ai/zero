@@ -11,6 +11,8 @@ use crate::asm::isle::{
     encode_and_verify_path, select_function_for_target_cpu, select_scalar_for_target_cpu,
 };
 use crate::asm::target::TargetCpu;
+use crate::ir::closed_loop::compute_bottom_up_scc_order;
+use crate::ir::host_effect::{EffectClass, MIR_DROP, classify_host_effect_tag, classify_rvsdg_op};
 use crate::ir::{
     DangerSignal, DeterministicCounterProfile, EquivWitness, Function, IrVariantId, Op,
     RewriteTrace, RvsdgModule, SafetyWitness, SccCallContext,
@@ -21,6 +23,7 @@ use crate::opt::adt_pack::{
 };
 use crate::opt::aegraph_elab::{ElabConfig, elaborate_function_with_config};
 use crate::opt::chordal_ra::allocate_registers;
+use crate::opt::scc_inline::ops::elig::TagIndex;
 use crate::opt::scc_inline::{InlineBudget, InlineWitness, inline_pure_dag};
 use crate::opt::struct_soa::{apply_pipeline as apply_struct_soa, detect_strided_aos};
 use crate::opt::verify_function;
@@ -219,10 +222,59 @@ fn lower_entry_for_tcb(
     Ok(path.witness)
 }
 
+/// Fixed-point SCC call-graph purity lattice over an `RvsdgModule`.
+/// `Pure` holds ONLY when every `Op::HostEffect` uniquely resolves via
+/// `TagIndex` to a non-recursive module-local `Pure` callee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FnPurity {
+    Pure,
+    ImpureHostEffect,
+}
+
+/// Computes `FnPurity` bottom-up over module SCCs using `TagIndex`-only resolution.
+#[must_use]
+pub fn classify_module_fn_purity(module: &RvsdgModule) -> Vec<FnPurity> {
+    let n = module.functions.len();
+    let mut out = vec![FnPurity::ImpureHostEffect; n];
+    if n == 0 {
+        return out;
+    }
+    let tags = TagIndex::build(module);
+    let sccs = compute_bottom_up_scc_order(module);
+    for scc in &sccs {
+        if scc.is_recursive || scc.func_ids.len() != 1 {
+            continue;
+        }
+        let fid = scc.func_ids[0];
+        let func = &module.functions[fid];
+        let pure = func.nodes.iter().all(|node| match &node.op {
+            Op::Alloc { .. } | Op::Free { .. } | Op::CheckGen { .. } => false,
+            Op::HostEffect { op_tag, .. } => {
+                *op_tag != MIR_DROP
+                    && classify_host_effect_tag(*op_tag) == EffectClass::CapabilityCall
+                    && tags.resolve(*op_tag).is_some_and(|callee_fid| {
+                        callee_fid != fid && out[callee_fid] == FnPurity::Pure
+                    })
+            }
+            _ => true,
+        });
+        if pure {
+            out[fid] = FnPurity::Pure;
+        }
+    }
+    out
+}
+
+/// Returns `true` when `fid` in `module` contains non-pure or unresolved `HostEffect` barriers.
+#[must_use]
+pub fn has_unresolved_host_effect_in_module(module: &RvsdgModule, fid: usize) -> bool {
+    classify_module_fn_purity(module).get(fid).copied() != Some(FnPurity::Pure)
+}
+
 fn has_unresolved_host_effect(func: &Function) -> bool {
     func.nodes
         .iter()
-        .any(|n| matches!(n.op, Op::HostEffect { .. }))
+        .any(|n| classify_rvsdg_op(&n.op) != EffectClass::NativePure)
 }
 
 fn extract_gamma_adt_schemas(func: &Function) -> Vec<AdtSchema> {
@@ -562,7 +614,7 @@ fn evaluate_whole_module_phi(
         fused_layout,
         shuffle_mc: 0,
         l1_store_fwd_stall_mc: 0,
-        touches_host_io: has_unresolved_host_effect(&work_mod.functions[entry]),
+        touches_host_io: has_unresolved_host_effect_in_module(work_mod, entry),
         host_fallback_mc: None,
     };
     select_phi_subspace(&subspace, &PhiPolicy::default(), &PhiBudget::default())

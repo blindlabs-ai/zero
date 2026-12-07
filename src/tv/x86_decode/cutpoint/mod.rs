@@ -7,31 +7,38 @@
 //! syntactically, and the final verdict always comes from Z3.
 
 mod eval;
+mod fp_cut;
 mod probe;
 mod render;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::tv::sexpr::{SExpr, parse_all_sexprs};
 use crate::tv::smt2::{SmtBuilder, TvError, TvVerdict, Z3Session, resolve_z3_bin, smt_or};
 use crate::tv::smt2_prune::prune_and_ackermannize;
-use crate::tv::smt2_tactics::check_sat_tactic_cmd;
 
-use self::eval::{
-    DeclInfo, EvalVal, Expr, ScriptData, eval_expr, parse_one_expr, parse_script_data,
+use self::eval::{EvalVal, Expr, ScriptData, eval_expr, parse_one_expr, parse_script_data};
+use self::probe::{
+    BoolFacts, build_eval_envs, probe_all_cells_bool_facts, try_pinned_full,
+    validate_sat_model_on_full,
 };
-use self::probe::{BoolFacts, build_eval_envs, probe_all_cells_bool_facts};
 use self::render::{
-    build_cutpoint_batch_queries, build_cutpoint_query, cell_needed_mask, render_cell_script,
+    build_cutpoint_batch_queries, build_cutpoint_query, cell_check_cmd, cell_needed_mask,
+    collect_free_syms, render_cell_script,
 };
 
 const CUTPOINT_Z3_TIMEOUT_MS: u32 = 80;
 const CUTPOINT_FALLBACK_TIMEOUT_MS: u32 = 25;
 const FAST_CELL_DEF_THRESHOLD: usize = 250;
-const FAST_CELL_TIMEOUT_MS: u32 = 50;
-const CUTPOINT_WORKERS: usize = 3;
+const LEAN_FAST_CELL_TIMEOUT_MS: u32 = 50;
+const EXPANDED_FAST_CELL_TIMEOUT_MS: u32 = 180;
+const CUTPOINT_WORKERS: usize = 6;
+
+fn is_expanded_profile(script: &ScriptData) -> bool {
+    script.uses_fp || script.has_vec128 || script.has_sdiv_rem
+}
 
 fn primary_session(sessions: &mut [Z3Session]) -> Result<&mut Z3Session, TvError> {
     sessions
@@ -56,17 +63,20 @@ fn run_queries_round_robin(
         }
         return Ok(out_lines);
     }
+    let next = AtomicUsize::new(0);
     let per_worker: Vec<Result<Vec<(usize, String)>, TvError>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(w);
-        for (wid, sess) in sessions.iter_mut().enumerate() {
-            handles.push(scope.spawn(move || {
+        for sess in sessions.iter_mut() {
+            handles.push(scope.spawn(|| {
                 let mut local = Vec::new();
-                for (pos, q) in queries.iter().enumerate() {
-                    if pos % w == wid {
-                        let out = sess.run_query(q)?;
-                        let line = out.lines().next().map(str::trim).unwrap_or("").to_owned();
-                        local.push((pos, line));
+                loop {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= queries.len() {
+                        break;
                     }
+                    let out = sess.run_query(&queries[pos])?;
+                    let line = out.lines().next().map(str::trim).unwrap_or("").to_owned();
+                    local.push((pos, line));
                 }
                 Ok(local)
             }));
@@ -153,60 +163,80 @@ fn discover_and_prove_cutpoints(
     if envs.len() < 3 {
         return Ok(());
     }
-    let sig_of = |idx: usize| -> Option<(u128, u128, u128, u64)> {
+    let expanded = is_expanded_profile(script);
+    let sig_of = |idx: usize| -> Option<(u128, u128, u128, u64, u16)> {
         let mut h = 0x9e37_79b9_7f4a_7c15u64;
         let mut any_diff = false;
-        let first = match envs[0][idx] {
-            EvalVal::Bv(v, 64) => v,
-            _ => return None,
+        let val_key = |ev: &EvalVal| -> Option<(u128, u16)> {
+            match ev {
+                EvalVal::Bv(v, 64) => Some((*v, 64)),
+                EvalVal::Bv(v, w) if expanded && matches!(w, 32 | 128) => Some((*v, *w)),
+                EvalVal::Fp32(b) if expanded => Some((u128::from(*b), 0xF32)),
+                _ => None,
+            }
         };
+        let (first, tag) = val_key(&envs[0][idx])?;
         for env in envs {
-            let EvalVal::Bv(v, 64) = env[idx] else {
+            let (v, t) = val_key(&env[idx])?;
+            if t != tag {
                 return None;
-            };
+            }
             if v != first {
                 any_diff = true;
             }
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (v as u64);
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ (v as u64) ^ ((v >> 64) as u64);
             h ^= h >> 30;
         }
         if !any_diff {
             return None;
         }
-        match (&envs[0][idx], &envs[1][idx], &envs[2][idx]) {
-            (EvalVal::Bv(a, 64), EvalVal::Bv(b, 64), EvalVal::Bv(c, 64)) => Some((*a, *b, *c, h)),
-            _ => None,
-        }
+        let (a, _) = val_key(&envs[0][idx])?;
+        let (b, _) = val_key(&envs[1][idx])?;
+        let (c, _) = val_key(&envs[2][idx])?;
+        Some((a, b, c, h, tag))
     };
 
-    let mut b_by_sig: HashMap<(u128, u128, u128, u64), Vec<usize>> = HashMap::new();
+    let mut b_by_sig: HashMap<(u128, u128, u128, u64, u16), Vec<usize>> = HashMap::new();
     let mut ir_order = Vec::new();
+    let mut ir_base = usize::MAX;
+    let mut b_base = usize::MAX;
     for &d_idx in &script.defs_order {
+        let decl = &script.decls[d_idx];
+        let name = &decl.name;
         if scope_needed.is_some_and(|mask| !mask[d_idx]) {
             continue;
         }
-        if script.decls[d_idx].bv_width != Some(64) {
+        let width_ok = if expanded {
+            decl.is_fp32 || decl.bv_width.is_some_and(|w| matches!(w, 32 | 64 | 128))
+        } else {
+            decl.bv_width == Some(64)
+        };
+        if !width_ok {
             continue;
         }
         let Some(sig) = sig_of(d_idx) else {
             continue;
         };
-        let name = &script.decls[d_idx].name;
-        if name.starts_with("ir_")
+        let is_ir_cand = name.starts_with("ir_")
             && !name.starts_with("ir_t")
-            && !name.starts_with("ir_g")
+            && if expanded {
+                scope_needed.is_some() || !script.depends_on_ir_g[d_idx]
+            } else {
+                !name.starts_with("ir_g")
+            }
             && script.defs[d_idx]
                 .as_ref()
-                .is_some_and(|d| d.has_nontrivial_ir_op)
-        {
+                .is_some_and(|d| d.has_nontrivial_ir_op);
+        if is_ir_cand {
+            ir_base = ir_base.min(script.def_rank[d_idx]);
             ir_order.push((d_idx, sig));
         } else if name.starts_with("b_") && !subst.contains_key(&d_idx) {
+            b_base = b_base.min(script.def_rank[d_idx]);
             b_by_sig.entry(sig).or_default().push(d_idx);
         }
     }
 
     let mut frontier: HashSet<usize> = subst.values().copied().collect();
-    let mut total_unproved = 0usize;
     let mut work_items: Vec<(usize, Vec<usize>)> = Vec::new();
     for (ir_idx, sig) in ir_order {
         if frontier.contains(&ir_idx) {
@@ -217,47 +247,83 @@ fn discover_and_prove_cutpoints(
         };
         let mut sorted = b_cands.clone();
         let ir_zb = script.zext_bits[ir_idx];
+        let ir_rel = script.def_rank[ir_idx].saturating_sub(ir_base);
         sorted.sort_by_key(|&bi| {
             let compat = usize::from(script.zext_bits[bi] < ir_zb);
+            let iter_band = if expanded {
+                script.def_rank[bi].saturating_sub(b_base).abs_diff(ir_rel) / 35
+            } else {
+                0
+            };
+            let bname = &script.decls[bi].name;
             let temp = usize::from(
-                script.decls[bi].name.contains("_alul_")
-                    || script.decls[bi].name.contains("_alur_")
-                    || script.decls[bi].name.contains("_ldreg_"),
+                bname.contains("_alul_")
+                    || bname.contains("_alur_")
+                    || bname.contains("_ldreg_")
+                    || (expanded && bname.contains("_xmm_tmp_")),
             );
-            let non_barrett = usize::from(!is_barrett_or_mul(script, bi));
-            let is_z32 = usize::from(script.decls[bi].name.contains("_z32_"));
-            (compat, temp, non_barrett, is_z32, bi)
+            let non_nontrivial = usize::from(
+                !is_barrett_or_mul(script, bi)
+                    && (!expanded
+                        || (!script.decls[bi].is_fp32
+                            && !script.defs[bi]
+                                .as_ref()
+                                .is_some_and(|d| d.has_nontrivial_ir_op))),
+            );
+            let is_z32 = usize::from(bname.contains("_z32_"));
+            let tie = if expanded { script.def_rank[bi] } else { bi };
+            (compat, iter_band, temp, non_nontrivial, is_z32, tie)
         });
         work_items.push((ir_idx, sorted));
     }
 
     let mut idx = 0usize;
-    while idx < work_items.len() {
+    let mut unproved = 0usize;
+    let mut tot_to = 0usize;
+    let mut consec_to = 0usize;
+    let mut exp_bm = 4usize;
+    let consec_cap = if scope_needed.is_none() { 6 } else { 10 };
+    let total_cap = if scope_needed.is_none() { 12 } else { 20 };
+    let rem_cap_now = || -> u32 {
         let now = Instant::now();
-        if now >= pass_deadline
-            || now.saturating_duration_since(start) >= budget
-            || total_unproved >= 5
+        let pr = pass_deadline.saturating_duration_since(now).as_millis();
+        let br = budget
+            .saturating_sub(now.saturating_duration_since(start))
+            .as_millis();
+        u32::try_from(pr.min(br)).unwrap_or(u32::MAX)
+    };
+    while idx < work_items.len() {
+        let rem_cap = rem_cap_now();
+        if rem_cap == 0
+            || (!expanded && unproved >= 5)
+            || (expanded && (consec_to >= consec_cap || tot_to >= total_cap))
         {
             break;
         }
-        let rem_ms = budget.saturating_sub(start.elapsed()).as_millis().max(1);
-        let q_ms = CUTPOINT_Z3_TIMEOUT_MS.min(u32::try_from(rem_ms).unwrap_or(u32::MAX));
-
-        // Telescoping Cut-Rule batch (4 early, up to 16 after): prove k-th equality under 0..k-1
-        // frontier/subst, accepting ONLY the maximal contiguous unsat prefix 0..j.
-        let batch_max = if idx < 24 { 4 } else { 16 };
+        let q_ms = CUTPOINT_Z3_TIMEOUT_MS.min(rem_cap).max(1);
+        let query_cap = if expanded { rem_cap.min(900) } else { q_ms };
+        let batch_max = if expanded {
+            exp_bm
+        } else if idx < 24 {
+            4
+        } else {
+            16
+        };
         let mut batch_pairs = Vec::with_capacity(batch_max);
         let mut batch_indices = Vec::with_capacity(batch_max);
-        let mut batch_b_used = HashSet::new();
+        let mut b_used = HashSet::new();
         let mut scan = idx;
-        while scan < work_items.len() && batch_pairs.len() < batch_max {
+        while (!expanded || batch_max >= 2)
+            && scan < work_items.len()
+            && batch_pairs.len() < batch_max
+        {
             let (ir_idx, sorted) = &work_items[scan];
             if let Some(&b0) = sorted
                 .iter()
                 .take(6)
-                .find(|&&bi| !subst.contains_key(&bi) && !batch_b_used.contains(&bi))
+                .find(|&&bi| !subst.contains_key(&bi) && !b_used.contains(&bi))
             {
-                batch_b_used.insert(b0);
+                b_used.insert(b0);
                 batch_pairs.push((*ir_idx, b0));
                 batch_indices.push(scan);
             }
@@ -271,6 +337,7 @@ fn discover_and_prove_cutpoints(
                 &frontier,
                 cell_guard,
                 q_ms,
+                query_cap,
             )
         {
             let lines = run_queries_round_robin(sessions, &batch_queries)?;
@@ -284,27 +351,48 @@ fn discover_and_prove_cutpoints(
                     break;
                 }
             }
+            if accepted > 0 {
+                consec_to = 0;
+            }
+            if expanded && accepted == batch_pairs.len() {
+                exp_bm = (exp_bm * 2).min(12);
+            } else if expanded && accepted == 0 {
+                exp_bm = 1;
+            }
             if accepted < batch_pairs.len()
                 && let Some(&item_j) = batch_indices.get(accepted)
             {
-                let now_f = Instant::now();
-                if now_f < pass_deadline
-                    && now_f.saturating_duration_since(start) < budget
-                    && total_unproved < 5
-                    && let Some((ir_idx, sorted)) = work_items.get(item_j)
-                {
+                let rem_cap_f = rem_cap_now();
+                let budget_ok = rem_cap_f > 0
+                    && if expanded {
+                        consec_to < consec_cap && tot_to < total_cap
+                    } else {
+                        unproved < 5
+                    };
+                if budget_ok && let Some((ir_idx, sorted)) = work_items.get(item_j) {
                     let b0_line = lines.get(accepted).map(String::as_str);
                     let skip_b0 = b0_line == Some("sat");
                     let b0_timed_out = b0_line == Some("unknown");
-                    if !probe_single_cutpoint(
+                    let q_cap_f = if expanded { rem_cap_f.min(900) } else { q_ms };
+                    let (proved, timed_out) = probe_single_cutpoint(
                         script,
                         (*ir_idx, sorted),
                         (subst, &mut frontier),
                         cell_guard,
-                        (q_ms, skip_b0, b0_timed_out),
-                        primary_session(sessions)?,
-                    )? {
-                        total_unproved += 1;
+                        (q_ms, q_cap_f, skip_b0, b0_timed_out),
+                        sessions,
+                    )?;
+                    if proved {
+                        consec_to = 0;
+                    } else {
+                        unproved += 1;
+                        if timed_out {
+                            consec_to += 1;
+                            tot_to += 1;
+                            if expanded {
+                                exp_bm = 1;
+                            }
+                        }
                     }
                     idx = item_j + 1;
                 } else {
@@ -318,17 +406,30 @@ fn discover_and_prove_cutpoints(
             continue;
         }
 
-        if let Some((ir_idx, sorted)) = work_items.get(idx)
-            && !probe_single_cutpoint(
+        if let Some((ir_idx, sorted)) = work_items.get(idx) {
+            let (proved, timed_out) = probe_single_cutpoint(
                 script,
                 (*ir_idx, sorted),
                 (subst, &mut frontier),
                 cell_guard,
-                (q_ms, false, false),
-                primary_session(sessions)?,
-            )?
-        {
-            total_unproved += 1;
+                (q_ms, query_cap, false, false),
+                sessions,
+            )?;
+            if proved {
+                consec_to = 0;
+                if expanded && exp_bm < 2 {
+                    exp_bm = 2;
+                }
+            } else {
+                unproved += 1;
+                if timed_out {
+                    consec_to += 1;
+                    tot_to += 1;
+                    if expanded {
+                        exp_bm = 1;
+                    }
+                }
+            }
         }
         idx += 1;
     }
@@ -340,10 +441,13 @@ fn probe_single_cutpoint(
     (ir_idx, sorted): (usize, &[usize]),
     (subst, frontier): (&mut HashMap<usize, usize>, &mut HashSet<usize>),
     cell_guard: Option<&Expr>,
-    (q_ms, skip_b0_frontier, b0_timed_out): (u32, bool, bool),
-    session: &mut Z3Session,
-) -> Result<bool, TvError> {
+    (q_ms, max_rem_ms, skip_b0_frontier, b0_timed_out): (u32, u32, bool, bool),
+    sessions: &mut [Z3Session],
+) -> Result<(bool, bool), TvError> {
+    let expanded = is_expanded_profile(script);
     let mut sat_cands = Vec::new();
+    let mut timeouts = usize::from(b0_timed_out);
+    let mut par_cands = Vec::new();
     for (ci, &b_idx) in sorted.iter().take(6).enumerate() {
         if subst.contains_key(&b_idx) {
             continue;
@@ -355,7 +459,7 @@ fn probe_single_cutpoint(
         ]);
         if ci == 0 && (skip_b0_frontier || b0_timed_out) {
             sat_cands.push((b_idx, distinct));
-            if b0_timed_out {
+            if !expanded && b0_timed_out {
                 break;
             }
             continue;
@@ -368,19 +472,41 @@ fn probe_single_cutpoint(
             frontier,
             cell_guard,
             q_ms,
+            max_rem_ms,
         );
-        let st = session.run_query(&q)?;
-        match st.lines().next().map(str::trim) {
-            Some("unsat") => {
-                subst.insert(b_idx, ir_idx);
-                frontier.insert(ir_idx);
-                return Ok(true);
+        par_cands.push((b_idx, distinct, q));
+    }
+    if expanded && sessions.len() >= 2 && par_cands.len() >= 2 {
+        let queries: Vec<String> = par_cands.iter().map(|(_, _, q)| q.clone()).collect();
+        let lines = run_queries_round_robin(sessions, &queries)?;
+        for ((b_idx, distinct, _), st) in par_cands.into_iter().zip(lines) {
+            match st.as_str() {
+                "unsat" => {
+                    subst.insert(b_idx, ir_idx);
+                    frontier.insert(ir_idx);
+                    return Ok((true, false));
+                }
+                "sat" => sat_cands.push((b_idx, distinct)),
+                _ => timeouts += 1,
             }
-            Some("sat") => {
-                sat_cands.push((b_idx, distinct));
-            }
-            _ => {
-                break;
+        }
+    } else {
+        let session = primary_session(sessions)?;
+        for (b_idx, distinct, q) in par_cands {
+            let st = session.run_query(&q)?;
+            match st.lines().next().map(str::trim) {
+                Some("unsat") => {
+                    subst.insert(b_idx, ir_idx);
+                    frontier.insert(ir_idx);
+                    return Ok((true, false));
+                }
+                Some("sat") => sat_cands.push((b_idx, distinct)),
+                _ => {
+                    timeouts += 1;
+                    if !expanded || timeouts >= 2 {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -396,14 +522,21 @@ fn probe_single_cutpoint(
             &HashSet::new(),
             cell_guard,
             fb_ms,
+            max_rem_ms.min(fb_ms),
         );
-        if session.run_query(&q_full)?.lines().next().map(str::trim) == Some("unsat") {
+        if primary_session(sessions)?
+            .run_query(&q_full)?
+            .lines()
+            .next()
+            .map(str::trim)
+            == Some("unsat")
+        {
             subst.insert(b_idx, ir_idx);
             frontier.insert(ir_idx);
-            return Ok(true);
+            return Ok((true, false));
         }
     }
-    Ok(false)
+    Ok((false, timeouts > 0))
 }
 
 enum CellCheck {
@@ -412,301 +545,12 @@ enum CellCheck {
     Unresolved(String),
 }
 
-fn cell_check_cmd(prepared: &str, ms: u32) -> String {
-    if (6..350).contains(&ms) {
-        let t1 = (ms / 2).max(5);
-        let tactic = if prepared.contains("(set-logic QF_ABV)") {
-            "(then simplify propagate-values solve-eqs ackermannize_bv smt)"
-        } else {
-            "(then simplify propagate-values solve-eqs bit-blast sat)"
-        };
-        format!(
-            "(check-sat-using (or-else (try-for {t1_tactic} {t1}) default))\n",
-            t1_tactic = tactic
-        )
-    } else {
-        check_sat_tactic_cmd(prepared, Some(ms), false)
-    }
-}
-
-fn collect_free_syms(script: &ScriptData, smt_src: &str) -> Vec<usize> {
-    smt_src
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("(declare-const ")?;
-            let name = rest.split_whitespace().next()?;
-            let &idx = script.decl_map.get(name)?;
-            script.defs[idx].is_none().then_some(idx)
-        })
-        .collect()
-}
-
-fn ground_sort_val(sort: &SExpr<'_>, fill_byte: u8) -> Option<String> {
-    match sort {
-        SExpr::Atom(a) if a.as_ref() == "Bool" => {
-            Some(if fill_byte == 0 { "false" } else { "true" }.to_owned())
-        }
-        SExpr::List(items)
-            if items.len() == 3 && items[0].is_atom("_") && items[1].is_atom("BitVec") =>
-        {
-            let w: u16 = items[2].as_atom()?.parse().ok()?;
-            if w == 0 || w > 128 {
-                return None;
-            }
-            let val: u128 = if fill_byte == 0 {
-                0
-            } else {
-                let mut v = 0u128;
-                for _ in 0..usize::from(w).div_ceil(8) {
-                    v = (v << 8) | u128::from(fill_byte);
-                }
-                if w < 128 { v & ((1u128 << w) - 1) } else { v }
-            };
-            Some(format!("(_ bv{val} {w})"))
-        }
-        _ => None,
-    }
-}
-
-fn bv_sort_width(sort: &SExpr<'_>) -> Option<u16> {
-    match sort {
-        SExpr::List(items)
-            if items.len() == 3 && items[0].is_atom("_") && items[1].is_atom("BitVec") =>
-        {
-            let w: u16 = items[2].as_atom()?.parse().ok()?;
-            (1..=128).contains(&w).then_some(w)
-        }
-        _ => None,
-    }
-}
-
-fn ground_array_const(sort_str: &str, fill_byte: u8) -> Option<String> {
-    let sexprs = parse_all_sexprs(sort_str)?;
-    if sexprs.len() != 1 {
-        return None;
-    }
-    let SExpr::List(items) = &sexprs[0] else {
-        return None;
-    };
-    if items.len() != 3 || !items[0].is_atom("Array") {
-        return None;
-    }
-    let elem = ground_sort_val(&items[2], fill_byte)?;
-    Some(format!("((as const {sort_str}) {elem})"))
-}
-
-fn ground_array_splitmix(sort_str: &str, seed_salt: u64) -> Option<String> {
-    let sexprs = parse_all_sexprs(sort_str)?;
-    if sexprs.len() != 1 {
-        return None;
-    }
-    let SExpr::List(items) = &sexprs[0] else {
-        return None;
-    };
-    if items.len() != 3 || !items[0].is_atom("Array") {
-        return None;
-    }
-    let idx_w = bv_sort_width(&items[1])?;
-    let elem_w = bv_sort_width(&items[2])?;
-    let mask = if elem_w < 128 {
-        (1u128 << elem_w) - 1
-    } else {
-        u128::MAX
-    };
-    let mut expr = format!("((as const {sort_str}) (_ bv0 {elem_w}))");
-    let mut s = seed_salt ^ 0x9e37_79b9_7f4a_7c15;
-    for i in 0..32u64 {
-        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        let val = u128::from(z) & mask;
-        expr = format!("(store {expr} (_ bv{i} {idx_w}) (_ bv{val} {elem_w}))");
-    }
-    Some(expr)
-}
-
-fn format_scalar_fallback(decl: &DeclInfo, env_val: Option<&EvalVal>) -> Option<String> {
-    if decl.is_bool {
-        let b = matches!(env_val, Some(EvalVal::Bv(v, _)) if *v != 0);
-        return Some(if b { "true" } else { "false" }.to_owned());
-    }
-    let w = decl.bv_width?;
-    if w == 0 || w > 128 {
-        return None;
-    }
-    let v = match env_val {
-        Some(EvalVal::Bv(val, _)) => *val,
-        _ => 0,
-    };
-    let masked = if w < 128 { v & ((1u128 << w) - 1) } else { v };
-    Some(format!("(_ bv{masked} {w})"))
-}
-
-fn try_pinned_full(
-    script: &ScriptData,
-    full_prep: &str,
-    full_free: &[usize],
-    prep_vals: Option<&HashMap<String, String>>,
-    env: Option<&[EvalVal]>,
-    session: &mut Z3Session,
-) -> Result<Option<String>, TvError> {
-    let mut scalar_pins = String::new();
-    let mut array_idxs = Vec::new();
-    for &idx in full_free {
-        let decl = &script.decls[idx];
-        if decl.is_array {
-            array_idxs.push(idx);
-        } else if let Some(val) = prep_vals.and_then(|m| m.get(&decl.name)) {
-            scalar_pins.push_str("(assert (= ");
-            scalar_pins.push_str(&decl.name);
-            scalar_pins.push(' ');
-            scalar_pins.push_str(val);
-            scalar_pins.push_str("))\n");
-        } else if let Some(val) = format_scalar_fallback(decl, env.and_then(|e| e.get(idx))) {
-            scalar_pins.push_str("(assert (= ");
-            scalar_pins.push_str(&decl.name);
-            scalar_pins.push(' ');
-            scalar_pins.push_str(&val);
-            scalar_pins.push_str("))\n");
-        }
-    }
-    if scalar_pins.is_empty() && array_idxs.is_empty() {
-        return Ok(None);
-    }
-    let check_cmd = "(check-sat-using (then simplify propagate-values solve-eqs smt))\n";
-    let fills: &[Option<u8>] = if array_idxs.is_empty() {
-        &[Some(0x00)]
-    } else {
-        &[Some(0x00), Some(0x5a), None]
-    };
-    for &fill_opt in fills {
-        let mut pinned = String::with_capacity(full_prep.len() + scalar_pins.len() + 256);
-        pinned.push_str(full_prep);
-        pinned.push_str(&scalar_pins);
-        for &idx in &array_idxs {
-            let decl = &script.decls[idx];
-            let arr_const = match fill_opt {
-                Some(fb) => ground_array_const(&decl.sort_str, fb),
-                None => ground_array_splitmix(&decl.sort_str, idx as u64),
-            };
-            let Some(arr_const) = arr_const else {
-                return Ok(None);
-            };
-            pinned.push_str("(assert (= ");
-            pinned.push_str(&decl.name);
-            pinned.push(' ');
-            pinned.push_str(&arr_const);
-            pinned.push_str("))\n");
-        }
-        let check_out = session.run_query(&format!("{pinned}{check_cmd}"))?;
-        match check_out.lines().next().map(str::trim) {
-            Some("sat") => {
-                let model_out = session.run_query(&format!("{pinned}{check_cmd}(get-model)\n"))?;
-                let model = model_out
-                    .strip_prefix("sat")
-                    .unwrap_or(&model_out)
-                    .trim()
-                    .to_owned();
-                return Ok(Some(model));
-            }
-            Some("unsat") => continue,
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-fn validate_sat_model_on_full(
-    ctx: &CellCheckCtx<'_>,
-    cell_expr: &Expr,
-    prepared: &str,
-    full_prep: &str,
-    prep_timeout_ms: u32,
-    session: &mut Z3Session,
-) -> Result<Option<String>, TvError> {
-    let script = ctx.script;
-    let prep_scalars: Vec<&str> = collect_free_syms(script, prepared)
-        .into_iter()
-        .filter(|&idx| !script.decls[idx].is_array)
-        .map(|idx| script.decls[idx].name.as_str())
-        .collect();
-    let mut prep_vals: HashMap<String, String> = HashMap::new();
-    if !prep_scalars.is_empty() {
-        let cmd = cell_check_cmd(prepared, prep_timeout_ms);
-        let val_query = format!("{prepared}{cmd}(get-value ({}))\n", prep_scalars.join(" "));
-        let val_out = session.run_query(&val_query)?;
-        let mut lines = val_out.lines().map(str::trim).filter(|l| !l.is_empty());
-        if lines.next() != Some("sat") {
-            return Ok(None);
-        }
-        let rest: String = lines.collect::<Vec<_>>().join(" ");
-        let Some(SExpr::List(pairs)) = parse_all_sexprs(&rest).and_then(|mut v| v.pop()) else {
-            return Ok(None);
-        };
-        let empty = HashMap::new();
-        for pair in pairs {
-            if let SExpr::List(kv) = pair
-                && kv.len() == 2
-                && let Some(sym) = kv[0].as_atom()
-            {
-                let mut val_str = String::new();
-                Expr::from_sexpr(&kv[1]).fmt_into(&mut val_str, &empty, script);
-                prep_vals.insert(sym.to_owned(), val_str);
-            }
-        }
-    }
-
-    let full_free = collect_free_syms(script, full_prep);
-    if full_free.is_empty() {
-        return Ok(None);
-    }
-    let env0 = ctx.envs.and_then(|e| e.first()).map(Vec::as_slice);
-    if let Some(model) = try_pinned_full(
-        script,
-        full_prep,
-        &full_free,
-        Some(&prep_vals),
-        env0,
-        session,
-    )? {
-        return Ok(Some(model));
-    }
-    if let Some(cell_envs) =
-        build_eval_envs(script, session, Some(cell_expr), prep_timeout_ms.max(120))?
-    {
-        for env in &cell_envs {
-            if let Some(model) = try_pinned_full(
-                script,
-                full_prep,
-                &full_free,
-                Some(&prep_vals),
-                Some(env.as_slice()),
-                session,
-            )? {
-                return Ok(Some(model));
-            }
-            if let Some(model) = try_pinned_full(
-                script,
-                full_prep,
-                &full_free,
-                None,
-                Some(env.as_slice()),
-                session,
-            )? {
-                return Ok(Some(model));
-            }
-        }
-    }
-    Ok(None)
-}
-
 struct CellCheckCtx<'a> {
     script: &'a ScriptData,
     subst: &'a HashMap<usize, usize>,
     bool_facts: &'a BoolFacts,
     envs: Option<&'a [Vec<EvalVal>]>,
+    deadline: Instant,
 }
 
 /// Checks one rendered cell query; if `sat` with pruned `non_defs`, always
@@ -730,13 +574,10 @@ fn check_cell_or_recheck(
     );
     let cmd = cell_check_cmd(&prepared, timeout_ms);
     let out = session.run_query(&format!("{prepared}{cmd}"))?;
+    let has_facts = !ctx.bool_facts.atoms.is_empty() || !ctx.bool_facts.exprs.is_empty();
     match out.lines().next().map(str::trim).unwrap_or("") {
         "unsat" => Ok(CellCheck::Unsat),
-        "sat"
-            if !skipped_nd
-                && ctx.bool_facts.atoms.is_empty()
-                && ctx.bool_facts.exprs.is_empty() =>
-        {
+        "sat" if !skipped_nd && !has_facts => {
             let model_out = session.run_query(&format!("{prepared}{cmd}(get-model)\n"))?;
             let model = model_out
                 .strip_prefix("sat")
@@ -746,22 +587,63 @@ fn check_cell_or_recheck(
             Ok(CellCheck::Counterexample(model))
         }
         "sat" => {
+            let expanded = is_expanded_profile(ctx.script);
             let empty_facts = BoolFacts::default();
-            let (full_prep, _) = render_cell_script(
-                ctx.script,
-                cell_expr,
-                goal_expr,
-                ctx.subst,
-                &empty_facts,
-                full_timeout_ms,
-                true,
-            );
-            if let Some(model) = validate_sat_model_on_full(
-                ctx, cell_expr, &prepared, &full_prep, timeout_ms, session,
-            )? {
-                return Ok(CellCheck::Counterexample(model));
+            let render_full = |facts: &BoolFacts, ms: u32| {
+                render_cell_script(ctx.script, cell_expr, goal_expr, ctx.subst, facts, ms, true).0
+            };
+            if expanded && skipped_nd && has_facts {
+                let ff_prep = render_full(ctx.bool_facts, full_timeout_ms);
+                let ff_cmd = cell_check_cmd(&ff_prep, full_timeout_ms);
+                let ff_out = session.run_query(&format!("{ff_prep}{ff_cmd}"))?;
+                match ff_out.lines().next().map(str::trim).unwrap_or("") {
+                    "unsat" => return Ok(CellCheck::Unsat),
+                    "sat" => {}
+                    other => {
+                        let full_prep = render_full(&empty_facts, full_timeout_ms);
+                        if let Some(m) = validate_sat_model_on_full(
+                            ctx.script,
+                            ctx.envs,
+                            cell_expr,
+                            (&prepared, &full_prep),
+                            (timeout_ms, ctx.deadline),
+                            session,
+                        )? {
+                            return Ok(CellCheck::Counterexample(m));
+                        }
+                        return Ok(CellCheck::Unresolved(other.to_owned()));
+                    }
+                }
             }
-            let full_cmd = cell_check_cmd(&full_prep, full_timeout_ms);
+            let full_prep = render_full(&empty_facts, full_timeout_ms);
+            if !expanded
+                && let Some(m) = validate_sat_model_on_full(
+                    ctx.script,
+                    ctx.envs,
+                    cell_expr,
+                    (&prepared, &full_prep),
+                    (timeout_ms, ctx.deadline),
+                    session,
+                )?
+            {
+                return Ok(CellCheck::Counterexample(m));
+            }
+            let rem_f = u32::try_from(
+                ctx.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(0);
+            if rem_f <= 5 {
+                return Ok(CellCheck::Unresolved("timeout".to_owned()));
+            }
+            let eff_f = full_timeout_ms.min(rem_f);
+            let full_prep = if eff_f < full_timeout_ms {
+                render_full(&empty_facts, eff_f)
+            } else {
+                full_prep
+            };
+            let full_cmd = cell_check_cmd(&full_prep, eff_f);
             let full_out = session.run_query(&format!("{full_prep}{full_cmd}"))?;
             match full_out.lines().next().map(str::trim).unwrap_or("") {
                 "unsat" => Ok(CellCheck::Unsat),
@@ -775,7 +657,21 @@ fn check_cell_or_recheck(
                         .to_owned();
                     Ok(CellCheck::Counterexample(model))
                 }
-                other => Ok(CellCheck::Unresolved(other.to_owned())),
+                other => {
+                    if expanded
+                        && let Some(m) = validate_sat_model_on_full(
+                            ctx.script,
+                            ctx.envs,
+                            cell_expr,
+                            (&prepared, &full_prep),
+                            (timeout_ms, ctx.deadline),
+                            session,
+                        )?
+                    {
+                        return Ok(CellCheck::Counterexample(m));
+                    }
+                    Ok(CellCheck::Unresolved(other.to_owned()))
+                }
             }
         }
         other => Ok(CellCheck::Unresolved(other.to_owned())),
@@ -789,6 +685,7 @@ fn run_cell_fast_chunk(
     goal_expr: &Expr,
     chunk: &[(usize, &Expr, BoolFacts)],
     fast_ms: u32,
+    deadline: Instant,
     sessions: &mut [Z3Session],
 ) -> Result<Vec<CellCheck>, TvError> {
     if sessions.len() <= 1 || chunk.len() <= 1 {
@@ -800,6 +697,7 @@ fn run_cell_fast_chunk(
                 subst: global_subst,
                 bool_facts,
                 envs: global_envs,
+                deadline,
             };
             out.push(check_cell_or_recheck(
                 &fast_ctx, cell_expr, goal_expr, fast_ms, fast_ms, sess,
@@ -816,6 +714,7 @@ fn run_cell_fast_chunk(
                     subst: global_subst,
                     bool_facts,
                     envs: global_envs,
+                    deadline,
                 };
                 check_cell_or_recheck(&fast_ctx, cell_expr, goal_expr, fast_ms, fast_ms, sess)
             }));
@@ -850,31 +749,56 @@ pub(super) fn solve_partition_with_cutpoints(
     if effective_ms <= 5 {
         return Ok(TvVerdict::Unknown("timeout".to_owned()));
     }
+    let raw_body = builder.render_body(effective_ms);
+    if let Some(verdict) =
+        solve_raw_partition_with_cutpoints(&raw_body, z3_path, effective_ms, partition, goal)?
+    {
+        return Ok(verdict);
+    }
+    builder.check_sat_slices_with_z3(z3_path, effective_ms, &[goal.to_owned()])
+}
+
+pub(super) fn solve_raw_partition_with_cutpoints(
+    raw_body: &str,
+    z3_path: Option<&Path>,
+    effective_ms: u32,
+    partition: &[String],
+    goal: &str,
+) -> Result<Option<TvVerdict>, TvError> {
+    if effective_ms <= 5 {
+        return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
+    }
     let start = Instant::now();
     let budget = Duration::from_millis(u64::from(effective_ms));
     let Some(goal_expr) = parse_one_expr(goal) else {
-        return builder.check_sat_slices_with_z3(z3_path, effective_ms, &[goal.to_owned()]);
+        return Ok(None);
     };
     let mut cell_exprs = Vec::with_capacity(partition.len());
     for cell in partition {
         let Some(ce) = parse_one_expr(cell) else {
-            return builder.check_sat_slices_with_z3(z3_path, effective_ms, &[goal.to_owned()]);
+            return Ok(None);
         };
         cell_exprs.push(ce);
     }
 
-    let raw_body = builder.render_body(effective_ms);
     let combined = format!("{raw_body}(assert (or {goal} {}))\n", smt_or(partition));
     let acked = prune_and_ackermannize(&combined);
     let Some(script) = parse_script_data(&acked, true) else {
-        return builder.check_sat_slices_with_z3(z3_path, effective_ms, &[goal.to_owned()]);
+        return Ok(None);
     };
 
+    let expanded = is_expanded_profile(&script);
+    let budget = if !expanded && effective_ms > 4_000 {
+        Duration::from_millis(3_500)
+    } else {
+        budget
+    };
     let z3_bin = resolve_z3_bin(z3_path)?;
+    let worker_cap = if !expanded { 3 } else { CUTPOINT_WORKERS };
     let max_workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(CUTPOINT_WORKERS);
+        .min(worker_cap);
     let want_workers = if script.defs_order.len() > FAST_CELL_DEF_THRESHOLD && effective_ms > 50 {
         max_workers
     } else {
@@ -888,7 +812,7 @@ pub(super) fn solve_partition_with_cutpoints(
         u32::try_from(budget.saturating_sub(start.elapsed()).as_millis()).unwrap_or(u32::MAX)
     };
     if rem_ms() <= 5 {
-        return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
     }
 
     // Global cut-points under `ir_bound_preconds` alone, capped at 1/2 budget.
@@ -932,12 +856,16 @@ pub(super) fn solve_partition_with_cutpoints(
                             primary_session(&mut sessions)?,
                         )?
                     {
-                        return Ok(TvVerdict::Counterexample(model));
+                        return Ok(Some(TvVerdict::Counterexample(model)));
                     }
                 }
             }
         }
-        let pass_deadline = start + (budget * 17) / 20;
+        let pass_deadline = if expanded {
+            start + (budget / 2)
+        } else {
+            start + (budget * 17) / 20
+        };
         discover_and_prove_cutpoints(
             &script,
             &envs,
@@ -949,6 +877,9 @@ pub(super) fn solve_partition_with_cutpoints(
             budget,
             pass_deadline,
         )?;
+        if global_subst.is_empty() && !expanded && raw_body.len() > 256 * 1024 {
+            return Ok(Some(TvVerdict::Unknown("no global cutpoints".to_owned())));
+        }
         global_envs = Some(envs);
     }
 
@@ -962,9 +893,21 @@ pub(super) fn solve_partition_with_cutpoints(
         &rem_ms,
     )?
     else {
-        return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
     };
 
+    let effective_budget = if global_subst.is_empty() && !script.uses_fp {
+        budget.min(Duration::from_millis(3_500))
+    } else {
+        budget
+    };
+    let eff_rem_ms = || -> u32 {
+        u32::try_from(effective_budget.saturating_sub(start.elapsed()).as_millis())
+            .unwrap_or(u32::MAX)
+    };
+    if eff_rem_ms() <= 5 {
+        return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
+    }
     let active_cells: Vec<(usize, &Expr, BoolFacts)> = cell_exprs
         .iter()
         .zip(all_bool_facts)
@@ -972,15 +915,28 @@ pub(super) fn solve_partition_with_cutpoints(
         .filter_map(|(k, (ce, maybe_facts))| maybe_facts.map(|bf| (k, ce, bf)))
         .collect();
     let chunk_size = sessions.len().max(1);
+    let shared = CellFallbackCtx {
+        script: &script,
+        base_subst: &global_subst,
+        global_envs: global_envs.as_deref(),
+        goal_expr: &goal_expr,
+        start,
+        budget: effective_budget,
+    };
     for chunk in active_cells.chunks(chunk_size) {
-        let left = rem_ms();
+        let left = eff_rem_ms();
         if left == 0 {
             if let Some(&(k, _, _)) = chunk.first() {
-                return Ok(TvVerdict::Unknown(format!("cell {k}: timeout")));
+                return Ok(Some(TvVerdict::Unknown(format!("cell {k}: timeout"))));
             }
             break;
         }
-        let fast_ms = left.min(FAST_CELL_TIMEOUT_MS).max(1);
+        let fast_cell_ms = if expanded {
+            EXPANDED_FAST_CELL_TIMEOUT_MS
+        } else {
+            LEAN_FAST_CELL_TIMEOUT_MS
+        };
+        let fast_ms = left.min(fast_cell_ms).max(1);
         let outcomes = run_cell_fast_chunk(
             &script,
             &global_subst,
@@ -988,75 +944,156 @@ pub(super) fn solve_partition_with_cutpoints(
             &goal_expr,
             chunk,
             fast_ms,
+            start + effective_budget,
             &mut sessions,
         )?;
+        let mut unresolved = Vec::new();
         for ((k, cell_expr, bool_facts), outcome) in chunk.iter().zip(outcomes) {
             match outcome {
                 CellCheck::Unsat => continue,
-                CellCheck::Counterexample(model) => return Ok(TvVerdict::Counterexample(model)),
-                CellCheck::Unresolved(_) => {}
+                CellCheck::Counterexample(model) => {
+                    return Ok(Some(TvVerdict::Counterexample(model)));
+                }
+                CellCheck::Unresolved(_) => unresolved.push((*k, *cell_expr, bool_facts)),
             }
-
-            let left2 = rem_ms();
-            if left2 <= 5 {
-                return Ok(TvVerdict::Unknown(format!("cell {k}: timeout")));
+        }
+        if !expanded || unresolved.len() == 1 || sessions.len() <= 1 {
+            for (k, cell_expr, bool_facts) in unresolved {
+                match solve_cell_fallback(&shared, cell_expr, bool_facts, &mut sessions)? {
+                    CellCheck::Unsat => {}
+                    CellCheck::Counterexample(model) => {
+                        return Ok(Some(TvVerdict::Counterexample(model)));
+                    }
+                    CellCheck::Unresolved(other) => {
+                        return Ok(Some(TvVerdict::Unknown(format!("cell {k}: {other}"))));
+                    }
+                }
             }
-            let mut cell_subst = global_subst.clone();
-            let mut cell_envs = None;
-            if let Some(envs) = build_eval_envs(
-                &script,
-                primary_session(&mut sessions)?,
-                Some(cell_expr),
-                left2.min(300),
-            )? {
-                let scope_needed = cell_needed_mask(
-                    &script,
-                    cell_expr,
-                    &goal_expr,
-                    &cell_subst,
-                    bool_facts,
-                    false,
-                );
-                let pass_deadline = Instant::now() + Duration::from_millis(u64::from(left2 / 2));
-                discover_and_prove_cutpoints(
-                    &script,
-                    &envs,
-                    &mut sessions,
-                    &mut cell_subst,
-                    Some(cell_expr),
-                    Some(&scope_needed),
-                    start,
-                    budget,
-                    pass_deadline,
-                )?;
-                cell_envs = Some(envs);
-            }
-            let left3 = rem_ms();
-            if left3 == 0 {
-                return Ok(TvVerdict::Unknown(format!("cell {k}: timeout")));
-            }
-            let full_ctx = CellCheckCtx {
-                script: &script,
-                subst: &cell_subst,
-                bool_facts,
-                envs: cell_envs.as_deref().or(global_envs.as_deref()),
-            };
-            match check_cell_or_recheck(
-                &full_ctx,
-                cell_expr,
-                &goal_expr,
-                left3,
-                rem_ms().max(1),
-                primary_session(&mut sessions)?,
-            )? {
-                CellCheck::Unsat => {}
-                CellCheck::Counterexample(model) => return Ok(TvVerdict::Counterexample(model)),
-                CellCheck::Unresolved(other) => {
-                    return Ok(TvVerdict::Unknown(format!("cell {k}: {other}")));
+        } else if !unresolved.is_empty() {
+            let par_res: Vec<(usize, Result<CellCheck, TvError>)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(unresolved.len());
+                for ((k, cell_expr, bool_facts), sess) in unresolved.iter().zip(sessions.iter_mut())
+                {
+                    let k = *k;
+                    let cell_expr = *cell_expr;
+                    let bool_facts = *bool_facts;
+                    handles.push(scope.spawn(move || {
+                        let res = solve_cell_fallback(
+                            &shared,
+                            cell_expr,
+                            bool_facts,
+                            std::slice::from_mut(sess),
+                        );
+                        (k, res)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                0,
+                                Err(TvError::Z3Protocol(
+                                    "cell fallback worker panicked".to_owned(),
+                                )),
+                            )
+                        })
+                    })
+                    .collect()
+            });
+            for (k, res) in par_res {
+                match res? {
+                    CellCheck::Unsat => {}
+                    CellCheck::Counterexample(model) => {
+                        return Ok(Some(TvVerdict::Counterexample(model)));
+                    }
+                    CellCheck::Unresolved(other) => {
+                        return Ok(Some(TvVerdict::Unknown(format!("cell {k}: {other}"))));
+                    }
                 }
             }
         }
     }
 
-    Ok(TvVerdict::ProvenEquivalent)
+    Ok(Some(TvVerdict::ProvenEquivalent))
+}
+
+#[derive(Clone, Copy)]
+struct CellFallbackCtx<'a> {
+    script: &'a ScriptData,
+    base_subst: &'a HashMap<usize, usize>,
+    global_envs: Option<&'a [Vec<EvalVal>]>,
+    goal_expr: &'a Expr,
+    start: Instant,
+    budget: Duration,
+}
+
+fn solve_cell_fallback(
+    shared: &CellFallbackCtx<'_>,
+    cell_expr: &Expr,
+    bool_facts: &BoolFacts,
+    sessions: &mut [Z3Session],
+) -> Result<CellCheck, TvError> {
+    let rem = || -> u32 {
+        u32::try_from(
+            shared
+                .budget
+                .saturating_sub(shared.start.elapsed())
+                .as_millis(),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let left2 = rem();
+    if left2 <= 5 {
+        return Ok(CellCheck::Unresolved("timeout".to_owned()));
+    }
+    let mut cell_subst = shared.base_subst.clone();
+    let mut cell_envs = None;
+    if let Some(envs) = build_eval_envs(
+        shared.script,
+        primary_session(sessions)?,
+        Some(cell_expr),
+        left2.min(300),
+    )? {
+        let scope_needed = cell_needed_mask(
+            shared.script,
+            cell_expr,
+            shared.goal_expr,
+            &cell_subst,
+            bool_facts,
+            false,
+        );
+        let pass_deadline = Instant::now() + Duration::from_millis(u64::from(left2 / 2));
+        discover_and_prove_cutpoints(
+            shared.script,
+            &envs,
+            sessions,
+            &mut cell_subst,
+            Some(cell_expr),
+            Some(&scope_needed),
+            shared.start,
+            shared.budget,
+            pass_deadline,
+        )?;
+        cell_envs = Some(envs);
+    }
+    let left3 = rem();
+    if left3 == 0 {
+        return Ok(CellCheck::Unresolved("timeout".to_owned()));
+    }
+    let full_ctx = CellCheckCtx {
+        script: shared.script,
+        subst: &cell_subst,
+        bool_facts,
+        envs: cell_envs.as_deref().or(shared.global_envs),
+        deadline: shared.start + shared.budget,
+    };
+    check_cell_or_recheck(
+        &full_ctx,
+        cell_expr,
+        shared.goal_expr,
+        left3,
+        rem().max(1),
+        primary_session(sessions)?,
+    )
 }

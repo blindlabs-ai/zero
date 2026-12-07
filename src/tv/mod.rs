@@ -11,6 +11,7 @@ pub mod rvsdg_bv;
 pub(crate) mod sexpr;
 pub mod smt2;
 pub mod smt2_fp;
+pub mod smt2_fp_mem;
 pub(crate) mod smt2_prune;
 pub(crate) mod smt2_tactics;
 pub mod x86_bv;
@@ -29,6 +30,9 @@ pub use rvsdg_bv::{
 pub use smt2::{
     DEFAULT_Z3_PATH, DEFAULT_Z3_TIMEOUT_MS, SmtBuilder, TvError, TvVerdict, resolve_z3_executable,
     run_z3_query, run_z3_query_with,
+};
+pub use smt2_fp_mem::{
+    DecodedX86Func, Smt2Query, emit_qf_abvfp_equivalence, verify_qf_abvfp_equivalence,
 };
 pub use x86_bv::{encode_lowering_bv, validate_lowering_refinement};
 pub use x86_decode::{

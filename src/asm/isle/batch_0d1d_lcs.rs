@@ -34,6 +34,25 @@ const fn is_lcs_load(op: &LoweredOp) -> bool {
     matches!(op, LoweredOp::Load { .. } | LoweredOp::LoadExtend { .. })
 }
 
+const fn is_mem_read_alu(op: &LoweredOp) -> bool {
+    matches!(
+        op,
+        LoweredOp::Alu {
+            rhs: MachineOperand::Mem { .. },
+            ..
+        } | LoweredOp::Cmp {
+            rhs: MachineOperand::Mem { .. },
+            ..
+        } | LoweredOp::Mov {
+            src: MachineOperand::Mem { .. },
+            ..
+        } | LoweredOp::Broadcast {
+            src: MachineOperand::Mem { .. },
+            ..
+        }
+    )
+}
+
 const fn is_lcs_store(op: &LoweredOp) -> bool {
     matches!(op, LoweredOp::Store { .. } | LoweredOp::StorePack { .. })
 }
@@ -170,8 +189,10 @@ fn ssa_reorder_and_color_chunk(chunk: &[LoweredInstr], next_hoist: u8) -> Option
     for orig in chunk {
         let mut op = orig.op.clone();
         let mut missing_def = false;
+        let mut reads_local_vec = false;
         visit_lowered_op_vecs_mut(&mut op, |r, is_def| {
             if !is_def && r.index >= next_hoist {
+                reads_local_vec = true;
                 if let Some(&v) = cur_vreg.get(&r.index) {
                     r.index = v;
                 } else {
@@ -200,7 +221,7 @@ fn ssa_reorder_and_color_chunk(chunk: &[LoweredInstr], next_hoist: u8) -> Option
         }
 
         let lowered = LoweredInstr::from_op(op, orig.class, orig.source_node);
-        if is_lcs_load(&lowered.op) {
+        if is_lcs_load(&lowered.op) || (is_mem_read_alu(&lowered.op) && !reads_local_vec) {
             loads.push(lowered);
         } else if is_lcs_store(&lowered.op) {
             stores.push(lowered);

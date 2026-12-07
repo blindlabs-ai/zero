@@ -564,10 +564,11 @@ pub(super) fn reserve_shifted_gprs(
     Some(out)
 }
 
-fn mark_root_slice_lens(
+fn mark_root_deps(
     func: &Function,
     iref: InvariantRef,
-    mask: &mut u64,
+    sl_mask: &mut u64,
+    root_nodes: &mut BTreeSet<NodeId>,
     stop_owner: Option<(NodeId, Option<usize>)>,
 ) {
     let InvariantRef::RootNode(start) = iref else {
@@ -580,10 +581,11 @@ fn mark_root_slice_lens(
         if !seen.insert(nid) || func.nodes[nid].region != func.root_region {
             continue;
         }
+        root_nodes.insert(nid);
         match &func.nodes[nid].op {
             Op::SliceLen(b) => {
                 if usize::from(*b) < 64 {
-                    *mask |= 1u64 << *b;
+                    *sl_mask |= 1u64 << *b;
                 }
             }
             Op::Project { owner, index } => {
@@ -592,8 +594,11 @@ fn mark_root_slice_lens(
                 }) {
                     continue;
                 }
-                if let Op::Gamma { inputs, .. } = &func.nodes[*owner].op {
-                    stack.extend(inputs.iter().copied());
+                match &func.nodes[*owner].op {
+                    Op::Gamma { inputs, .. } | Op::Theta { inputs, .. } => {
+                        stack.extend(inputs.iter().copied());
+                    }
+                    _ => {}
                 }
             }
             op => {
@@ -605,7 +610,7 @@ fn mark_root_slice_lens(
     }
 }
 
-fn root_post_slice_len_mask(func: &Function, spec: &CountedLoopSpec) -> u64 {
+fn root_post_deps(func: &Function, spec: &CountedLoopSpec) -> (u64, BTreeSet<NodeId>, bool) {
     let root = &func.regions[func.root_region];
     let owner = if func.nodes[spec.root_owner].region == func.root_region {
         Some(spec.root_owner)
@@ -627,17 +632,75 @@ fn root_post_slice_len_mask(func: &Function, spec: &CountedLoopSpec) -> u64 {
             })
     };
     let Some(loop_pos) = owner.and_then(|o| root.nodes.iter().position(|&n| n == o)) else {
-        return u64::MAX;
+        return (u64::MAX, BTreeSet::new(), false);
     };
     let stop_acc = owner
         .filter(|&o| o == spec.root_owner)
         .and_then(|_| spec.acc_slot);
     let stop = owner.map(|o| (o, stop_acc));
     let mut mask = 0u64;
+    let mut nodes = BTreeSet::new();
     for &nid in root.nodes[loop_pos + 1..].iter().chain(root.results.iter()) {
-        mark_root_slice_lens(func, InvariantRef::RootNode(nid), &mut mask, stop);
+        mark_root_deps(
+            func,
+            InvariantRef::RootNode(nid),
+            &mut mask,
+            &mut nodes,
+            stop,
+        );
     }
-    mask
+    let mut owner_regions = BTreeSet::new();
+    if let Some(o) = owner {
+        let mut r_stack = match &func.nodes[o].op {
+            Op::Gamma { branches, .. } => branches.clone(),
+            Op::Theta { body, .. } => vec![*body],
+            _ => Vec::new(),
+        };
+        while let Some(rid) = r_stack.pop() {
+            if owner_regions.insert(rid) {
+                for &nid in &func.regions[rid].nodes {
+                    match &func.nodes[nid].op {
+                        Op::Gamma { branches, .. } => r_stack.extend(branches.iter().copied()),
+                        Op::Theta { body, .. } => r_stack.push(*body),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let mut reg_ops = Vec::new();
+    for reg in &func.regions {
+        if reg.id == func.root_region || owner_regions.contains(&reg.id) {
+            continue;
+        }
+        for &nid in &reg.nodes {
+            reg_ops.clear();
+            func.nodes[nid].op.operands(&mut reg_ops);
+            for &op_id in &reg_ops {
+                if func.nodes[op_id].region == func.root_region {
+                    mark_root_deps(
+                        func,
+                        InvariantRef::RootNode(op_id),
+                        &mut mask,
+                        &mut nodes,
+                        stop,
+                    );
+                }
+            }
+        }
+        for &res_id in &reg.results {
+            if func.nodes[res_id].region == func.root_region {
+                mark_root_deps(
+                    func,
+                    InvariantRef::RootNode(res_id),
+                    &mut mask,
+                    &mut nodes,
+                    stop,
+                );
+            }
+        }
+    }
+    (mask, nodes, true)
 }
 
 pub(in crate::asm::isle) fn build_lower_plan(
@@ -654,11 +717,30 @@ pub(in crate::asm::isle) fn build_lower_plan(
     {
         return None;
     }
+    let mut abi_gprs = [false; 13];
+    mark_abi_used_gprs(func, map, &mut abi_gprs);
     let mut used_gprs = *pre_used_gprs;
     mark_abi_used_gprs(func, map, &mut used_gprs);
     let (_, root_only_bufs) = crate::opt::chordal_ra::classify_buf_len_liveness(func);
     let mut protected_gprs = [false; 13];
-    mark_abi_used_gprs_filtered(func, map, &mut protected_gprs, Some(&root_only_bufs));
+    if crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile) {
+        protected_gprs[9] = true;
+    }
+    for (idx, (&pre, &abi)) in pre_used_gprs.iter().zip(abi_gprs.iter()).enumerate() {
+        if pre && !abi {
+            protected_gprs[idx] = true;
+        }
+    }
+    for &r in map.buf_regs.values() {
+        if r.class == RegClass::Gpr && usize::from(r.index) < 13 {
+            protected_gprs[usize::from(r.index)] = true;
+        }
+    }
+    for (&b, &r) in &map.buf_len_regs {
+        if r.class == RegClass::Gpr && usize::from(r.index) < 13 && !root_only_bufs.contains(&b) {
+            protected_gprs[usize::from(r.index)] = true;
+        }
+    }
 
     let mut shifted_bufs = Vec::with_capacity(spec.shifted_bufs.len());
     for (k, sb) in spec.shifted_bufs.iter().enumerate() {
@@ -700,61 +782,96 @@ pub(in crate::asm::isle) fn build_lower_plan(
         }
     }
 
-    let mut post_bound_free: Vec<u8> = Vec::new();
-    if !root_only_bufs.is_empty() {
-        let mut bound_sl = 0u64;
-        mark_root_slice_lens(func, spec.bound, &mut bound_sl, None);
-        let mut rest_sl = 0u64;
-        let acc_init = match &spec.kind {
-            LoopKind::Reduction { acc_init, .. } => Some(*acc_init),
-            _ => None,
-        };
-        for iref in [
-            spec.bound2,
-            spec.dual_trip.map(|x| x.0),
-            spec.dual_trip.map(|x| x.1),
-            Some(spec.i_init),
-            acc_init,
-        ]
-        .into_iter()
-        .flatten()
+    let root = &func.regions[func.root_region];
+    let mut scalar_root_args: Vec<(NodeId, usize)> = Vec::new();
+    for (i, &arg_id) in root.arguments.iter().enumerate() {
+        let is_buf = func.params.get(i).and_then(|p| p.buf).is_some()
+            || func.nodes[arg_id].ty.is_mem_token();
+        if !is_buf
+            && let Some(&r) = map.assignments.get(&arg_id)
+            && r.class == RegClass::Gpr
+            && usize::from(r.index) < 13
         {
-            mark_root_slice_lens(func, iref, &mut rest_sl, None);
+            if pre_cache.contains_key(&arg_id) {
+                protected_gprs[usize::from(r.index)] = true;
+            } else {
+                scalar_root_args.push((arg_id, usize::from(r.index)));
+            }
         }
-        for sb in &spec.shifted_bufs {
-            mark_root_slice_lens(func, sb.offset, &mut rest_sl, None);
+    }
+
+    let mut post_bound_free: Vec<u8> = Vec::new();
+    if !root_only_bufs.is_empty() || !scalar_root_args.is_empty() {
+        let mut bound_sl = 0u64;
+        let mut bound_nodes = BTreeSet::new();
+        for iref in [Some(spec.bound), spec.bound2].into_iter().flatten() {
+            mark_root_deps(func, iref, &mut bound_sl, &mut bound_nodes, None);
         }
-        for &(_, iref) in &spec.invariants {
-            mark_root_slice_lens(func, iref, &mut rest_sl, None);
-        }
-        let post_sl = root_post_slice_len_mask(func, spec);
-        let mut has_root_only = [false; 13];
-        let mut live_after_bound = [false; 13];
-        let mut live_in_bound = [false; 13];
-        for (&b, &r) in &map.buf_len_regs {
-            if r.class == RegClass::Gpr && root_only_bufs.contains(&b) {
-                let idx = usize::from(r.index);
-                if idx < 13 && !protected_gprs[idx] {
-                    has_root_only[idx] = true;
-                    let bit = if usize::from(b) < 64 {
-                        1u64 << b
-                    } else {
-                        u64::MAX
-                    };
-                    if ((rest_sl | post_sl) & bit) != 0 {
+        let (mut after_sl, mut after_nodes, owner_found) = root_post_deps(func, spec);
+        if owner_found {
+            let acc_init = match &spec.kind {
+                LoopKind::Reduction { acc_init, .. } => Some(*acc_init),
+                _ => None,
+            };
+            for iref in [
+                spec.dual_trip.map(|x| x.0),
+                spec.dual_trip.map(|x| x.1),
+                Some(spec.i_init),
+                acc_init,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                mark_root_deps(func, iref, &mut after_sl, &mut after_nodes, None);
+            }
+            for sb in &spec.shifted_bufs {
+                mark_root_deps(func, sb.offset, &mut after_sl, &mut after_nodes, None);
+            }
+            for &(_, iref) in &spec.invariants {
+                mark_root_deps(func, iref, &mut after_sl, &mut after_nodes, None);
+            }
+            for &(a, b) in &spec.guard_pairs {
+                mark_root_deps(func, a, &mut after_sl, &mut after_nodes, None);
+                mark_root_deps(func, b, &mut after_sl, &mut after_nodes, None);
+            }
+            let mut has_candidate = [false; 13];
+            let mut live_after_bound = [false; 13];
+            let mut live_in_bound = [false; 13];
+            for (&b, &r) in &map.buf_len_regs {
+                if r.class == RegClass::Gpr && root_only_bufs.contains(&b) {
+                    let idx = usize::from(r.index);
+                    if idx < 13 && !protected_gprs[idx] {
+                        has_candidate[idx] = true;
+                        let bit = if usize::from(b) < 64 {
+                            1u64 << b
+                        } else {
+                            u64::MAX
+                        };
+                        if (after_sl & bit) != 0 {
+                            live_after_bound[idx] = true;
+                        } else if (bound_sl & bit) != 0 {
+                            live_in_bound[idx] = true;
+                        }
+                    }
+                }
+            }
+            for &(arg_id, idx) in &scalar_root_args {
+                if !protected_gprs[idx] {
+                    has_candidate[idx] = true;
+                    if after_nodes.contains(&arg_id) {
                         live_after_bound[idx] = true;
-                    } else if (bound_sl & bit) != 0 {
+                    } else if bound_nodes.contains(&arg_id) {
                         live_in_bound[idx] = true;
                     }
                 }
             }
-        }
-        for idx in 0..13 {
-            if has_root_only[idx] && !live_after_bound[idx] {
-                if live_in_bound[idx] {
-                    post_bound_free.push(idx as u8);
-                } else {
-                    used_gprs[idx] = false;
+            for idx in 0..13 {
+                if has_candidate[idx] && !live_after_bound[idx] {
+                    if live_in_bound[idx] {
+                        post_bound_free.push(idx as u8);
+                    } else {
+                        used_gprs[idx] = false;
+                    }
                 }
             }
         }

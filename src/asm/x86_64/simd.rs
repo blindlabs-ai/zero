@@ -494,7 +494,11 @@ impl X86Builder {
                 self.v66(l, 0x76, sc, sc, sc, &wop, sn);
                 self.v66(l, 0xEF, vd, vs, sc, &wop, sn);
             }
-            UnaryKind::FSqrt => self.emit_evex_rrr(1, 0, 0, 0x51, vd, 0, vs, wop, sn),
+            UnaryKind::FSqrt => match class {
+                SelectedClass::Scalar32 => self.emit_vex_rrr(1, 2, 0, 0, 0x51, vd, vs, vs, wop, sn),
+                SelectedClass::VecF32x8 => self.emit_vex_rrr(1, 0, l, 0, 0x51, vd, 0, vs, wop, sn),
+                _ => self.emit_evex_rrr(1, 0, 0, 0x51, vd, 0, vs, wop, sn),
+            },
             _ => {}
         }
     }

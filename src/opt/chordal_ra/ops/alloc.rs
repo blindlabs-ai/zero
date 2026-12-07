@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    ArchProfile, DangerSignal, Function, NodeId, PhysReg, RegClass, RegMap, RvsdgModule,
+    ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RvsdgModule,
 };
 
 use crate::opt::cold_spill::{
@@ -91,8 +91,21 @@ fn allocate_registers_prevalidated_with_plans(
         }
     }
     let remat_costs = precompute_remat_costs(func);
-    let node_class: Vec<Option<RegClass>> =
-        (0..num_nodes).map(|n| node_reg_class(func, n)).collect();
+    let has_vec_ops = func.nodes.iter().any(|n| {
+        n.ty == ElemTy::F32
+            || matches!(
+                n.op,
+                Op::Broadcast { .. } | Op::Shuffle { .. } | Op::NarrowPack { .. }
+            )
+    });
+    let node_class: Vec<Option<RegClass>> = if has_vec_ops {
+        (0..num_nodes).map(|n| node_reg_class(func, n)).collect()
+    } else {
+        func.nodes
+            .iter()
+            .map(|n| (!n.ty.is_mem_token()).then_some(RegClass::Gpr))
+            .collect()
+    };
     let cmp_lhs_fallbacks = build_cmp_lhs_fallbacks(func);
 
     let tables = AllocTables {
