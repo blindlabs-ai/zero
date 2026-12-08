@@ -65,13 +65,13 @@ impl FpCseState {
                 .cloned()
                 .or_else(|| bv_lit_lo32(canonical))
                 .or_else(|| ast.as_ref().and_then(|n| self.extract_lo32_sexpr(n)))
-            && lo.len() <= 512
+            && lo.len() <= 2_048
         {
             self.lo32.insert(name.to_owned(), lo);
         }
     }
 
-    fn canon_bool_str(&self, expr: &str) -> Option<String> {
+    pub(crate) fn canon_bool_str(&self, expr: &str) -> Option<String> {
         lookup_or_parse(&self.bool_canon, expr, |ast| self.canon_bool_sexpr(ast))
     }
 
@@ -140,12 +140,16 @@ impl FpCseState {
                 }
                 let head = items.first()?.as_atom()?;
                 match head {
-                    "ite"
-                        if items.len() == 4
-                            && parse_sexpr_bv_lit(&items[2]) == Some((1, width))
-                            && parse_sexpr_bv_lit(&items[3]) == Some((0, width)) =>
-                    {
-                        Some(self.canon_or_format_bool(&items[1]))
+                    "ite" if items.len() == 4 => {
+                        let t1 = parse_sexpr_bv_lit(&items[2]);
+                        let f1 = parse_sexpr_bv_lit(&items[3]);
+                        if t1 == Some((1, width)) && f1 == Some((0, width)) {
+                            Some(self.canon_or_format_bool(&items[1]))
+                        } else if t1 == Some((0, width)) && f1 == Some((1, width)) {
+                            Some(negate_bool(&self.canon_or_format_bool(&items[1])))
+                        } else {
+                            None
+                        }
                     }
                     "bvand" if items.len() == 3 => {
                         let ca = self.canon_bv1_for_width(&items[1], width);
@@ -207,7 +211,7 @@ impl FpCseState {
                             && fb == fb2
                             && az != bz
                         {
-                            return Some(format!("(not (fp.gt {fa} {fb}))"));
+                            return Some(format!("(not (fp.lt {fb} {fa}))"));
                         }
                         self.canon_nary_bool(false, &items[1..])
                     }
@@ -224,9 +228,17 @@ impl FpCseState {
                         .canon_zero_cmp_bv1(&items[1], &items[2])
                         .map(|c| negate_bool(&c)),
                     "distinct" if items.len() == 3 => self.canon_zero_cmp_bv1(&items[1], &items[2]),
-                    "fp.gt" | "fp.lt" | "fp.geq" | "fp.leq" | "fp.eq" if items.len() == 3 => {
-                        Some(format_sexpr(node))
-                    }
+                    "fp.gt" if items.len() == 3 => Some(format!(
+                        "(fp.lt {} {})",
+                        format_sexpr(&items[2]),
+                        format_sexpr(&items[1])
+                    )),
+                    "fp.geq" if items.len() == 3 => Some(format!(
+                        "(fp.leq {} {})",
+                        format_sexpr(&items[2]),
+                        format_sexpr(&items[1])
+                    )),
+                    "fp.lt" | "fp.leq" | "fp.eq" if items.len() == 3 => Some(format_sexpr(node)),
                     _ => None,
                 }
             }
@@ -305,6 +317,17 @@ impl FpCseState {
         }
     }
 
+    fn extract_ite_branch_lo32(&self, node: &SExpr<'_>) -> Option<String> {
+        self.extract_lo32_sexpr(node).or_else(|| {
+            let s = node.as_atom()?;
+            self.widths
+                .get(s)
+                .copied()
+                .filter(|&w| w > 32)
+                .map(|_| extract(31, 0, s))
+        })
+    }
+
     fn extract_lo32_sexpr(&self, node: &SExpr<'_>) -> Option<String> {
         match node {
             SExpr::Atom(s) => {
@@ -326,7 +349,9 @@ impl FpCseState {
                         && lo == 0
                         && hi >= 31
                     {
-                        return self.extract_lo32_sexpr(&items[1]);
+                        return self
+                            .extract_lo32_sexpr(&items[1])
+                            .or_else(|| (hi == 31).then(|| format_sexpr(node)));
                     }
                     if op_parts.len() == 3
                         && parse_extend_parts(op, op_parts[2].as_atom()?).is_some()
@@ -344,8 +369,8 @@ impl FpCseState {
                         .flatten(),
                     "fp.to_ieee_bv" if items.len() == 2 => Some(format_sexpr(node)),
                     "ite" if items.len() == 4 => {
-                        let lt = self.extract_lo32_sexpr(&items[2])?;
-                        let lf = self.extract_lo32_sexpr(&items[3])?;
+                        let lt = self.extract_ite_branch_lo32(&items[2])?;
+                        let lf = self.extract_ite_branch_lo32(&items[3])?;
                         if lt == lf {
                             return Some(lt);
                         }
@@ -462,16 +487,18 @@ pub(crate) fn resolve_lo32(builder: &SmtBuilder, expr: &str) -> String {
     builder
         .fp
         .resolve_expr_lo32(expr)
-        .unwrap_or_else(|| extract(31, 0, expr))
+        .unwrap_or_else(|| builder.normalize_term(&extract(31, 0, expr), Some(32)))
 }
 
 /// Defines a named `(_ FloatingPoint 8 24)` SSA binding in `builder` with exact CSE.
 pub fn define_fp32(builder: &mut SmtBuilder, prefix: &str, expr: &str) -> String {
     builder.mark_uses_fp();
-    if let Some(existing) = builder.fp.fp_cse.get(expr) {
+    let canonical = builder.normalize_term(expr, None);
+    if let Some(existing) = builder.fp.fp_cse.get(&canonical) {
         return existing.clone();
     }
-    let sym = builder.emit_binding(prefix, FP32_SORT, expr);
-    builder.fp.fp_cse.insert(expr.to_owned(), sym.clone());
+    let sym = builder.emit_binding(prefix, FP32_SORT, &canonical);
+    builder.record_fp_sub(&sym, &canonical);
+    builder.fp.fp_cse.insert(canonical, sym.clone());
     sym
 }

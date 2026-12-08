@@ -88,6 +88,16 @@ impl NodeSpanTable {
                     }
                 }
             }
+            for &g_id in reg.proof_guards.values() {
+                if pos
+                    .get(g_id)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(r, _, _)| r == reg.id)
+                {
+                    last_use[g_id] = Some(usize::MAX);
+                }
+            }
             for &res in &reg.results {
                 if pos
                     .get(res)
@@ -159,78 +169,127 @@ impl NodeSpanTable {
     }
 }
 
+struct CrossRegionFrame {
+    region_id: RegionId,
+    rev_pos: usize,
+    entered: bool,
+    resumed_from_children: bool,
+    added_here: Vec<(NodeId, u16)>,
+}
+
+fn add_cross_region_node(
+    id: NodeId,
+    slots: &BTreeMap<NodeId, u16>,
+    live: &mut BTreeSet<NodeId>,
+    slot_counts: &mut [usize],
+    added_here: &mut Vec<(NodeId, u16)>,
+) {
+    if let Some(&s) = slots.get(&id)
+        && live.insert(id)
+    {
+        slot_counts[usize::from(s)] += 1;
+        added_here.push((id, s));
+    }
+}
+
 fn check_cross_region_slots(
     func: &Function,
     spans: &NodeSpanTable,
     slots: &BTreeMap<NodeId, u16>,
-    region_id: RegionId,
-    enclosing_live: &BTreeSet<NodeId>,
+    root_region_id: RegionId,
+    live: &mut BTreeSet<NodeId>,
+    slot_counts: &mut [usize],
 ) -> Result<(), DangerSignal> {
-    let region = &func.regions[region_id];
-    let mut live: BTreeSet<NodeId> = BTreeSet::new();
-    let mut by_slot: BTreeMap<u16, BTreeSet<NodeId>> = BTreeMap::new();
-    let add_node =
-        |id: NodeId, live: &mut BTreeSet<NodeId>, by_slot: &mut BTreeMap<u16, BTreeSet<NodeId>>| {
-            if let Some(&s) = slots.get(&id)
-                && live.insert(id)
-            {
-                by_slot.entry(s).or_default().insert(id);
-            }
-        };
-    for &u in enclosing_live {
-        add_node(u, &mut live, &mut by_slot);
-    }
-    for &res_id in &region.results {
-        add_node(res_id, &mut live, &mut by_slot);
-    }
     let mut ops = Vec::new();
-    for &nid in region.nodes.iter().rev() {
-        if let Some(&s) = slots.get(&nid)
-            && by_slot.get(&s).is_some_and(|b| {
-                b.iter()
-                    .any(|&other| other != nid && func.nodes[other].region != region_id)
-            })
-        {
-            return Err(DangerSignal::TcbRefinementFailure {
-                node: nid,
-                detail: format!("cross-region SpillSet collision on slot {s}"),
-            });
-        }
-        if live.remove(&nid)
-            && let Some(&s) = slots.get(&nid)
-            && let Some(bucket) = by_slot.get_mut(&s)
-        {
-            bucket.remove(&nid);
-            if bucket.is_empty() {
-                by_slot.remove(&s);
+    let mut stack = vec![CrossRegionFrame {
+        region_id: root_region_id,
+        rev_pos: 0,
+        entered: false,
+        resumed_from_children: false,
+        added_here: Vec::new(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let region = &func.regions[frame.region_id];
+        if !frame.entered {
+            frame.entered = true;
+            for &res_id in &region.results {
+                add_cross_region_node(res_id, slots, live, slot_counts, &mut frame.added_here);
             }
         }
-        let child_regs: &[RegionId] = match &func.nodes[nid].op {
-            Op::Gamma { branches, .. } => {
-                for &br in branches {
-                    check_cross_region_slots(func, spans, slots, br, &live)?;
+        if frame.rev_pos < region.nodes.len() {
+            let nid = region.nodes[region.nodes.len() - 1 - frame.rev_pos];
+            if !frame.resumed_from_children {
+                if let Some(&s) = slots.get(&nid) {
+                    if live.remove(&nid) {
+                        slot_counts[usize::from(s)] -= 1;
+                    }
+                    if slot_counts[usize::from(s)] > 0 {
+                        return Err(DangerSignal::TcbRefinementFailure {
+                            node: nid,
+                            detail: format!("cross-region SpillSet collision on slot {s}"),
+                        });
+                    }
                 }
-                branches
+                if let Op::Gamma { branches, .. } = &func.nodes[nid].op
+                    && !branches.is_empty()
+                {
+                    frame.resumed_from_children = true;
+                    for &br in branches.iter().rev() {
+                        stack.push(CrossRegionFrame {
+                            region_id: br,
+                            rev_pos: 0,
+                            entered: false,
+                            resumed_from_children: false,
+                            added_here: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
             }
-            Op::Theta { body, .. } => std::slice::from_ref(body),
-            _ => &[],
-        };
-        for &cr in child_regs {
-            for &outer in &spans.outer_memo[cr] {
-                add_node(outer, &mut live, &mut by_slot);
+            let child_regs: &[RegionId] = match &func.nodes[nid].op {
+                Op::Gamma { branches, .. } => branches,
+                Op::Theta { body, .. } => std::slice::from_ref(body),
+                _ => &[],
+            };
+            for &cr in child_regs {
+                for &outer in &spans.outer_memo[cr] {
+                    add_cross_region_node(outer, slots, live, slot_counts, &mut frame.added_here);
+                }
+            }
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            for &op_id in &ops {
+                add_cross_region_node(op_id, slots, live, slot_counts, &mut frame.added_here);
+            }
+            frame.resumed_from_children = false;
+            frame.rev_pos += 1;
+            continue;
+        }
+        for &arg_id in &region.arguments {
+            if let Some(&s) = slots.get(&arg_id) {
+                if live.remove(&arg_id) {
+                    slot_counts[usize::from(s)] -= 1;
+                }
+                if slot_counts[usize::from(s)] > 0 {
+                    return Err(DangerSignal::TcbRefinementFailure {
+                        node: arg_id,
+                        detail: format!("cross-region SpillSet collision on slot {s}"),
+                    });
+                }
             }
         }
-        ops.clear();
-        func.nodes[nid].op.operands(&mut ops);
-        for &op_id in &ops {
-            add_node(op_id, &mut live, &mut by_slot);
+        let popped = stack.pop().expect("active region frame");
+        for (id, s) in popped.added_here {
+            if live.remove(&id) {
+                slot_counts[usize::from(s)] -= 1;
+            }
         }
     }
     Ok(())
 }
 
 /// Verifies that every shared `SpillSet` stack slot in `stack_slots` has strictly
-/// disjoint liveness intervals and zero cross-region overlaps.
+/// disjoint liveness intervals and zero cross-region overlaps in O(V).
 pub fn verify_spill_sets_disjoint(
     func: &Function,
     stack_slots: &BTreeMap<NodeId, u16>,
@@ -240,19 +299,29 @@ pub fn verify_spill_sets_disjoint(
     }
     let spans = NodeSpanTable::build(func);
     let mut grouped: BTreeMap<(RegionId, u16), Vec<NodeId>> = BTreeMap::new();
+    let mut max_slot = 0u16;
     for (&nid, &slot) in stack_slots {
         let Some(node) = func.nodes.get(nid) else {
             return Err(DangerSignal::MalformedBinary {
                 detail: format!("stack slot references missing node {nid}"),
             });
         };
+        max_slot = max_slot.max(slot);
         grouped.entry((node.region, slot)).or_default().push(nid);
     }
     for ((rid, _), peers) in &grouped {
         spans.check_region_group(*rid, peers)?;
     }
-    let empty = BTreeSet::new();
-    check_cross_region_slots(func, &spans, stack_slots, func.root_region, &empty)
+    let mut live = BTreeSet::new();
+    let mut slot_counts = vec![0usize; usize::from(max_slot) + 1];
+    check_cross_region_slots(
+        func,
+        &spans,
+        stack_slots,
+        func.root_region,
+        &mut live,
+        &mut slot_counts,
+    )
 }
 
 fn collect_spill_interference(

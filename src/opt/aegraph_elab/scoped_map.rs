@@ -119,6 +119,22 @@ impl<V: Clone> ScopedMap<V> {
         self.scopes[idx].push((key, prev));
     }
 
+    /// Inserts `(key, value)` into `scope_depth` only when `allow_insert` is true,
+    /// returning `true` if inserted (pressure-aware demand-pull gate).
+    pub fn insert_at_depth_if(
+        &mut self,
+        scope_depth: usize,
+        key: ScopedKey,
+        value: V,
+        allow_insert: bool,
+    ) -> bool {
+        if !allow_insert {
+            return false;
+        }
+        self.insert_at_depth(scope_depth, key, value);
+        true
+    }
+
     /// Exact `O(1)` lookup by `(ty, op, avail_region)` in the active generation.
     #[must_use]
     pub fn get(&self, key: &ScopedKey) -> Option<&V> {

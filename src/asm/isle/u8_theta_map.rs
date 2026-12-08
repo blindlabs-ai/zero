@@ -444,10 +444,13 @@ fn emit_u8_theta_map(
     for (&nid, &r) in &root_cache {
         inv_root_regs.entry(nid).or_insert(r);
     }
+    let reserve_rbp = crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile);
     let mut alloc_g = || -> Option<PhysReg> {
-        let idx = (0..MAX_SAFE_GPR as usize).find(|&i| !used_gprs[i])?;
-        used_gprs[idx] = true;
-        Some(PhysReg::gpr(idx as u8))
+        crate::asm::isle::gpr_plan::alloc_caller_first_from_used(
+            map.profile,
+            &mut used_gprs[..MAX_SAFE_GPR as usize],
+            reserve_rbp,
+        )
     };
     let (r_idx, r_lim, r_vec_lim) = (alloc_g()?, alloc_g()?, alloc_g()?);
 
@@ -499,6 +502,7 @@ fn emit_u8_theta_map(
         return None;
     }
 
+    let can_unroll8 = spec.stores.len() == 1 && spec.body_order.len() <= 4;
     let unroll_chunks = match (spec.i_init, spec.bound) {
         (InvariantRef::Const(lo), InvariantRef::Const(hi)) if hi > lo => {
             let k = hi.saturating_sub(lo);
@@ -506,10 +510,13 @@ fn emit_u8_theta_map(
                 1usize
             } else if (64..128).contains(&k) {
                 2usize
-            } else {
+            } else if (128..256).contains(&k) || !can_unroll8 {
                 4usize
+            } else {
+                8usize
             }
         }
+        _ if can_unroll8 => 8usize,
         _ => 4usize,
     };
     let unroll_k = unroll_chunks * 32;

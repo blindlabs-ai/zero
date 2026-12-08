@@ -9,11 +9,52 @@ use crate::opt::ir_util::{p_gamma, p_proj, p_theta, try_clone_op_mapped};
 use super::scoped_map::{ScopedKey, ScopedMap};
 use super::union::{
     BestPlan, EValId, EValKind, RegionDominance, UnionDag, eager_rewrite_union, eval_to_op_id,
-    intern_pure_bounded, op_id_to_eval,
+    intern_pure_bounded_with_sharing, op_id_to_eval,
 };
 use super::{
-    ElabConfig, ElabReport, canonicalize_pure_op, collect_guard_nodes, cost_model, is_anchored_node,
+    ElabConfig, ElabReport, canonicalize_pure_op, collect_guard_nodes, cost_model,
+    is_anchored_node, is_cheap_remat_op,
 };
+
+fn compute_pressure_and_child_uses(func: &Function) -> (Vec<bool>, Vec<bool>) {
+    let mut used_in_child = vec![false; func.nodes.len()];
+    let mut high_pressure = vec![false; func.regions.len()];
+    let mut op_buf = Vec::new();
+    let mut live_ids = BTreeSet::new();
+
+    for (rid, reg) in func.regions.iter().enumerate() {
+        live_ids.clear();
+        for &res_id in &reg.results {
+            if let Some(n) = func.nodes.get(res_id) {
+                if n.region != rid {
+                    used_in_child[res_id] = true;
+                }
+                if !matches!(n.ty, ElemTy::MemToken | ElemTy::Ptr) {
+                    live_ids.insert(res_id);
+                }
+            }
+        }
+        for &nid in reg.nodes.iter().rev() {
+            live_ids.remove(&nid);
+            op_buf.clear();
+            func.nodes[nid].op.operands(&mut op_buf);
+            for &oid in &op_buf {
+                if let Some(n) = func.nodes.get(oid) {
+                    if n.region != rid {
+                        used_in_child[oid] = true;
+                    }
+                    if !matches!(n.ty, ElemTy::MemToken | ElemTy::Ptr) {
+                        live_ids.insert(oid);
+                    }
+                }
+            }
+            if live_ids.len() > 10 {
+                high_pressure[rid] = true;
+            }
+        }
+    }
+    (high_pressure, used_in_child)
+}
 
 /// Elaborates `func` in one linear `Union` + `ScopedMap` cost-guided pass.
 pub fn elaborate_function(func: &Function) -> Result<ElabReport, DangerSignal> {
@@ -29,6 +70,7 @@ pub fn elaborate_function_with_config(
     let orig_cost = cost_model(func);
     let dom = RegionDominance::from_function(func)?;
     let guard_nodes = collect_guard_nodes(func)?;
+    let (high_pressure, used_in_child) = compute_pressure_and_child_uses(func);
 
     let mut dag = UnionDag::new();
     let mut lift_map: ScopedMap<EValId> = ScopedMap::new();
@@ -42,6 +84,8 @@ pub fn elaborate_function_with_config(
             dom: &dom,
             cfg,
             guard_nodes: &guard_nodes,
+            high_pressure: &high_pressure,
+            used_in_child: &used_in_child,
             dag: &mut dag,
             lift_map: &mut lift_map,
             node_to_eval: &mut node_to_eval,
@@ -70,6 +114,9 @@ pub fn elaborate_function_with_config(
         dom: &dom,
         dag: &dag,
         plan: &plan,
+        guard_nodes: &guard_nodes,
+        high_pressure: &high_pressure,
+        used_in_child: &used_in_child,
         node_to_eval: &node_to_eval,
         anchored_flags: &anchored_flags,
         invariant_args: &invariant_args,
@@ -143,6 +190,8 @@ struct LiftCtx<'a> {
     dom: &'a RegionDominance,
     cfg: ElabConfig,
     guard_nodes: &'a BTreeSet<NodeId>,
+    high_pressure: &'a [bool],
+    used_in_child: &'a [bool],
     dag: &'a mut UnionDag,
     lift_map: &'a mut ScopedMap<EValId>,
     node_to_eval: &'a mut [Option<EValId>],
@@ -233,6 +282,23 @@ fn lift_region(ctx: &mut LiftCtx<'_>, rid: RegionId) -> Result<(), DangerSignal>
                     avail = ctx.dom.deepest(avail, arg_avail);
                 }
 
+                let is_cheap = matches!(
+                    node.op,
+                    Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_) | Op::SliceLen(_)
+                );
+                let local_only_cheap = is_cheap
+                    && !ctx.used_in_child[nid]
+                    && ctx.dom.region_weight(avail) == ctx.dom.region_weight(rid)
+                    && (matches!(reg.kind, RegionKind::GammaBranch { .. })
+                        || ctx.high_pressure[rid]);
+                if local_only_cheap {
+                    avail = rid;
+                }
+                let share_in_scoped_map = !(ctx.high_pressure[rid]
+                    && is_cheap
+                    && !ctx.used_in_child[nid]
+                    && avail == rid);
+
                 let mapped_op = try_clone_op_mapped(&node.op, |oid| {
                     ctx.node_to_eval[oid].map(eval_to_op_id).ok_or_else(|| {
                         DangerSignal::MalformedBinary {
@@ -241,7 +307,7 @@ fn lift_region(ctx: &mut LiftCtx<'_>, rid: RegionId) -> Result<(), DangerSignal>
                     })
                 })?;
 
-                let base_ev = intern_pure_bounded(
+                let base_ev = intern_pure_bounded_with_sharing(
                     ctx.dag,
                     ctx.lift_map,
                     ctx.dom,
@@ -250,6 +316,7 @@ fn lift_region(ctx: &mut LiftCtx<'_>, rid: RegionId) -> Result<(), DangerSignal>
                     avail,
                     barrier,
                     Some(nid),
+                    share_in_scoped_map,
                 );
                 let final_ev = if ctx.cfg.enable_algebraic_unions {
                     eager_rewrite_union(
@@ -368,6 +435,9 @@ struct EmitCtx<'a> {
     dom: &'a RegionDominance,
     dag: &'a UnionDag,
     plan: &'a BestPlan,
+    guard_nodes: &'a BTreeSet<NodeId>,
+    high_pressure: &'a [bool],
+    used_in_child: &'a [bool],
     node_to_eval: &'a [Option<EValId>],
     anchored_flags: &'a [bool],
     invariant_args: &'a [bool],
@@ -537,12 +607,25 @@ fn emit_operand_node(
     cur_old_rid: RegionId,
     cur_new_rid: RegionId,
 ) -> Result<NodeId, DangerSignal> {
-    if let Some(out_id) = ctx.old_to_out[old_nid] {
-        return Ok(out_id);
-    }
     let ev = ctx.node_to_eval[old_nid].ok_or_else(|| DangerSignal::MalformedBinary {
         detail: format!("aegraph_elab missing eval for operand {old_nid}"),
     })?;
+    let demand_pull = ctx.high_pressure[cur_old_rid]
+        && !ctx.used_in_child[old_nid]
+        && !ctx.guard_nodes.contains(&old_nid)
+        && !ctx.anchored_flags[old_nid]
+        && is_cheap_remat_op(&ctx.old_func.nodes[old_nid].op, |oid| {
+            matches!(ctx.old_func.nodes[oid].op, Op::ConstInt(_))
+        })
+        && ctx
+            .dag
+            .get(ctx.plan.best_choice[ev as usize])
+            .is_some_and(|k| {
+                k.avail_region() == cur_old_rid && !matches!(k, EValKind::Root { .. })
+            });
+    if !demand_pull && let Some(out_id) = ctx.old_to_out[old_nid] {
+        return Ok(out_id);
+    }
     let out_id = emit_eval(ctx, ev, cur_old_rid, cur_new_rid)?;
     ctx.old_to_out[old_nid] = Some(out_id);
     Ok(out_id)
@@ -602,9 +685,17 @@ fn emit_eval(
                     })
             })?;
             let canon_op = canonicalize_pure_op(&mapped_op);
-            if let Some((_, &hit_nid)) =
-                ctx.elab_map
-                    .get_dominating(ty, &canon_op, cur_old_rid, &ctx.dom.parent)
+            let demand_pull_local = ctx.high_pressure[cur_old_rid]
+                && avail_region == cur_old_rid
+                && orig.is_some_and(|n| !ctx.used_in_child[n] && !ctx.guard_nodes.contains(&n))
+                && matches!(
+                    mapped_op,
+                    Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_) | Op::SliceLen(_)
+                );
+            if !demand_pull_local
+                && let Some((_, &hit_nid)) =
+                    ctx.elab_map
+                        .get_dominating(ty, &canon_op, cur_old_rid, &ctx.dom.parent)
             {
                 ctx.cse_hits += 1;
                 ctx.eval_to_out[chosen as usize] = Some(hit_nid);
@@ -613,10 +704,11 @@ fn emit_eval(
 
             let new_nid = ctx.out.push_node(cur_new_rid, ty, mapped_op);
             let cur_depth = usize::try_from(ctx.dom.depth[cur_old_rid]).unwrap_or(0);
-            ctx.elab_map.insert_at_depth(
+            let _ = ctx.elab_map.insert_at_depth_if(
                 cur_depth,
                 ScopedKey::new(ty, canon_op, cur_old_rid),
                 new_nid,
+                !demand_pull_local,
             );
             ctx.eval_to_out[chosen as usize] = Some(new_nid);
 

@@ -61,7 +61,14 @@ fn is_split_candidate(
     }
     if matches!(
         node.op,
-        Op::BufPtr(_) | Op::SliceLen(_) | Op::ConstInt(_) | Op::ConstF32(_) | Op::MemInit
+        Op::BufPtr(_)
+            | Op::SliceLen(_)
+            | Op::ConstInt(_)
+            | Op::ConstF32(_)
+            | Op::MemInit
+            | Op::Broadcast { .. }
+            | Op::Shuffle { .. }
+            | Op::NarrowPack { .. }
     ) {
         return false;
     }

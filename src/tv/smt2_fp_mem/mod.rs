@@ -13,8 +13,9 @@ pub use equiv::{
 pub use fp_cse::define_fp32;
 pub(crate) use fp_ops::Z3SessionIo;
 pub use fp_ops::{
-    build_vex_scalar_alu_bv32, build_vex_scalar_fma_bv32, build_vucomiss_flags, bv32_to_fp32,
-    declare_fp32, encode_ir_f32_cmp, encode_ir_f32_op, fp_minmax_bv32, fp32_to_ieee_bv,
+    PackedF32LaneOp, build_vex_packed_f32_ymm, build_vex_scalar_alu_bv32,
+    build_vex_scalar_fma_bv32, build_vucomiss_flags, bv32_to_fp32, declare_fp32, encode_ir_f32_cmp,
+    encode_ir_f32_op, fp_minmax_bv32, fp32_to_ieee_bv,
 };
 pub use mem_ops::{
     declare_byte_array, define_byte_array, load_f32_le_bv32, load_le_bytes_bv64, store_f32_le_bv32,
@@ -117,11 +118,25 @@ pub(crate) enum VexFpOp {
         lhs: u8,
         rm: RmOperand,
     },
+    PackedAlu {
+        op: ScalarFpAlu,
+        dst: u8,
+        lhs: u8,
+        rm: RmOperand,
+        l: u8,
+    },
     ScalarFma {
         kind: ScalarFpFmaKind,
         dst: u8,
         lhs: u8,
         rm: RmOperand,
+    },
+    PackedFma {
+        kind: ScalarFpFmaKind,
+        dst: u8,
+        lhs: u8,
+        rm: RmOperand,
+        l: u8,
     },
     Ucomiss {
         lhs: u8,

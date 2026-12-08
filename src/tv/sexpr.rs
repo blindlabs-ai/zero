@@ -228,7 +228,7 @@ pub(crate) fn parse_indexed_bv_lit(parts: &[SExpr<'_>]) -> Option<(u128, u16)> {
 
 pub(crate) fn parse_sexpr_bv_lit(node: &SExpr<'_>) -> Option<(u128, u16)> {
     match node {
-        SExpr::Atom(s) => parse_bv_atom_lit(s.as_ref()),
+        SExpr::Atom(s) => parse_bv_lit(s.as_ref()),
         SExpr::List(parts) => parse_indexed_bv_lit(parts),
     }
 }

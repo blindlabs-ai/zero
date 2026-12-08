@@ -11,7 +11,6 @@ pub(super) fn can_unpack_in_regions(
     target: NodeId,
     require_any: bool,
     protected_nodes: Option<&[bool]>,
-    has_host: &[bool],
 ) -> bool {
     let mut has_any = false;
     let mut ops = Vec::new();
@@ -32,22 +31,12 @@ pub(super) fn can_unpack_in_regions(
                     inputs,
                     branches,
                     ..
-                } if *pred != target
-                    && !branches.is_empty()
-                    && branches.len() <= 4
-                    && branches.iter().all(|&br| !has_host[br]) =>
-                {
+                } if *pred != target && !branches.is_empty() && branches.len() <= 4 => {
                     for (slot, &in_id) in inputs.iter().enumerate() {
                         if in_id == target {
                             for &br in branches {
                                 if let Some(&barg) = func.regions[br].arguments.get(slot)
-                                    && !can_unpack_in_region(
-                                        func,
-                                        br,
-                                        barg,
-                                        protected_nodes,
-                                        has_host,
-                                    )
+                                    && !can_unpack_in_region(func, br, barg, protected_nodes)
                                 {
                                     return false;
                                 }
@@ -74,9 +63,8 @@ pub(super) fn can_remap_capture_in_subtree(
     sub_regions: &[RegionId],
     cap: NodeId,
     protected_nodes: Option<&[bool]>,
-    has_host: &[bool],
 ) -> bool {
-    can_unpack_in_regions(func, sub_regions, cap, true, protected_nodes, has_host)
+    can_unpack_in_regions(func, sub_regions, cap, true, protected_nodes)
 }
 
 pub(super) fn can_unpack_in_region(
@@ -84,9 +72,8 @@ pub(super) fn can_unpack_in_region(
     rid: RegionId,
     target: NodeId,
     protected_nodes: Option<&[bool]>,
-    has_host: &[bool],
 ) -> bool {
-    can_unpack_in_regions(func, &[rid], target, false, protected_nodes, has_host)
+    can_unpack_in_regions(func, &[rid], target, false, protected_nodes)
 }
 
 pub(super) fn remap_capture_in_subtree(
@@ -96,7 +83,6 @@ pub(super) fn remap_capture_in_subtree(
     vec_id: NodeId,
     ty: ElemTy,
     protected_nodes: Option<&[bool]>,
-    has_host: &[bool],
 ) -> bool {
     let mut changed = false;
     let mut ops = Vec::new();
@@ -113,11 +99,7 @@ pub(super) fn remap_capture_in_subtree(
                 output_tys,
             } = func.nodes[nid].op.clone()
             {
-                if pred != cap
-                    && !branches.is_empty()
-                    && branches.len() <= 4
-                    && branches.iter().all(|&br| !has_host[br])
-                {
+                if pred != cap && !branches.is_empty() && branches.len() <= 4 {
                     let mut slots = Vec::new();
                     for (slot, in_id) in inputs.iter_mut().enumerate() {
                         if *in_id == cap {

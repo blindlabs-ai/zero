@@ -18,7 +18,7 @@ use super::super::patterns::{LoweredBlock, LoweredOp, op_to_alu};
 use super::super::simd_loop_emit::{emit_non_load_dag_node, emit_stride2_stores};
 use super::{
     CountedLoopSpec, InvariantRef, LoopKind, LowerPlan, MAX_SAFE_VEC, REDUCE_TMP0, StoreSpec,
-    emit_widening_load, match_f32_minmax_select, needs_multistep_widen,
+    collect_f32_select_operands, emit_widening_load, needs_multistep_widen,
 };
 
 /// Mutable YMM register watermark across unrolled vector chunks.
@@ -40,11 +40,11 @@ pub(in crate::asm::isle) struct VecPool {
     base_v: u8,
     cap_v: u8,
     free_mask: u16,
-    peak_v: u8,
+    pub(super) peak_v: u8,
 }
 
 impl VecPool {
-    fn new(base_v: u8, initial_peak: u8, cap_v: u8) -> Self {
+    pub(super) fn new(base_v: u8, initial_peak: u8, cap_v: u8) -> Self {
         let mut free_mask = 0u16;
         for v in base_v..cap_v {
             free_mask |= 1u16 << v;
@@ -70,7 +70,7 @@ impl VecPool {
         Some(PhysReg::vec(bit))
     }
 
-    fn free(&mut self, reg: PhysReg) {
+    pub(super) fn free(&mut self, reg: PhysReg) {
         if reg.index >= self.base_v && reg.index < self.cap_v {
             self.free_mask |= 1u16 << reg.index;
         }
@@ -324,21 +324,30 @@ fn emit_chunk_stores_or_reduce(
     Some(())
 }
 
-fn compute_body_last_use(env: &LoopEmitCtx<'_>) -> BTreeMap<NodeId, usize> {
-    let (func, plan) = (env.func, env.plan);
+pub(super) fn compute_body_last_use_ext(
+    func: &Function,
+    order: &[NodeId],
+    plan: &LowerPlan,
+    skip_aos4: bool,
+) -> BTreeMap<NodeId, usize> {
     let mut last_use: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut ops = Vec::new();
-    for (step, &nid) in plan.body_eval_order.iter().enumerate() {
-        if load_source_node(func, plan.elem_ty, nid).is_some() {
+    for (step, &nid) in order.iter().enumerate() {
+        if (skip_aos4 && plan.aos4_loads.contains_key(&nid))
+            || load_source_node(func, plan.elem_ty, nid).is_some()
+        {
             continue;
         }
         if let Op::Select { .. } = func.nodes[nid].op
             && plan.elem_ty == ElemTy::F32
-            && let Some((_, lhs, rhs)) = match_f32_minmax_select(func, nid)
         {
-            last_use.insert(lhs, step);
-            last_use.insert(rhs, step);
-            continue;
+            ops.clear();
+            if collect_f32_select_operands(func, nid, &mut ops) {
+                for &op_id in &ops {
+                    last_use.insert(op_id, step);
+                }
+                continue;
+            }
         }
         ops.clear();
         func.nodes[nid].op.operands(&mut ops);
@@ -351,7 +360,14 @@ fn compute_body_last_use(env: &LoopEmitCtx<'_>) -> BTreeMap<NodeId, usize> {
             last_use.insert(st.val_node, usize::MAX);
         }
     }
+    if let Some((_, elem_root)) = plan.f32_reduce {
+        last_use.insert(elem_root, usize::MAX);
+    }
     last_use
+}
+
+fn compute_body_last_use(env: &LoopEmitCtx<'_>) -> BTreeMap<NodeId, usize> {
+    compute_body_last_use_ext(env.func, &env.plan.body_eval_order, env.plan, false)
 }
 
 fn collect_folded_mem_loads(
@@ -621,7 +637,7 @@ pub(in crate::asm::isle) fn emit_unrolled_loop_body(
             (c as i32) * lane_bytes,
             state,
             &mut BTreeMap::new(),
-            Some(plan.v_accs[c]),
+            plan.v_accs.get(c).copied(),
         )?;
     }
     Some(())

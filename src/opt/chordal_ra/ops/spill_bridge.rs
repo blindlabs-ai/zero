@@ -3,13 +3,14 @@
 use crate::ir::{ArchProfile, DangerSignal, NodeId, Op, PhysReg, RegClass, RegMap};
 
 use crate::opt::cold_spill::{
-    ClassColorPlan, collect_conflict_clique, fails_with_proven_clique, is_clique,
-    pick_cold_spill_candidate, pick_remat_candidate, reg_pool_mask, reserve_two_spill_scratches,
-    try_pick_reg_for_node,
+    BeladySpillTable, ClassColorPlan, collect_conflict_clique, color_class_with_plan,
+    fails_with_proven_clique, is_clique, pick_cold_spill_candidate, pick_remat_candidate,
+    reg_pool_mask, reserve_two_spill_scratches, try_pick_reg_for_node,
 };
 
 use super::super::types::{AbiSetup, AllocTables, LivenessGraph, SpillResolutionState};
 use super::liveness::{compute_liveness, exclude_node_lazy};
+use super::spill_sets::coalesce_spill_sets;
 
 fn compute_unremovable_liveness(
     tables: &AllocTables<'_>,
@@ -191,6 +192,18 @@ pub(crate) fn resolve_gpr_conflict(
     state: &mut SpillResolutionState,
     conflict_nodes: &[NodeId],
 ) -> Result<Vec<NodeId>, DangerSignal> {
+    resolve_gpr_conflict_with_belady(profile, tables, abi, reg_map, state, conflict_nodes, None)
+}
+
+pub(crate) fn resolve_gpr_conflict_with_belady(
+    profile: ArchProfile,
+    tables: &AllocTables<'_>,
+    abi: &mut AbiSetup,
+    reg_map: &mut RegMap,
+    state: &mut SpillResolutionState,
+    conflict_nodes: &[NodeId],
+    belady: Option<&BeladySpillTable>,
+) -> Result<Vec<NodeId>, DangerSignal> {
     let budget = profile.budget();
     if state.unremovable_liveness.is_none() {
         let ul = compute_unremovable_liveness(tables, &state.liveness, &state.excluded);
@@ -217,14 +230,59 @@ pub(crate) fn resolve_gpr_conflict(
         state.unremovable_liveness = Some(ul);
     }
 
+    let mut newly_excluded = Vec::new();
+    if state.liveness.peak_gprs > abi.gpr_pool.len() {
+        let host_scratch_cap = if abi.spill_scratch_1.is_some() || state.spill_scratch_1.is_some() {
+            2usize
+        } else if abi.scratch_gpr.is_some() {
+            1usize
+        } else {
+            0usize
+        };
+        let mut keep_for_host = vec![false; tables.func.nodes.len()];
+        for node in &tables.func.nodes {
+            if let Op::HostEffect { args, .. } = &node.op {
+                let mut distinct = Vec::new();
+                for &arg_id in args {
+                    if tables.remat_costs[arg_id] == Some(0)
+                        && !matches!(tables.func.nodes[arg_id].op, Op::BufPtr(_))
+                        && !distinct.contains(&arg_id)
+                    {
+                        distinct.push(arg_id);
+                        if distinct.len() > host_scratch_cap {
+                            keep_for_host[arg_id] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let zero_cost_gprs: Vec<NodeId> = state.liveness.nodes_by_class[0]
+            .iter()
+            .copied()
+            .filter(|&n| {
+                !state.excluded[n]
+                    && !tables.hot_nodes[n]
+                    && tables.remat_costs[n] == Some(0)
+                    && !keep_for_host[n]
+            })
+            .collect();
+        for n in zero_cost_gprs {
+            exclude_remat_node(tables, state, n, &mut newly_excluded);
+        }
+    }
+
+    let conflict_root = conflict_nodes.first().copied();
     let mut active_clique: Vec<NodeId> = Vec::with_capacity(conflict_nodes.len());
     for &n in conflict_nodes {
         if !state.excluded[n] && !active_clique.contains(&n) {
             active_clique.push(n);
         }
     }
+    if conflict_root.is_some_and(|v| state.excluded[v]) || active_clique.len() <= abi.gpr_pool.len()
+    {
+        return Ok(newly_excluded);
+    }
 
-    let mut newly_excluded = Vec::new();
     if !try_remat_exclude(
         tables,
         state,
@@ -241,6 +299,7 @@ pub(crate) fn resolve_gpr_conflict(
             tables.hot_nodes,
             tables.unspillable,
             true,
+            belady,
         ) {
             apply_cold_spill_node(
                 profile,
@@ -292,6 +351,7 @@ pub(crate) fn resolve_gpr_conflict(
                 tables.hot_nodes,
                 tables.unspillable,
                 false,
+                belady,
             ) {
                 apply_cold_spill_node(
                     profile,
@@ -311,15 +371,53 @@ pub(crate) fn resolve_gpr_conflict(
     Ok(newly_excluded)
 }
 
-/// Single-pass PEO sweep that batch-resolves all remaining GPR clique conflicts in O(V + E)
-/// before `allocate_registers` runs a clean full `color_class_with_plan` verification pass.
-pub(crate) fn sweep_gpr_conflicts(
+fn clone_ra_snapshot(
+    abi: &AbiSetup,
+    reg_map: &RegMap,
+    state: &SpillResolutionState,
+) -> (AbiSetup, RegMap, SpillResolutionState) {
+    let clone_lg = |g: &LivenessGraph| LivenessGraph {
+        num_nodes: g.num_nodes,
+        nodes_by_class: g.nodes_by_class.clone(),
+        adj: g.adj.clone(),
+        active_deg: g.active_deg.clone(),
+        coalesce_prefs: g.coalesce_prefs.clone(),
+        peak_gprs: g.peak_gprs,
+        peak_vecs: g.peak_vecs,
+    };
+    (
+        AbiSetup {
+            used_for_bufs: abi.used_for_bufs.clone(),
+            root_only_reps: abi.root_only_reps.clone(),
+            abi_prefs: abi.abi_prefs.clone(),
+            gpr_pool: abi.gpr_pool.clone(),
+            vec_pool: abi.vec_pool.clone(),
+            popped_scratch_gpr: abi.popped_scratch_gpr,
+            scratch_gpr: abi.scratch_gpr,
+            scratch_vec: abi.scratch_vec,
+            spill_scratch_1: abi.spill_scratch_1,
+            required_host_scratches: abi.required_host_scratches,
+        },
+        reg_map.clone(),
+        SpillResolutionState {
+            liveness: clone_lg(&state.liveness),
+            excluded: state.excluded.clone(),
+            spilled: state.spilled.clone(),
+            spill_scratch_1: state.spill_scratch_1,
+            unremovable_liveness: state.unremovable_liveness.as_ref().map(clone_lg),
+            vec_clique_checked: state.vec_clique_checked,
+        },
+    )
+}
+
+fn sweep_gpr_conflicts_mcs(
     profile: ArchProfile,
     tables: &AllocTables<'_>,
     abi: &mut AbiSetup,
     reg_map: &mut RegMap,
     state: &mut SpillResolutionState,
     plan: &ClassColorPlan,
+    belady: &BeladySpillTable,
 ) -> Result<(), DangerSignal> {
     let mut colors: Vec<Option<PhysReg>> = vec![None; state.liveness.num_nodes];
     let mut pool_mask = reg_pool_mask(&abi.gpr_pool);
@@ -348,7 +446,15 @@ pub(crate) fn sweep_gpr_conflicts(
 
         let clique = collect_conflict_clique(&state.liveness, &state.excluded, &colors, v);
         let prev_pool_len = abi.gpr_pool.len();
-        let newly_excluded = resolve_gpr_conflict(profile, tables, abi, reg_map, state, &clique)?;
+        let newly_excluded = resolve_gpr_conflict_with_belady(
+            profile,
+            tables,
+            abi,
+            reg_map,
+            state,
+            &clique,
+            Some(belady),
+        )?;
         if abi.gpr_pool.len() != prev_pool_len {
             colors.fill(None);
             pool_mask = reg_pool_mask(&abi.gpr_pool);
@@ -378,6 +484,207 @@ pub(crate) fn sweep_gpr_conflicts(
         }
     }
     Ok(())
+}
+
+fn pick_belady_linear_victim(
+    tables: &AllocTables<'_>,
+    state: &SpillResolutionState,
+    live_set: &[NodeId],
+    belady: &BeladySpillTable,
+) -> (Option<NodeId>, bool) {
+    let remat = live_set
+        .iter()
+        .copied()
+        .filter(|&n| !state.excluded[n] && tables.remat_costs[n].is_some())
+        .max_by_key(|&n| {
+            (
+                std::cmp::Reverse(tables.remat_costs[n].unwrap_or(u8::MAX)),
+                belady.global_last_use(n),
+                n,
+            )
+        });
+    if let Some(r) = remat {
+        return (Some(r), true);
+    }
+    let cold = live_set
+        .iter()
+        .copied()
+        .filter(|&n| !state.excluded[n] && !tables.unspillable[n] && !tables.hot_nodes[n])
+        .max_by_key(|&n| {
+            (
+                belady.global_last_use(n),
+                state.liveness.active_deg[n] as usize,
+                n,
+            )
+        });
+    (cold, false)
+}
+
+fn sweep_gpr_conflicts_belady(
+    profile: ArchProfile,
+    tables: &AllocTables<'_>,
+    abi: &mut AbiSetup,
+    reg_map: &mut RegMap,
+    state: &mut SpillResolutionState,
+    plan: &ClassColorPlan,
+    belady: &BeladySpillTable,
+) -> Result<(), DangerSignal> {
+    if !state.spilled.is_empty() {
+        for &n in &state.spilled {
+            state.excluded[n] = false;
+        }
+        state.spilled.clear();
+        reg_map.stack_slots.clear();
+        reg_map.spills = 0;
+        state.liveness = compute_liveness(
+            tables.func,
+            tables.static_active,
+            &state.excluded,
+            tables.node_class,
+        );
+    }
+
+    let mut live_set: Vec<NodeId> = Vec::new();
+    let mut conflicting_live: Vec<NodeId> = Vec::new();
+    let mut newly_excluded: Vec<NodeId> = Vec::new();
+    for (idx, &v) in belady.topo_order().iter().enumerate() {
+        let pos = idx + 1;
+        live_set.retain(|&u| !state.excluded[u] && belady.global_last_use(u) >= pos);
+        if v >= state.liveness.num_nodes
+            || !tables.static_active[v]
+            || state.excluded[v]
+            || tables.node_class[v] != Some(RegClass::Gpr)
+        {
+            continue;
+        }
+        if !live_set.contains(&v) {
+            live_set.push(v);
+        }
+        loop {
+            conflicting_live.clear();
+            let adj_v = &state.liveness.adj[v];
+            for &u in &live_set {
+                if !state.excluded[u] && (u == v || adj_v.binary_search(&u).is_ok()) {
+                    conflicting_live.push(u);
+                }
+            }
+            if conflicting_live.len() <= abi.gpr_pool.len() {
+                break;
+            }
+            newly_excluded.clear();
+            let (cand_opt, is_remat) =
+                pick_belady_linear_victim(tables, state, &conflicting_live, belady);
+            let Some(cand) = cand_opt else {
+                break;
+            };
+            if is_remat {
+                exclude_remat_node(tables, state, cand, &mut newly_excluded);
+            } else {
+                apply_cold_spill_node(
+                    profile,
+                    tables,
+                    abi,
+                    reg_map,
+                    state,
+                    cand,
+                    &mut newly_excluded,
+                )?;
+            }
+            live_set.retain(|u| !state.excluded[*u] && !newly_excluded.contains(u));
+            if state.excluded[v] {
+                break;
+            }
+        }
+    }
+    sweep_gpr_conflicts_mcs(profile, tables, abi, reg_map, state, plan, belady)
+}
+
+fn outcome_valid(
+    profile: ArchProfile,
+    tables: &AllocTables<'_>,
+    abi: &AbiSetup,
+    reg_map: &RegMap,
+    state: &SpillResolutionState,
+    plan: &ClassColorPlan,
+) -> bool {
+    let no_hot_spills =
+        reg_map.hot_spills == 0 && state.spilled.iter().all(|&n| !tables.hot_nodes[n]);
+    let clique_ok = state
+        .unremovable_liveness
+        .as_ref()
+        .is_none_or(|ul| !fails_with_proven_clique(ul, RegClass::Gpr, &abi.gpr_pool));
+    no_hot_spills
+        && clique_ok
+        && color_class_with_plan(
+            profile,
+            &state.liveness,
+            plan,
+            &state.excluded,
+            &abi.gpr_pool,
+            &abi.abi_prefs,
+        )
+        .is_ok()
+}
+
+/// Single-pass PEO sweep racing MCS (`active_deg`-primary) vs forward linear-scan
+/// Belady MIN from spill #0 and committing `argmin(cold_spills, spill_slots)`.
+pub(crate) fn sweep_gpr_conflicts(
+    profile: ArchProfile,
+    tables: &AllocTables<'_>,
+    abi: &mut AbiSetup,
+    reg_map: &mut RegMap,
+    state: &mut SpillResolutionState,
+    plan: &ClassColorPlan,
+) -> Result<(), DangerSignal> {
+    let belady = BeladySpillTable::build(tables.func);
+    if state.liveness.peak_gprs <= abi.gpr_pool.len() && state.spilled.is_empty() {
+        return sweep_gpr_conflicts_mcs(profile, tables, abi, reg_map, state, plan, &belady);
+    }
+
+    let (mut abi_b, mut reg_map_b, mut state_b) = clone_ra_snapshot(abi, reg_map, state);
+
+    let res_a = sweep_gpr_conflicts_mcs(profile, tables, abi, reg_map, state, plan, &belady);
+    let ok_a = res_a.is_ok() && outcome_valid(profile, tables, abi, reg_map, state, plan);
+
+    let res_b = sweep_gpr_conflicts_belady(
+        profile,
+        tables,
+        &mut abi_b,
+        &mut reg_map_b,
+        &mut state_b,
+        plan,
+        &belady,
+    );
+    let ok_b = res_b.is_ok() && outcome_valid(profile, tables, &abi_b, &reg_map_b, &state_b, plan);
+
+    let take_b = match (res_a.is_ok(), ok_a, ok_b) {
+        (true, _, true) => {
+            let ca = state.spilled.len();
+            let cb = state_b.spilled.len();
+            if cb < ca {
+                true
+            } else if cb > ca || ca == 0 || !ok_a {
+                false
+            } else {
+                let sa = coalesce_spill_sets(tables.func, &state.liveness, &state.spilled)
+                    .slots_coalesced;
+                let sb = coalesce_spill_sets(tables.func, &state_b.liveness, &state_b.spilled)
+                    .slots_coalesced;
+                sb < sa
+            }
+        }
+        (false, _, true) => true,
+        _ => false,
+    };
+
+    if take_b {
+        *abi = abi_b;
+        *reg_map = reg_map_b;
+        *state = state_b;
+        Ok(())
+    } else {
+        res_a
+    }
 }
 
 pub(crate) fn resolve_vec_conflict(

@@ -459,15 +459,48 @@ pub(crate) fn intern_pure_bounded(
     barrier: RegionId,
     orig: Option<NodeId>,
 ) -> EValId {
+    intern_pure_bounded_with_sharing(
+        dag,
+        lift_map,
+        dom,
+        ty,
+        op,
+        avail_region,
+        barrier,
+        orig,
+        true,
+    )
+}
+
+/// Pressure-aware variant of [`intern_pure_bounded`] that skips `ScopedMap`
+/// memoization when `share_in_scoped_map` is false so cheap pure ops stay
+/// local to their demand-pull uses instead of stretching live ranges.
+pub(crate) fn intern_pure_bounded_with_sharing(
+    dag: &mut UnionDag,
+    lift_map: &mut ScopedMap<EValId>,
+    dom: &RegionDominance,
+    ty: ElemTy,
+    op: Op,
+    avail_region: RegionId,
+    barrier: RegionId,
+    orig: Option<NodeId>,
+    share_in_scoped_map: bool,
+) -> EValId {
     let canon = canonicalize_pure_op(&op);
-    if let Some((_, &hit)) =
-        lift_map.get_dominating_until(ty, &canon, avail_region, barrier, &dom.parent)
+    if share_in_scoped_map
+        && let Some((_, &hit)) =
+            lift_map.get_dominating_until(ty, &canon, avail_region, barrier, &dom.parent)
     {
         return hit;
     }
     let ev = dag.add_pure(canon.clone(), ty, avail_region, orig);
     let depth = usize::try_from(dom.depth[avail_region]).unwrap_or(0);
-    lift_map.insert_at_depth(depth, ScopedKey::new(ty, canon, avail_region), ev);
+    lift_map.insert_at_depth_if(
+        depth,
+        ScopedKey::new(ty, canon, avail_region),
+        ev,
+        share_in_scoped_map,
+    );
     ev
 }
 

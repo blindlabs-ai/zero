@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{ElemTy, Function, NodeId, Op, RegClass, RegionId, RegionKind};
+use crate::ir::{
+    ArchProfile, ElemTy, Function, NodeId, Op, RegClass, RegMap, RegionId, RegionKind,
+};
 use crate::opt::ir_util::remap_op_ids;
 
-use super::abi::{is_register_allocated_def_static, node_reg_class};
+use super::abi::{is_register_allocated_def_static, node_reg_class, setup_abi_and_pools};
 use super::theta_pack::{dedup_region_invariants, prune_invariant_passthroughs_status};
 
 /// Returns `true` when `op` is a region-internal control or memory-mutating barrier
@@ -125,18 +127,27 @@ fn collect_subtree_outer_refs(
     }
 }
 
+#[inline]
+fn dynamic_avail_gprs(func: &Function) -> usize {
+    setup_abi_and_pools(func, ArchProfile::X86_64Avx2, &mut RegMap::default())
+        .map_or(12, |a| a.gpr_pool.len())
+}
+
 /// Schedules `region.nodes` via demand-driven Sethi-Ullman / Ershov postorder
 /// (heaviest-Ershov subtree first) within barrier-bounded epochs, sinking pure
 /// definitions directly to their uses without crossing barriers or altering `NodeId`s.
 pub fn schedule_region_ershov(func: &mut Function, region: RegionId) {
-    let _ = schedule_region_ershov_status(func, region);
+    let _ = schedule_region_ershov_status(func, region, dynamic_avail_gprs(func));
 }
 
-fn schedule_region_ershov_status(func: &mut Function, region: RegionId) -> bool {
+fn schedule_region_ershov_status(func: &mut Function, region: RegionId, avail_gprs: usize) -> bool {
     if func.regions[region].nodes.len() <= 1 {
         return false;
     }
     let orig_nodes = func.regions[region].nodes.clone();
+    let has_host_effect = orig_nodes
+        .iter()
+        .any(|&nid| matches!(func.nodes[nid].op, Op::HostEffect { .. }));
     let ershov = compute_region_ershov_numbers(func, region);
     let num_nodes = func.nodes.len();
     let mut in_reg = vec![false; num_nodes];
@@ -203,6 +214,43 @@ fn schedule_region_ershov_status(func: &mut Function, region: RegionId) -> bool 
         let op = &func.nodes[nid].op;
         if matches!(op, Op::BoundsCheck { .. } | Op::Load { .. }) || !has_user[nid] {
             epoch_pinned[epoch_of[nid]].push(nid);
+        }
+    }
+
+    let mut use_counts = vec![0usize; num_nodes];
+    let mut pure_epoch_consumers: Vec<Vec<(NodeId, Vec<NodeId>)>> =
+        vec![Vec::new(); barriers.len() + 1];
+    for &nid in &orig_nodes {
+        tmp_ops.clear();
+        func.nodes[nid].op.operands(&mut tmp_ops);
+        if let Some(&g_id) = func.regions[region].proof_guards.get(&nid) {
+            tmp_ops.push(g_id);
+        }
+        match &func.nodes[nid].op {
+            Op::Gamma { branches, .. } => {
+                for &br in branches {
+                    collect_subtree_outer_refs(func, br, &in_reg, &mut tmp_ops);
+                }
+            }
+            Op::Theta { body, .. } => {
+                collect_subtree_outer_refs(func, *body, &in_reg, &mut tmp_ops);
+            }
+            _ => {}
+        }
+        tmp_ops.sort_unstable();
+        tmp_ops.dedup();
+        for &d in &tmp_ops {
+            if d < num_nodes {
+                use_counts[d] += 1;
+            }
+        }
+        if func.nodes[nid].op.is_pure() && !is_schedule_barrier(&func.nodes[nid].op) {
+            pure_epoch_consumers[epoch_of[nid]].push((nid, tmp_ops.clone()));
+        }
+    }
+    for &res_id in &func.regions[region].results {
+        if res_id < num_nodes {
+            use_counts[res_id] += 1;
         }
     }
 
@@ -343,6 +391,35 @@ fn schedule_region_ershov_status(func: &mut Function, region: RegionId) -> bool 
                     }
                 }
             }
+            if matches!(func.nodes[b_nid].op, Op::HostEffect { .. })
+                && let Some(next_consumers) = pure_epoch_consumers.get(ep_idx + 1)
+            {
+                let mut host_outs = Vec::new();
+                if !func.nodes[b_nid].ty.is_mem_token() && use_counts[b_nid] == 1 {
+                    host_outs.push(b_nid);
+                }
+                if let Some(projs) = projects_by_owner.get(&b_nid) {
+                    for &pid in projs {
+                        if !func.nodes[pid].ty.is_mem_token() && use_counts[pid] == 1 {
+                            host_outs.push(pid);
+                        }
+                    }
+                }
+                if !host_outs.is_empty() {
+                    for (cid, c_deps) in next_consumers {
+                        if visited[*cid] {
+                            continue;
+                        }
+                        let uses_host_out = c_deps.iter().any(|d| host_outs.contains(d));
+                        let ready = c_deps
+                            .iter()
+                            .all(|&d| !in_reg[d] || visited[d] || ershov[d] == 0);
+                        if uses_host_out && ready {
+                            emit_demand(&dctx, &mut visited, &mut scheduled, *cid);
+                        }
+                    }
+                }
+            }
         } else {
             for &nid in pinned {
                 if in_reg[nid] && !visited[nid] {
@@ -361,21 +438,28 @@ fn schedule_region_ershov_status(func: &mut Function, region: RegionId) -> bool 
             emit_demand(&dctx, &mut visited, &mut scheduled, nid);
         }
     }
-    if scheduled.len() == orig_nodes.len()
-        && scheduled != orig_nodes
-        && peak_region_gprs(func, region, &scheduled) <= peak_region_gprs(func, region, &orig_nodes)
-    {
-        func.regions[region].nodes = scheduled;
-        return true;
+    if scheduled.len() == orig_nodes.len() && scheduled != orig_nodes {
+        let peak_after = peak_region_gprs(func, region, &scheduled);
+        let peak_before = peak_region_gprs(func, region, &orig_nodes);
+        let accept = if has_host_effect {
+            peak_after <= avail_gprs && peak_after <= peak_before
+        } else {
+            peak_after <= peak_before
+        };
+        if accept {
+            func.regions[region].nodes = scheduled;
+            return true;
+        }
     }
     false
 }
 
-/// Computes the exact peak live GPR count over `nodes` in `O(|V|)` backward scan.
-fn peak_region_gprs(func: &Function, region: RegionId, nodes: &[NodeId]) -> usize {
+/// Computes the exact peak live GPR count (and per-position live GPR count) over
+/// `nodes` in `O(|V|)` backward scan.
+fn region_gpr_profile(func: &Function, region: RegionId, nodes: &[NodeId]) -> (usize, Vec<usize>) {
     let num_nodes = func.nodes.len();
     let Some(reg) = func.regions.get(region) else {
-        return 0;
+        return (0, Vec::new());
     };
     let is_gpr: Vec<bool> = (0..num_nodes)
         .map(|id| {
@@ -393,8 +477,9 @@ fn peak_region_gprs(func: &Function, region: RegionId, nodes: &[NodeId]) -> usiz
         }
     }
     let mut peak = live_count;
+    let mut at_pos = vec![0usize; nodes.len()];
     let mut ops = Vec::new();
-    for &nid in nodes.iter().rev() {
+    for (idx, &nid) in nodes.iter().enumerate().rev() {
         let Some(node) = func.nodes.get(nid) else {
             continue;
         };
@@ -424,6 +509,7 @@ fn peak_region_gprs(func: &Function, region: RegionId, nodes: &[NodeId]) -> usiz
                 live_count += 1;
             }
         }
+        at_pos[idx] = live_count;
         peak = peak.max(live_count);
     }
     for &arg_id in &reg.arguments {
@@ -432,7 +518,11 @@ fn peak_region_gprs(func: &Function, region: RegionId, nodes: &[NodeId]) -> usiz
             live_count += 1;
         }
     }
-    peak.max(live_count)
+    (peak.max(live_count), at_pos)
+}
+
+fn peak_region_gprs(func: &Function, region: RegionId, nodes: &[NodeId]) -> usize {
+    region_gpr_profile(func, region, nodes).0
 }
 
 /// Deduplicates outer values passed as invariant `Gamma` or `Theta` inputs so inner
@@ -449,30 +539,68 @@ pub fn dedup_outer_to_inner_invariants(func: &mut Function, protected_nodes: Opt
 /// Clones multi-use pure `Add(base, ConstInt)` / `Sub(base, ConstInt)` offset nodes
 /// so each `BoundsCheck` / `Load` / `Store` gets its own local offset, eliminating
 /// cross-instruction offset interference.
+fn is_sinkable_pure_or_ro_op(func: &Function, nid: NodeId) -> (bool, bool) {
+    let node = &func.nodes[nid];
+    if node.checked_overflow {
+        return (false, false);
+    }
+    let is_int = matches!(
+        node.ty,
+        ElemTy::U8
+            | ElemTy::I8
+            | ElemTy::U16
+            | ElemTy::I16
+            | ElemTy::U32
+            | ElemTy::I32
+            | ElemTy::U64
+            | ElemTy::I64
+            | ElemTy::Bool
+    );
+    match node.op {
+        Op::Add(a, b) | Op::Sub(a, b) => (
+            is_int
+                && (matches!(func.nodes[a].op, Op::ConstInt(_))
+                    || matches!(func.nodes[b].op, Op::ConstInt(_))),
+            false,
+        ),
+        _ => (false, false),
+    }
+}
+
+/// Demand-clones cheap pure expressions (and same-epoch `ReadOnly` constant-index
+/// loads) near their uses when crossing barrier epochs or under high pressure.
 pub fn sink_pure_offsets_to_uses(
     func: &mut Function,
     region: RegionId,
     protected_nodes: Option<&[bool]>,
 ) {
-    let has_const_off = func.regions[region].nodes.iter().any(|&nid| {
-        let node = &func.nodes[nid];
-        !node.checked_overflow
-            && matches!(node.ty, ElemTy::U64 | ElemTy::I64 | ElemTy::U32)
-            && match node.op {
-                Op::Add(a, b) | Op::Sub(a, b) => {
-                    matches!(func.nodes[a].op, Op::ConstInt(_))
-                        || matches!(func.nodes[b].op, Op::ConstInt(_))
-                }
-                _ => false,
-            }
-    });
-    if !has_const_off {
+    sink_pure_offsets_with_budget(func, region, dynamic_avail_gprs(func), protected_nodes);
+}
+
+fn sink_pure_offsets_with_budget(
+    func: &mut Function,
+    region: RegionId,
+    avail_gprs: usize,
+    protected_nodes: Option<&[bool]>,
+) {
+    let reg_nodes = func.regions[region].nodes.clone();
+    let has_host_effect = reg_nodes
+        .iter()
+        .any(|&nid| matches!(func.nodes[nid].op, Op::HostEffect { .. }));
+    let (peak_before, live_at_pos) = region_gpr_profile(func, region, &reg_nodes);
+    let has_sinkable = reg_nodes
+        .iter()
+        .any(|&nid| is_sinkable_pure_or_ro_op(func, nid).0);
+    if !has_sinkable {
         return;
     }
-    let reg_nodes = func.regions[region].nodes.clone();
+    let orig_nodes_len = func.nodes.len();
+    let mut saved_user_ops: BTreeMap<NodeId, crate::ir::Op> = BTreeMap::new();
     let mut in_reg = BTreeSet::new();
-    for &nid in &reg_nodes {
+    let mut pos_in_reg: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for (idx, &nid) in reg_nodes.iter().enumerate() {
         in_reg.insert(nid);
+        pos_in_reg.insert(nid, idx);
     }
     let mut outer_used = BTreeSet::new();
     let mut ops = Vec::new();
@@ -497,7 +625,8 @@ pub fn sink_pure_offsets_to_uses(
     }
 
     let mut guards = BTreeSet::new();
-    for &g in func.regions[region].proof_guards.values() {
+    for (&op_id, &g) in &func.regions[region].proof_guards {
+        guards.insert(op_id);
         guards.insert(g);
     }
 
@@ -526,6 +655,8 @@ pub fn sink_pure_offsets_to_uses(
         }
     }
 
+    let max_epochs = 6usize;
+    let max_users = 4usize;
     let mut new_nodes_to_insert: Vec<(NodeId, NodeId)> = Vec::new();
     for &off_id in &reg_nodes {
         if outer_used.contains(&off_id)
@@ -534,18 +665,15 @@ pub fn sink_pure_offsets_to_uses(
         {
             continue;
         }
-        let node = &func.nodes[off_id];
-        if node.checked_overflow || !matches!(node.ty, ElemTy::U64 | ElemTy::I64 | ElemTy::U32) {
+        let (sinkable, same_epoch_only) = is_sinkable_pure_or_ro_op(func, off_id);
+        if !sinkable {
             continue;
         }
-        let is_const_off = match node.op {
-            Op::Add(a, b) | Op::Sub(a, b) => {
-                matches!(func.nodes[a].op, Op::ConstInt(_))
-                    || matches!(func.nodes[b].op, Op::ConstInt(_))
-            }
-            _ => false,
-        };
-        if !is_const_off {
+        let is_zero_cost_const = matches!(
+            func.nodes[off_id].op,
+            Op::ConstInt(_) | Op::ConstF32(_) | Op::SliceLen(_)
+        );
+        if is_zero_cost_const && has_host_effect {
             continue;
         }
         let Some(users) = uses_by_node.get(&off_id) else {
@@ -554,68 +682,84 @@ pub fn sink_pure_offsets_to_uses(
         if users.len() < 2 {
             continue;
         }
-        if users.len() < 2 {
+        if !is_zero_cost_const
+            && has_host_effect
+            && peak_before > avail_gprs
+            && users.iter().any(|&uid| {
+                pos_in_reg
+                    .get(&uid)
+                    .is_some_and(|&p| live_at_pos[p] > avail_gprs)
+            })
+        {
             continue;
         }
-        let (op_clone, ty_clone, hint_clone) = (node.op.clone(), node.ty, node.domain_hint.clone());
+        let node = &func.nodes[off_id];
+        let (op_clone, ty_clone, hint_clone) = (node.op.clone(), node.ty, node.domain_hint);
+        let def_ep = epoch_of.get(&off_id).copied().unwrap_or(0);
 
-        let mut by_epoch: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
-        for &uid in users {
-            let ep = epoch_of.get(&uid).copied().unwrap_or(0);
-            by_epoch.entry(ep).or_default().push(uid);
-        }
-        if by_epoch.len() >= 2 && by_epoch.len() <= 6 {
-            let first_ep = *by_epoch.keys().next().unwrap_or(&0);
-            for (ep, ep_users) in by_epoch {
-                if ep == first_ep {
-                    continue;
-                }
-                let eligible: Vec<NodeId> = ep_users
-                    .into_iter()
-                    .filter(|&uid| {
-                        !protected_nodes.is_some_and(|p| p.get(uid).copied().unwrap_or(false))
-                    })
-                    .collect();
-                if eligible.is_empty() {
-                    continue;
-                }
-                let clone_id = func.nodes.len();
-                func.nodes.push(crate::ir::Node {
-                    id: clone_id,
-                    region,
-                    ty: ty_clone,
-                    domain_hint: hint_clone.clone(),
-                    checked_overflow: false,
-                    op: op_clone.clone(),
-                });
-                let first_uid = eligible[0];
-                for uid in eligible {
-                    remap_op_ids(&mut func.nodes[uid].op, |id| {
-                        if id == off_id { clone_id } else { id }
-                    });
-                }
-                new_nodes_to_insert.push((first_uid, clone_id));
+        if !same_epoch_only {
+            let mut by_epoch: BTreeMap<usize, Vec<NodeId>> = BTreeMap::new();
+            for &uid in users {
+                let ep = epoch_of.get(&uid).copied().unwrap_or(0);
+                by_epoch.entry(ep).or_default().push(uid);
             }
-            continue;
+            if by_epoch.len() >= 2 && by_epoch.len() <= max_epochs {
+                let first_ep = *by_epoch.keys().next().unwrap_or(&0);
+                for (ep, ep_users) in by_epoch {
+                    if ep == first_ep {
+                        continue;
+                    }
+                    let eligible: Vec<NodeId> = ep_users
+                        .into_iter()
+                        .filter(|&uid| {
+                            !protected_nodes.is_some_and(|p| p.get(uid).copied().unwrap_or(false))
+                        })
+                        .collect();
+                    if eligible.is_empty() {
+                        continue;
+                    }
+                    let clone_id = func.nodes.len();
+                    func.nodes.push(crate::ir::Node {
+                        id: clone_id,
+                        region,
+                        ty: ty_clone,
+                        domain_hint: hint_clone,
+                        checked_overflow: false,
+                        op: op_clone.clone(),
+                    });
+                    let first_uid = eligible[0];
+                    for uid in eligible {
+                        saved_user_ops
+                            .entry(uid)
+                            .or_insert_with(|| func.nodes[uid].op.clone());
+                        remap_op_ids(&mut func.nodes[uid].op, |id| {
+                            if id == off_id { clone_id } else { id }
+                        });
+                    }
+                    new_nodes_to_insert.push((first_uid, clone_id));
+                }
+                continue;
+            }
         }
 
-        if users.len() > 4 {
+        if users.len() > max_users {
             continue;
         }
-        let mem_users: Vec<NodeId> = users
+        let sink_users: Vec<NodeId> = users
             .iter()
             .copied()
             .filter(|&uid| {
-                matches!(
-                    func.nodes[uid].op,
-                    Op::BoundsCheck { .. } | Op::Load { .. } | Op::Store { .. }
-                )
+                (!same_epoch_only || epoch_of.get(&uid).copied().unwrap_or(0) == def_ep)
+                    && matches!(
+                        func.nodes[uid].op,
+                        Op::BoundsCheck { .. } | Op::Load { .. } | Op::Store { .. }
+                    )
             })
             .collect();
-        if mem_users.len() < 2 {
+        if sink_users.len() < 2 {
             continue;
         }
-        for &user_id in &mem_users[1..] {
+        for &user_id in &sink_users[1..] {
             if protected_nodes.is_some_and(|p| p.get(user_id).copied().unwrap_or(false)) {
                 continue;
             }
@@ -624,10 +768,13 @@ pub fn sink_pure_offsets_to_uses(
                 id: clone_id,
                 region,
                 ty: ty_clone,
-                domain_hint: hint_clone.clone(),
+                domain_hint: hint_clone,
                 checked_overflow: false,
                 op: op_clone.clone(),
             });
+            saved_user_ops
+                .entry(user_id)
+                .or_insert_with(|| func.nodes[user_id].op.clone());
             remap_op_ids(&mut func.nodes[user_id].op, |id| {
                 if id == off_id { clone_id } else { id }
             });
@@ -646,7 +793,17 @@ pub fn sink_pure_offsets_to_uses(
             }
             updated.push(nid);
         }
-        func.regions[region].nodes = updated;
+        let peak_after = peak_region_gprs(func, region, &updated);
+        let rollback = peak_after > peak_before || (has_host_effect && peak_after > avail_gprs);
+        if rollback {
+            func.nodes.truncate(orig_nodes_len);
+            for (uid, orig_op) in saved_user_ops {
+                func.nodes[uid].op = orig_op;
+            }
+            func.regions[region].nodes = reg_nodes;
+        } else {
+            func.regions[region].nodes = updated;
+        }
     }
 }
 
@@ -655,7 +812,14 @@ pub(crate) fn apply_pre_ra_collapse_status(
     protected_nodes: Option<&[bool]>,
     protected_regions: Option<&[bool]>,
 ) -> bool {
-    if func.regions.len() == 1 && func.regions[func.root_region].nodes.len() <= 14 {
+    if func.regions.len() == 1
+        && func.regions[func.root_region].nodes.len() <= 14
+        && peak_region_gprs(
+            func,
+            func.root_region,
+            &func.regions[func.root_region].nodes,
+        ) <= 10
+    {
         return false;
     }
     let mut changed = false;
@@ -668,6 +832,7 @@ pub(crate) fn apply_pre_ra_collapse_status(
             changed = true;
         }
     }
+    let avail_gprs = dynamic_avail_gprs(func);
     for rid in 0..func.regions.len() {
         if matches!(
             func.regions[rid].kind,
@@ -678,11 +843,11 @@ pub(crate) fn apply_pre_ra_collapse_status(
             .any(|&nid| matches!(func.nodes[nid].op, Op::HostEffect { .. }))
         {
             let nodes_before = func.nodes.len();
-            sink_pure_offsets_to_uses(func, rid, protected_nodes);
+            sink_pure_offsets_with_budget(func, rid, avail_gprs, protected_nodes);
             if func.nodes.len() != nodes_before {
                 changed = true;
             }
-            if schedule_region_ershov_status(func, rid) {
+            if schedule_region_ershov_status(func, rid, avail_gprs) {
                 changed = true;
             }
         }

@@ -365,16 +365,25 @@ pub(super) struct ExtendedIvMatch {
     pub(super) lockstep_ivs: Vec<(NodeId, InvariantRef)>,
     pub(super) dual_trip: Option<(InvariantRef, InvariantRef)>,
     pub(super) guard_pairs: Vec<(InvariantRef, InvariantRef)>,
+    pub(super) shadow_iv: Option<(NodeId, u64)>,
 }
 
-pub(super) fn match_single_iv_cmp_ext(
+pub(super) fn match_stepped_iv_cmp(
     func: &Function,
     body: RegionId,
     breg: &Region,
     cmp_nid: NodeId,
     inputs: &[NodeId],
     ctx: &SimdOuterCtx,
-) -> Option<(CmpKind, usize, Option<usize>, InvariantRef, InvariantRef)> {
+    allow_stride: bool,
+) -> Option<(
+    CmpKind,
+    usize,
+    Option<usize>,
+    InvariantRef,
+    InvariantRef,
+    u64,
+)> {
     let Op::Cmp(raw_ck, cmp_lhs, cmp_rhs) = func.nodes[cmp_nid].op else {
         return None;
     };
@@ -398,15 +407,26 @@ pub(super) fn match_single_iv_cmp_ext(
     let Op::Add(ia, ib) = func.nodes[next_i].op else {
         return None;
     };
-    let one_ok = (ia == tb_i && ctx.resolve_const(func, ib, inputs, &breg.arguments) == Some(1))
-        || (ib == tb_i && ctx.resolve_const(func, ia, inputs, &breg.arguments) == Some(1));
-    if !one_ok {
+    let step_i = if ia == tb_i {
+        ctx.resolve_const(func, ib, inputs, &breg.arguments)?
+    } else if ib == tb_i {
+        ctx.resolve_const(func, ia, inputs, &breg.arguments)?
+    } else {
+        return None;
+    };
+    let step = u64::try_from(step_i).ok()?;
+    let step_ok = if allow_stride {
+        step >= 2 && step.is_power_of_two()
+    } else {
+        step == 1
+    };
+    if !step_ok {
         return None;
     }
     let i_init = ctx.resolve_invariant(func, inputs[i_slot])?;
     let bound = if let Some(ls) = lim_slot {
         ctx.resolve_invariant(func, inputs[ls])?
-    } else if let Some(c) = const_int_val(func, tb_lim) {
+    } else if !allow_stride && let Some(c) = const_int_val(func, tb_lim) {
         InvariantRef::Const(c)
     } else {
         if func.nodes[tb_lim].region == body {
@@ -414,10 +434,23 @@ pub(super) fn match_single_iv_cmp_ext(
         }
         ctx.resolve_invariant(func, tb_lim)?
     };
-    Some((cmp_kind, i_slot, lim_slot, i_init, bound))
+    Some((cmp_kind, i_slot, lim_slot, i_init, bound, step))
 }
 
-fn theta_slot_has_project(func: &Function, theta_node: NodeId, slot: usize) -> bool {
+pub(super) fn match_single_iv_cmp_ext(
+    func: &Function,
+    body: RegionId,
+    breg: &Region,
+    cmp_nid: NodeId,
+    inputs: &[NodeId],
+    ctx: &SimdOuterCtx,
+) -> Option<(CmpKind, usize, Option<usize>, InvariantRef, InvariantRef)> {
+    let (ck, i_slot, lim_slot, i_init, bound, _) =
+        match_stepped_iv_cmp(func, body, breg, cmp_nid, inputs, ctx, false)?;
+    Some((ck, i_slot, lim_slot, i_init, bound))
+}
+
+pub(super) fn theta_slot_has_project(func: &Function, theta_node: NodeId, slot: usize) -> bool {
     func.nodes.iter().enumerate().any(|(pnid, pnode)| {
         matches!(pnode.op, Op::Project { owner, index } if owner == theta_node && index == slot)
             && func.nodes.iter().any(|other| {
@@ -428,7 +461,7 @@ fn theta_slot_has_project(func: &Function, theta_node: NodeId, slot: usize) -> b
     })
 }
 
-fn iv_used_only_as_mem_idx_or_next(
+pub(super) fn iv_used_only_as_mem_idx_or_next(
     func: &Function,
     breg: &Region,
     iv_arg: NodeId,
@@ -490,7 +523,7 @@ fn iv_used_only_as_mem_idx_or_next(
     true
 }
 
-fn collect_secondary_locksteps(
+pub(super) fn collect_secondary_locksteps(
     func: &Function,
     theta_node: NodeId,
     breg: &Region,
@@ -541,6 +574,11 @@ pub(super) fn match_iv_and_locksteps(
 ) -> Option<ExtendedIvMatch> {
     let cont = breg.results[0];
     if let Op::BitAnd(c0, c1) = func.nodes[cont].op {
+        if let Some(m) = super::cold_prefix::match_shadow_iv_pair(
+            func, theta_node, body, breg, inputs, ctx, c0, c1,
+        ) {
+            return Some(m);
+        }
         let (ck0, s0, lim0, i0, b0) = match_single_iv_cmp_ext(func, body, breg, c0, inputs, ctx)?;
         let (ck1, s1, lim1, i1, b1) = match_single_iv_cmp_ext(func, body, breg, c1, inputs, ctx)?;
         if ck0 != ck1 {
@@ -586,6 +624,7 @@ pub(super) fn match_iv_and_locksteps(
                 lockstep_ivs,
                 dual_trip: None,
                 guard_pairs: Vec::new(),
+                shadow_iv: None,
             });
         }
 
@@ -653,6 +692,7 @@ pub(super) fn match_iv_and_locksteps(
                         lockstep_ivs: Vec::new(),
                         dual_trip: None,
                         guard_pairs: Vec::new(),
+                        shadow_iv: None,
                     });
                 }
             }
@@ -691,6 +731,7 @@ pub(super) fn match_iv_and_locksteps(
             lockstep_ivs,
             dual_trip: Some((a_init, a_bnd)),
             guard_pairs: vec![(p_init, p_bnd), (a_init, a_bnd)],
+            shadow_iv: None,
         });
     }
 
@@ -729,6 +770,7 @@ pub(super) fn match_iv_and_locksteps(
         lockstep_ivs,
         dual_trip: None,
         guard_pairs: Vec::new(),
+        shadow_iv: None,
     })
 }
 

@@ -177,117 +177,125 @@ pub(crate) fn compute_region_liveness<'a>(
     ev: usize,
     gamma_ins: Option<&'a [NodeId]>,
 ) {
-    if ctx.visited[rid] {
-        return;
-    }
-    ctx.visited[rid] = true;
-    record_enclosing_interference(ctx, rid, enclosing, gamma_ins);
-
-    let reg = &ctx.func.regions[rid];
-    let mut state = RegionLiveState::new();
-    for &res in &reg.results {
-        state.insert(ctx, res);
-    }
-    if matches!(reg.kind, RegionKind::ThetaBody { .. }) {
-        if let Some(used_outer) = &ctx.outer_memo[reg.id] {
-            for &u in used_outer {
-                state.insert(ctx, u);
-            }
-        }
-        for (slot, &arg_id) in reg.arguments.iter().enumerate() {
-            if let Some(&res_id) = reg.results.get(slot + 1)
-                && ctx.active[arg_id]
-                && ctx.active[res_id]
-            {
-                ctx.graph.add_coalesce_pref(res_id, arg_id);
-            }
-        }
-    }
-    state.bump_peaks(ctx, eg, ev);
-
+    let mut work: Vec<(RegionId, Vec<NodeId>, usize, usize, Option<&'a [NodeId]>)> =
+        vec![(rid, enclosing.to_vec(), eg, ev, gamma_ins)];
     let mut ops = Vec::new();
     let mut children = Vec::new();
-    for &nid in reg.nodes.iter().rev() {
-        let nid_cls = ctx.node_class[nid];
-        if ctx.active[nid]
-            && let Some(cls) = nid_cls
-        {
-            let peers = &state.class_live[usize::from(cls == RegClass::Vec)];
-            ctx.graph.adj[nid].reserve(peers.len());
-            for &other in peers {
-                ctx.graph.add_edge(nid, other);
-            }
+    while let Some((rid, enclosing, eg, ev, gamma_ins)) = work.pop() {
+        if ctx.visited[rid] {
+            continue;
         }
-        ops.clear();
-        ctx.func.nodes[nid].op.operands(&mut ops);
-        if ctx.active[nid] {
-            record_node_coalesce_and_operand_edges(ctx, nid, nid_cls, &ops);
+        ctx.visited[rid] = true;
+        record_enclosing_interference(ctx, rid, &enclosing, gamma_ins);
+
+        let reg = &ctx.func.regions[rid];
+        let mut state = RegionLiveState::new();
+        for &res in &reg.results {
+            state.insert(ctx, res);
         }
-        let is_root_slice_rep = ctx.slice_len_rep.get(nid).copied().flatten().is_some();
-        if !is_root_slice_rep {
-            state.remove(ctx, nid);
-        }
-        let sub: &[RegionId] = match &ctx.func.nodes[nid].op {
-            Op::Gamma { branches, .. } => branches,
-            Op::Theta { body, .. } => std::slice::from_ref(body),
-            _ => &[],
-        };
-        if !sub.is_empty() {
-            collect_child_live_across(ctx, nid, &state.live_list, enclosing, &mut children);
-        } else if rid == ctx.func.root_region && ctx.active[nid] && nid_cls == Some(RegClass::Gpr) {
-            for &op_id in &ops {
-                if let Some(rep) = ctx.slice_len_rep.get(op_id).copied().flatten()
-                    && ctx.active[rep]
-                {
-                    ctx.graph.add_edge(nid, rep);
+        if matches!(reg.kind, RegionKind::ThetaBody { .. }) {
+            if let Some(used_outer) = &ctx.outer_memo[reg.id] {
+                for &u in used_outer {
+                    state.insert(ctx, u);
                 }
             }
-        }
-        for &op_id in &ops {
-            let eff_id = ctx
-                .slice_len_rep
-                .get(op_id)
-                .copied()
-                .flatten()
-                .unwrap_or(op_id);
-            state.insert(ctx, eff_id);
-        }
-        for &ch in sub {
-            if let Some(used) = &ctx.outer_memo[ch] {
-                for &u in used {
-                    state.insert(ctx, u);
+            for (slot, &arg_id) in reg.arguments.iter().enumerate() {
+                if let Some(&res_id) = reg.results.get(slot + 1)
+                    && ctx.active[arg_id]
+                    && ctx.active[res_id]
+                {
+                    ctx.graph.add_coalesce_pref(res_id, arg_id);
                 }
             }
         }
         state.bump_peaks(ctx, eg, ev);
-    }
 
-    for &arg_id in &reg.arguments {
-        state.insert(ctx, arg_id);
-    }
-    if rid == ctx.func.root_region {
-        for &rep in ctx.root_reps {
-            state.insert(ctx, rep);
+        children.clear();
+        for &nid in reg.nodes.iter().rev() {
+            let nid_cls = ctx.node_class[nid];
+            if ctx.active[nid]
+                && let Some(cls) = nid_cls
+            {
+                let peers = &state.class_live[usize::from(cls == RegClass::Vec)];
+                ctx.graph.adj[nid].reserve(peers.len());
+                for &other in peers {
+                    ctx.graph.add_edge(nid, other);
+                }
+            }
+            ops.clear();
+            ctx.func.nodes[nid].op.operands(&mut ops);
+            if ctx.active[nid] {
+                record_node_coalesce_and_operand_edges(ctx, nid, nid_cls, &ops);
+            }
+            let is_root_slice_rep = ctx.slice_len_rep.get(nid).copied().flatten().is_some();
+            if !is_root_slice_rep {
+                state.remove(ctx, nid);
+            }
+            let sub: &[RegionId] = match &ctx.func.nodes[nid].op {
+                Op::Gamma { branches, .. } => branches,
+                Op::Theta { body, .. } => std::slice::from_ref(body),
+                _ => &[],
+            };
+            if !sub.is_empty() {
+                collect_child_live_across(ctx, nid, &state.live_list, &enclosing, &mut children);
+            } else if rid == ctx.func.root_region
+                && ctx.active[nid]
+                && nid_cls == Some(RegClass::Gpr)
+            {
+                for &op_id in &ops {
+                    if let Some(rep) = ctx.slice_len_rep.get(op_id).copied().flatten()
+                        && ctx.active[rep]
+                    {
+                        ctx.graph.add_edge(nid, rep);
+                    }
+                }
+            }
+            for &op_id in &ops {
+                let eff_id = ctx
+                    .slice_len_rep
+                    .get(op_id)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(op_id);
+                state.insert(ctx, eff_id);
+            }
+            for &ch in sub {
+                if let Some(used) = &ctx.outer_memo[ch] {
+                    for &u in used {
+                        state.insert(ctx, u);
+                    }
+                }
+            }
+            state.bump_peaks(ctx, eg, ev);
         }
-    }
-    state.bump_peaks(ctx, eg, ev);
-    for peers in &state.class_live {
-        for (i, &u) in peers.iter().enumerate() {
-            for &v in &peers[i + 1..] {
-                if !is_direct_gamma_passthrough(reg, gamma_ins, u, v) {
-                    ctx.graph.add_edge(u, v);
+
+        for &arg_id in &reg.arguments {
+            state.insert(ctx, arg_id);
+        }
+        if rid == ctx.func.root_region {
+            for &rep in ctx.root_reps {
+                state.insert(ctx, rep);
+            }
+        }
+        state.bump_peaks(ctx, eg, ev);
+        for peers in &state.class_live {
+            for (i, &u) in peers.iter().enumerate() {
+                for &v in &peers[i + 1..] {
+                    if !is_direct_gamma_passthrough(reg, gamma_ins, u, v) {
+                        ctx.graph.add_edge(u, v);
+                    }
                 }
             }
         }
-    }
-    for &id in &state.live_list {
-        ctx.in_live[id] = false;
-    }
-    for &id in enclosing {
-        ctx.enclosing_mask[id] = false;
-    }
-    for (ch, across, cg, cv, ins) in children {
-        compute_region_liveness(ctx, ch, &across, cg, cv, ins);
+        for &id in &state.live_list {
+            ctx.in_live[id] = false;
+        }
+        for &id in &enclosing {
+            ctx.enclosing_mask[id] = false;
+        }
+        for child in children.drain(..).rev() {
+            work.push(child);
+        }
     }
 }
 

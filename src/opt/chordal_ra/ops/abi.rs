@@ -439,56 +439,6 @@ pub(crate) fn setup_abi_and_pools(
         }
     }
 
-    let has_theta_gpr_cycle_risk = func.regions.iter().any(|r| {
-        if !matches!(r.kind, RegionKind::ThetaBody { .. }) {
-            return false;
-        }
-        let non_inv_gprs = r
-            .arguments
-            .iter()
-            .enumerate()
-            .filter(|&(slot, &arg_id)| {
-                node_reg_class(func, arg_id) == Some(RegClass::Gpr)
-                    && r.results.get(slot + 1) != Some(&arg_id)
-            })
-            .count();
-        non_inv_gprs >= 2
-    });
-    let has_gamma_gpr_cycle_risk = func.nodes.iter().any(|n| {
-        if let Op::Gamma {
-            inputs,
-            branches,
-            output_tys,
-            ..
-        } = &n.op
-        {
-            let gpr_in = inputs
-                .iter()
-                .filter(|&&id| node_reg_class(func, id) == Some(RegClass::Gpr))
-                .count();
-            let gpr_out = output_tys
-                .iter()
-                .enumerate()
-                .filter(|&(idx, ty)| {
-                    !ty.is_mem_token()
-                        && *ty != ElemTy::F32
-                        && !(!branches.is_empty()
-                            && branches.len() <= 4
-                            && branches.iter().all(|&br| {
-                                func.regions
-                                    .get(br)
-                                    .and_then(|r| r.results.get(idx))
-                                    .is_some_and(|&rid| {
-                                        node_reg_class(func, rid) == Some(RegClass::Vec)
-                                    })
-                            }))
-                })
-                .count();
-            gpr_in >= 2 || gpr_out >= 2
-        } else {
-            false
-        }
-    });
     let mut gpr_pool: Vec<PhysReg> = gpr_pool_full
         .iter()
         .copied()
@@ -496,16 +446,20 @@ pub(crate) fn setup_abi_and_pools(
         .collect();
     let mut vec_pool: Vec<PhysReg> = vec_pool_full;
 
+    let has_theta_region = func
+        .regions
+        .iter()
+        .any(|r| matches!(r.kind, RegionKind::ThetaBody { .. }));
+    let has_alloc = func.nodes.iter().any(|n| matches!(n.op, Op::Alloc { .. }));
     let required_host_scratches = if has_host_effect {
         max_host_effect_non_reg_operands(func).min(2)
     } else {
         0
     };
-    let need_s0 =
-        has_theta_gpr_cycle_risk || has_gamma_gpr_cycle_risk || required_host_scratches >= 1;
+    let need_s0 = has_theta_region || has_alloc || required_host_scratches >= 1;
 
-    // Reserve scratch GPRs up front for Theta/Gamma cycle-breaking and HostEffect
-    // non-register operand materialization so zero-asm never spuriously runs out.
+    // Reserve scratch GPRs up front only when HostEffect requires them; Theta/Gamma
+    // cycle-breaking reclaims unused GPRs or uses 3-tier Windmill / StackScratch / XorSwap.
     let mut popped_scratch_gpr = false;
     let scratch_gpr = if need_s0 && gpr_pool.len() > 1 {
         let sg = pick_scratch_gpr(profile, &gpr_pool);
@@ -550,4 +504,97 @@ pub(crate) fn setup_abi_and_pools(
         spill_scratch_1,
         required_host_scratches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ValueDomain;
+
+    #[test]
+    fn abi_invariant_i1_popped_scratch_gpr_gamma_only_vs_theta_alloc_host() {
+        let prof = ArchProfile::X86_64Avx2;
+        let mut f_gamma = Function::new("gamma_only");
+        f_gamma.return_tys = vec![ElemTy::I64];
+        let r = f_gamma.root_region;
+        let p = f_gamma.add_param("p", ElemTy::I64, ValueDomain::top());
+        let c0 = f_gamma.push_node(r, ElemTy::I64, Op::ConstInt(0));
+        let cond = f_gamma.push_node(r, ElemTy::Bool, Op::Cmp(crate::ir::CmpKind::Gt, p, c0));
+        let b0 = f_gamma.new_region(r, RegionKind::Root);
+        let a0 = f_gamma.add_region_arg(b0, ElemTy::I64, None);
+        f_gamma.set_results(b0, vec![a0]);
+        let b1 = f_gamma.new_region(r, RegionKind::Root);
+        let a1 = f_gamma.add_region_arg(b1, ElemTy::I64, None);
+        let k1 = f_gamma.push_node(b1, ElemTy::I64, Op::ConstInt(1));
+        let add1 = f_gamma.push_node(b1, ElemTy::I64, Op::Add(a1, k1));
+        f_gamma.set_results(b1, vec![add1]);
+        let g = f_gamma.push_node(
+            r,
+            ElemTy::I64,
+            Op::Gamma {
+                pred: cond,
+                inputs: vec![p],
+                branches: vec![b0, b1],
+                output_tys: vec![ElemTy::I64],
+            },
+        );
+        let gp = f_gamma.push_node(r, ElemTy::I64, Op::Project { owner: g, index: 0 });
+        f_gamma.set_results(r, vec![gp]);
+        let mut rm0 = RegMap::default();
+        let abi0 = setup_abi_and_pools(&f_gamma, prof, &mut rm0).expect("gamma-only abi");
+        assert!(!abi0.popped_scratch_gpr);
+
+        let mut f_theta = Function::new("with_theta");
+        f_theta.return_tys = vec![ElemTy::I64];
+        let tr = f_theta.root_region;
+        let tp = f_theta.add_param("p", ElemTy::I64, ValueDomain::top());
+        let tb = f_theta.new_region(tr, RegionKind::Root);
+        let ta = f_theta.add_region_arg(tb, ElemTy::I64, None);
+        let tc = f_theta.push_node(tb, ElemTy::I64, Op::ConstInt(0));
+        let tcond = f_theta.push_node(tb, ElemTy::Bool, Op::Cmp(crate::ir::CmpKind::Gt, ta, tc));
+        f_theta.set_results(tb, vec![tcond, ta]);
+        let th = f_theta.push_node(
+            tr,
+            ElemTy::I64,
+            Op::Theta {
+                inputs: vec![tp],
+                body: tb,
+                output_tys: vec![ElemTy::I64],
+            },
+        );
+        f_theta.regions[tb].kind = RegionKind::ThetaBody { theta_node: th };
+        let thp = f_theta.push_node(
+            tr,
+            ElemTy::I64,
+            Op::Project {
+                owner: th,
+                index: 0,
+            },
+        );
+        f_theta.set_results(tr, vec![thp]);
+        let mut rm1 = RegMap::default();
+        let abi1 = setup_abi_and_pools(&f_theta, prof, &mut rm1).expect("theta abi");
+        assert!(abi1.popped_scratch_gpr);
+        assert_ne!(abi0.popped_scratch_gpr, abi1.popped_scratch_gpr);
+
+        let mut f_alloc = Function::new("with_alloc");
+        f_alloc.return_tys = vec![ElemTy::I64];
+        let ar = f_alloc.root_region;
+        let ap = f_alloc.add_param("p", ElemTy::I64, ValueDomain::top());
+        let am = f_alloc.push_node(ar, ElemTy::MemToken, Op::MemInit);
+        let alen = f_alloc.push_node(ar, ElemTy::U64, Op::ConstInt(8));
+        let _al = f_alloc.push_node(
+            ar,
+            ElemTy::MemToken,
+            Op::Alloc {
+                buf: 0,
+                len: alen,
+                mem: am,
+            },
+        );
+        f_alloc.set_results(ar, vec![ap]);
+        let mut rm2 = RegMap::default();
+        let abi2 = setup_abi_and_pools(&f_alloc, prof, &mut rm2).expect("alloc abi");
+        assert!(abi2.popped_scratch_gpr);
+    }
 }

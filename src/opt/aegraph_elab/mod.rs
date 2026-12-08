@@ -139,6 +139,22 @@ pub fn canonicalize_pure_op(op: &Op) -> Op {
     cloned
 }
 
+pub(crate) fn is_cheap_remat_op(op: &Op, is_const_operand: impl Fn(NodeId) -> bool) -> bool {
+    match op {
+        Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_) | Op::SliceLen(_) => true,
+        Op::Cast { .. } | Op::BitNot(_) | Op::Neg(_) => true,
+        Op::Add(a, b)
+        | Op::Sub(a, b)
+        | Op::BitAnd(a, b)
+        | Op::BitOr(a, b)
+        | Op::BitXor(a, b)
+        | Op::Shl(a, b)
+        | Op::Shr(a, b)
+        | Op::Ushr(a, b) => is_const_operand(*a) || is_const_operand(*b),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_anchored_node(
     node: &Node,
     operands_have_mem_or_ptr: bool,

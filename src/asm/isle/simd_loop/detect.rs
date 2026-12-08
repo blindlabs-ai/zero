@@ -218,8 +218,10 @@ pub(super) fn empty_branch_const_val(
         if func.nodes[er].ty.is_mem_token() {
             continue;
         }
-        let Op::ConstInt(c) = func.nodes[er].op else {
-            return None;
+        let c = match func.nodes[er].op {
+            Op::ConstInt(c) => c,
+            Op::ConstF32(b) => i64::from(b),
+            _ => return None,
         };
         if empty_val.is_some() {
             return None;
@@ -521,7 +523,12 @@ fn match_loop_chain_in_region(
         }
     }
     if specs.is_empty()
-        || (specs.len() > 1 && !specs.iter().all(|s| matches!(s.kind, LoopKind::Map { .. })))
+        || (specs.len() > 1
+            && !specs.iter().all(|s| {
+                matches!(s.kind, LoopKind::Map { .. })
+                    && s.f32_reduce.is_none()
+                    && s.aos4_loads.is_empty()
+            }))
     {
         return None;
     }
@@ -736,7 +743,7 @@ fn analyze_theta(
     let mut shifted_bufs: Vec<ShiftedBufSpec> = Vec::new();
     let mut load_shift_slots: BTreeMap<NodeId, usize> = BTreeMap::new();
 
-    let (elem_ty, acc_slot_out, kind, root_nodes_needed) = if !has_stores
+    let (elem_ty, acc_slot_out, kind, root_nodes_needed, f32_reduce) = if !has_stores
         && non_mem_mut_slots.len() == 1
     {
         let acc_slot = non_mem_mut_slots[0];
@@ -862,6 +869,70 @@ fn analyze_theta(
                 hoisted_mul,
             },
             vec![elem_root],
+            None,
+        )
+    } else if has_stores && non_mem_mut_slots.len() == 1 {
+        let acc_slot = non_mem_mut_slots[0];
+        let tb_acc = breg.arguments[acc_slot];
+        if func.nodes[tb_acc].ty != ElemTy::F32 || non_mem_ret_count != 1 {
+            return None;
+        }
+        let acc_init = ctx.resolve_invariant(func, inputs[acc_slot])?;
+        if let Some(empty_c) = outer_empty_val {
+            match acc_init {
+                InvariantRef::Const(c) if c == empty_c => {}
+                _ => return None,
+            }
+        }
+        let Op::Add(aa, ab) = func.nodes[breg.results[acc_slot + 1]].op else {
+            return None;
+        };
+        let elem_root = if aa == tb_acc {
+            ab
+        } else if ab == tb_acc {
+            aa
+        } else {
+            return None;
+        };
+        let root_acc_slot = if range.root_owner == theta_node {
+            acc_slot
+        } else if let Op::Gamma { branches, .. } = &func.nodes[range.root_owner].op {
+            let loop_br = branches
+                .iter()
+                .copied()
+                .find(|&b| region_contains_theta(func, b))?;
+            func.regions[loop_br]
+                .results
+                .iter()
+                .position(|&r| !func.nodes[r].ty.is_mem_token())?
+        } else {
+            return None;
+        };
+        if !verify_root_returns_slot(
+            func,
+            loop_region,
+            is_bailout,
+            root_acc_slot,
+            range.post_start,
+        ) {
+            return None;
+        }
+        let (ety, stores, store_stride) =
+            extract_shifted_map_stores(func, breg, inputs, ctx, &iv, &mut shifted_bufs)?;
+        if ety != ElemTy::F32 || store_stride != 1 {
+            return None;
+        }
+        let mut roots: Vec<NodeId> = stores.iter().map(|s| s.val_node).collect();
+        roots.push(elem_root);
+        (
+            ElemTy::F32,
+            Some(root_acc_slot),
+            LoopKind::Map {
+                stores,
+                store_stride,
+            },
+            roots,
+            Some((acc_init, elem_root)),
         )
     } else if has_stores && non_mem_mut_slots.is_empty() && non_mem_ret_count <= 1 {
         let (ety, stores, store_stride) =
@@ -875,6 +946,7 @@ fn analyze_theta(
                 store_stride,
             },
             roots,
+            None,
         )
     } else {
         return None;
@@ -911,6 +983,7 @@ fn analyze_theta(
         has_load: &mut has_load,
     };
     let mut const_load_byte_offsets: BTreeMap<NodeId, i32> = BTreeMap::new();
+    let mut aos4_loads: BTreeMap<NodeId, (u8, u8)> = BTreeMap::new();
     let mut shift_ctx = ShiftedDagCtx {
         breg,
         ctx,
@@ -918,6 +991,7 @@ fn analyze_theta(
         shifted_bufs: &mut shifted_bufs,
         load_shift_slots: &mut load_shift_slots,
         const_load_byte_offsets: &mut const_load_byte_offsets,
+        aos4_loads: Some(&mut aos4_loads),
     };
 
     for &root_n in &root_nodes_needed {
@@ -965,7 +1039,8 @@ fn analyze_theta(
             };
             if let Some(buf) = load_buf {
                 let nonzero = load_byte_offsets.get(&load_nid).copied().unwrap_or(0) != 0
-                    || load_shift_slots.contains_key(&load_nid);
+                    || load_shift_slots.contains_key(&load_nid)
+                    || aos4_loads.contains_key(&load_nid);
                 let allowed = if nonzero || store_stride != 1 || !shifted_bufs.is_empty() {
                     &no_stores
                 } else {
@@ -1015,6 +1090,7 @@ fn analyze_theta(
                 shifted_bufs: &mut v_shift_bufs,
                 load_shift_slots: &mut v_load_slots,
                 const_load_byte_offsets: &mut v_const_offs,
+                aos4_loads: None,
             };
             if collect_theta_body_dag_ext(&mut v_ctx, Some(&mut v_shift), *vec_elem_root) && v_load
             {
@@ -1050,6 +1126,9 @@ fn analyze_theta(
         load_shift_slots,
         dual_trip: iv.dual_trip,
         guard_pairs: iv.guard_pairs,
+        f32_reduce,
+        aos4_loads,
+        shadow_stride: iv.shadow_iv.map(|(_, s)| s),
     })
 }
 

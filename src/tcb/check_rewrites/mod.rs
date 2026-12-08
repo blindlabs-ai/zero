@@ -324,7 +324,7 @@ fn verify_step(
             check_div_rem_domain(
                 &before.op,
                 state,
-                (1i64 << u32::from(k)) - 1,
+                ((1u64 << u32::from(k)) - 1) as i64,
                 0,
                 max_x.min(max_allowed),
                 b,

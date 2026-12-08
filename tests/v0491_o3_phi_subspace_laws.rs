@@ -527,7 +527,7 @@ fn law5_g1_g4_guards_and_dual_honest_reporting_contract() {
             online_elf_coverage: 1.0,
             dudect_probes: Vec::new(),
             dudect_constant_time_pass: true,
-            lean_locks_verified: 6,
+            lean_locks_verified: 7,
             all_6_lean_locks_ok: true,
             workspace_unlocked_clones: 0,
             pass: true,

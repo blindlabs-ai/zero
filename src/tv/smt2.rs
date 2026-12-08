@@ -156,7 +156,13 @@ impl SmtBuilder {
 
     /// Defines a named boolean SSA binding (`declare-const ... Bool` + `assert (= ...)`).
     pub fn define_bool(&mut self, prefix: &str, expr: &str) -> String {
-        match self.tactics.prepare_bool(expr) {
+        let fp_canon = if self.uses_fp {
+            self.fp.canon_bool_str(expr)
+        } else {
+            None
+        };
+        let eff_expr = fp_canon.as_deref().unwrap_or(expr);
+        match self.tactics.prepare_bool(eff_expr) {
             DefinePlan::Reuse(existing) => existing,
             DefinePlan::Emit { canonical } => {
                 let name = self.emit_binding(prefix, "Bool", &canonical);
@@ -193,6 +199,11 @@ impl SmtBuilder {
     /// Marks the query as using IEEE-754 FP (`QF_BVFP` / `ALL`).
     pub fn mark_uses_fp(&mut self) {
         self.uses_fp = true;
+        self.tactics.mark_uses_fp();
+    }
+
+    pub(crate) fn record_fp_sub(&mut self, sym: &str, canonical: &str) {
+        self.tactics.record_fp_sub(sym, canonical);
     }
 
     /// Normalizes a term using the builder's hash-consed alias and concrete-store cache.
@@ -207,6 +218,10 @@ impl SmtBuilder {
 
     pub(crate) fn assertions(&self) -> &[String] {
         &self.assertions
+    }
+
+    pub(crate) fn simd_bv_tactic(&self) -> bool {
+        self.simd_bv_tactic
     }
 
     /// Appends a boolean assertion to the script.
@@ -893,9 +908,32 @@ impl Z3Session {
         sanitize_z3_output(out, "")
     }
 
+    /// Reset query whose wall-clock kill guard is `wall_ms` instead of `4 * timeout + 5 s`.
+    pub(crate) fn run_query_wall(&mut self, script: &str, wall_ms: u64) -> Result<String, TvError> {
+        let out = self
+            .io
+            .exec_with_wall(script, true, Z3_DONE_MARKER, Some(wall_ms), true)?;
+        sanitize_z3_output(out, "")
+    }
+
     pub(crate) fn run_raw_no_reset(&mut self, script: &str) -> Result<String, TvError> {
         let out = self.io.exec(script, false, Z3_DONE_MARKER)?;
         sanitize_z3_output(out, "")
+    }
+
+    pub(crate) fn run_raw_with_wall(
+        &mut self,
+        script: &str,
+        wall_ms: u64,
+    ) -> Result<String, TvError> {
+        let out = self
+            .io
+            .exec_with_wall(script, false, Z3_DONE_MARKER, Some(wall_ms), false)?;
+        sanitize_z3_output(out, "")
+    }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        self.io.kill_and_wait();
     }
 }
 

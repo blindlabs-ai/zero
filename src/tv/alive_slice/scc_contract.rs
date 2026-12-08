@@ -402,10 +402,18 @@ pub fn verify_pure_dag_scc_compositional(
     cfg: &AliveSliceConfig,
 ) -> Result<SccTvReport, TvError> {
     let order = topo_order_dag(nodes)?;
+    verify_ordered_nodes(nodes, &order, cfg)
+}
+
+pub(super) fn verify_ordered_nodes(
+    nodes: &[SccDagNode],
+    order: &[usize],
+    cfg: &AliveSliceConfig,
+) -> Result<SccTvReport, TvError> {
     let mut summaries = BTreeMap::new();
     let mut queries_executed = 0usize;
 
-    for idx in order {
+    for &idx in order {
         let node = &nodes[idx];
         queries_executed += 1;
         let outcome = check_refinement_at_width(

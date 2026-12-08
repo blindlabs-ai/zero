@@ -630,9 +630,10 @@ pub fn format_zero_scorecard(sc: &ZeroScorecard, format: H2hFormat) -> String {
             );
             let _ = writeln!(
                 s,
-                "5. Full-Chain TCB & Dudect: structural={} lean_locks={}/6 clones={} online_elf_bisim={}/{} dudect_ct={}",
+                "5. Full-Chain TCB & Dudect: structural={} lean_locks={}/{} clones={} online_elf_bisim={}/{} dudect_ct={}",
                 sc.full_chain_tcb.structural_tcb_pass,
                 sc.full_chain_tcb.lean_locks_verified,
+                LEAN_6_SHA256_LOCKS.len(),
                 sc.full_chain_tcb.workspace_unlocked_clones,
                 sc.full_chain_tcb.online_elf_bisim_unsat,
                 sc.full_chain_tcb.online_elf_bisim_checked,

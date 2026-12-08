@@ -21,16 +21,18 @@ use crate::fe::{
 };
 use crate::ir::closed_loop::MODULE_MULTI_VERSION_L1I_CAP_BYTES;
 use crate::ir::{ArchProfile, DangerSignal, ElemTy, Function, Op, RvsdgModule};
+use crate::monoid::{const_eval_i64, extract_iv_and_bounds, locate_theta_site};
 use crate::opt::adt_pack::{
     AdtSchema, FieldSchema, MAX_ADT_VARIANTS, MAX_SCALAR_BITS, MAX_VARIANT_FIELDS, VariantSchema,
     solve_adt_packing, validate_plan,
 };
 use crate::opt::aegraph_elab::{ElabConfig, elaborate_function_with_config};
 use crate::opt::scc_inline::{InlineBudget, inline_pure_dag};
-use crate::opt::struct_soa::detect_strided_aos;
+use crate::opt::struct_soa::{collapse_pure_gammas_and_hoist_bounds, detect_strided_aos};
 use crate::opt::{chordal_ra, verify_function};
 use crate::tcb::{check_rewrites, check_safety, verify_all};
 use crate::tv::alive_slice::{AliveSliceConfig, SliceOutcome, verify_pass_boundary};
+use crate::tv::rvsdg_bv::DEFAULT_MAX_THETA_UNROLL;
 use crate::tv::smt2::TvError;
 
 use super::{
@@ -112,6 +114,21 @@ fn fn_has_float(f: &Function) -> bool {
         })
 }
 
+fn static_theta_trip_count(func: &Function) -> Option<usize> {
+    let loc = locate_theta_site(func)?;
+    let iv = extract_iv_and_bounds(func, &loc)?;
+    let stride = i128::from(iv.iv_stride.max(1));
+    let init = i128::from(iv.init_val);
+    iv.bound_nodes
+        .iter()
+        .filter_map(|&bn| const_eval_i64(func, bn))
+        .map(|bound| {
+            let span = (i128::from(bound) - init).max(1);
+            usize::try_from((span + stride - 1) / stride).unwrap_or(usize::MAX)
+        })
+        .min()
+}
+
 fn verify_elab_with_alive_slice(before: &Function, after: &Function) -> Result<bool, String> {
     if fn_has_float(before)
         || fn_has_float(after)
@@ -131,8 +148,17 @@ fn verify_elab_with_alive_slice(before: &Function, after: &Function) -> Result<b
         ..AliveSliceConfig::default()
     };
     if has_theta {
-        // Bound symbolic Theta unroll to avoid exponential poison_smt growth on multi-stage loops.
-        cfg.max_unroll = 1;
+        // Infer static constant-trip bounds so `alive_slice` never asserts a vacuous unroll cap.
+        let mut required_unroll = 1usize;
+        for f in [before, after] {
+            if let Some(k) = static_theta_trip_count(f) {
+                if k > DEFAULT_MAX_THETA_UNROLL {
+                    return Ok(false);
+                }
+                required_unroll = required_unroll.max(k);
+            }
+        }
+        cfg.max_unroll = required_unroll;
     }
     match verify_pass_boundary(before, after, &cfg) {
         Ok(SliceOutcome::ProvenEquivalent { .. }) => Ok(true),
@@ -593,6 +619,7 @@ fn try_compile_at_depth(
         return Ok(None);
     }
     let soa = if cfg.enable_struct_soa {
+        collapse_pure_gammas_and_hoist_bounds(&mut cur_fn);
         detect_strided_aos(&cur_fn, None).thetas.len()
     } else {
         0

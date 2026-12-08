@@ -1,12 +1,10 @@
 //! Floating-point (`(_ FloatingPoint 8 24)`) untrusted candidate evaluation,
 //! logic selection, and `f32`/`xmm`/`Gamma` cut-point verification helpers.
 
-use std::collections::HashMap;
-
 use crate::tv::fuzz_rvsdg::SplitMix64;
 use crate::tv::smt2_fp::{FP32_RNE, FP32_SORT};
 
-use super::eval::{EvalVal, Expr, eval_expr, parse_expr_bv_lit};
+use super::eval::{EvalVal, Expr, FastMap, eval_expr, parse_expr_bv_lit};
 
 pub(super) fn is_fp32_sort(sort_str: &str) -> bool {
     sort_str == FP32_SORT || sort_str == "Float32"
@@ -72,6 +70,7 @@ pub(super) fn is_fp_cmp_op(op: &str) -> bool {
 
 pub(super) fn expr_uses_fp(e: &Expr) -> bool {
     match e {
+        Expr::Sym(_) => false,
         Expr::Atom(s) => s == "Float32" || s == FP32_RNE || s.starts_with("fp."),
         Expr::List(items) => {
             if items.len() >= 2 && items[0].is_atom("_") {
@@ -115,7 +114,7 @@ pub(super) fn fp32_splitmix_cands(rng: &mut SplitMix64) -> [u32; 6] {
     ]
 }
 
-fn eval_fp32_val(e: &Expr, env: &[EvalVal], decl_map: &HashMap<String, usize>) -> Option<u32> {
+fn eval_fp32_val(e: &Expr, env: &[EvalVal], decl_map: &FastMap<String, usize>) -> Option<u32> {
     match eval_expr(e, env, decl_map) {
         EvalVal::Fp32(bits) => Some(bits),
         _ => None,
@@ -123,7 +122,7 @@ fn eval_fp32_val(e: &Expr, env: &[EvalVal], decl_map: &HashMap<String, usize>) -
 }
 
 pub(super) fn fp32_from_sexpr(e: &Expr) -> Option<u32> {
-    let empty: HashMap<String, usize> = HashMap::new();
+    let empty: FastMap<String, usize> = FastMap::default();
     match eval_expr(e, &[], &empty) {
         EvalVal::Fp32(bits) => Some(bits),
         _ => None,
@@ -148,7 +147,7 @@ fn fp32_special_lit(parts: &[Expr]) -> Option<u32> {
 pub(super) fn eval_fp_expr(
     items: &[Expr],
     env: &[EvalVal],
-    decl_map: &HashMap<String, usize>,
+    decl_map: &FastMap<String, usize>,
 ) -> Option<EvalVal> {
     if let Some(bits) = fp32_special_lit(items) {
         return Some(EvalVal::Fp32(bits));

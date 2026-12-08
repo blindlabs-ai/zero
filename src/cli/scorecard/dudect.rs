@@ -59,8 +59,8 @@ pub fn verify_host_call_trampoline_gate() -> bool {
     nop_rejected && valid_accepted
 }
 
-/// All 6 Init-only Lean 4.36.0 SHA-256 specification locks.
-pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 6] = [
+/// All 7 Init-only Lean 4.36.0 SHA-256 specification locks.
+pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 7] = [
     ("ZeroAxioms.lean", crate::tcb::ZERO_AXIOMS_SHA256),
     (
         "ZeroGuardedBailoutSpec.lean",
@@ -82,9 +82,13 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 6] = [
         "ZeroVexMemSpec.lean",
         "f2e31f1f92b1b917b5b8fe101e7355533814450434de27d2dbe7f6902ac2dc09",
     ),
+    (
+        "ZeroPigeonholeSpillSpec.lean",
+        "c2c40a1eb435dcd65ad246208cb121769ff6b930c148d7afed9baeacc5e45126",
+    ),
 ];
 
-/// Verifies all 6/6 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
+/// Verifies all 7/7 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
 pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, String> {
     let lean_dir = workspace_root.join("lean");
     let mut verified = 0usize;

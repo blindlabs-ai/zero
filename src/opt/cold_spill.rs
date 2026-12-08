@@ -4,10 +4,12 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionKind,
+    ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionId,
+    RegionKind,
 };
 
 use crate::opt::chordal_ra::{LivenessGraph, node_reg_class};
+use crate::opt::ir_util::collect_region_outer_used_sparse;
 
 /// Collects a dense `NodeId`-indexed mask of every node defined inside or live
 /// inside any `RegionKind::ThetaBody` subtree. Any register pressure overflow
@@ -119,7 +121,12 @@ pub(crate) fn precompute_remat_costs(func: &Function) -> Vec<Option<u8>> {
             Op::Cast { val, to, .. }
                 if func.nodes[val].ty != ElemTy::F32
                     && to != ElemTy::F32
-                    && is_const_imm_chain(func, val, &requires_reg) =>
+                    && is_const_imm_chain(func, val, &requires_reg, 8) =>
+            {
+                Some(0)
+            }
+            _ if func.nodes[nid].ty != ElemTy::F32
+                && is_const_imm_chain(func, nid, &requires_reg, 8) =>
             {
                 Some(0)
             }
@@ -199,19 +206,179 @@ fn is_cold_spillable_fast(nid: NodeId, excluded: &[bool], unspillable: &[bool]) 
     !excluded[nid] && !unspillable[nid]
 }
 
+/// Precomputed `O(V)` per-region last-use positions for Belady furthest-next-use
+/// cold-spill victim selection.
+pub(crate) struct BeladySpillTable {
+    pos: Vec<(RegionId, usize)>,
+    last_use: Vec<usize>,
+    topo_order: Vec<NodeId>,
+    global_last_use: Vec<usize>,
+}
+
+fn collect_topo_region(
+    func: &Function,
+    rid: RegionId,
+    out: &mut Vec<NodeId>,
+    reg_end: &mut [usize],
+    visited: &mut [bool],
+) {
+    if visited[rid] {
+        return;
+    }
+    visited[rid] = true;
+    let reg = &func.regions[rid];
+    for &arg in &reg.arguments {
+        out.push(arg);
+    }
+    for &nid in &reg.nodes {
+        out.push(nid);
+        match &func.nodes[nid].op {
+            Op::Gamma { branches, .. } => {
+                for &br in branches {
+                    collect_topo_region(func, br, out, reg_end, visited);
+                }
+            }
+            Op::Theta { body, .. } => {
+                collect_topo_region(func, *body, out, reg_end, visited);
+            }
+            _ => {}
+        }
+    }
+    reg_end[rid] = out.len();
+}
+
+impl BeladySpillTable {
+    pub(crate) fn build(func: &Function) -> Self {
+        let n = func.nodes.len();
+        let mut pos = vec![(func.root_region, 0usize); n];
+        for reg in &func.regions {
+            for &arg_id in &reg.arguments {
+                if arg_id < n {
+                    pos[arg_id] = (reg.id, 0);
+                }
+            }
+            for (idx, &nid) in reg.nodes.iter().enumerate() {
+                if nid < n {
+                    pos[nid] = (reg.id, idx + 1);
+                }
+            }
+        }
+        let outer_memo = collect_region_outer_used_sparse(func, false, None);
+        let mut topo_order = Vec::with_capacity(n);
+        let mut reg_end = vec![0usize; func.regions.len()];
+        let mut visited_regs = vec![false; func.regions.len()];
+        collect_topo_region(
+            func,
+            func.root_region,
+            &mut topo_order,
+            &mut reg_end,
+            &mut visited_regs,
+        );
+        for rid in 0..func.regions.len() {
+            if !visited_regs[rid] {
+                collect_topo_region(func, rid, &mut topo_order, &mut reg_end, &mut visited_regs);
+            }
+        }
+        let mut topo_pos = vec![0usize; n];
+        for (idx, &nid) in topo_order.iter().enumerate() {
+            if nid < n {
+                topo_pos[nid] = idx + 1;
+            }
+        }
+
+        let mut last_use = vec![0usize; n];
+        let mut global_last_use = vec![0usize; n];
+        let mut ops = Vec::new();
+        for reg in &func.regions {
+            for (idx, &nid) in reg.nodes.iter().enumerate() {
+                let use_pos = idx + 1;
+                let g_use_pos = topo_pos.get(nid).copied().unwrap_or(0);
+                ops.clear();
+                func.nodes[nid].op.operands(&mut ops);
+                for &op_id in &ops {
+                    if op_id < n {
+                        if pos[op_id].0 == reg.id {
+                            last_use[op_id] = last_use[op_id].max(use_pos);
+                        }
+                        global_last_use[op_id] = global_last_use[op_id].max(g_use_pos);
+                    }
+                }
+                let child_regs: &[RegionId] = match &func.nodes[nid].op {
+                    Op::Gamma { branches, .. } => branches,
+                    Op::Theta { body, .. } => std::slice::from_ref(body),
+                    _ => &[],
+                };
+                for &cr in child_regs {
+                    let g_cr_end = reg_end.get(cr).copied().unwrap_or(g_use_pos);
+                    for &outer in &outer_memo[cr] {
+                        if outer < n {
+                            if pos[outer].0 == reg.id {
+                                last_use[outer] = last_use[outer].max(use_pos);
+                            }
+                            global_last_use[outer] =
+                                global_last_use[outer].max(g_cr_end).max(g_use_pos);
+                        }
+                    }
+                }
+            }
+            let end_pos = reg.nodes.len() + 1;
+            let g_end = reg_end.get(reg.id).copied().unwrap_or(0).saturating_add(1);
+            for &g_id in reg.proof_guards.values() {
+                if g_id < n {
+                    if pos[g_id].0 == reg.id {
+                        last_use[g_id] = last_use[g_id].max(end_pos);
+                    }
+                    global_last_use[g_id] = global_last_use[g_id].max(g_end);
+                }
+            }
+            for &res_id in &reg.results {
+                if res_id < n {
+                    if pos[res_id].0 == reg.id {
+                        last_use[res_id] = last_use[res_id].max(end_pos);
+                    }
+                    global_last_use[res_id] = global_last_use[res_id].max(g_end);
+                }
+            }
+        }
+        Self {
+            pos,
+            last_use,
+            topo_order,
+            global_last_use,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn total_span(&self, nid: NodeId) -> usize {
+        let def_pos = self.pos.get(nid).map_or(0, |&(_, p)| p);
+        let lu = self.last_use.get(nid).copied().unwrap_or(0);
+        lu.saturating_sub(def_pos)
+    }
+
+    #[inline]
+    pub(crate) fn topo_order(&self) -> &[NodeId] {
+        &self.topo_order
+    }
+
+    #[inline]
+    pub(crate) fn global_last_use(&self, nid: NodeId) -> usize {
+        self.global_last_use.get(nid).copied().unwrap_or(0)
+    }
+}
+
 fn pick_best_candidate(
     liveness: &LivenessGraph,
     conflict_nodes: &[NodeId],
     fallback_nodes: &[NodeId],
     allow_fallback: bool,
-    mut score: impl FnMut(NodeId) -> Option<u8>,
+    mut score: impl FnMut(NodeId) -> Option<(u8, usize)>,
 ) -> Option<NodeId> {
     let mut scan = |nodes: &[NodeId]| -> Option<NodeId> {
-        let mut best: Option<((u8, usize, NodeId), NodeId)> = None;
+        let mut best: Option<((u8, usize, usize, NodeId), NodeId)> = None;
         for &n in nodes {
-            if let Some(primary) = score(n) {
+            if let Some((primary, secondary)) = score(n) {
                 let deg = liveness.active_deg[n] as usize;
-                let key = (primary, usize::MAX - deg, n);
+                let key = (primary, usize::MAX - deg, secondary, n);
                 if best.is_none_or(|(bk, _)| key < bk) {
                     best = Some((key, n));
                 }
@@ -228,9 +395,10 @@ fn pick_best_candidate(
     })
 }
 
-/// Selects a cold-only GPR node to spill to a stack slot. Returns `None` if all
-/// conflicting candidates are hot (`ThetaBody`) or unspillable, forcing fail-closed
-/// `DangerSignal::RegisterSpill`.
+/// Selects a cold-only GPR node to spill to a stack slot using active degree
+/// primary ordering with total live-span secondary tie-break. Returns `None`
+/// if all conflicting candidates are hot (`ThetaBody`) or unspillable, forcing
+/// fail-closed `DangerSignal::RegisterSpill`.
 pub(crate) fn pick_cold_spill_candidate(
     func: &Function,
     liveness: &LivenessGraph,
@@ -239,6 +407,7 @@ pub(crate) fn pick_cold_spill_candidate(
     hot_nodes: &[bool],
     unspillable: &[bool],
     allow_global_fallback: bool,
+    belady: Option<&BeladySpillTable>,
 ) -> Option<NodeId> {
     let allow_fallback = allow_global_fallback && !conflict_nodes.iter().any(|&n| hot_nodes[n]);
     pick_best_candidate(
@@ -247,8 +416,13 @@ pub(crate) fn pick_cold_spill_candidate(
         &liveness.nodes_by_class[0],
         allow_fallback,
         |n| {
-            is_cold_spillable_fast(n, excluded, unspillable)
-                .then(|| u8::from(func.nodes[n].region != func.root_region))
+            is_cold_spillable_fast(n, excluded, unspillable).then(|| {
+                let span = belady.map_or(0, |b| b.total_span(n));
+                (
+                    u8::from(func.nodes[n].region != func.root_region),
+                    usize::MAX - span,
+                )
+            })
         },
     )
 }
@@ -668,28 +842,47 @@ pub(crate) fn fails_with_proven_clique(
     false
 }
 
-fn is_const_imm_chain(func: &Function, nid: NodeId, requires_reg: &[bool]) -> bool {
-    let mut cur = nid;
-    for _ in 0..8 {
-        match func.nodes[cur].op {
-            Op::ConstInt(_) => return true,
-            Op::SliceLen(buf) => {
-                return !requires_reg[cur]
-                    && func
-                        .bufs
-                        .get(usize::from(buf))
-                        .is_some_and(|b| b.known_len().is_some() || b.lanes > 0);
-            }
-            Op::Cast { val, to, .. } => {
-                if requires_reg[cur] || func.nodes[val].ty == ElemTy::F32 || to == ElemTy::F32 {
-                    return false;
-                }
-                cur = val;
-            }
-            _ => return false,
-        }
+#[inline]
+fn is_scalar_int_non_float(ty: ElemTy) -> bool {
+    !matches!(ty, ElemTy::F32 | ElemTy::Ptr | ElemTy::MemToken)
+}
+
+fn is_const_imm_chain(func: &Function, nid: NodeId, requires_reg: &[bool], depth: u8) -> bool {
+    if depth == 0 || requires_reg[nid] {
+        return false;
     }
-    false
+    let ty = func.nodes[nid].ty;
+    if !is_scalar_int_non_float(ty) {
+        return false;
+    }
+    match func.nodes[nid].op {
+        Op::ConstInt(_) => true,
+        Op::SliceLen(buf) => func
+            .bufs
+            .get(usize::from(buf))
+            .is_some_and(|b| b.known_len().is_some() || b.lanes > 0),
+        Op::Cast { val, to, .. } => {
+            is_scalar_int_non_float(to)
+                && is_scalar_int_non_float(func.nodes[val].ty)
+                && is_const_imm_chain(func, val, requires_reg, depth - 1)
+        }
+        Op::BitNot(a) | Op::Neg(a) | Op::Popcnt(a) | Op::Tzcnt(a) | Op::Lzcnt(a) | Op::Abs(a) => {
+            is_const_imm_chain(func, a, requires_reg, depth - 1)
+        }
+        Op::Cmp(_, a, b)
+        | Op::Add(a, b)
+        | Op::Sub(a, b)
+        | Op::Mul(a, b)
+        | Op::BitAnd(a, b)
+        | Op::BitOr(a, b)
+        | Op::BitXor(a, b)
+        | Op::Min(a, b)
+        | Op::Max(a, b) => {
+            is_const_imm_chain(func, a, requires_reg, depth - 1)
+                && is_const_imm_chain(func, b, requires_reg, depth - 1)
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn pick_remat_candidate(
@@ -705,7 +898,11 @@ pub(crate) fn pick_remat_candidate(
         conflict_nodes,
         &liveness.nodes_by_class[LivenessGraph::class_idx(class)],
         allow_global_fallback,
-        |n| (!excluded[n]).then(|| remat_costs[n]).flatten(),
+        |n| {
+            (!excluded[n])
+                .then(|| remat_costs[n].map(|c| (c, 0)))
+                .flatten()
+        },
     )
 }
 

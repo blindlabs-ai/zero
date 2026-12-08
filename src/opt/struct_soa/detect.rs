@@ -50,7 +50,7 @@ fn region_scan_safety(func: &Function, rid: RegionId) -> Result<(), SoaRejectRea
     }
 }
 
-fn eval_const_i64(func: &Function, nid: NodeId) -> Option<i64> {
+pub(crate) fn eval_const_i64(func: &Function, nid: NodeId) -> Option<i64> {
     match func.nodes.get(nid)?.op {
         Op::ConstInt(c) => Some(c),
         Op::Cast { val, to, .. } if to.is_int() => {

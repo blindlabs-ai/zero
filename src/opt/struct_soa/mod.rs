@@ -1,6 +1,8 @@
 //! Titzer RVSDG AoS-to-SoA layout scalarization and unit-stride field splitting.
 
 mod detect;
+mod f32_gamma_hoist;
+mod f32_gamma_hoist_safety;
 mod rewrite;
 mod types;
 
@@ -10,6 +12,8 @@ use crate::ir::{DangerSignal, Function, NodeId};
 use crate::opt::fixpoint::FunctionFixpoint;
 
 pub use detect::detect_strided_aos;
+pub(crate) use detect::eval_const_i64;
+pub use f32_gamma_hoist::collapse_pure_gammas_and_hoist_bounds;
 pub use rewrite::rewrite_aos_to_soa;
 pub use types::{
     AffineFieldAccess, AoSBufPlan, SUPPORTED_SOA_STRIDES, SoaBufferSplit, SoaDetectionReport,

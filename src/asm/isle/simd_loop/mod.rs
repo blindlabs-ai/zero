@@ -5,6 +5,7 @@
 //! and `I32/U32` (`k = 16`) onto an 8-block underflow-free AVX2 CFG with 2x
 //! independent YMM accumulators and a hoisted `VZeroUpper`.
 
+mod aos4_f32;
 mod cold_prefix;
 #[path = "../simd_loop_const_copy.rs"]
 mod const_copy;
@@ -23,6 +24,10 @@ use crate::ir::{
 use super::monoid_avx2::cold_host::BailoutSpec;
 use super::patterns::{LoweredFunction, SelectedClass};
 
+pub(in crate::asm::isle) use aos4_f32::{
+    collect_f32_select_operands, emit_aos4_f32_body, emit_f32_cmp_select,
+    emit_f32_pooled_scalar_epilogue, match_aos4_f32_load_shadow, match_f32_minmax_select_ext,
+};
 pub(super) use cold_prefix::empty_guard_matches_compound;
 pub(in crate::asm::isle) use const_copy::{emit_pack_lane, emit_shuf_tag, emit_widening_load};
 pub(crate) use detect::region_any_op;
@@ -95,6 +100,9 @@ pub(super) struct CountedLoopSpec {
     pub(super) load_shift_slots: BTreeMap<NodeId, usize>,
     pub(super) dual_trip: Option<(InvariantRef, InvariantRef)>,
     pub(super) guard_pairs: Vec<(InvariantRef, InvariantRef)>,
+    pub(super) f32_reduce: Option<(InvariantRef, NodeId)>,
+    pub(super) aos4_loads: BTreeMap<NodeId, (u8, u8)>,
+    pub(super) shadow_stride: Option<u64>,
 }
 
 pub(super) struct CountedLoopChain {
@@ -131,6 +139,7 @@ pub(super) struct LowerPlan {
     pub(super) r_lim: PhysReg,
     pub(super) r_vec_lim: PhysReg,
     pub(super) r_acc: Option<PhysReg>,
+    pub(super) r_idx4: Option<PhysReg>,
     pub(super) tmp_reserved_mask: u16,
     pub(super) inv_gprs: BTreeMap<NodeId, PhysReg>,
     pub(super) inv_vecs: BTreeMap<NodeId, PhysReg>,
@@ -140,6 +149,8 @@ pub(super) struct LowerPlan {
     pub(super) next_free_vec: u8,
     pub(super) body_eval_order: Vec<NodeId>,
     pub(super) shifted_bufs: Vec<(u8, PhysReg, offset_plan::ShiftedBufSpec)>,
+    pub(super) f32_reduce: Option<(InvariantRef, NodeId)>,
+    pub(super) aos4_loads: BTreeMap<NodeId, (u8, u8)>,
 }
 
 impl LowerPlan {

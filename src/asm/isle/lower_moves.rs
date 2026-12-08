@@ -176,30 +176,61 @@ pub(super) fn compute_region_in_theta(func: &Function) -> Vec<bool> {
     in_theta
 }
 
-impl<'a> GeneralLowerCtx<'a> {
-    fn dedup_and_partition_moves(
-        moves: &[ParallelMove],
-    ) -> Result<(Vec<ParallelMove>, Vec<ParallelMove>), DangerSignal> {
-        let mut dedup: Vec<ParallelMove> = Vec::with_capacity(moves.len());
-        for &m in moves {
-            if let Some(prev) = dedup.iter().find(|p| p.dst == m.dst) {
-                if prev.src == m.src {
-                    continue;
-                }
-                return Err(DangerSignal::MalformedBinary {
-                    detail: format!(
-                        "duplicate destination {:?} in parallel moves (conflicting sources {:?} vs {:?})",
-                        m.dst, prev.src, m.src
-                    ),
-                });
+pub(super) fn dedup_and_partition_moves(
+    moves: &[ParallelMove],
+) -> Result<(Vec<ParallelMove>, Vec<ParallelMove>), DangerSignal> {
+    let mut dedup: Vec<ParallelMove> = Vec::with_capacity(moves.len());
+    for &m in moves {
+        if let Some(prev) = dedup.iter().find(|p| p.dst == m.dst) {
+            if prev.src == m.src {
+                continue;
             }
-            dedup.push(m);
+            return Err(DangerSignal::MalformedBinary {
+                detail: format!(
+                    "duplicate destination {:?} in parallel moves (conflicting sources {:?} vs {:?})",
+                    m.dst, prev.src, m.src
+                ),
+            });
         }
-        Ok(dedup
-            .into_iter()
-            .partition(|m| m.dst.class == RegClass::Gpr && m.src.class == RegClass::Gpr))
+        dedup.push(m);
     }
+    Ok(dedup
+        .into_iter()
+        .partition(|m| m.dst.class == RegClass::Gpr && m.src.class == RegClass::Gpr))
+}
 
+pub(super) fn xor_swap_gpr_steps(gpr_moves: &[ParallelMove]) -> Vec<LoweredMoveStep> {
+    let mut steps = Vec::with_capacity(gpr_moves.len() + 2);
+    let mut pending: Vec<ParallelMove> = gpr_moves
+        .iter()
+        .copied()
+        .filter(|m| m.dst != m.src)
+        .collect();
+    while !pending.is_empty() {
+        if let Some(pos) = pending
+            .iter()
+            .position(|m| pending.iter().all(|other| other.src != m.dst))
+        {
+            let mv = pending.remove(pos);
+            steps.push(LoweredMoveStep::Mov {
+                dst: mv.dst,
+                src: mv.src,
+            });
+            continue;
+        }
+        let first = pending.remove(0);
+        steps.push(LoweredMoveStep::XorSwap(first.dst, first.src));
+        for m in &mut pending {
+            if m.src == first.dst {
+                m.src = first.src;
+            }
+        }
+        pending.retain(|m| m.dst != m.src);
+    }
+    steps
+}
+
+impl<'a> GeneralLowerCtx<'a> {
     pub(super) fn sequentialize_checked_in_scope(
         &mut self,
         in_theta: bool,
@@ -210,7 +241,7 @@ impl<'a> GeneralLowerCtx<'a> {
         if moves.is_empty() {
             return Ok(Vec::new());
         }
-        let (gpr_moves, vec_moves) = Self::dedup_and_partition_moves(moves)?;
+        let (gpr_moves, vec_moves) = dedup_and_partition_moves(moves)?;
         let mut ordered = Vec::with_capacity(moves.len() + 2);
         if !gpr_moves.is_empty() {
             let (s0, s1) = self.spill_scratches();
@@ -239,8 +270,6 @@ impl<'a> GeneralLowerCtx<'a> {
                         src: mv.src,
                     });
                 }
-            } else if !self.allow_stack_scratch {
-                return Err(self.spill_signal());
             } else {
                 let has_alloc = self
                     .func
@@ -248,6 +277,9 @@ impl<'a> GeneralLowerCtx<'a> {
                     .iter()
                     .any(|n| matches!(n.op, Op::Alloc { .. }));
                 if !in_theta && !has_alloc {
+                    if !self.allow_stack_scratch {
+                        return Err(self.spill_signal());
+                    }
                     const SENTINEL: PhysReg = PhysReg::gpr(u8::MAX);
                     let slot = self.alloc_stack_scratch_slot();
                     for mv in sequentialize_parallel_moves(&gpr_moves, SENTINEL) {
@@ -263,32 +295,7 @@ impl<'a> GeneralLowerCtx<'a> {
                         }
                     }
                 } else {
-                    let mut pending: Vec<ParallelMove> = gpr_moves
-                        .iter()
-                        .copied()
-                        .filter(|m| m.dst != m.src)
-                        .collect();
-                    while !pending.is_empty() {
-                        if let Some(pos) = pending
-                            .iter()
-                            .position(|m| pending.iter().all(|other| other.src != m.dst))
-                        {
-                            let mv = pending.remove(pos);
-                            ordered.push(LoweredMoveStep::Mov {
-                                dst: mv.dst,
-                                src: mv.src,
-                            });
-                            continue;
-                        }
-                        let first = pending.remove(0);
-                        ordered.push(LoweredMoveStep::XorSwap(first.dst, first.src));
-                        for m in &mut pending {
-                            if m.src == first.dst {
-                                m.src = first.src;
-                            }
-                        }
-                        pending.retain(|m| m.dst != m.src);
-                    }
+                    ordered.extend(xor_swap_gpr_steps(&gpr_moves));
                 }
             }
         }

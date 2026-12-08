@@ -6,10 +6,12 @@
 pub mod alive_slice;
 pub mod bisim;
 pub mod fuzz_rvsdg;
+pub mod inductive_loop;
 pub mod monoid_fuzz;
 pub mod rvsdg_bv;
 pub(crate) mod sexpr;
 pub mod smt2;
+pub(crate) mod smt2_bv_norm;
 pub mod smt2_fp;
 pub mod smt2_fp_mem;
 pub(crate) mod smt2_prune;

@@ -105,6 +105,7 @@ pub(super) fn emit_simd_loop_chain(
     let mut max_peak_gpr = 0usize;
     let mut max_peak_vec = 0u8;
     let mut last_plan_info = None;
+    let mut last_ret_phys: Option<PhysReg> = None;
     let mut extra_live_gprs: Vec<PhysReg> = Vec::new();
     let mut sh_cursor = 0usize;
 
@@ -162,6 +163,7 @@ pub(super) fn emit_simd_loop_chain(
         cur_blk = next_blk;
         max_peak_gpr = max_peak_gpr.max(usize::from(plan.first_tmp_gpr()?.index));
         max_peak_vec = max_peak_vec.max(peak_vec);
+        last_ret_phys = plan.f32_reduce.map(|_| plan.v_accs[0]).or(plan.r_acc);
         last_plan_info = Some((
             plan.class,
             plan.ymm_lanes as u8,
@@ -182,7 +184,7 @@ pub(super) fn emit_simd_loop_chain(
         let mut live_gprs: Vec<PhysReg> = r_acc.into_iter().collect();
         live_gprs.extend(extra_live_gprs);
         let owner_bindings: Vec<(NodeId, usize, PhysReg)> = acc_slot
-            .zip(r_acc)
+            .zip(last_ret_phys)
             .map(|(slot, r)| (root_owner, slot, r))
             .into_iter()
             .collect();
@@ -200,7 +202,7 @@ pub(super) fn emit_simd_loop_chain(
             &cur_cache,
         )?
     } else {
-        blocks[cur_blk].ret(r_acc.into_iter().collect());
+        blocks[cur_blk].ret(last_ret_phys.into_iter().collect());
         blocks
     };
 
@@ -489,6 +491,34 @@ fn emit_single_loop_blocks(
         );
     }
 
+    if let Some((acc_init, _)) = plan.f32_reduce {
+        match acc_init {
+            InvariantRef::Const(c) => {
+                blocks[b_pre].emit(
+                    LoweredOp::Mov {
+                        dst: plan.v_accs[0],
+                        src: MachineOperand::Imm(c),
+                    },
+                    SelectedClass::Scalar32,
+                    None,
+                );
+            }
+            InvariantRef::RootNode(rn) => {
+                let src_r = *root_cache.get(&rn)?;
+                if src_r.class != RegClass::Vec {
+                    return None;
+                }
+                blocks[b_pre].emit(
+                    LoweredOp::Mov {
+                        dst: plan.v_accs[0],
+                        src: MachineOperand::Reg(src_r),
+                    },
+                    SelectedClass::Scalar32,
+                    None,
+                );
+            }
+        }
+    }
     eval_root_target_masked(
         func,
         &mut blocks[b_pre],
@@ -499,6 +529,13 @@ fn emit_single_loop_blocks(
         &mut prelude_tmp,
         plan.tmp_reserved_mask,
     )?;
+    if let Some(r_idx4) = plan.r_idx4 {
+        if init_target == InvariantRef::Const(0) {
+            blocks[b_pre].mov_i(r_idx4, 0);
+        } else {
+            blocks[b_pre].alu_i(AluKind::Shl, r_idx4, plan.r_idx, 2, ElemTy::U64);
+        }
+    }
     blocks[b_pre].jmp(b_vec_guard);
 
     let vec_miss_target = if let Some(cf) = &cyclic_fast {
@@ -557,8 +594,21 @@ fn emit_single_loop_blocks(
         peak_v: plan.next_free_vec,
     };
     let lane_bytes = (plan.ymm_lanes * usize::from(plan.elem_ty.bytes())) as i32;
-    emit_unrolled_loop_body(env, &mut blocks[b_vec_hdr], lane_bytes, &mut vec_state)?;
+    if plan.f32_reduce.is_some() || !plan.aos4_loads.is_empty() {
+        super::simd_loop::emit_aos4_f32_body(env, &mut blocks[b_vec_hdr], &mut vec_state)?;
+    } else {
+        emit_unrolled_loop_body(env, &mut blocks[b_vec_hdr], lane_bytes, &mut vec_state)?;
+    }
     let mut need_peak_vec = vec_state.peak_v;
+    if let Some(r_idx4) = plan.r_idx4 {
+        blocks[b_vec_hdr].alu_i(
+            AluKind::Add,
+            r_idx4,
+            r_idx4,
+            (plan.unroll_k * 4) as i64,
+            ElemTy::U64,
+        );
+    }
     blocks[b_vec_hdr].alu_i(
         AluKind::Add,
         plan.r_idx,
@@ -693,9 +743,15 @@ fn emit_single_loop_blocks(
     blocks[b_epi_guard].jmp(b_epi_hdr);
 
     emit_scalar_epilogue(func, spec, plan, &mut blocks[b_epi_hdr])?;
+    if let Some(r_idx4) = plan.r_idx4 {
+        blocks[b_epi_hdr].alu_i(AluKind::Add, r_idx4, r_idx4, 4, ElemTy::U64);
+    }
     blocks[b_epi_hdr].alu_i(AluKind::Add, plan.r_idx, plan.r_idx, 1, ElemTy::U64);
     blocks[b_epi_hdr].cbr_r(plan.cmp_kind, plan.r_idx, plan.r_lim, b_epi_hdr);
     blocks[b_epi_hdr].jmp(b_exit);
+    if plan.elem_ty == ElemTy::F32 {
+        blocks[b_exit].push_vzeroupper();
+    }
 
     Some((b_exit, need_peak_vec))
 }
@@ -810,6 +866,10 @@ pub(in crate::asm::isle) fn emit_stride2_stores(
         st_lanes,
     );
     Some(())
+}
+
+pub(in crate::asm::isle) fn op_to_alu_pub(op: &Op) -> Option<(AluKind, NodeId, NodeId)> {
+    op_to_alu(op)
 }
 
 pub(in crate::asm::isle) fn emit_non_load_dag_node(
@@ -989,12 +1049,17 @@ pub(in crate::asm::isle) fn emit_non_load_dag_node(
         }
         Op::Select { cond, t_val, f_val } => {
             if plan.elem_ty == ElemTy::F32 {
-                let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
-                let (va, vb) = (
-                    resolve_vec_operand(spec, plan, lhs, regs)?,
-                    resolve_vec_operand(spec, plan, rhs, regs)?,
-                );
-                blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
+                if let Some((ak, lhs, rhs)) = match_f32_minmax_select(func, nid) {
+                    let (va, vb) = (
+                        resolve_vec_operand(spec, plan, lhs, regs)?,
+                        resolve_vec_operand(spec, plan, rhs, regs)?,
+                    );
+                    blk.valu_r(plan.class, ak, dst, va, vb, plan.elem_ty);
+                } else {
+                    super::simd_loop::emit_f32_cmp_select(
+                        func, spec, plan, blk, dst, nid, false, regs,
+                    )?;
+                }
             } else {
                 let (vc, vt) = (
                     resolve_vec_operand(spec, plan, *cond, regs)?,

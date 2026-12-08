@@ -13,6 +13,7 @@ use crate::tv::smt2::{
 };
 use crate::tv::smt2_fp::{FP32_RNE, FP32_SORT};
 use crate::tv::x86_decode::RmOperand;
+use crate::tv::x86_decode::mem::{concat_le_lanes, extend_to_ymm256};
 
 use super::fp_cse::{define_fp32, resolve_lo32};
 use super::{
@@ -232,6 +233,48 @@ pub fn build_vex_scalar_fma_bv32(
     fp32_to_ieee_bv(&fp_sym)
 }
 
+/// Packed 32-bit float VEX lane operation (`ALU` or `FMA`).
+#[derive(Clone, Copy, Debug)]
+pub enum PackedF32LaneOp {
+    Alu(ScalarFpAlu),
+    Fma(ScalarFpFmaKind),
+}
+
+/// Builds a 256-bit YMM value for a packed `f32x4` (`l == 0`) or `f32x8` (`l != 0`) VEX op.
+pub fn build_vex_packed_f32_ymm(
+    builder: &mut SmtBuilder,
+    tag: &str,
+    op: PackedF32LaneOp,
+    dbv: Option<&str>,
+    lbv: &str,
+    rbv: &str,
+    l: u8,
+) -> String {
+    let total_bits = if l != 0 { 256u16 } else { 128u16 };
+    let num_lanes = usize::from(total_bits / 32);
+    let mut lanes = Vec::with_capacity(num_lanes);
+    for lane in 0..num_lanes {
+        let lo = (lane as u16) * 32;
+        let hi = lo + 31;
+        let l32 = builder.normalize_term(&extract(hi, lo, lbv), Some(32));
+        let r32 = builder.normalize_term(&extract(hi, lo, rbv), Some(32));
+        let lane_tag = format!("{tag}_l{lane}");
+        let res32 = match op {
+            PackedF32LaneOp::Alu(alu) => {
+                build_vex_scalar_alu_bv32(builder, &lane_tag, alu, &l32, &r32)
+            }
+            PackedF32LaneOp::Fma(kind) => {
+                let d32 = builder.normalize_term(&extract(hi, lo, dbv.unwrap_or(lbv)), Some(32));
+                build_vex_scalar_fma_bv32(builder, &lane_tag, kind, &d32, &l32, &r32)
+            }
+        };
+        lanes.push(res32);
+    }
+    let packed = concat_le_lanes(&lanes);
+    let ymm = extend_to_ymm256(&packed, total_bits);
+    builder.define_bv(tag, 256, &ymm)
+}
+
 /// Builds `(zf, cf)` for `vucomiss` / `vcomiss` (`pf == zf && cf == nan`).
 pub fn build_vucomiss_flags(
     builder: &mut SmtBuilder,
@@ -434,11 +477,29 @@ impl Z3SessionIo {
         })
     }
 
+    pub(crate) fn kill_and_wait(&mut self) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub(crate) fn exec(
         &mut self,
         script: &str,
         reset: bool,
         done_marker: &str,
+    ) -> Result<String, TvError> {
+        self.exec_with_wall(script, reset, done_marker, None, true)
+    }
+
+    pub(crate) fn exec_with_wall(
+        &mut self,
+        script: &str,
+        reset: bool,
+        done_marker: &str,
+        wall_override_ms: Option<u64>,
+        respawn_on_timeout: bool,
     ) -> Result<String, TvError> {
         if reset && self.queries > 0 {
             self.active_timeout_ms = None;
@@ -456,10 +517,11 @@ impl Z3SessionIo {
         .map(|ms| format!("(set-option :timeout {ms})\n"));
         let had_prior_state = !reset && self.queries > 0;
         self.queries += 1;
-        let wall_ms = self
-            .active_timeout_ms
-            .map(|ms| u64::from(ms).saturating_mul(4).saturating_add(5_000))
-            .unwrap_or(30_000);
+        let wall_ms = wall_override_ms.unwrap_or_else(|| {
+            self.active_timeout_ms
+                .map(|ms| u64::from(ms).saturating_mul(4).saturating_add(5_000))
+                .unwrap_or(30_000)
+        });
         let mut stdin = self
             .stdin
             .take()
@@ -532,6 +594,9 @@ impl Z3SessionIo {
         });
         if let Some(res) = io_res {
             return res;
+        }
+        if !respawn_on_timeout {
+            return Err(TvError::Z3Protocol("Z3 session query timed out".to_owned()));
         }
         let (nc, ni, no) = spawn_z3_child(&self.z3_bin)?;
         self.child = nc;

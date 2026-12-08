@@ -6,6 +6,7 @@
 
 pub mod scc_contract;
 pub mod slices;
+pub mod summary;
 pub mod width_prefilter;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +24,10 @@ pub use scc_contract::{
     summarize_dag_callee_with_env, summarize_pure_dag_callee, verify_pure_dag_scc_compositional,
 };
 pub use slices::encode_alive_function;
+pub use summary::{
+    CalleeSummary, SccModuleSummary, TarjanScc, summarize_scc_module, tarjan_scc_condensation,
+    verify_scc_with_summaries,
+};
 pub use width_prefilter::{
     DEFAULT_PREFILTER_TIMEOUT_MS, PREFILTER_WIDTH_BITS, PrefilterVerdict, WidthEligibility,
     active_bits_for, can_soundly_shrink_width, cast_at_carrier, check_w8_eligibility,
@@ -526,12 +531,8 @@ pub fn check_refinement_at_width(
         }
     }
 
-    let raw = if carrier_bits == 8 && queries.len() > 1 {
-        builder.assert(&smt_or(&queries));
-        builder.check_sat_with_z3(cfg.z3_path.as_deref(), timeout_ms)?
-    } else {
-        builder.check_sat_slices_with_z3(cfg.z3_path.as_deref(), timeout_ms, &queries)?
-    };
+    let raw =
+        summary::run_nonvacuous_pool_slices(&builder, &queries, carrier_bits, timeout_ms, cfg)?;
     let tag_slice = explicit_slice.unwrap_or_else(|| infer_slice(src, tgt));
     if let Some(model) = enforce_fail_closed(raw, tag_slice, stage)? {
         return Ok(SliceOutcome::Counterexample {

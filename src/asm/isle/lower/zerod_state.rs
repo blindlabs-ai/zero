@@ -25,6 +25,8 @@ use super::types::{GeneralLowerCtx, class_for_elem};
 pub(in super::super) enum ValLoc {
     Imm(i64),
     Gpr(PhysReg),
+    Alias(PhysReg),
+    BufGpr(PhysReg),
     Vec(PhysReg),
     Slot(u16),
 }
@@ -92,9 +94,14 @@ impl<'a> ZeroDState<'a> {
     }
 
     #[inline]
+    pub(super) fn loc_of(&self, nid: NodeId) -> Option<ValLoc> {
+        self.locs.get(nid).copied().flatten()
+    }
+
+    #[inline]
     pub(super) fn resolve_gpr(&self, nid: NodeId) -> Option<PhysReg> {
-        match self.locs.get(nid).copied().flatten() {
-            Some(ValLoc::Gpr(r)) => Some(r),
+        match self.loc_of(nid) {
+            Some(ValLoc::Gpr(r) | ValLoc::Alias(r) | ValLoc::BufGpr(r)) => Some(r),
             Some(ValLoc::Vec(_) | ValLoc::Imm(_) | ValLoc::Slot(_)) => None,
             None => resolve_node_gpr(self.func, &self.work_map, &self.aliases, nid),
         }
@@ -236,6 +243,8 @@ impl<'a> ZeroDState<'a> {
             if node_writes_gpr(&self.func.nodes[nid]) {
                 self.written_masks[rid] |= 1u32 << ng;
             }
+        } else if new_r.class == RegClass::Vec {
+            self.locs[nid] = Some(ValLoc::Vec(new_r));
         }
     }
 
@@ -285,11 +294,8 @@ impl<'a> ZeroDState<'a> {
             (!work_map.stack_slots.is_empty() || needs_two_host_scratches) && s1_init.is_some(),
         );
 
-        let saved_assignments = if require_scratches.0 || require_scratches.1 {
-            Some(work_map.assignments.clone())
-        } else {
-            None
-        };
+        let track_removed = require_scratches.0 || require_scratches.1;
+        let mut removed_assignments: Vec<(NodeId, PhysReg)> = Vec::new();
         for (nid, node) in func.nodes.iter().enumerate() {
             if work_map.stack_slots.contains_key(&nid) || is_root_arg(func, nid) {
                 continue;
@@ -298,17 +304,21 @@ impl<'a> ZeroDState<'a> {
             let is_dead_discharged_bc = matches!(node.op, Op::BoundsCheck { .. })
                 && is_discharged(safety, node.region, nid, true)
                 && use_counts.get(nid).copied().unwrap_or(1) == 0;
-            if (is_const && !work_map.hoisted_consts.iter().any(|&(h, _, _)| h == nid))
-                || is_dead_discharged_bc
+            if ((is_const && !work_map.hoisted_consts.iter().any(|&(h, _, _)| h == nid))
+                || is_dead_discharged_bc)
+                && let Some(prev_r) = work_map.assignments.remove(&nid)
+                && track_removed
             {
-                work_map.assignments.remove(&nid);
+                removed_assignments.push((nid, prev_r));
             }
         }
-        if let Some(prev) = saved_assignments {
+        if track_removed && !removed_assignments.is_empty() {
             let (s0, s1) =
                 GeneralLowerCtx::compute_spill_scratches(func, profile, &work_map, &aliases);
             if (require_scratches.0 && s0.is_none()) || (require_scratches.1 && s1.is_none()) {
-                work_map.assignments = prev;
+                for (nid, prev_r) in removed_assignments {
+                    work_map.assignments.insert(nid, prev_r);
+                }
             }
         }
 
@@ -369,12 +379,17 @@ impl<'a> ZeroDState<'a> {
             if let Op::BufPtr(buf) = node.op
                 && let Some(&r) = work_map.buf_regs.get(&buf)
             {
-                locs[nid] = Some(ValLoc::Gpr(r));
+                locs[nid] = Some(ValLoc::BufGpr(r));
             } else if let Op::SliceLen(buf) = node.op
                 && locs[nid].is_none()
                 && let Some(&r) = work_map.buf_len_regs.get(&buf)
             {
-                locs[nid] = Some(ValLoc::Gpr(r));
+                locs[nid] = Some(ValLoc::BufGpr(r));
+            }
+        }
+        for &(nid, _, hr) in &work_map.hoisted_consts {
+            if nid < locs.len() && hr.class == RegClass::Gpr {
+                locs[nid] = Some(ValLoc::BufGpr(hr));
             }
         }
         for (&nid, &r) in &work_map.assignments {
@@ -396,7 +411,7 @@ impl<'a> ZeroDState<'a> {
         }
         for (&nid, &r) in &aliases {
             if r.class == RegClass::Gpr {
-                locs[nid] = Some(ValLoc::Gpr(r));
+                locs[nid] = Some(ValLoc::Alias(r));
                 let g = usize::from(r.index);
                 if g < max_gprs {
                     global_gpr_counts[g] += 1;
@@ -440,19 +455,34 @@ impl<'a> ZeroDState<'a> {
                 if mask == 0 {
                     continue;
                 }
-                let mut stack: Vec<RegionId> = match &func.nodes[cid].op {
-                    Op::Gamma { branches, .. } => branches.clone(),
-                    Op::Theta { body, .. } => vec![*body],
-                    _ => Vec::new(),
-                };
-                while let Some(cr) = stack.pop() {
-                    root_len_live_across_mask[cr] |= mask;
-                    for &(_, sub_cid) in &child_ops[cr] {
-                        match &func.nodes[sub_cid].op {
-                            Op::Gamma { branches, .. } => stack.extend(branches.iter().copied()),
-                            Op::Theta { body, .. } => stack.push(*body),
-                            _ => {}
+                match &func.nodes[cid].op {
+                    Op::Gamma { branches, .. } => {
+                        for &br in branches {
+                            root_len_live_across_mask[br] |= mask;
                         }
+                    }
+                    Op::Theta { body, .. } => {
+                        root_len_live_across_mask[*body] |= mask;
+                    }
+                    _ => {}
+                }
+            }
+            for &rid in &region_pre_order {
+                let mask = root_len_live_across_mask[rid];
+                if mask == 0 {
+                    continue;
+                }
+                for &(_, sub_cid) in &child_ops[rid] {
+                    match &func.nodes[sub_cid].op {
+                        Op::Gamma { branches, .. } => {
+                            for &br in branches {
+                                root_len_live_across_mask[br] |= mask;
+                            }
+                        }
+                        Op::Theta { body, .. } => {
+                            root_len_live_across_mask[*body] |= mask;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -602,7 +632,7 @@ impl<'a> ZeroDState<'a> {
         if node_writes_gpr(&self.func.nodes[nid]) {
             let reg = &self.func.regions[rid];
             for &arg_id in &reg.arguments {
-                if self.aliases.get(&arg_id) == Some(&target) {
+                if matches!(self.loc_of(arg_id), Some(ValLoc::Alias(r)) if r == target) {
                     if matches!(reg.kind, RegionKind::ThetaBody { .. }) {
                         return false;
                     }

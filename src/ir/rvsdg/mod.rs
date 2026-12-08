@@ -570,6 +570,11 @@ pub struct Function {
     pub nodes: Vec<Node>,
 }
 
+enum ValidateStep {
+    Enter(RegionId),
+    Exit(usize),
+}
+
 impl Function {
     /// Creates a new function with an empty `Root` region (`RegionId = 0`).
     #[must_use]
@@ -757,100 +762,108 @@ impl Function {
 
     fn validate_region(
         &self,
-        region_id: RegionId,
+        root_region_id: RegionId,
         visible: &mut [bool],
         ops: &mut Vec<NodeId>,
         undo_stack: &mut Vec<NodeId>,
     ) -> Result<(), DangerSignal> {
-        let region = self
-            .regions
-            .get(region_id)
-            .ok_or_else(|| DangerSignal::MalformedBinary {
-                detail: format!("invalid region {region_id}"),
-            })?;
-        let mark = undo_stack.len();
-        for (expected_idx, &arg_id) in region.arguments.iter().enumerate() {
-            let node = self
-                .nodes
-                .get(arg_id)
-                .ok_or_else(|| DangerSignal::MalformedBinary {
-                    detail: format!("invalid arg node {arg_id}"),
-                })?;
-            match node.op {
-                Op::RegionArg { region: r, index } if r == region_id && index == expected_idx => {}
-                _ => {
-                    return Err(DangerSignal::MalformedBinary {
-                        detail: format!(
-                            "node {arg_id} is not RegionArg({region_id}, {expected_idx})"
-                        ),
-                    });
+        let mut work = vec![ValidateStep::Enter(root_region_id)];
+        while let Some(step) = work.pop() {
+            match step {
+                ValidateStep::Exit(mark) => {
+                    for &id in &undo_stack[mark..] {
+                        visible[id] = false;
+                    }
+                    undo_stack.truncate(mark);
+                }
+                ValidateStep::Enter(region_id) => {
+                    let region = self.regions.get(region_id).ok_or_else(|| {
+                        DangerSignal::MalformedBinary {
+                            detail: format!("invalid region {region_id}"),
+                        }
+                    })?;
+                    let mark = undo_stack.len();
+                    for (expected_idx, &arg_id) in region.arguments.iter().enumerate() {
+                        let node = self.nodes.get(arg_id).ok_or_else(|| {
+                            DangerSignal::MalformedBinary {
+                                detail: format!("invalid arg node {arg_id}"),
+                            }
+                        })?;
+                        match node.op {
+                            Op::RegionArg { region: r, index }
+                                if r == region_id && index == expected_idx => {}
+                            _ => {
+                                return Err(DangerSignal::MalformedBinary {
+                                    detail: format!(
+                                        "node {arg_id} is not RegionArg({region_id}, {expected_idx})"
+                                    ),
+                                });
+                            }
+                        }
+                        if visible[arg_id] {
+                            return Err(DangerSignal::MalformedBinary {
+                                detail: format!("duplicate arg node {arg_id}"),
+                            });
+                        }
+                        visible[arg_id] = true;
+                        undo_stack.push(arg_id);
+                    }
+
+                    let child_start = work.len();
+                    work.push(ValidateStep::Exit(mark));
+                    for &node_id in &region.nodes {
+                        let node = self.nodes.get(node_id).ok_or_else(|| {
+                            DangerSignal::MalformedBinary {
+                                detail: format!("invalid node {node_id}"),
+                            }
+                        })?;
+                        if node.region != region_id {
+                            return Err(DangerSignal::MalformedBinary {
+                                detail: format!(
+                                    "node {node_id} claims region {}, placed in {region_id}",
+                                    node.region
+                                ),
+                            });
+                        }
+                        ops.clear();
+                        node.op.operands(ops);
+                        for &op_id in ops.iter() {
+                            if !visible.get(op_id).copied().unwrap_or(false) {
+                                return Err(DangerSignal::TcbRefinementFailure {
+                                    node: node_id,
+                                    detail: format!("operand {op_id} not in lexical scope"),
+                                });
+                            }
+                        }
+                        self.validate_node_op(node, &mut work)?;
+                        if visible[node_id] {
+                            return Err(DangerSignal::MalformedBinary {
+                                detail: format!("duplicate node {node_id} in region {region_id}"),
+                            });
+                        }
+                        visible[node_id] = true;
+                        undo_stack.push(node_id);
+                    }
+                    for &res_id in &region.results {
+                        if !visible.get(res_id).copied().unwrap_or(false) {
+                            return Err(DangerSignal::TcbRefinementFailure {
+                                node: res_id,
+                                detail: format!("region {region_id} result {res_id} out of scope"),
+                            });
+                        }
+                    }
+                    // Preserve DFS visit order: Exit runs after all children of this region.
+                    work[child_start + 1..].reverse();
                 }
             }
-            if visible[arg_id] {
-                return Err(DangerSignal::MalformedBinary {
-                    detail: format!("duplicate arg node {arg_id}"),
-                });
-            }
-            visible[arg_id] = true;
-            undo_stack.push(arg_id);
         }
-
-        for &node_id in &region.nodes {
-            let node = self
-                .nodes
-                .get(node_id)
-                .ok_or_else(|| DangerSignal::MalformedBinary {
-                    detail: format!("invalid node {node_id}"),
-                })?;
-            if node.region != region_id {
-                return Err(DangerSignal::MalformedBinary {
-                    detail: format!(
-                        "node {node_id} claims region {}, placed in {region_id}",
-                        node.region
-                    ),
-                });
-            }
-            ops.clear();
-            node.op.operands(ops);
-            for &op_id in ops.iter() {
-                if !visible.get(op_id).copied().unwrap_or(false) {
-                    return Err(DangerSignal::TcbRefinementFailure {
-                        node: node_id,
-                        detail: format!("operand {op_id} not in lexical scope"),
-                    });
-                }
-            }
-            self.validate_node_op(node, visible, ops, undo_stack)?;
-            if visible[node_id] {
-                return Err(DangerSignal::MalformedBinary {
-                    detail: format!("duplicate node {node_id} in region {region_id}"),
-                });
-            }
-            visible[node_id] = true;
-            undo_stack.push(node_id);
-        }
-
-        for &res_id in &region.results {
-            if !visible.get(res_id).copied().unwrap_or(false) {
-                return Err(DangerSignal::TcbRefinementFailure {
-                    node: res_id,
-                    detail: format!("region {region_id} result {res_id} out of scope"),
-                });
-            }
-        }
-        for &id in &undo_stack[mark..] {
-            visible[id] = false;
-        }
-        undo_stack.truncate(mark);
         Ok(())
     }
 
     fn validate_node_op(
         &self,
         node: &Node,
-        visible: &mut [bool],
-        ops: &mut Vec<NodeId>,
-        undo_stack: &mut Vec<NodeId>,
+        work: &mut Vec<ValidateStep>,
     ) -> Result<(), DangerSignal> {
         match &node.op {
             Op::Gamma {
@@ -878,7 +891,7 @@ impl Function {
                             detail: format!("gamma {} branch {br} arity mismatch", node.id),
                         });
                     }
-                    self.validate_region(br, visible, ops, undo_stack)?;
+                    work.push(ValidateStep::Enter(br));
                 }
             }
             Op::Theta {
@@ -900,7 +913,7 @@ impl Function {
                         detail: format!("theta {} loop-state arity mismatch", node.id),
                     });
                 }
-                self.validate_region(*body, visible, ops, undo_stack)?;
+                work.push(ValidateStep::Enter(*body));
             }
             Op::Project { owner, index } => {
                 let owner_node =

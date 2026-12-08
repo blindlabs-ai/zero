@@ -41,7 +41,14 @@ pub struct LanePackResult {
 }
 
 pub(super) fn is_scalar_ty(ty: ElemTy) -> bool {
-    matches!(ty, ElemTy::U32 | ElemTy::I32 | ElemTy::U64 | ElemTy::I64)
+    !matches!(ty, ElemTy::F32 | ElemTy::Ptr | ElemTy::MemToken)
+}
+
+pub(super) fn vec_elem_ty(ty: ElemTy) -> ElemTy {
+    match ty {
+        ElemTy::U64 | ElemTy::I64 | ElemTy::U32 | ElemTy::I32 => ty,
+        _ => ElemTy::U32,
+    }
 }
 
 pub(super) fn is_imm32(c: i64) -> bool {
@@ -95,6 +102,26 @@ pub(super) fn splice_nodes(
     }
 }
 
+pub(super) fn mk_bcast_scalar(
+    func: &mut Function,
+    r: RegionId,
+    orig_ty: ElemTy,
+    val: NodeId,
+    inserted: &mut Vec<NodeId>,
+) -> NodeId {
+    let vty = vec_elem_ty(orig_ty);
+    if vty != orig_ty {
+        let w = mk_cast(func, r, vty, val);
+        let b = mk_bcast(func, r, vty, w);
+        inserted.extend([w, b]);
+        b
+    } else {
+        let b = mk_bcast(func, r, vty, val);
+        inserted.push(b);
+        b
+    }
+}
+
 pub(super) fn emit_vec_unpack(
     func: &mut Function,
     region: RegionId,
@@ -102,11 +129,14 @@ pub(super) fn emit_vec_unpack(
     ty: ElemTy,
     inserted: &mut Vec<NodeId>,
 ) -> NodeId {
-    if ty == ElemTy::I32 {
+    if matches!(
+        ty,
+        ElemTy::I32 | ElemTy::U8 | ElemTy::I8 | ElemTy::U16 | ElemTy::I16 | ElemTy::Bool
+    ) {
         let u32_tmp = mk_cast(func, region, ElemTy::U32, vec_id);
-        let i32_val = mk_cast(func, region, ElemTy::I32, u32_tmp);
-        inserted.extend([u32_tmp, i32_val]);
-        i32_val
+        let out_val = mk_cast(func, region, ty, u32_tmp);
+        inserted.extend([u32_tmp, out_val]);
+        out_val
     } else {
         let id = mk_cast(func, region, ty, vec_id);
         inserted.push(id);
@@ -340,18 +370,22 @@ pub(super) fn offload_nodes_in_region(
     let mut ops = Vec::new();
     let ordered: Vec<NodeId> = if min_span > 0 {
         let mut pos_of = BTreeMap::new();
+        for &arg_id in &func.regions[region].arguments {
+            pos_of.insert(arg_id, 0);
+        }
         for (idx, &nid) in func.regions[region].nodes.iter().enumerate() {
-            pos_of.insert(nid, idx);
+            pos_of.insert(nid, idx + 1);
         }
         let mut last_use: BTreeMap<NodeId, usize> = BTreeMap::new();
         for (idx, &u) in func.regions[region].nodes.iter().enumerate() {
+            let use_pos = idx + 1;
             ops.clear();
             func.nodes[u].op.operands(&mut ops);
             for &op_id in &ops {
                 last_use
                     .entry(op_id)
-                    .and_modify(|e| *e = (*e).max(idx))
-                    .or_insert(idx);
+                    .and_modify(|e| *e = (*e).max(use_pos))
+                    .or_insert(use_pos);
             }
         }
         let mut ranked: Vec<(usize, NodeId)> = candidates
@@ -378,6 +412,7 @@ pub(super) fn offload_nodes_in_region(
         if is_prot(protected_nodes, nid)
             || guards.contains(&nid)
             || !is_scalar_ty(ty)
+            || matches!(ty, ElemTy::Bool)
             || node_reg_class(func, nid) == Some(RegClass::Vec)
             || matches!(
                 func.nodes[nid].op,
@@ -387,26 +422,57 @@ pub(super) fn offload_nodes_in_region(
                     | Op::Broadcast { .. }
                     | Op::Gamma { .. }
                     | Op::Theta { .. }
+                    | Op::HostEffect { .. }
             )
         {
             continue;
         }
         let mut bad_user = func.regions[region].results.contains(&nid);
+        let mut gamma_users = Vec::new();
+        let mut child_capture_regions = Vec::new();
         if !bad_user && child_regions.len() > 1 {
             for &cr in &child_regions[1..] {
-                for &u in &func.regions[cr].nodes {
-                    ops.clear();
-                    func.nodes[u].op.operands(&mut ops);
-                    if ops.contains(&nid) {
+                if matches!(func.regions[cr].kind, RegionKind::ThetaBody { .. }) {
+                    for &u in &func.regions[cr].nodes {
+                        ops.clear();
+                        func.nodes[u].op.operands(&mut ops);
+                        if ops.contains(&nid) {
+                            bad_user = true;
+                            break;
+                        }
+                    }
+                    if bad_user || func.regions[cr].results.contains(&nid) {
                         bad_user = true;
                         break;
                     }
+                    continue;
                 }
-                if bad_user || func.regions[cr].results.contains(&nid) {
-                    bad_user = true;
-                    break;
+                let mut used_in_cr = func.regions[cr].results.contains(&nid);
+                if !used_in_cr {
+                    for &u in &func.regions[cr].nodes {
+                        ops.clear();
+                        func.nodes[u].op.operands(&mut ops);
+                        if ops.contains(&nid) {
+                            used_in_cr = true;
+                            break;
+                        }
+                    }
+                }
+                if used_in_cr {
+                    child_capture_regions.push(cr);
                 }
             }
+        }
+        if !bad_user
+            && !child_capture_regions.is_empty()
+            && !remap::can_remap_capture_in_subtree(
+                func,
+                &child_capture_regions,
+                nid,
+                protected_nodes,
+            )
+        {
+            bad_user = true;
         }
         let mut users = Vec::new();
         if !bad_user {
@@ -419,36 +485,113 @@ pub(super) fn offload_nodes_in_region(
                 if !ops.contains(&nid) {
                     continue;
                 }
-                if is_prot(protected_nodes, u)
-                    || is_guarded_use(func, &guards, u, nid)
-                    || matches!(
-                        func.nodes[u].op,
-                        Op::Gamma { .. }
-                            | Op::Theta { .. }
-                            | Op::Broadcast { .. }
-                            | Op::Project { .. }
-                    )
-                {
+                if is_prot(protected_nodes, u) || is_guarded_use(func, &guards, u, nid) {
                     bad_user = true;
                     break;
                 }
-                users.push(u);
+                match &func.nodes[u].op {
+                    Op::Gamma {
+                        pred,
+                        inputs,
+                        branches,
+                        ..
+                    } if *pred != nid && !branches.is_empty() && branches.len() <= 4 => {
+                        let mut ok = true;
+                        for (slot, &in_id) in inputs.iter().enumerate() {
+                            if in_id == nid {
+                                for &br in branches {
+                                    if let Some(&barg) = func.regions[br].arguments.get(slot)
+                                        && !remap::can_unpack_in_region(
+                                            func,
+                                            br,
+                                            barg,
+                                            protected_nodes,
+                                        )
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
+                        if !ok {
+                            bad_user = true;
+                            break;
+                        }
+                        gamma_users.push(u);
+                    }
+                    Op::Gamma { .. }
+                    | Op::Theta { .. }
+                    | Op::Broadcast { .. }
+                    | Op::Project { .. }
+                    | Op::HostEffect { .. } => {
+                        bad_user = true;
+                        break;
+                    }
+                    _ => users.push(u),
+                }
             }
         }
-        if bad_user || users.is_empty() {
+        if bad_user
+            || (users.is_empty() && gamma_users.is_empty() && child_capture_regions.is_empty())
+        {
             continue;
         }
-        let b_id = mk_bcast(func, region, ty, nid);
+        let mut b_ins = Vec::new();
+        let b_id = mk_bcast_scalar(func, region, ty, nid, &mut b_ins);
         if func.regions[region].nodes.contains(&nid) {
-            splice_nodes(&mut func.regions[region].nodes, nid, &[b_id], true);
-        } else {
-            splice_nodes(&mut func.regions[region].nodes, users[0], &[b_id], false);
+            splice_nodes(&mut func.regions[region].nodes, nid, &b_ins, true);
+        } else if let Some(&first_nid) = func.regions[region].nodes.first() {
+            splice_nodes(&mut func.regions[region].nodes, first_nid, &b_ins, false);
         }
         for u in users {
             let mut inserted = Vec::new();
             let dec = emit_vec_unpack(func, region, b_id, ty, &mut inserted);
             splice_nodes(&mut func.regions[region].nodes, u, &inserted, false);
             remap_op_ids(&mut func.nodes[u].op, |id| if id == nid { dec } else { id });
+        }
+        for g_nid in gamma_users {
+            if let Op::Gamma {
+                pred,
+                mut inputs,
+                branches,
+                output_tys,
+            } = func.nodes[g_nid].op.clone()
+            {
+                let mut slots = Vec::new();
+                for (slot, in_id) in inputs.iter_mut().enumerate() {
+                    if *in_id == nid {
+                        *in_id = b_id;
+                        slots.push(slot);
+                    }
+                }
+                func.nodes[g_nid].op = Op::Gamma {
+                    pred,
+                    inputs,
+                    branches: branches.clone(),
+                    output_tys,
+                };
+                for slot in slots {
+                    for &br in &branches {
+                        if let Some(&barg) = func.regions[br].arguments.get(slot) {
+                            remap::unpack_vec_consumers(func, br, barg, ty, protected_nodes);
+                        }
+                    }
+                }
+            }
+        }
+        if !child_capture_regions.is_empty() {
+            remap::remap_capture_in_subtree(
+                func,
+                &child_capture_regions,
+                nid,
+                b_id,
+                ty,
+                protected_nodes,
+            );
         }
         cur_vecs += 1;
         offloaded += 1;

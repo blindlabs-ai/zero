@@ -3,15 +3,16 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AluKind, CmpKind, ElemTy, Function, MachineOperand, NodeId, Op, PhysReg, SafetyWitness,
+    AluKind, CmpKind, ElemTy, Function, MachineOperand, NodeId, Op, PhysReg, RegClass,
+    SafetyWitness,
 };
 use crate::monoid::is_pure_passthrough;
 
 use super::lower::class_for_elem;
 use super::patterns::{LoweredBlock, LoweredOp, SelectedClass, UnaryKind, node_domain, op_to_alu};
 use super::simd_loop::{
-    CountedLoopSpec, InvariantRef, LoopEmitCtx, LoopKind, LowerPlan, MAX_SAFE_GPR, MAX_SAFE_VEC,
-    alloc_free_gpr, match_f32_minmax_select,
+    ChunkAlloc, CountedLoopSpec, InvariantRef, LoopEmitCtx, LoopKind, LowerPlan, MAX_SAFE_GPR,
+    VecChunkState, alloc_free_gpr, emit_f32_cmp_select, match_f32_minmax_select,
 };
 
 fn compute_scalar_last_use(
@@ -403,15 +404,15 @@ fn emit_f32_scalar_epilogue(
     plan: &LowerPlan,
     blk: &mut LoweredBlock,
 ) -> Option<()> {
-    let (mut regs, mut next_v) = (BTreeMap::new(), plan.next_free_vec);
-    let mut alloc_v = || -> Option<PhysReg> {
-        if next_v >= MAX_SAFE_VEC {
-            return None;
-        }
-        let r = PhysReg::vec(next_v);
-        next_v += 1;
-        Some(r)
+    if plan.f32_reduce.is_some() || !plan.aos4_loads.is_empty() {
+        return super::simd_loop::emit_f32_pooled_scalar_epilogue(func, spec, plan, blk);
+    }
+    let mut regs = BTreeMap::new();
+    let mut vstate = VecChunkState {
+        next_v: plan.next_free_vec,
+        peak_v: plan.next_free_vec,
     };
+    let mut alloc = ChunkAlloc::Linear(&mut vstate);
     let resolve_v = |id: NodeId, regs: &BTreeMap<NodeId, PhysReg>| -> Option<PhysReg> {
         regs.get(&id)
             .or_else(|| plan.inv_vecs.get(&id))
@@ -432,7 +433,7 @@ fn emit_f32_scalar_epilogue(
 
     for &nid in &spec.body_eval_order {
         let node = &func.nodes[nid];
-        let dst = alloc_v()?;
+        let dst = alloc.alloc()?;
         match &node.op {
             Op::Load { buf, .. } => {
                 let extra = spec.load_byte_offsets.get(&nid).copied().unwrap_or(0);
@@ -497,17 +498,20 @@ fn emit_f32_scalar_epilogue(
                 );
             }
             Op::Select { .. } => {
-                let (ak, lhs, rhs) = match_f32_minmax_select(func, nid)?;
-                let (va, vb) = (resolve_v(lhs, &regs)?, resolve_v(rhs, &regs)?);
-                blk.push_alu(
-                    SelectedClass::Scalar32,
-                    ak,
-                    dst,
-                    va,
-                    MachineOperand::Reg(vb),
-                    ElemTy::F32,
-                    32,
-                );
+                if let Some((ak, lhs, rhs)) = match_f32_minmax_select(func, nid) {
+                    let (va, vb) = (resolve_v(lhs, &regs)?, resolve_v(rhs, &regs)?);
+                    blk.push_alu(
+                        SelectedClass::Scalar32,
+                        ak,
+                        dst,
+                        va,
+                        MachineOperand::Reg(vb),
+                        ElemTy::F32,
+                        32,
+                    );
+                } else {
+                    emit_f32_cmp_select(func, spec, plan, blk, dst, nid, true, &regs)?;
+                }
             }
             _ => return None,
         }
@@ -584,6 +588,7 @@ pub(super) fn eval_root_target_masked(
             let r = ensure_root_gpr(func, blk, *idx, cache, aliases, next_tmp, reserved_mask)?;
             if r != dst {
                 blk.mov_r(dst, r);
+                cache.retain(|_, &mut cr| cr != dst);
             }
             cache.insert(nid, dst);
             return Some(());
@@ -648,6 +653,7 @@ pub(super) fn eval_root_target_masked(
             let r = ensure_root_gpr(func, blk, aliased, cache, aliases, next_tmp, reserved_mask)?;
             if r != dst {
                 blk.mov_r(dst, r);
+                cache.retain(|_, &mut cr| cr != dst);
             }
             cache.insert(nid, dst);
             return Some(());
@@ -664,20 +670,41 @@ pub(super) fn eval_root_target_masked(
         | Op::Min(..)
         | Op::Max(..) => {
             let (ak, a, b) = op_to_alu(&node.op)?;
-            let ra = ensure_root_gpr(func, blk, a, cache, aliases, next_tmp, reserved_mask)?;
-            let rb = match func.nodes[b].op {
-                Op::ConstInt(c) => MachineOperand::Imm(c),
-                _ => MachineOperand::Reg(ensure_root_gpr(
+            let saved_tmp = *next_tmp;
+            let child_mask = if dst.class == RegClass::Gpr && dst.index < 16 {
+                reserved_mask | (1u16 << dst.index)
+            } else {
+                reserved_mask
+            };
+            let ra = if let Some(&r) = cache.get(&a) {
+                r
+            } else {
+                eval_root_target_masked(
                     func,
                     blk,
-                    b,
+                    InvariantRef::RootNode(a),
+                    dst,
                     cache,
                     aliases,
                     next_tmp,
-                    reserved_mask,
+                    child_mask,
+                )?;
+                dst
+            };
+            let rb = match func.nodes[b].op {
+                Op::ConstInt(c) => MachineOperand::Imm(c),
+                _ => MachineOperand::Reg(ensure_root_gpr(
+                    func, blk, b, cache, aliases, next_tmp, child_mask,
                 )?),
             };
             blk.push_alu(class_for_elem(node.ty), ak, dst, ra, rb, node.ty, 64);
+            *next_tmp = saved_tmp;
+            cache.retain(|_, &mut r| {
+                r != dst
+                    && (r.class != RegClass::Gpr
+                        || r.index < saved_tmp
+                        || (r.index < 16 && (reserved_mask & (1u16 << r.index)) != 0))
+            });
         }
         Op::BitNot(a) => {
             let src = ensure_root_gpr(func, blk, *a, cache, aliases, next_tmp, reserved_mask)?;
@@ -708,6 +735,7 @@ pub(super) fn eval_root_target_masked(
         }
         _ => return None,
     }
+    cache.retain(|_, &mut r| r != dst);
     cache.insert(nid, dst);
     Some(())
 }
@@ -806,6 +834,8 @@ pub(super) fn match_cyclic_fast_info(
     let (func, spec, plan) = (env.func, env.spec, env.plan);
     if normalize_idx
         || !plan.shifted_bufs.is_empty()
+        || plan.f32_reduce.is_some()
+        || !plan.aos4_loads.is_empty()
         || spec.dual_trip.is_some()
         || plan.i_init != InvariantRef::Const(0)
         || plan.cmp_kind != CmpKind::Ult

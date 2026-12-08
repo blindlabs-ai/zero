@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    AluKind, BufAccess, CmpKind, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, Region,
+    AluKind, BufAccess, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, Region,
 };
 
 pub(super) use super::empty_guard::{
@@ -44,22 +44,7 @@ pub(super) fn unwrap_bounds_and_int_cast(func: &Function, mut nid: NodeId) -> No
 }
 
 fn is_mul2_of_iv(func: &Function, nid: NodeId, tb_i: NodeId) -> bool {
-    let u = unwrap_bounds_and_int_cast(func, nid);
-    match func.nodes[u].op {
-        Op::Shl(a, b) => {
-            unwrap_bounds_and_int_cast(func, a) == tb_i && const_int_val(func, b) == Some(1)
-        }
-        Op::Mul(a, b) => {
-            (unwrap_bounds_and_int_cast(func, a) == tb_i && const_int_val(func, b) == Some(2))
-                || (unwrap_bounds_and_int_cast(func, b) == tb_i
-                    && const_int_val(func, a) == Some(2))
-        }
-        Op::Add(a, b) => {
-            unwrap_bounds_and_int_cast(func, a) == tb_i
-                && unwrap_bounds_and_int_cast(func, b) == tb_i
-        }
-        _ => false,
-    }
+    super::aos4_f32::match_scaled_iv(func, tb_i, nid, 2)
 }
 
 fn match_stride2_idx(func: &Function, nid: NodeId, tb_i: NodeId) -> Option<u8> {
@@ -179,6 +164,7 @@ pub(super) struct ShiftedDagCtx<'a> {
     pub(super) shifted_bufs: &'a mut Vec<ShiftedBufSpec>,
     pub(super) load_shift_slots: &'a mut BTreeMap<NodeId, usize>,
     pub(super) const_load_byte_offsets: &'a mut BTreeMap<NodeId, i32>,
+    pub(super) aos4_loads: Option<&'a mut BTreeMap<NodeId, (u8, u8)>>,
 }
 
 fn load_idx_ok(
@@ -213,6 +199,20 @@ fn load_idx_ok(
         }
         return true;
     }
+    if d.elem_ty == ElemTy::F32
+        && let Some(s) = shift.as_deref_mut()
+        && let Some(aos4_map) = s.aos4_loads.as_deref_mut()
+        && let Some((abuf, off)) = super::match_aos4_f32_load_shadow(
+            d.func,
+            d.tb_i,
+            s.iv.shadow_iv.and_then(|(n, st)| (st == 4).then_some(n)),
+            buf,
+            idx,
+        )
+    {
+        aos4_map.insert(load_nid, (abuf, off));
+        return true;
+    }
     idx == d.tb_i || d.alt_iv == Some(idx)
 }
 
@@ -220,19 +220,7 @@ pub(in crate::asm::isle) fn match_f32_minmax_select(
     func: &Function,
     nid: NodeId,
 ) -> Option<(AluKind, NodeId, NodeId)> {
-    let Op::Select { cond, t_val, f_val } = func.nodes[nid].op else {
-        return None;
-    };
-    let Op::Cmp(ck, a, b) = func.nodes[cond].op else {
-        return None;
-    };
-    match (ck, t_val, f_val) {
-        (CmpKind::Lt, t, f) if t == a && f == b => Some((AluKind::Min, a, b)),
-        (CmpKind::Gt, t, f) if t == a && f == b => Some((AluKind::Max, a, b)),
-        (CmpKind::Lt, t, f) if t == b && f == a => Some((AluKind::Max, b, a)),
-        (CmpKind::Gt, t, f) if t == b && f == a => Some((AluKind::Min, b, a)),
-        _ => None,
-    }
+    super::match_f32_minmax_select_ext(func, nid)
 }
 
 pub(in crate::asm::isle) fn collect_theta_body_dag(
@@ -390,13 +378,14 @@ pub(super) fn collect_theta_body_dag_ext(
             return false;
         }
         Op::Select { .. } if d.elem_ty == ElemTy::F32 => {
-            let Some((_, lhs, rhs)) = match_f32_minmax_select(d.func, nid) else {
+            let mut sel_ops = Vec::new();
+            if !super::collect_f32_select_operands(d.func, nid, &mut sel_ops) {
                 return false;
-            };
-            if !collect_theta_body_dag_ext(d, shift.as_deref_mut(), lhs)
-                || !collect_theta_body_dag_ext(d, shift.as_deref_mut(), rhs)
-            {
-                return false;
+            }
+            for op_id in sel_ops {
+                if !collect_theta_body_dag_ext(d, shift.as_deref_mut(), op_id) {
+                    return false;
+                }
             }
             d.visited.insert(nid);
             d.order.push(nid);
@@ -811,7 +800,7 @@ pub(in crate::asm::isle) fn build_lower_plan(
         if owner_found {
             let acc_init = match &spec.kind {
                 LoopKind::Reduction { acc_init, .. } => Some(*acc_init),
-                _ => None,
+                _ => spec.f32_reduce.map(|x| x.0),
             };
             for iref in [
                 spec.dual_trip.map(|x| x.0),
@@ -910,6 +899,11 @@ pub(in crate::asm::isle) fn build_lower_plan(
         None => alloc_gpr()?,
     };
     let r_acc = if is_red { Some(alloc_gpr()?) } else { None };
+    let r_idx4 = if !spec.aos4_loads.is_empty() {
+        Some(alloc_gpr()?)
+    } else {
+        None
+    };
 
     for &(body_nid, iref) in &spec.invariants {
         if let InvariantRef::RootNode(rn) = iref {
@@ -1045,13 +1039,39 @@ pub(in crate::asm::isle) fn build_lower_plan(
     } else {
         0u8
     };
-    let body_need = (spec.vec_body_eval_order.len() as u8
-        + extra_cmp_vecs
-        + multistep_widens * 3
-        + stride2_extra)
-        .max(1);
-    let acc_needed = if is_red { 4u8 } else { 0u8 };
-    let mut unroll_factor = if acc_needed + fixed_vecs + body_need <= MAX_SAFE_VEC {
+    let body_need = if !spec.aos4_loads.is_empty() {
+        10u8
+    } else {
+        (spec.vec_body_eval_order.len() as u8
+            + extra_cmp_vecs
+            + multistep_widens * 3
+            + stride2_extra)
+            .max(1)
+    };
+    let acc_needed = if is_red {
+        4u8
+    } else if spec.f32_reduce.is_some() {
+        1u8
+    } else {
+        0u8
+    };
+    let can_unroll8 = !is_red
+        && spec.f32_reduce.is_none()
+        && spec.aos4_loads.is_empty()
+        && matches!(
+            &spec.kind,
+            LoopKind::Map {
+                stores,
+                store_stride: 1
+            } if stores.len() == 1
+        )
+        && spec.vec_body_eval_order.len() <= 2
+        && fixed_vecs + 8 <= MAX_SAFE_VEC;
+    let mut unroll_factor = if spec.f32_reduce.is_some() || !spec.aos4_loads.is_empty() {
+        1usize
+    } else if can_unroll8 {
+        8usize
+    } else if acc_needed + fixed_vecs + body_need <= MAX_SAFE_VEC {
         4usize
     } else {
         2usize
@@ -1075,6 +1095,8 @@ pub(in crate::asm::isle) fn build_lower_plan(
             unroll_factor = 1;
         } else if k < (4 * spec.ymm_lanes) as i64 {
             unroll_factor = unroll_factor.min(2);
+        } else if k < (8 * spec.ymm_lanes) as i64 {
+            unroll_factor = unroll_factor.min(4);
         }
     }
 
@@ -1093,6 +1115,9 @@ pub(in crate::asm::isle) fn build_lower_plan(
             [a0, a1]
         };
         [a0, a1, a2, a3]
+    } else if spec.f32_reduce.is_some() {
+        let a0 = alloc_vec()?;
+        [a0, a0, a0, a0]
     } else {
         [PhysReg::vec(0); 4]
     };
@@ -1131,6 +1156,7 @@ pub(in crate::asm::isle) fn build_lower_plan(
         r_lim,
         r_vec_lim,
         r_acc,
+        r_idx4,
         tmp_reserved_mask,
         inv_gprs,
         inv_vecs,
@@ -1140,5 +1166,7 @@ pub(in crate::asm::isle) fn build_lower_plan(
         next_free_vec: next_vec,
         body_eval_order: spec.vec_body_eval_order.clone(),
         shifted_bufs,
+        f32_reduce: spec.f32_reduce,
+        aos4_loads: spec.aos4_loads.clone(),
     })
 }

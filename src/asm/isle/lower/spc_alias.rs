@@ -11,7 +11,7 @@ use super::super::lower_regions::sequentialize_parallel_moves_in_scope;
 use super::super::regalloc::visit_region_uses;
 use super::spc_verify::is_map_tcb_valid;
 use super::types::GeneralLowerCtx;
-use super::zerod_state::ZeroDState;
+use super::zerod_state::{ValLoc, ZeroDState};
 
 pub(in super::super) struct SpcAliasPlan {
     pub work_map: RegMap,
@@ -367,33 +367,29 @@ impl<'a> ZeroDState<'a> {
         let mut in_live: Vec<u32> = vec![0u32; n_nodes];
         let mut stamp: u32 = 0;
         let mut ops = Vec::new();
-        let mut enclosing_nodes: Vec<Vec<NodeId>> = vec![Vec::new(); n_regs];
+        let mut enc_assign_masks = vec![0u32; n_regs];
+        let mut enc_alias_masks = vec![0u32; n_regs];
         let mut child_alias_forbid = vec![0u32; n_regs];
 
         for idx in 0..self.region_pre_order.len() {
             let rid = self.region_pre_order[idx];
             let region = &self.func.regions[rid];
-            let mut exit_mask = 0u32;
-            let mut enc_mask = 0u32;
-            for &u in &enclosing_nodes[rid] {
-                if let Some(&r) = self.work_map.assignments.get(&u) {
-                    let bit = gpr_bit(r);
-                    enc_mask |= bit;
-                    exit_mask |= bit;
-                } else if let Some(&r) = self.aliases.get(&u) {
-                    exit_mask |= gpr_bit(r);
-                }
-            }
+            let mut enc_mask = enc_assign_masks[rid];
+            let exit_mask = enc_mask | enc_alias_masks[rid];
             let mut entry_mask = exit_mask;
             for &u in &self.liveness.outer_memo[rid] {
-                if let Some(&r) = self.work_map.assignments.get(&u) {
-                    let bit = gpr_bit(r);
-                    if matches!(region.kind, RegionKind::ThetaBody { .. }) {
-                        enc_mask |= bit;
+                match self.loc_of(u) {
+                    Some(ValLoc::Gpr(r)) => {
+                        let bit = gpr_bit(r);
+                        if matches!(region.kind, RegionKind::ThetaBody { .. }) {
+                            enc_mask |= bit;
+                        }
+                        entry_mask |= bit;
                     }
-                    entry_mask |= bit;
-                } else if let Some(&r) = self.aliases.get(&u) {
-                    entry_mask |= gpr_bit(r);
+                    Some(ValLoc::Alias(r)) => {
+                        entry_mask |= gpr_bit(r);
+                    }
+                    _ => {}
                 }
             }
             let mut back_mask = entry_mask;
@@ -432,7 +428,7 @@ impl<'a> ZeroDState<'a> {
 
             let mut alias_forbid = child_alias_forbid[rid];
             for &arg_id in &region.arguments {
-                if let Some(&ar) = self.aliases.get(&arg_id) {
+                if let Some(ValLoc::Alias(ar)) = self.loc_of(arg_id) {
                     let bit = gpr_bit(ar);
                     if matches!(region.kind, RegionKind::ThetaBody { .. }) {
                         alias_forbid |= bit;
@@ -446,7 +442,6 @@ impl<'a> ZeroDState<'a> {
             self.enclosing_alias_forbidden_mask[rid] = alias_forbid;
 
             if self.child_ops[rid].is_empty() {
-                enclosing_nodes[rid] = Vec::new();
                 continue;
             }
             stamp = stamp.wrapping_add(1);
@@ -458,17 +453,12 @@ impl<'a> ZeroDState<'a> {
             let push_live = |id: NodeId, vec: &mut Vec<NodeId>, marks: &mut [u32], st: u32| {
                 if id < marks.len()
                     && marks[id] != st
-                    && (self.work_map.assignments.contains_key(&id)
-                        || self.aliases.contains_key(&id))
+                    && matches!(self.loc_of(id), Some(ValLoc::Gpr(_) | ValLoc::Alias(_)))
                 {
                     marks[id] = st;
                     vec.push(id);
                 }
             };
-            for &u in &enclosing_nodes[rid] {
-                push_live(u, &mut live_vec, &mut in_live, stamp);
-            }
-            enclosing_nodes[rid] = Vec::new();
             if matches!(region.kind, RegionKind::ThetaBody { .. }) {
                 for &u in &self.liveness.outer_memo[rid] {
                     push_live(u, &mut live_vec, &mut in_live, stamp);
@@ -478,7 +468,7 @@ impl<'a> ZeroDState<'a> {
                 push_live(res_id, &mut live_vec, &mut in_live, stamp);
             }
             let m = region.nodes.len();
-            let mut live_at_child: Vec<Vec<NodeId>> = vec![Vec::new(); self.child_ops[rid].len()];
+            let mut child_masks: Vec<(u32, u32)> = vec![(0, 0); self.child_ops[rid].len()];
             let mut step_to_pos = vec![usize::MAX; m];
             for (c_idx, &(step, _)) in self.child_ops[rid].iter().enumerate() {
                 step_to_pos[step] = c_idx;
@@ -489,7 +479,16 @@ impl<'a> ZeroDState<'a> {
                 }
                 if step_to_pos[step] != usize::MAX {
                     live_vec.retain(|&id| in_live[id] == stamp);
-                    live_at_child[step_to_pos[step]] = live_vec.clone();
+                    let mut c_assign = 0u32;
+                    let mut c_alias = 0u32;
+                    for &id in &live_vec {
+                        match self.loc_of(id) {
+                            Some(ValLoc::Gpr(r)) => c_assign |= gpr_bit(r),
+                            Some(ValLoc::Alias(r)) => c_alias |= gpr_bit(r),
+                            _ => {}
+                        }
+                    }
+                    child_masks[step_to_pos[step]] = (c_assign, c_alias);
                 }
                 match &self.func.nodes[nid].op {
                     Op::Gamma { branches, .. } => {
@@ -515,7 +514,7 @@ impl<'a> ZeroDState<'a> {
             let mut arg_alias_steps: Vec<(u32, usize)> = Vec::new();
             if matches!(region.kind, RegionKind::GammaBranch { .. }) {
                 for &arg_id in &region.arguments {
-                    if let Some(&ar) = self.aliases.get(&arg_id) {
+                    if let Some(ValLoc::Alias(ar)) = self.loc_of(arg_id) {
                         let lu = self.liveness.arg_last_use_step_in(rid, arg_id).unwrap_or(0);
                         arg_alias_steps.push((gpr_bit(ar), lu));
                     }
@@ -533,12 +532,12 @@ impl<'a> ZeroDState<'a> {
                     Op::Theta { body, .. } => std::slice::from_ref(body),
                     _ => &[],
                 };
-                for (bi, &cr) in child_regs.iter().enumerate() {
-                    enclosing_nodes[cr] = if bi + 1 == child_regs.len() {
-                        std::mem::take(&mut live_at_child[c_idx])
-                    } else {
-                        live_at_child[c_idx].clone()
-                    };
+                let (c_assign, c_alias) = child_masks[c_idx];
+                let next_assign = enc_assign_masks[rid] | c_assign;
+                let next_alias = enc_alias_masks[rid] | c_alias;
+                for &cr in child_regs {
+                    enc_assign_masks[cr] = next_assign;
+                    enc_alias_masks[cr] = next_alias;
                     child_alias_forbid[cr] = child_forbid;
                 }
             }
@@ -554,7 +553,7 @@ fn collect_theta_back_moves_for_map(
     const_vals: &[Option<i64>],
     body: RegionId,
     scope_live_mask: Option<u32>,
-) -> Result<Vec<ParallelMove>, DangerSignal> {
+) -> Result<Option<Vec<ParallelMove>>, DangerSignal> {
     let body_reg = &func.regions[body];
     let mut raw = Vec::new();
     for (slot, &barg) in body_reg.arguments.iter().enumerate() {
@@ -631,12 +630,17 @@ fn recompute_all_theta_back_edges(
     for reg in &func.regions {
         if let RegionKind::ThetaBody { .. } = reg.kind {
             let mask = region_live_masks.and_then(|m| m.get(reg.id)).map(|x| x.2);
-            let Ok(moves) = collect_theta_back_moves_for_map(
+            match collect_theta_back_moves_for_map(
                 func, profile, map, aliases, const_vals, reg.id, mask,
-            ) else {
-                return false;
-            };
-            map.loop_back_edges.insert(reg.id, moves);
+            ) {
+                Ok(Some(moves)) => {
+                    map.loop_back_edges.insert(reg.id, moves);
+                }
+                Ok(None) => {
+                    map.loop_back_edges.remove(&reg.id);
+                }
+                Err(_) => return false,
+            }
         }
     }
     true

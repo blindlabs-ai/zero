@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::tv::sexpr::{SExpr, format_sexpr_into, parse_all_sexprs, parse_sexpr_bv_lit};
+use crate::tv::smt2::bv_u128;
 
 /// Applies per-slice dead-definition COI pruning followed by concrete-index
 /// read-only array Ackermannization to a complete SMT-LIB2 query body
@@ -14,11 +15,14 @@ pub(crate) fn prune_and_ackermannize(body: &str) -> String {
     let Some(cmds) = parse_all_sexprs(body) else {
         return body.to_owned();
     };
-    let Some(parsed) = parse_script(&cmds) else {
+    let Some(mut parsed) = parse_script(&cmds) else {
         return body.to_owned();
     };
 
-    let kept = prune_dead_definitions(&parsed);
+    let (mut kept, (cand_def, assert_sym)) = prune_dead_definitions(&parsed);
+    if simplify_bool_diamonds(&mut parsed, &kept.asserts, &cand_def, &assert_sym) {
+        kept = prune_dead_definitions(&parsed).0;
+    }
     let ack = collect_ackermann_arrays(&parsed, &kept);
     render_pruned_script(&parsed, &kept, &ack)
 }
@@ -64,10 +68,10 @@ fn contains_binder(expr: &SExpr<'_>) -> bool {
     }
 }
 
-fn sort_is_array(sort: &SExpr<'_>) -> bool {
+fn sort_has_atom(sort: &SExpr<'_>, targets: &[&str]) -> bool {
     match sort {
-        SExpr::Atom(s) => s.as_ref() == "Array",
-        SExpr::List(items) => items.iter().any(sort_is_array),
+        SExpr::Atom(s) => targets.contains(&s.as_ref()),
+        SExpr::List(items) => items.iter().any(|item| sort_has_atom(item, targets)),
     }
 }
 
@@ -129,7 +133,7 @@ fn parse_script<'a>(cmds: &[SExpr<'a>]) -> Option<ParsedScript<'a>> {
                     return None;
                 }
                 let sort = items[2].clone();
-                let is_array = sort_is_array(&sort);
+                let is_array = sort_has_atom(&sort, &["Array"]);
                 let array_idx_bits = parse_bv_array_sort(&sort).map(|(w, _)| w);
                 let idx = decls.len();
                 decls.push(Decl {
@@ -207,11 +211,9 @@ fn mark_cycles(
     state[node] = 2;
 }
 
-/// Drops ONLY strictly definitional `(declare-const sym T)` + single acyclic
-/// `(assert (= sym rhs))` bindings (plus completely unconstrained unreferenced
-/// declarations) that are unreachable from non-definitional assertions and
-/// multi-equation symbols.
-fn prune_dead_definitions(script: &ParsedScript<'_>) -> KeptSet {
+fn collect_acyclic_defs<'a>(
+    script: &ParsedScript<'a>,
+) -> (Vec<Option<(usize, Vec<usize>)>>, Vec<Option<usize>>) {
     let n_decls = script.decls.len();
     let n_asserts = script.asserts.len();
 
@@ -264,29 +266,355 @@ fn prune_dead_definitions(script: &ParsedScript<'_>) -> KeptSet {
             candidate_def[d_idx] = None;
         }
     }
+    (candidate_def, assert_def_sym)
+}
 
-    let mut kept_decls = vec![false; n_decls];
-    let mut kept_asserts = vec![false; n_asserts];
+fn resolve_bool_atom<'b, 'a>(
+    mut expr: &'b SExpr<'a>,
+    bool_defs: &'b HashMap<&'a str, SExpr<'a>>,
+) -> &'b SExpr<'a> {
+    for _ in 0..64 {
+        let Some(sym) = expr.as_atom() else {
+            break;
+        };
+        let Some(rhs) = bool_defs.get(sym) else {
+            break;
+        };
+        if rhs.as_atom().is_none() {
+            break;
+        }
+        expr = rhs;
+    }
+    expr
+}
+
+fn resolve_1hop_bool<'b, 'a>(
+    expr: &'b SExpr<'a>,
+    bool_defs: &'b HashMap<&'a str, SExpr<'a>>,
+) -> &'b SExpr<'a> {
+    let base = resolve_bool_atom(expr, bool_defs);
+    if let Some(sym) = base.as_atom()
+        && let Some(rhs) = bool_defs.get(sym)
+    {
+        return rhs;
+    }
+    base
+}
+
+fn sexpr_eq_bool(a: &SExpr<'_>, b: &SExpr<'_>, bool_defs: &HashMap<&str, SExpr<'_>>) -> bool {
+    resolve_bool_atom(a, bool_defs) == resolve_bool_atom(b, bool_defs)
+}
+
+fn is_direct_neg(a: &SExpr<'_>, b: &SExpr<'_>, bool_defs: &HashMap<&str, SExpr<'_>>) -> bool {
+    let check = |neg: &SExpr<'_>, pos: &SExpr<'_>| -> bool {
+        matches!(
+            neg,
+            SExpr::List(items)
+                if items.len() == 2
+                    && items[0].is_atom("not")
+                    && sexpr_eq_bool(&items[1], pos, bool_defs)
+        )
+    };
+    check(a, b) || check(b, a)
+}
+
+fn is_bool_complement(a: &SExpr<'_>, b: &SExpr<'_>, bool_defs: &HashMap<&str, SExpr<'_>>) -> bool {
+    let aa = resolve_bool_atom(a, bool_defs);
+    let ab = resolve_bool_atom(b, bool_defs);
+    let ha = resolve_1hop_bool(a, bool_defs);
+    let hb = resolve_1hop_bool(b, bool_defs);
+    is_direct_neg(aa, ab, bool_defs)
+        || is_direct_neg(ha, hb, bool_defs)
+        || is_direct_neg(aa, hb, bool_defs)
+        || is_direct_neg(ha, ab, bool_defs)
+}
+
+fn try_merge_complementary_or<'a>(
+    args: &mut Vec<SExpr<'a>>,
+    bool_defs: &HashMap<&'a str, SExpr<'a>>,
+    changed: &mut bool,
+) -> Option<SExpr<'a>> {
+    loop {
+        let mut action: Option<(usize, usize, SExpr<'a>)> = None;
+        'pair: for i in 0..args.len() {
+            for j in (i + 1)..args.len() {
+                if is_bool_complement(&args[i], &args[j], bool_defs) {
+                    *changed = true;
+                    return Some(SExpr::lit("true"));
+                }
+                let ai = resolve_1hop_bool(&args[i], bool_defs);
+                let aj = resolve_1hop_bool(&args[j], bool_defs);
+                if let (SExpr::List(la), SExpr::List(lb)) = (ai, aj)
+                    && la.len() == 3
+                    && lb.len() == 3
+                    && la[0].is_atom("and")
+                    && lb[0].is_atom("and")
+                {
+                    let a_pairs = [(&la[1], &la[2]), (&la[2], &la[1])];
+                    let b_pairs = [(&lb[1], &lb[2]), (&lb[2], &lb[1])];
+                    for (pa, ca) in a_pairs {
+                        for (pb, cb) in b_pairs {
+                            if sexpr_eq_bool(pa, pb, bool_defs)
+                                && is_bool_complement(ca, cb, bool_defs)
+                            {
+                                action = Some((i, j, resolve_bool_atom(pa, bool_defs).clone()));
+                                break 'pair;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((i, j, repl)) = action {
+            args[i] = repl;
+            args.remove(j);
+            *changed = true;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn flatten_and_dedup_bool_args<'a>(
+    items: Vec<SExpr<'a>>,
+    op: &str,
+    identity: &str,
+    absorber: &str,
+    changed: &mut bool,
+) -> Result<Vec<SExpr<'a>>, SExpr<'a>> {
+    let mut flat = Vec::with_capacity(items.len().saturating_sub(1));
+    for arg in items.into_iter().skip(1) {
+        if let SExpr::List(sub) = &arg
+            && sub.first().is_some_and(|h| h.is_atom(op))
+        {
+            *changed = true;
+            flat.extend(sub.iter().skip(1).cloned());
+        } else {
+            flat.push(arg);
+        }
+    }
+    let mut kept = Vec::with_capacity(flat.len());
+    for arg in flat {
+        if arg.is_atom(absorber) {
+            *changed = true;
+            return Err(SExpr::owned(absorber.to_owned()));
+        }
+        if arg.is_atom(identity) {
+            *changed = true;
+            continue;
+        }
+        if !kept.contains(&arg) {
+            kept.push(arg);
+        } else {
+            *changed = true;
+        }
+    }
+    Ok(kept)
+}
+
+fn finish_nary_bool<'a>(
+    kept: Vec<SExpr<'a>>,
+    op: &'a str,
+    identity: &'a str,
+    changed: &mut bool,
+) -> SExpr<'a> {
+    if kept.is_empty() {
+        *changed = true;
+        SExpr::lit(identity)
+    } else if kept.len() == 1 {
+        *changed = true;
+        kept.into_iter().next().unwrap()
+    } else {
+        let mut out = Vec::with_capacity(kept.len() + 1);
+        out.push(SExpr::lit(op));
+        out.extend(kept);
+        SExpr::List(out)
+    }
+}
+
+fn simplify_bool_expr<'a>(
+    expr: SExpr<'a>,
+    bool_defs: &HashMap<&'a str, SExpr<'a>>,
+    changed: &mut bool,
+) -> SExpr<'a> {
+    match expr {
+        SExpr::Atom(_) => {
+            let r = resolve_bool_atom(&expr, bool_defs);
+            if r != &expr {
+                *changed = true;
+                r.clone()
+            } else {
+                expr
+            }
+        }
+        SExpr::List(mut items) => {
+            if items.is_empty() {
+                return SExpr::List(items);
+            }
+            if items[0].is_atom("_") {
+                return SExpr::List(items);
+            }
+            for child in items.iter_mut().skip(1) {
+                let prev = std::mem::replace(child, SExpr::lit(""));
+                *child = simplify_bool_expr(prev, bool_defs, changed);
+            }
+            let Some(head) = items[0].as_atom() else {
+                return SExpr::List(items);
+            };
+            match head {
+                "not" if items.len() == 2 => {
+                    if items[1].is_atom("true") {
+                        *changed = true;
+                        return SExpr::lit("false");
+                    }
+                    if items[1].is_atom("false") {
+                        *changed = true;
+                        return SExpr::lit("true");
+                    }
+                    if let SExpr::List(mut inner) = items[1].clone()
+                        && inner.len() == 2
+                        && inner[0].is_atom("not")
+                    {
+                        *changed = true;
+                        return inner.pop().unwrap();
+                    }
+                    SExpr::List(items)
+                }
+                "ite" if items.len() == 4 => {
+                    if items[1].is_atom("true") {
+                        *changed = true;
+                        return items.swap_remove(2);
+                    }
+                    if items[1].is_atom("false") {
+                        *changed = true;
+                        return items.swap_remove(3);
+                    }
+                    if items[2] == items[3] {
+                        *changed = true;
+                        return items.swap_remove(2);
+                    }
+                    SExpr::List(items)
+                }
+                "and" if items.len() >= 2 => {
+                    match flatten_and_dedup_bool_args(items, "and", "true", "false", changed) {
+                        Err(abs) => abs,
+                        Ok(kept) => finish_nary_bool(kept, "and", "true", changed),
+                    }
+                }
+                "or" if items.len() >= 2 => {
+                    match flatten_and_dedup_bool_args(items, "or", "false", "true", changed) {
+                        Err(abs) => abs,
+                        Ok(mut kept) => {
+                            if let Some(c) =
+                                try_merge_complementary_or(&mut kept, bool_defs, changed)
+                            {
+                                return c;
+                            }
+                            finish_nary_bool(kept, "or", "false", changed)
+                        }
+                    }
+                }
+                _ => SExpr::List(items),
+            }
+        }
+    }
+}
+
+/// Sound fixed-point propositional diamond collapse across acyclic `Bool` definitions.
+fn simplify_bool_diamonds<'a>(
+    script: &mut ParsedScript<'a>,
+    kept: &[bool],
+    cand_def: &[Option<(usize, Vec<usize>)>],
+    assert_sym: &[Option<usize>],
+) -> bool {
+    let bool_syms: Vec<(usize, usize)> = cand_def
+        .iter()
+        .enumerate()
+        .filter_map(|(d, e)| {
+            let (a, _) = e.as_ref()?;
+            (kept[*a] && script.decls[d].sort.is_atom("Bool")).then_some((d, *a))
+        })
+        .collect();
+    if bool_syms.is_empty()
+        && !script
+            .logic
+            .is_some_and(|l| l == "ALL" || l.ends_with("FP"))
+    {
+        return false;
+    }
+    let rel: Vec<(usize, bool)> = (0..script.asserts.len())
+        .filter_map(|a| {
+            let is_def = assert_sym[a].is_some_and(|d| cand_def[d].is_some());
+            let is_b =
+                is_def && assert_sym[a].is_some_and(|d| script.decls[d].sort.is_atom("Bool"));
+            (kept[a] && (is_b || !is_def || sort_has_atom(&script.asserts[a], &["ite"])))
+                .then_some((a, is_def))
+        })
+        .collect();
+
+    let mut any_changed = false;
+    for _ in 0..16 {
+        let mut bool_defs: HashMap<&'a str, SExpr<'a>> = HashMap::with_capacity(bool_syms.len());
+        for &(d, a) in &bool_syms {
+            if let SExpr::List(items) = &script.asserts[a]
+                && items.len() == 3
+            {
+                bool_defs.insert(script.decls[d].name, items[2].clone());
+            }
+        }
+        let mut changed = false;
+        for &(a, is_def) in &rel {
+            let expr = &mut script.asserts[a];
+            if is_def {
+                if let SExpr::List(items) = expr
+                    && items.len() == 3
+                {
+                    let rhs = std::mem::replace(&mut items[2], SExpr::lit(""));
+                    items[2] = simplify_bool_expr(rhs, &bool_defs, &mut changed);
+                }
+            } else {
+                let prev = std::mem::replace(expr, SExpr::lit(""));
+                *expr = simplify_bool_expr(prev, &bool_defs, &mut changed);
+            }
+        }
+        if !changed {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+/// Drops ONLY strictly definitional `(declare-const sym T)` + single acyclic
+/// `(assert (= sym rhs))` bindings (plus completely unconstrained unreferenced
+/// declarations) that are unreachable from non-definitional assertions and
+/// multi-equation symbols.
+type AcyclicDefs = (Vec<Option<(usize, Vec<usize>)>>, Vec<Option<usize>>);
+
+fn prune_dead_definitions(script: &ParsedScript<'_>) -> (KeptSet, AcyclicDefs) {
+    let n = script.decls.len();
+    let (cand_def, assert_sym) = collect_acyclic_defs(script);
+    let mut kept_decls = vec![false; n];
+    let mut kept_asserts = vec![false; script.asserts.len()];
     let mut worklist = Vec::new();
-
-    for (a_idx, expr) in script.asserts.iter().enumerate() {
-        let is_pure_def = assert_def_sym[a_idx].is_some_and(|d| candidate_def[d].is_some());
-        if !is_pure_def {
-            kept_asserts[a_idx] = true;
-            let mut refs = Vec::new();
+    let mut refs = Vec::new();
+    for (a, expr) in script.asserts.iter().enumerate() {
+        if assert_sym[a].is_none_or(|d| cand_def[d].is_none()) {
+            kept_asserts[a] = true;
+            refs.clear();
             collect_refs(expr, &script.decl_map, &mut refs);
-            for d_idx in refs {
-                if !kept_decls[d_idx] {
-                    kept_decls[d_idx] = true;
-                    worklist.push(d_idx);
+            for &d in &refs {
+                if !kept_decls[d] {
+                    kept_decls[d] = true;
+                    worklist.push(d);
                 }
             }
         }
     }
-
-    while let Some(d_idx) = worklist.pop() {
-        if let Some((a_idx, deps)) = &candidate_def[d_idx] {
-            kept_asserts[*a_idx] = true;
+    while let Some(d) = worklist.pop() {
+        if let Some((a, deps)) = &cand_def[d] {
+            kept_asserts[*a] = true;
             for &dep in deps {
                 if !kept_decls[dep] {
                     kept_decls[dep] = true;
@@ -295,11 +623,11 @@ fn prune_dead_definitions(script: &ParsedScript<'_>) -> KeptSet {
             }
         }
     }
-
-    KeptSet {
+    let kept = KeptSet {
         decls: kept_decls,
         asserts: kept_asserts,
-    }
+    };
+    (kept, (cand_def, assert_sym))
 }
 
 fn scan_array_uses<'a>(
@@ -342,44 +670,43 @@ fn scan_array_uses<'a>(
     }
 }
 
-fn collect_all_atoms(expr: &SExpr<'_>, out: &mut HashSet<String>) {
-    visit_atoms(expr, &mut |sym| {
-        out.insert(sym.to_owned());
-    });
-}
-
 fn collect_ackermann_arrays(script: &ParsedScript<'_>, kept: &KeptSet) -> AckermannPlan {
-    let n_decls = script.decls.len();
-    let mut eligible = vec![false; n_decls];
-    for (d_idx, decl) in script.decls.iter().enumerate() {
-        if kept.decls[d_idx] && decl.is_array && decl.array_idx_bits.is_some() {
-            eligible[d_idx] = true;
+    let n = script.decls.len();
+    let mut eligible: Vec<bool> = script
+        .decls
+        .iter()
+        .enumerate()
+        .map(|(d, decl)| kept.decls[d] && decl.is_array && decl.array_idx_bits.is_some())
+        .collect();
+    let mut reads: Vec<BTreeMap<(u16, u128), ()>> = vec![BTreeMap::new(); n];
+    if eligible.iter().any(|&e| e) {
+        for (a, expr) in script.asserts.iter().enumerate() {
+            if kept.asserts[a] {
+                scan_array_uses(expr, script, &mut eligible, &mut reads);
+            }
         }
     }
-
-    let mut reads: Vec<BTreeMap<(u16, u128), ()>> = vec![BTreeMap::new(); n_decls];
-    for (a_idx, expr) in script.asserts.iter().enumerate() {
-        if kept.asserts[a_idx] {
-            scan_array_uses(expr, script, &mut eligible, &mut reads);
-        }
-    }
-
-    let mut used_names = HashSet::new();
-    for (d_idx, decl) in script.decls.iter().enumerate() {
-        if kept.decls[d_idx] {
-            used_names.insert(decl.name.to_owned());
-        }
-    }
-    for (a_idx, expr) in script.asserts.iter().enumerate() {
-        if kept.asserts[a_idx] {
-            collect_all_atoms(expr, &mut used_names);
-        }
-    }
-
     let mut arrays = HashMap::new();
     let mut val_sorts = HashMap::new();
-    for (d_idx, decl) in script.decls.iter().enumerate() {
-        if !eligible[d_idx] || reads[d_idx].is_empty() {
+    if !(0..n).any(|d| eligible[d] && !reads[d].is_empty()) {
+        return AckermannPlan { arrays, val_sorts };
+    }
+    let mut used = HashSet::new();
+    for (d, decl) in script.decls.iter().enumerate() {
+        if kept.decls[d] {
+            used.insert(decl.name);
+        }
+    }
+    for (a, expr) in script.asserts.iter().enumerate() {
+        if kept.asserts[a] {
+            visit_atoms(expr, &mut |sym| {
+                used.insert(sym);
+            });
+        }
+    }
+    let mut extra = HashSet::new();
+    for (d, decl) in script.decls.iter().enumerate() {
+        if !eligible[d] || reads[d].is_empty() {
             continue;
         }
         let Some((_, val_sort)) = parse_bv_array_sort(&decl.sort) else {
@@ -387,20 +714,19 @@ fn collect_ackermann_arrays(script: &ParsedScript<'_>, kept: &KeptSet) -> Ackerm
         };
         let mut idx_map = BTreeMap::new();
         let mut suffix = 0usize;
-        for &(w, val) in reads[d_idx].keys() {
+        for &(w, val) in reads[d].keys() {
             let fresh = loop {
                 let cand = format!("{}_ack_{suffix}", decl.name);
                 suffix += 1;
-                if used_names.insert(cand.clone()) {
+                if !used.contains(cand.as_str()) && extra.insert(cand.clone()) {
                     break cand;
                 }
             };
             idx_map.insert((w, val), fresh);
         }
-        arrays.insert(d_idx, idx_map);
-        val_sorts.insert(d_idx, val_sort);
+        arrays.insert(d, idx_map);
+        val_sorts.insert(d, val_sort);
     }
-
     AckermannPlan { arrays, val_sorts }
 }
 
@@ -429,6 +755,123 @@ fn expr_contains_array_terms(
     }
 }
 
+fn is_extract_31_0(expr: &SExpr<'_>) -> bool {
+    let SExpr::List(parts) = expr else {
+        return false;
+    };
+    parts.len() == 4
+        && parts[0].is_atom("_")
+        && parts[1].is_atom("extract")
+        && parts[2].is_atom("31")
+        && parts[3].is_atom("0")
+}
+
+fn format_extract31_0(
+    arg: &SExpr<'_>,
+    script: &ParsedScript<'_>,
+    ack: &AckermannPlan,
+    out: &mut String,
+) {
+    if let SExpr::List(items) = arg
+        && items.len() == 3
+        && let Some(op) = items[0].as_atom()
+        && matches!(op, "bvmul" | "bvadd" | "bvsub")
+    {
+        out.push('(');
+        out.push_str(op);
+        out.push(' ');
+        format_extract31_0(&items[1], script, ack, out);
+        out.push(' ');
+        format_extract31_0(&items[2], script, ack, out);
+        out.push(')');
+        return;
+    }
+    if let Some((val, w)) = parse_sexpr_bv_lit(arg)
+        && (32..=128).contains(&w)
+    {
+        out.push_str(&bv_u128(val & 0xffff_ffff, 32));
+        return;
+    }
+    out.push_str("((_ extract 31 0) ");
+    format_rewritten_expr(arg, script, ack, out);
+    out.push(')');
+}
+
+fn match_bvult_eq_pair<'a>(
+    u: &'a SExpr<'a>,
+    eq: &'a SExpr<'a>,
+) -> Option<(&'a SExpr<'a>, &'a SExpr<'a>)> {
+    let SExpr::List(u_items) = u else {
+        return None;
+    };
+    let SExpr::List(eq_items) = eq else {
+        return None;
+    };
+    if u_items.len() != 3
+        || !u_items[0].is_atom("bvult")
+        || eq_items.len() != 3
+        || !eq_items[0].is_atom("=")
+    {
+        return None;
+    }
+    let x = &u_items[1];
+    let y = &u_items[2];
+    let same = (&eq_items[1] == x && &eq_items[2] == y) || (&eq_items[1] == y && &eq_items[2] == x);
+    same.then_some((x, y))
+}
+
+fn match_not_bvult_or_eq<'a>(items: &'a [SExpr<'a>]) -> Option<(&'a SExpr<'a>, &'a SExpr<'a>)> {
+    if items.len() != 2 || !items[0].is_atom("not") {
+        return None;
+    }
+    let SExpr::List(or_items) = &items[1] else {
+        return None;
+    };
+    if or_items.len() != 3 || !or_items[0].is_atom("or") {
+        return None;
+    }
+    match_bvult_eq_pair(&or_items[1], &or_items[2])
+        .or_else(|| match_bvult_eq_pair(&or_items[2], &or_items[1]))
+}
+
+fn match_ite_bvult_min<'a>(
+    items: &'a [SExpr<'a>],
+    script: &ParsedScript<'a>,
+    ack: &AckermannPlan,
+) -> Option<(String, String)> {
+    if items.len() != 4 || !items[0].is_atom("ite") {
+        return None;
+    }
+    let SExpr::List(cond_items) = &items[1] else {
+        return None;
+    };
+    let (raw_a, raw_b) = if cond_items.len() == 3 && cond_items[0].is_atom("bvult") {
+        (&cond_items[1], &cond_items[2])
+    } else if let Some((x, y)) = match_not_bvult_or_eq(cond_items) {
+        (y, x)
+    } else {
+        return None;
+    };
+    let mut a_s = String::new();
+    let mut b_s = String::new();
+    let mut t_s = String::new();
+    let mut f_s = String::new();
+    format_rewritten_expr(raw_a, script, ack, &mut a_s);
+    format_rewritten_expr(raw_b, script, ack, &mut b_s);
+    format_rewritten_expr(&items[2], script, ack, &mut t_s);
+    format_rewritten_expr(&items[3], script, ack, &mut f_s);
+    if a_s != t_s || b_s != f_s {
+        return None;
+    }
+    let a_lit = parse_sexpr_bv_lit(raw_a).is_some();
+    let b_lit = parse_sexpr_bv_lit(raw_b).is_some();
+    if (b_lit && !a_lit) || (a_lit == b_lit && b_s < a_s) {
+        Some((b_s, a_s))
+    } else {
+        Some((a_s, b_s))
+    }
+}
+
 fn format_rewritten_expr(
     node: &SExpr<'_>,
     script: &ParsedScript<'_>,
@@ -447,6 +890,37 @@ fn format_rewritten_expr(
         out.push_str(fresh);
         return;
     }
+    if let SExpr::List(items) = node
+        && items.len() == 2
+        && is_extract_31_0(&items[0])
+    {
+        format_extract31_0(&items[1], script, ack, out);
+        return;
+    }
+    if let SExpr::List(items) = node
+        && let Some((x, y)) = match_not_bvult_or_eq(items)
+    {
+        out.push_str("(bvult ");
+        format_rewritten_expr(y, script, ack, out);
+        out.push(' ');
+        format_rewritten_expr(x, script, ack, out);
+        out.push(')');
+        return;
+    }
+    if let SExpr::List(items) = node
+        && let Some((first_s, second_s)) = match_ite_bvult_min(items, script, ack)
+    {
+        out.push_str("(ite (bvult ");
+        out.push_str(&first_s);
+        out.push(' ');
+        out.push_str(&second_s);
+        out.push_str(") ");
+        out.push_str(&first_s);
+        out.push(' ');
+        out.push_str(&second_s);
+        out.push(')');
+        return;
+    }
 
     match node {
         SExpr::Atom(s) => out.push_str(s.as_ref()),
@@ -463,6 +937,39 @@ fn format_rewritten_expr(
     }
 }
 
+fn is_pure_bv_or_bool_sort(sort: &SExpr<'_>) -> bool {
+    sort.is_atom("Bool") || parse_bv_sort_bits(sort).is_some()
+}
+
+fn expr_uses_fp_or_nonbv(expr: &SExpr<'_>) -> bool {
+    match expr {
+        SExpr::Atom(s) => {
+            let a = s.as_ref();
+            matches!(
+                a,
+                "Float32"
+                    | "FloatingPoint"
+                    | "RNE"
+                    | "RNA"
+                    | "RTP"
+                    | "RTN"
+                    | "RTZ"
+                    | "roundNearestTiesToEven"
+                    | "+zero"
+                    | "-zero"
+                    | "+oo"
+                    | "-oo"
+                    | "NaN"
+                    | "to_fp"
+                    | "to_fp_unsigned"
+                    | "Real"
+                    | "Int"
+            ) || a.starts_with("fp.")
+        }
+        SExpr::List(items) => items.iter().any(expr_uses_fp_or_nonbv),
+    }
+}
+
 fn render_pruned_script(script: &ParsedScript<'_>, kept: &KeptSet, ack: &AckermannPlan) -> String {
     let any_array_decl_left = script.decls.iter().enumerate().any(|(d_idx, decl)| {
         kept.decls[d_idx] && decl.is_array && !ack.arrays.contains_key(&d_idx)
@@ -472,14 +979,38 @@ fn render_pruned_script(script: &ParsedScript<'_>, kept: &KeptSet, ack: &Ackerma
             kept.asserts[a_idx] && expr_contains_array_terms(expr, script, ack)
         });
     let can_drop_array_logic = !any_array_decl_left && !any_array_term_left;
+    let pure_bv_decls = script.decls.iter().enumerate().all(|(d_idx, decl)| {
+        if !kept.decls[d_idx] {
+            return true;
+        }
+        if ack.arrays.contains_key(&d_idx) {
+            return matches!(&decl.sort, SExpr::List(items) if items.len() == 3 && is_pure_bv_or_bool_sort(&items[2]));
+        }
+        is_pure_bv_or_bool_sort(&decl.sort)
+    });
+    let any_fp_assert = script
+        .asserts
+        .iter()
+        .enumerate()
+        .any(|(a_idx, expr)| kept.asserts[a_idx] && expr_uses_fp_or_nonbv(expr));
+    let no_fp_decls = script.decls.iter().enumerate().all(|(d_idx, decl)| {
+        !kept.decls[d_idx] || !sort_has_atom(&decl.sort, &["Float32", "FloatingPoint"])
+    });
+    let is_pure_bv = can_drop_array_logic && pure_bv_decls && !any_fp_assert;
+    let no_fp = !any_fp_assert && no_fp_decls;
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 * 1024);
     if let Some(logic) = script.logic {
-        let final_logic = if logic == "QF_ABV" && can_drop_array_logic {
-            "QF_BV"
-        } else {
-            logic
-        };
+        let final_logic =
+            if is_pure_bv && matches!(logic, "QF_ABV" | "ALL" | "QF_BVFP" | "QF_ABVFP") {
+                "QF_BV"
+            } else if logic == "ALL" && no_fp && !can_drop_array_logic {
+                "QF_ABV"
+            } else if logic == "ALL" && can_drop_array_logic && !no_fp {
+                "QF_BVFP"
+            } else {
+                logic
+            };
         out.push_str("(set-logic ");
         out.push_str(final_logic);
         out.push_str(")\n");
@@ -626,5 +1157,38 @@ mod tests {
         assert!(pruned.contains("(= a b)"));
         assert!(pruned.contains("(= b (bvadd a"));
         assert_eq!(run_z3_query(&pruned), Ok(TvVerdict::ProvenEquivalent));
+    }
+
+    #[test]
+    fn propositional_diamond_collapse_prunes_dead_fp_ops() {
+        let script = "\
+(set-logic ALL)
+(set-option :timeout 5000)
+(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const x (_ BitVec 32))
+(declare-const fpv (_ BitVec 32))
+(declare-const tk0 Bool)
+(declare-const fl0 Bool)
+(declare-const tk1 Bool)
+(declare-const fl1 Bool)
+(declare-const pc1 Bool)
+(declare-const tk2 Bool)
+(declare-const fl2 Bool)
+(declare-const pc2 Bool)
+(declare-const pc_top Bool)
+(assert (= tk0 (not (bvult a b))))
+(assert (= fl0 (bvult a b)))
+(assert (= fpv (fp.to_ieee_bv (fp.add RNE ((_ to_fp 8 24) x) ((_ to_fp 8 24) #x3f800000)))))
+(assert (= tk1 (and fl0 (= #x00000000 fpv))))
+(assert (= fl1 (and fl0 (not (= #x00000000 fpv)))))
+(assert (= pc1 (or fl1 tk1)))
+(assert (= tk2 (and pc1 (= #x00000001 fpv))))
+(assert (= fl2 (and pc1 (not (= #x00000001 fpv)))))
+(assert (= pc2 (or tk2 fl2)))
+(assert (= pc_top (or tk0 pc2)))
+(assert (distinct pc_top true))
+";
+        assert_prune_case(script, "(set-logic QF_BV)", &["fp.add", "to_fp"], true);
     }
 }

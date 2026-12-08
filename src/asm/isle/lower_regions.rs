@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     ArchProfile, BufAccess, DangerSignal, ElemTy, Function, MachineOp, MachineOperand, NodeId, Op,
-    ParallelMove, PhysReg, RegClass, RegMap, RegionId, SafetyWitness,
+    ParallelMove, PhysReg, RegMap, RegionId, RegionKind, SafetyWitness,
 };
 
 use super::lower::types::{FusedBoolBranch, precompute_uses_and_projects};
 use super::lower::{GeneralLowerCtx, class_for_elem};
 use super::lower_moves::{
-    LoweredMoveStep, compute_region_in_theta, pick_gpr_move_scratch_for_map,
-    sequentialize_vec_moves_for_map, try_sequentialize_acyclic,
+    LoweredMoveStep, compute_region_in_theta, dedup_and_partition_moves,
+    pick_gpr_move_scratch_for_map, sequentialize_vec_moves_for_map, try_sequentialize_acyclic,
 };
 use super::patterns::{LoweredBlock, LoweredFunction, LoweredInstr, PackedSimdInfo, SelectedClass};
 use super::sequentialize_parallel_moves;
@@ -28,6 +28,9 @@ pub(super) struct ThetaCont {
     fused_theta: Option<FusedBoolBranch>,
 }
 
+/// Resolves parallel moves for `RegMap::loop_back_edges`: returns `Ok(Some(moves))`
+/// when `FreeGpr`/acyclic suffices, or `Ok(None)` when a cyclic `ThetaBody` GPR
+/// permutation requires `XorSwap` lowering via `sequentialize_checked_in_scope`.
 pub(super) fn sequentialize_parallel_moves_in_scope(
     func: &Function,
     profile: ArchProfile,
@@ -37,17 +40,15 @@ pub(super) fn sequentialize_parallel_moves_in_scope(
     scope_region: Option<RegionId>,
     scope_live_mask: Option<u32>,
     extra_forbidden: &[PhysReg],
-) -> Result<Vec<ParallelMove>, DangerSignal> {
+) -> Result<Option<Vec<ParallelMove>>, DangerSignal> {
     if moves.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
-    let (gpr_moves, vec_moves): (Vec<ParallelMove>, Vec<ParallelMove>) = moves
-        .iter()
-        .copied()
-        .filter(|m| m.dst != m.src)
-        .partition(|m| m.dst.class == RegClass::Gpr && m.src.class == RegClass::Gpr);
+    let (raw_gpr, vec_moves) = dedup_and_partition_moves(moves)?;
+    let gpr_moves: Vec<ParallelMove> = raw_gpr.into_iter().filter(|m| m.dst != m.src).collect();
     let (s0, s1) = GeneralLowerCtx::compute_spill_scratches(func, profile, map, aliases);
     let mut ordered = Vec::with_capacity(moves.len() + 2);
+    let mut needs_xor_swap = false;
     if !gpr_moves.is_empty() {
         if let Some(scratch) = pick_gpr_move_scratch_for_map(
             func,
@@ -65,18 +66,42 @@ pub(super) fn sequentialize_parallel_moves_in_scope(
         } else if let Some(acyclic) = try_sequentialize_acyclic(&gpr_moves) {
             ordered.extend(acyclic);
         } else {
-            let budget = profile.budget();
-            return Err(DangerSignal::RegisterSpill {
-                profile,
-                peak_gprs: budget.max_gprs + 1,
-                max_gprs: budget.max_gprs,
-                peak_vecs: 0,
-                max_vecs: budget.max_vecs,
+            let in_theta = scope_region.is_some_and(|r| {
+                let mut cur = Some(r);
+                let mut hops = 0usize;
+                while let Some(rid) = cur {
+                    if hops >= func.regions.len() {
+                        break;
+                    }
+                    hops += 1;
+                    if matches!(func.regions[rid].kind, RegionKind::ThetaBody { .. }) {
+                        return true;
+                    }
+                    cur = func.regions[rid].parent;
+                }
+                false
             });
+            let has_alloc = func.nodes.iter().any(|n| matches!(n.op, Op::Alloc { .. }));
+            if in_theta || has_alloc {
+                needs_xor_swap = true;
+            } else {
+                let budget = profile.budget();
+                return Err(DangerSignal::RegisterSpill {
+                    profile,
+                    peak_gprs: budget.max_gprs + 1,
+                    max_gprs: budget.max_gprs,
+                    peak_vecs: 0,
+                    max_vecs: budget.max_vecs,
+                });
+            }
         }
     }
-    ordered.extend(sequentialize_vec_moves_for_map(profile, map, &vec_moves)?);
-    Ok(ordered)
+    let vec_ordered = sequentialize_vec_moves_for_map(profile, map, &vec_moves)?;
+    if needs_xor_swap {
+        return Ok(None);
+    }
+    ordered.extend(vec_ordered);
+    Ok(Some(ordered))
 }
 
 impl<'a> GeneralLowerCtx<'a> {
