@@ -83,13 +83,25 @@ pub(super) fn eval_root_node(
             cache.insert(nid, dst);
             return Some(());
         }
-        Op::Min(a, b) | Op::Max(a, b) | Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) => {
+        Op::Min(a, b)
+        | Op::Max(a, b)
+        | Op::Add(a, b)
+        | Op::Sub(a, b)
+        | Op::Mul(a, b)
+        | Op::BitAnd(a, b) => {
+            let ty = func.nodes[nid].ty;
             let kind = match &func.nodes[nid].op {
                 Op::Min(..) => AluKind::Min,
                 Op::Max(..) => AluKind::Max,
                 Op::Add(..) => AluKind::Add,
                 Op::Sub(..) => AluKind::Sub,
-                _ => AluKind::Mul,
+                Op::Mul(..) => AluKind::Mul,
+                _ => {
+                    if !matches!(ty, ElemTy::I64 | ElemTy::U64) {
+                        return None;
+                    }
+                    AluKind::And
+                }
             };
             let saved_gpr = *next_gpr;
             let ra = if let Some(&r) = cache.get(a) {
@@ -117,7 +129,47 @@ pub(super) fn eval_root_node(
                 MachineOperand::Reg(t)
             };
             *next_gpr = saved_after_a;
-            blk.alu_s(kind, dst, ra, rhs, ElemTy::I64);
+            blk.alu_s(
+                kind,
+                dst,
+                ra,
+                rhs,
+                if matches!(kind, AluKind::And) {
+                    ty
+                } else {
+                    ElemTy::I64
+                },
+            );
+            *next_gpr = saved_gpr;
+            cache.insert(nid, dst);
+            return Some(());
+        }
+        Op::Shl(a, b) | Op::Shr(a, b) | Op::Ushr(a, b) => {
+            let ty = func.nodes[nid].ty;
+            if !matches!(ty, ElemTy::I64 | ElemTy::U64) {
+                return None;
+            }
+            let Op::ConstInt(c) = func.nodes[*b].op else {
+                return None;
+            };
+            if !(0..i64::from(ty.bits())).contains(&c) {
+                return None;
+            }
+            let kind = match &func.nodes[nid].op {
+                Op::Shl(..) => AluKind::Shl,
+                Op::Shr(..) => AluKind::Shr,
+                _ => AluKind::Ushr,
+            };
+            let saved_gpr = *next_gpr;
+            let ra = if let Some(&r) = cache.get(a) {
+                r
+            } else {
+                let mut sub = cache.clone();
+                eval_root_node(func, blk, *a, dst, &mut sub, next_gpr)?;
+                *next_gpr = saved_gpr;
+                dst
+            };
+            blk.alu_s(kind, dst, ra, MachineOperand::Imm(c), ty);
             *next_gpr = saved_gpr;
             cache.insert(nid, dst);
             return Some(());

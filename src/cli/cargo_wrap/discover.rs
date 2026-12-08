@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::lex::{
-    ItemAttrs, Tok, TokKind, find_match, parse_params, scan_attr, tokenize_rust, txt, unquote_str,
-};
+use super::lex::{ItemAttrs, Tok, TokKind, find_match, scan_attr, tokenize_rust, txt, unquote_str};
 
 /// One parameter of a discovered free Rust function.
 #[derive(Clone, Debug)]
@@ -16,7 +14,7 @@ pub struct DiscoveredParam {
     pub mut_kw_span: Option<(usize, usize)>,
 }
 
-/// One free function discovered in the crate source tree.
+/// One free function or `impl` method discovered in the crate source tree.
 #[derive(Clone, Debug)]
 pub struct DiscoveredFn {
     pub file_idx: usize,
@@ -28,6 +26,8 @@ pub struct DiscoveredFn {
     pub params: Vec<DiscoveredParam>,
     pub ret_ty: String,
     pub eligible: bool,
+    pub impl_self_ty: Option<String>,
+    pub impl_line_range: Option<(usize, usize)>,
 }
 
 /// External `mod name;` declaration in a discovered source file.
@@ -111,8 +111,17 @@ impl DiscoverState {
         let fdir = fpath.parent().unwrap_or(fpath);
         let stem = fpath.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let is_dir_root = is_root || matches!(stem, "mod" | "lib" | "main");
-        let (mut mstack, mut sstack, mut skip) =
-            (base_mp.to_vec(), Vec::<Option<String>>::new(), 0usize);
+        let line_starts = super::impl_scan::compute_line_starts(src);
+        enum ScopeFrame {
+            Mod,
+            Impl(Option<super::impl_scan::ImplContext>),
+        }
+        let (mut mstack, mut sstack, mut skip, mut cur_impl) = (
+            base_mp.to_vec(),
+            Vec::<ScopeFrame>::new(),
+            0usize,
+            None::<super::impl_scan::ImplContext>,
+        );
         let (mut attrs, mut quals, mut vis_st, mut i) =
             (ItemAttrs::default(), [false; 4], None::<usize>, 0usize);
         let reset = |a: &mut ItemAttrs, q: &mut [bool; 4], v: &mut Option<usize>| {
@@ -173,8 +182,14 @@ impl DiscoverState {
                 continue;
             }
             if t.kind == TokKind::Punct(b'}') {
-                if let Some(Some(_)) = sstack.pop() {
-                    mstack.pop();
+                match sstack.pop() {
+                    Some(ScopeFrame::Mod) => {
+                        mstack.pop();
+                    }
+                    Some(ScopeFrame::Impl(prev)) => {
+                        cur_impl = prev;
+                    }
+                    None => {}
                 }
                 reset(&mut attrs, &mut quals, &mut vis_st);
                 i += 1;
@@ -190,6 +205,21 @@ impl DiscoverState {
             }
             if t.kind != TokKind::Ident {
                 i += 1;
+                continue;
+            }
+            if t.kind == TokKind::Ident
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|x| x.kind == TokKind::Punct(b'!'))
+                && let Some(delim) = toks.get(i + 2).and_then(|x| match x.kind {
+                    TokKind::Punct(b'(') => Some((b'(', b')')),
+                    TokKind::Punct(b'[') => Some((b'[', b']')),
+                    TokKind::Punct(b'{') => Some((b'{', b'}')),
+                    _ => None,
+                })
+            {
+                i = find_match(toks, i + 2, delim.0, delim.1) + 1;
+                reset(&mut attrs, &mut quals, &mut vis_st);
                 continue;
             }
             let kw = txt(src, t);
@@ -231,7 +261,56 @@ impl DiscoverState {
                         i += 1;
                     }
                 }
-                "impl" | "trait" | "struct" | "enum" | "union" | "macro_rules" => {
+                "impl" => {
+                    if !attrs.cfg_test
+                        && !quals.iter().any(|&q| q)
+                        && cur_impl.is_none()
+                        && let Some((hdr, lbrace)) =
+                            super::impl_scan::try_parse_impl_block(src, toks, i, &line_starts)
+                    {
+                        sstack.push(ScopeFrame::Impl(cur_impl.take()));
+                        cur_impl = Some(hdr);
+                        i = lbrace + 1;
+                        reset(&mut attrs, &mut quals, &mut vis_st);
+                        continue;
+                    }
+                    while i < toks.len()
+                        && !matches!(toks[i].kind, TokKind::Punct(b'{') | TokKind::Punct(b';'))
+                    {
+                        i += 1;
+                    }
+                    if toks.get(i).is_some_and(|x| x.kind == TokKind::Punct(b'{')) {
+                        skip = 1;
+                    }
+                    i += 1;
+                    reset(&mut attrs, &mut quals, &mut vis_st);
+                }
+                "macro_rules" => {
+                    if toks
+                        .get(i + 1)
+                        .is_some_and(|x| x.kind == TokKind::Punct(b'!'))
+                        && let Some((o, c)) = toks.get(i + 3).and_then(|x| match x.kind {
+                            TokKind::Punct(b'(') => Some((b'(', b')')),
+                            TokKind::Punct(b'[') => Some((b'[', b']')),
+                            TokKind::Punct(b'{') => Some((b'{', b'}')),
+                            _ => None,
+                        })
+                    {
+                        i = find_match(toks, i + 3, o, c) + 1;
+                    } else {
+                        while i < toks.len()
+                            && !matches!(toks[i].kind, TokKind::Punct(b'{') | TokKind::Punct(b';'))
+                        {
+                            i += 1;
+                        }
+                        if toks.get(i).is_some_and(|x| x.kind == TokKind::Punct(b'{')) {
+                            skip = 1;
+                        }
+                        i += 1;
+                    }
+                    reset(&mut attrs, &mut quals, &mut vis_st);
+                }
+                "trait" | "struct" | "enum" | "union" => {
                     while i < toks.len()
                         && !matches!(toks[i].kind, TokKind::Punct(b'{') | TokKind::Punct(b';'))
                     {
@@ -298,7 +377,7 @@ impl DiscoverState {
                             skip = 1;
                         } else {
                             mstack.push(mname.clone());
-                            sstack.push(Some(mname));
+                            sstack.push(ScopeFrame::Mod);
                         }
                         i = after + 1;
                     } else {
@@ -307,83 +386,20 @@ impl DiscoverState {
                     reset(&mut attrs, &mut quals, &mut vis_st);
                 }
                 "fn" if toks.get(i + 1).is_some_and(|x| x.kind == TokKind::Ident) => {
-                    let fname = txt(src, &toks[i + 1]).to_owned();
-                    let (mut cur, mut has_gen) = (i + 2, false);
-                    if toks
-                        .get(cur)
-                        .is_some_and(|x| x.kind == TokKind::Punct(b'<'))
-                    {
-                        has_gen = true;
-                        while cur < toks.len() && toks[cur].kind != TokKind::Punct(b'(') {
-                            cur += 1;
-                        }
+                    let (next_i, df_opt) = super::impl_scan::parse_fn_item(
+                        file_idx,
+                        src,
+                        toks,
+                        i,
+                        &mstack,
+                        cur_impl.as_ref(),
+                        &attrs,
+                        &quals,
+                    );
+                    if let Some(df) = df_opt {
+                        self.tree.fns.push(df);
                     }
-                    if toks
-                        .get(cur)
-                        .is_some_and(|x| x.kind == TokKind::Punct(b'('))
-                    {
-                        let rp = find_match(toks, cur, b'(', b')');
-                        let (mut k, mut r_st, mut r_ed) = (rp + 1, None, None);
-                        if toks.get(k).is_some_and(|x| x.kind == TokKind::Punct(b'-'))
-                            && toks
-                                .get(k + 1)
-                                .is_some_and(|x| x.kind == TokKind::Punct(b'>'))
-                        {
-                            k += 2;
-                            if k < toks.len() {
-                                r_st = Some(toks[k].start);
-                            }
-                        }
-                        while k < toks.len()
-                            && !matches!(toks[k].kind, TokKind::Punct(b'{') | TokKind::Punct(b';'))
-                        {
-                            if toks[k].kind == TokKind::Ident && txt(src, &toks[k]) == "where" {
-                                has_gen = true;
-                                if r_st.is_some() && r_ed.is_none() && k > 0 {
-                                    r_ed = Some(toks[k - 1].end);
-                                }
-                            }
-                            k += 1;
-                        }
-                        if toks.get(k).is_some_and(|x| x.kind == TokKind::Punct(b'{')) {
-                            let bend = find_match(toks, k, b'{', b'}');
-                            if r_st.is_some() && r_ed.is_none() && k > 0 {
-                                r_ed = Some(toks[k - 1].end);
-                            }
-                            let ret_ty = match (r_st, r_ed) {
-                                (Some(s), Some(e)) if s <= e => src[s..e].trim().to_owned(),
-                                _ => "()".to_owned(),
-                            };
-                            if let Some(params) = parse_params(src, toks, cur, rp) {
-                                let eligible = !quals.iter().any(|&q| q)
-                                    && !has_gen
-                                    && !attrs.cfg_test
-                                    && !attrs.is_test
-                                    && !attrs.no_mangle;
-                                let qname = if mstack.is_empty() {
-                                    fname.clone()
-                                } else {
-                                    format!("{}::{fname}", mstack.join("::"))
-                                };
-                                self.tree.fns.push(DiscoveredFn {
-                                    file_idx,
-                                    mod_path: mstack.clone(),
-                                    fn_name: fname,
-                                    qualified_mir_name: qname,
-                                    body_start: toks[k].start,
-                                    body_end: toks[bend].end,
-                                    params,
-                                    ret_ty,
-                                    eligible,
-                                });
-                            }
-                            i = bend + 1;
-                        } else {
-                            i = k + 1;
-                        }
-                    } else {
-                        i = cur;
-                    }
+                    i = next_i;
                     reset(&mut attrs, &mut quals, &mut vis_st);
                 }
                 _ => i += 1,

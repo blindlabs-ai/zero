@@ -418,6 +418,7 @@ pub(super) fn optimize_region_into(
     let mut inlined_nodes = Vec::new();
     let mut dead_branch_projs: BTreeMap<(NodeId, usize), EClassId> = BTreeMap::new();
     let mut pending_rewrites = Vec::new();
+    let mut sat_dirty = false;
 
     for &old_id in &old_reg.nodes {
         let guarded = old_reg.proof_guards.contains_key(&old_id);
@@ -441,6 +442,23 @@ pub(super) fn optimize_region_into(
             old_id,
             old_node.ty,
         );
+
+        if matches!(old_node.op, Op::Gamma { .. } | Op::Theta { .. }) && sat_dirty {
+            saturate_pending_excluding_emitted(
+                &mut eg,
+                old_func,
+                fix,
+                ctx.alias_zones,
+                old_rid,
+                reg_guards,
+                all_guard_nodes,
+                &eclass_to_new,
+                &mut pending_rewrites,
+                ctx.sat_seed,
+                ctx.extra_rules,
+            );
+            sat_dirty = false;
+        }
 
         match &old_node.op {
             Op::Gamma {
@@ -494,6 +512,7 @@ pub(super) fn optimize_region_into(
                             }],
                         });
                     }
+                    sat_dirty = true;
                     continue;
                 }
                 let mut seeds = inputs.clone();
@@ -632,22 +651,26 @@ pub(super) fn optimize_region_into(
                     anchored_side_effects.push((old_id, ec));
                 }
                 schedule_order.push(ec);
+                sat_dirty = true;
             }
         }
     }
 
-    saturate_region_with_seed_and_rules(
-        &mut eg,
-        old_func,
-        fix,
-        ctx.alias_zones,
-        old_rid,
-        reg_guards,
-        all_guard_nodes,
-        &mut pending_rewrites,
-        ctx.sat_seed,
-        ctx.extra_rules,
-    );
+    if sat_dirty {
+        saturate_pending_excluding_emitted(
+            &mut eg,
+            old_func,
+            fix,
+            ctx.alias_zones,
+            old_rid,
+            reg_guards,
+            all_guard_nodes,
+            &eclass_to_new,
+            &mut pending_rewrites,
+            ctx.sat_seed,
+            ctx.extra_rules,
+        );
+    }
     let best = eg.extract_best();
     let mut needed = BTreeSet::new();
     for &(_, ec) in &anchored_side_effects {
@@ -714,7 +737,17 @@ pub(super) fn optimize_region_into(
                 .nodes
                 .get(after_id)
                 .is_some_and(|n| n.region == old_rid);
-        if same_region && recorded.insert((pw.before_node, pw.axiom)) {
+        if same_region
+            && (pw.axiom != AxiomId::MulSmallConstShiftAdd
+                || valid_mul_small_const_shift_add_shape(
+                    old_func,
+                    fix,
+                    ctx.out,
+                    pw.before_node,
+                    after_id,
+                ))
+            && recorded.insert((pw.before_node, pw.axiom))
+        {
             ctx.trace.steps.push(RewriteStep {
                 region: old_rid,
                 before_node: pw.before_node,
@@ -946,6 +979,95 @@ fn build_region_enode(
         _ => {}
     }
     op_to_enode(&op, id_to_eclass)
+}
+
+fn saturate_pending_excluding_emitted(
+    eg: &mut EGraph,
+    func: &Function,
+    fix: &FunctionFixpoint,
+    alias_zones: &AliasZoneMap,
+    region_id: RegionId,
+    region_guards: &BTreeMap<NodeId, NodeId>,
+    all_guard_nodes: &BTreeSet<NodeId>,
+    eclass_to_new: &BTreeMap<EClassId, NodeId>,
+    pending_rewrites: &mut Vec<PendingRewrite>,
+    sat_seed: Option<u64>,
+    extra_rules: &[ExtraAegraphRule],
+) {
+    let pre_emitted: BTreeSet<EClassId> = eclass_to_new.keys().map(|&ec| eg.find(ec)).collect();
+    let start = pending_rewrites.len();
+    saturate_region_with_seed_and_rules(
+        eg,
+        func,
+        fix,
+        alias_zones,
+        region_id,
+        region_guards,
+        all_guard_nodes,
+        pending_rewrites,
+        sat_seed,
+        extra_rules,
+    );
+    let pre_emitted_after: BTreeSet<EClassId> = pre_emitted.iter().map(|&ec| eg.find(ec)).collect();
+    let mut kept = pending_rewrites.split_off(start);
+    kept.retain(|pw| !pre_emitted_after.contains(&eg.find(pw.eclass)));
+    pending_rewrites.extend(kept);
+}
+
+fn resolve_const_for_tcb(in_func: &Function, fix: &FunctionFixpoint, nid: NodeId) -> Option<i128> {
+    if let Some(n) = in_func.nodes.get(nid)
+        && let Op::ConstInt(c) = n.op
+    {
+        return Some(n.ty.cast_i128(i128::from(c)));
+    }
+    fix.node_domains.get(&nid).and_then(|d| d.is_const())
+}
+
+fn valid_mul_small_const_shift_add_shape(
+    in_func: &Function,
+    fix: &FunctionFixpoint,
+    out_func: &Function,
+    before_id: NodeId,
+    after_id: NodeId,
+) -> bool {
+    let (Some(before), Some(after)) = (in_func.nodes.get(before_id), out_func.nodes.get(after_id))
+    else {
+        return false;
+    };
+    let Op::Mul(lhs, rhs) = before.op else {
+        return false;
+    };
+    if before.ty != after.ty {
+        return false;
+    }
+    let c_lhs = resolve_const_for_tcb(in_func, fix, lhs);
+    let c_rhs = resolve_const_for_tcb(in_func, fix, rhs);
+    let Some(c) = [c_rhs, c_lhs]
+        .into_iter()
+        .flatten()
+        .find(|c| matches!(c, 3 | 5 | 7 | 9))
+    else {
+        return false;
+    };
+    let (expected_sh, is_add) = match c {
+        3 => (1i128, true),
+        5 => (2i128, true),
+        7 => (3i128, false),
+        _ => (3i128, true),
+    };
+    let shl_base = |nid: NodeId| -> Option<NodeId> {
+        let Op::Shl(base, amt) = out_func.nodes.get(nid)?.op else {
+            return None;
+        };
+        let amt_node = out_func.nodes.get(amt)?;
+        (matches!(amt_node.op, Op::ConstInt(k) if amt_node.ty.cast_i128(i128::from(k)) == expected_sh))
+            .then_some(base)
+    };
+    match after.op {
+        Op::Add(u, v) if is_add => shl_base(u) == Some(v) || shl_base(v) == Some(u),
+        Op::Sub(u, v) if !is_add => shl_base(u) == Some(v),
+        _ => false,
+    }
 }
 
 #[must_use]

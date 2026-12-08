@@ -11,6 +11,7 @@ mod step_vex_int;
 mod theta;
 mod theta_exit;
 mod theta_gamma;
+mod theta_inv;
 mod validate;
 pub mod verify;
 

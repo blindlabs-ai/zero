@@ -98,39 +98,7 @@ impl<'a> Lowerer<'a> {
             if p.eat_s(";") {
                 last = ExprVal::Unit;
             } else if p.eat_k("let") {
-                let _ = p.eat_k("mut");
-                let name = p.id()?;
-                let ann = if p.eat_s(":") {
-                    Some(parse_strict_ty(p, self.env.flat_env)?)
-                } else {
-                    None
-                };
-                p.req_s("=")?;
-                let val = self.expr_at(reg, p, 0, true, next)?;
-                p.req_s(";")?;
-                match val {
-                    ExprVal::Scalar(mut n, mut ty) => {
-                        if let Some(TyAst::Scalar(to)) = ann
-                            && to != ty
-                            && matches!(self.func.nodes[n].op, Op::ConstInt(_))
-                        {
-                            n = push_cast(self.func, reg, n, to);
-                            ty = to;
-                        }
-                        self.vars.insert(name, Binding::Scalar(n, ty));
-                    }
-                    ExprVal::Struct(sname, fields) => {
-                        if let Some(TyAst::Struct(ref exp)) = ann
-                            && exp != &sname
-                        {
-                            return Err(FrontendError::new(format!(
-                                "struct type mismatch: expected `{exp}`, got `{sname}`"
-                            )));
-                        }
-                        self.vars.insert(name, Binding::Struct(sname, fields));
-                    }
-                    _ => return Err(FrontendError::new("unsupported `let` binding value")),
-                }
+                self.lower_let_stmt(reg, p, next)?;
                 last = ExprVal::Unit;
             } else if p.eat_k("return") {
                 let v = if p.at_s(";") {
@@ -159,6 +127,108 @@ impl<'a> Lowerer<'a> {
         }
         p.req_s("}")?;
         Ok(last)
+    }
+
+    fn bind_scalar_let(
+        &mut self,
+        reg: RegionId,
+        name: String,
+        ann: Option<ElemTy>,
+        mut n: NodeId,
+        mut ty: ElemTy,
+    ) {
+        if name == "_" {
+            return;
+        }
+        if let Some(to) = ann
+            && to != ty
+            && matches!(self.func.nodes[n].op, Op::ConstInt(_))
+        {
+            n = push_cast(self.func, reg, n, to);
+            ty = to;
+        }
+        self.vars.insert(name, Binding::Scalar(n, ty));
+    }
+
+    fn lower_let_stmt(
+        &mut self,
+        reg: RegionId,
+        p: &mut Cur<'_>,
+        depth: u16,
+    ) -> Result<(), FrontendError> {
+        if p.eat_s("(") {
+            let mut names = Vec::new();
+            while !p.at_s(")") && p.pos < p.toks.len() {
+                let _ = p.eat_k("mut");
+                names.push(p.id()?);
+                if !p.eat_s(",") {
+                    break;
+                }
+            }
+            p.req_s(")")?;
+            let ann = if p.eat_s(":") {
+                Some(parse_strict_ty(p, self.env.flat_env)?)
+            } else {
+                None
+            };
+            p.req_s("=")?;
+            let val = self.expr_at(reg, p, 0, true, depth)?;
+            p.req_s(";")?;
+            if names.is_empty() && matches!(val, ExprVal::Unit) {
+                return Ok(());
+            }
+            let ExprVal::Tuple(items) = val else {
+                return Err(FrontendError::new("expected tuple in `let (...)`"));
+            };
+            if items.len() != names.len() {
+                return Err(FrontendError::new("tuple destructuring arity mismatch"));
+            }
+            let ann_tys = match ann {
+                Some(TyAst::Tuple(v)) if v.len() == names.len() => Some(v),
+                Some(_) => return Err(FrontendError::new("tuple type annotation mismatch")),
+                None => None,
+            };
+            for (idx, (name, (n, ty))) in names.into_iter().zip(items).enumerate() {
+                let item_ann = ann_tys.as_ref().map(|v| v[idx]);
+                self.bind_scalar_let(reg, name, item_ann, n, ty);
+            }
+            return Ok(());
+        }
+        let _ = p.eat_k("mut");
+        let name = p.id()?;
+        let ann = if p.eat_s(":") {
+            Some(parse_strict_ty(p, self.env.flat_env)?)
+        } else {
+            None
+        };
+        p.req_s("=")?;
+        let val = self.expr_at(reg, p, 0, true, depth)?;
+        p.req_s(";")?;
+        if name == "_" {
+            return Ok(());
+        }
+        match val {
+            ExprVal::Scalar(n, ty) => {
+                let scalar_ann = match ann {
+                    Some(TyAst::Scalar(to)) => Some(to),
+                    None => None,
+                    Some(_) => return Err(FrontendError::new("type mismatch in `let`")),
+                };
+                self.bind_scalar_let(reg, name, scalar_ann, n, ty);
+            }
+            ExprVal::Struct(sname, fields) => {
+                if let Some(TyAst::Struct(ref exp)) = ann
+                    && exp != &sname
+                {
+                    return Err(FrontendError::new(format!(
+                        "struct type mismatch: expected `{exp}`, got `{sname}`"
+                    )));
+                }
+                self.vars.insert(name, Binding::Struct(sname, fields));
+            }
+            _ => return Err(FrontendError::new("unsupported `let` binding value")),
+        }
+        Ok(())
     }
 
     fn try_assign_at(

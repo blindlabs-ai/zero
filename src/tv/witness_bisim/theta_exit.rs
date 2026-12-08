@@ -174,7 +174,8 @@ pub(super) fn verify_theta_exit(
             conj.push(val_eq_for_ty(ir_r, hw_r, rty));
         }
         for (bi, decl) in ir.bufs.iter().enumerate() {
-            if matches!(decl.access, BufAccess::MutNoAlias) {
+            if matches!(decl.access, BufAccess::MutNoAlias) && st.mems[bi] != exit_ir.final_mems[bi]
+            {
                 conj.push(bveq(&st.mems[bi], &exit_ir.final_mems[bi]));
             }
         }

@@ -339,12 +339,25 @@ impl<'a> Lowerer<'a> {
         p.req_s("(")?;
         let args = p.parse_arg_list(|c| Ok(self.expr_at(reg, c, 0, false, depth)?.scalar()?.0))?;
         let (rn, rty) = recv.scalar()?;
+        if let Some(res) = super::strict_helpers::try_lower_strict_method(
+            self.func,
+            reg,
+            &mut self.mem,
+            &m,
+            rn,
+            rty,
+            &args,
+        )? {
+            return Ok(res);
+        }
         if m == "len"
             && let Op::BufPtr(buf) = self.func.nodes[rn].op
         {
+            super::strict_helpers::req_arity(&m, &args, 0)?;
             return Ok(ExprVal::Scalar(self.buf_len(reg, buf), ElemTy::U64));
         }
         if m == "clamp" {
+            super::strict_helpers::req_arity(&m, &args, 2)?;
             let (lo, hi) = (
                 self.func.coerce(reg, args[0], rty),
                 self.func.coerce(reg, args[1], rty),
@@ -362,6 +375,7 @@ impl<'a> Lowerer<'a> {
             ));
         }
         if m == "min" || m == "max" {
+            super::strict_helpers::req_arity(&m, &args, 1)?;
             let rhs = self.func.coerce(reg, args[0], rty);
             return Ok(ExprVal::Scalar(
                 self.min_or_max(reg, rn, rhs, rty, m == "min"),
@@ -372,6 +386,7 @@ impl<'a> Lowerer<'a> {
             m.as_str(),
             "count_ones" | "trailing_zeros" | "leading_zeros"
         ) {
+            super::strict_helpers::req_arity(&m, &args, 0)?;
             let op = match m.as_str() {
                 "count_ones" => Op::Popcnt(rn),
                 "trailing_zeros" => Op::Tzcnt(rn),
@@ -385,17 +400,46 @@ impl<'a> Lowerer<'a> {
             };
             return Ok(ExprVal::Scalar(res, ElemTy::U32));
         }
+        let mut wrap_narrow = false;
         let (op, ot) = match m.as_str() {
-            "wrapping_add" => (Op::Add(rn, args[0]), rty),
-            "wrapping_sub" => (Op::Sub(rn, args[0]), rty),
-            "wrapping_mul" => (Op::Mul(rn, args[0]), rty),
-            "wrapping_neg" => (Op::Neg(rn), rty),
-            "abs" => (Op::Abs(rn), rty),
-            "sqrt" => (Op::FSqrt(rn), ElemTy::F32),
-            "mul_add" => (Op::Fma(rn, args[0], args[1]), ElemTy::F32),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                super::strict_helpers::req_arity(&m, &args, 1)?;
+                wrap_narrow = rty.bits() < 64;
+                let rhs = self.func.coerce(reg, args[0], rty);
+                let op = match m.as_str() {
+                    "wrapping_add" => Op::Add(rn, rhs),
+                    "wrapping_sub" => Op::Sub(rn, rhs),
+                    _ => Op::Mul(rn, rhs),
+                };
+                (op, rty)
+            }
+            "wrapping_neg" => {
+                super::strict_helpers::req_arity(&m, &args, 0)?;
+                wrap_narrow = rty.bits() < 64;
+                (Op::Neg(rn), rty)
+            }
+            "abs" => {
+                super::strict_helpers::req_arity(&m, &args, 0)?;
+                wrap_narrow = rty.bits() < 64;
+                (Op::Abs(rn), rty)
+            }
+            "sqrt" => {
+                super::strict_helpers::req_arity(&m, &args, 0)?;
+                (Op::FSqrt(rn), ElemTy::F32)
+            }
+            "mul_add" => {
+                super::strict_helpers::req_arity(&m, &args, 2)?;
+                (Op::Fma(rn, args[0], args[1]), ElemTy::F32)
+            }
             _ => return Err(FrontendError::new(format!("unsupported `.{m}()`"))),
         };
-        Ok(ExprVal::Scalar(self.push(reg, ot, op), ot))
+        let raw = self.push(reg, ot, op);
+        let res = if wrap_narrow {
+            push_cast(self.func, reg, raw, ot)
+        } else {
+            raw
+        };
+        Ok(ExprVal::Scalar(res, ot))
     }
 
     fn min_or_max(

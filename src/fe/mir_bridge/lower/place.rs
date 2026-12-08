@@ -176,6 +176,24 @@ fn read_place_depth(
                         return Err(FrontendError::new("const table index out of range"));
                     }
                 }
+                MirVal::Tuple(ref items) => {
+                    let idx_node = read_idx_local(*idx_local, state)?;
+                    if let Some(v) =
+                        super::bit_bytes::read_tuple_index(ctx.func, region, items, idx_node)
+                    {
+                        v
+                    } else if ctx.permissive {
+                        emit_opaque_proj(
+                            ctx,
+                            region,
+                            &MirVal::Scalar(idx_node, ElemTy::U64),
+                            MIR_OPAQUE_INDEX,
+                            state,
+                        )
+                    } else {
+                        return Err(FrontendError::new("tuple index out of range"));
+                    }
+                }
                 ref other if ctx.permissive => {
                     emit_opaque_proj(ctx, region, other, MIR_OPAQUE_INDEX, state)
                 }

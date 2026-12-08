@@ -424,6 +424,7 @@ impl<'a> FixpointCtx<'a> {
                     let _ = st.dbm.assign_offset(id, ex, 0);
                 } else {
                     let _ = st.dbm.add_lower(id, 0);
+                    let _ = st.dbm.add_upper(id, i128::from(i64::MAX));
                 }
             }
             Op::Alloc { buf, len, .. } => {

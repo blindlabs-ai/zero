@@ -37,6 +37,7 @@ pub(super) fn parse_all_mir_functions(
     let consts = MirConstEnv::from_mir_text(text);
     let lines: Vec<&str> = text.lines().collect();
     let (mut i, mut fns, mut skip_ctfe) = (0usize, Vec::new(), false);
+    let mut last_err: Option<FrontendError> = None;
     let mut file_allocs: BTreeMap<usize, Option<Vec<u8>>> = BTreeMap::new();
     while i < lines.len() {
         let line = lines[i];
@@ -57,17 +58,26 @@ pub(super) fn parse_all_mir_functions(
                 i = skip_braced_block(&lines, i);
                 continue;
             }
-            if let Some((mut mir_fn, next_i)) =
-                parse_one_mir_fn_with_consts(&lines, i, rest, permissive, &consts)?
-            {
-                let after = parse_trailing_allocs(&lines, next_i, &mut mir_fn.allocs);
-                for (&id, bytes) in &mir_fn.allocs {
-                    record_file_alloc(&mut file_allocs, id, bytes);
+            match parse_one_mir_fn_with_consts(&lines, i, rest, permissive, &consts) {
+                Ok(Some((mut mir_fn, next_i))) => {
+                    let after = parse_trailing_allocs(&lines, next_i, &mut mir_fn.allocs);
+                    for (&id, bytes) in &mir_fn.allocs {
+                        record_file_alloc(&mut file_allocs, id, bytes);
+                    }
+                    super::lower::struct_scalar::scalarize_mir_fn_locals(&mut mir_fn);
+                    fns.push(mir_fn);
+                    i = after;
+                    continue;
                 }
-                super::lower::struct_scalar::scalarize_mir_fn_locals(&mut mir_fn);
-                fns.push(mir_fn);
-                i = after;
-                continue;
+                Ok(None) => {}
+                Err(e) if !permissive => return Err(e),
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                    i = skip_braced_block(&lines, i);
+                    continue;
+                }
             }
         } else if trimmed.starts_with("alloc") {
             let mut orphan = BTreeMap::new();
@@ -92,6 +102,11 @@ pub(super) fn parse_all_mir_functions(
                 mir_fn.allocs.entry(id).or_insert_with(|| bytes.clone());
             }
         }
+    }
+    if fns.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
     }
     Ok(fns)
 }
@@ -235,7 +250,7 @@ pub(super) fn parse_one_mir_fn_with_consts(
         }
         collect_line_field_hints(line, &mut field_hints);
         if let Err(e) = parse_bb_line(line, &mut cur_stmts, &mut cur_term, permissive, consts)
-            && !permissive
+            && (!permissive || e.to_string().contains("unsupported MIR cast"))
         {
             return Err(e);
         }
@@ -596,12 +611,30 @@ fn parse_rvalue(
     }
     if let Some((lhs, rhs)) = split_cast_as(s) {
         let op = parse_operand_with_consts(lhs, permissive, consts)?;
-        if let Some(to) = ElemTy::from_rust_name(rhs.split_whitespace().next().unwrap_or("i64")) {
-            return Ok(MirRvalue::Cast(op, to));
-        }
-        if is_slice_ref_unsize(rhs) || permissive {
+        if is_slice_ref_unsize(rhs) {
             return Ok(MirRvalue::Use(op));
         }
+        let ty_tok = rhs
+            .trim()
+            .strip_suffix("(IntToInt)")
+            .or_else(|| {
+                permissive
+                    .then(|| rhs.trim().strip_suffix("(PointerExposeProvenance)"))
+                    .flatten()
+            })
+            .map(str::trim);
+        let bare = (!rhs.contains('(')).then(|| rhs.trim());
+        let to = ty_tok.or(bare).and_then(|t| {
+            if t == "char" {
+                Some(ElemTy::U32)
+            } else {
+                ElemTy::from_rust_name(t).filter(|e| e.is_int())
+            }
+        });
+        if let Some(to) = to {
+            return Ok(MirRvalue::Cast(op, to));
+        }
+        return Err(FrontendError::new(format!("unsupported MIR cast `{rhs}`")));
     }
     if let Some(agg) = try_parse_adt_aggregate(s, consts, permissive)? {
         return Ok(agg);

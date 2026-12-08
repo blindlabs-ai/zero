@@ -354,6 +354,9 @@ impl<'a> Cur<'a> {
     }
     pub(super) fn strict_ty(&mut self) -> Result<TyAst, FrontendError> {
         if self.eat_s("&") {
+            while matches!(self.peek(), Some(Tok::Lifetime)) {
+                self.pos += 1;
+            }
             let m = self.eat_k("mut");
             self.req_s("[")?;
             let e = self.scalar_ty().ok_or_else(|| self.err("elem ty"))?;
@@ -842,25 +845,11 @@ pub(super) fn lex_source(src: &str, strict: bool) -> Result<Vec<Tok>, FrontendEr
         } else if !strict && b[i] == b'"' {
             i = shared::skip_quoted_str(b, i + 1);
             toks.push(Tok::Str);
-        } else if !strict && b[i] == b'b' && b.get(i + 1) == Some(&b'\'') {
-            let (code, next_i) = decode_byte_or_char_escape(src, b, i, true)
-                .unwrap_or_else(|| (0, skip_char_lit(b, i + 2)));
+        } else if let Some((next_i, tok)) =
+            super::strict_helpers::lex_quote_or_byte_lit(src, b, i, strict)?
+        {
             i = next_i;
-            toks.push(Tok::Int(i64::from(code), Some(ElemTy::U8)));
-        } else if !strict && b[i] == b'\'' {
-            if let Some((code, next_i)) = decode_byte_or_char_escape(src, b, i, false) {
-                i = next_i;
-                toks.push(Tok::Int(i64::from(code), Some(ElemTy::U32)));
-            } else if b.get(i + 1) == Some(&b'\\') {
-                i = skip_char_lit(b, i + 1);
-                toks.push(Tok::Int(0, Some(ElemTy::U32)));
-            } else {
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                toks.push(Tok::Lifetime);
-            }
+            toks.push(tok);
         } else if !strict
             && b[i..].starts_with(b"r#")
             && b.get(i + 2)
@@ -921,50 +910,6 @@ fn skip_raw_str(b: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     b.len()
-}
-
-fn decode_byte_or_char_escape(
-    src: &str,
-    b: &[u8],
-    i: usize,
-    is_byte: bool,
-) -> Option<(u32, usize)> {
-    let j = i + 1 + usize::from(is_byte);
-    if b.get(j) == Some(&b'\\') {
-        let (code, end) = match b.get(j + 1).copied()? {
-            b'n' => (u32::from(b'\n'), j + 2),
-            b'r' => (u32::from(b'\r'), j + 2),
-            b't' => (u32::from(b'\t'), j + 2),
-            b'0' => (0, j + 2),
-            b'\\' => (u32::from(b'\\'), j + 2),
-            b'\'' => (u32::from(b'\''), j + 2),
-            b'"' => (u32::from(b'"'), j + 2),
-            b'x' => (u32::from_str_radix(src.get(j + 2..j + 4)?, 16).ok()?, j + 4),
-            b'u' if !is_byte && b.get(j + 2) == Some(&b'{') => {
-                let rel = b[j + 3..].iter().position(|&c| c == b'}')?;
-                let end = j + 4 + rel;
-                (u32::from_str_radix(src.get(j + 3..end - 1)?, 16).ok()?, end)
-            }
-            _ => return None,
-        };
-        return (b.get(end) == Some(&b'\'')).then_some((code, end + 1));
-    }
-    if is_byte {
-        let ch = *b.get(j)?;
-        return (ch != b'\'' && ch != b'\n' && b.get(j + 1) == Some(&b'\''))
-            .then_some((u32::from(ch), j + 2));
-    }
-    let ch = src.get(j..)?.chars().next()?;
-    (ch != '\'' && ch != '\n' && b.get(j + ch.len_utf8()) == Some(&b'\''))
-        .then_some((u32::from(ch), j + ch.len_utf8() + 1))
-}
-
-fn skip_char_lit(b: &[u8], mut i: usize) -> usize {
-    i += usize::from(b.get(i) == Some(&b'\\')) + usize::from(i < b.len());
-    while i < b.len() && b[i] != b'\'' {
-        i += 1;
-    }
-    (i + 1).min(b.len())
 }
 
 fn lex_number(
@@ -1173,6 +1118,7 @@ pub(super) fn parse_fn_decl(
     flat_env: &FlatStructEnv,
 ) -> Result<(String, Vec<(String, TyAst)>, TyAst, Vec<Tok>), FrontendError> {
     let fname = p.id()?;
+    super::strict_helpers::skip_lifetime_generics(p)?;
     p.req_s("(")?;
     let mut params = Vec::new();
     while !p.at_s(")") {

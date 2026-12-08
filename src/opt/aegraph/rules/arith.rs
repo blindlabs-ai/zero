@@ -140,7 +140,11 @@ pub(super) fn match_arith_op(eg: &EGraph, op: &Op, sink: &mut ActionSink<'_>) {
                         let t = RhsTree::bin(Op::Shl, RhsTree::ec(x), RhsTree::ci(ElemTy::I64, sh));
                         sink.tree(eg.domain(cid), t, AxiomId::MulPow2, vec![]);
                     }
-                } else if !ty.is_float() && ty.bits() >= 8 && matches!(c, 3 | 5 | 7 | 9) {
+                } else if !ty.is_float()
+                    && ty.bits() >= 8
+                    && matches!(c, 3 | 5 | 7 | 9)
+                    && eg.const_of(x).is_none()
+                {
                     let (sh, ctor): (i64, fn(NodeId, NodeId) -> Op) = match c {
                         3 => (1, Op::Add),
                         5 => (2, Op::Add),

@@ -5,6 +5,7 @@ mod permissive;
 pub(crate) mod shared;
 mod strict_ctrl;
 mod strict_expr;
+mod strict_helpers;
 
 use std::collections::BTreeMap;
 

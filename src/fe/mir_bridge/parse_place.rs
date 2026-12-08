@@ -595,9 +595,15 @@ pub(super) fn split_op_call(s: &str) -> Option<(&str, &str)> {
 pub(super) fn split_cast_as(s: &str) -> Option<(&str, &str)> {
     split_top_level_at(s, |src, i, ch| {
         (ch == ' ' && src.get(i..)?.starts_with(" as ")).then_some(())?;
+        let lhs = src.get(..i)?.trim();
         let rhs = src.get(i + 4..)?.trim();
-        (rhs.contains('(') || ElemTy::from_rust_name(rhs).is_some())
-            .then_some((src.get(..i)?.trim(), rhs))
+        (rhs.contains('(')
+            || ElemTy::from_rust_name(rhs).is_some()
+            || matches!(rhs, "f16" | "f128")
+            || lhs.starts_with("copy ")
+            || lhs.starts_with("move ")
+            || lhs.starts_with("const "))
+        .then_some((lhs, rhs))
     })
 }
 

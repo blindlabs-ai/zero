@@ -214,13 +214,17 @@ fn eval_rvalue_with_dest(
         }
         MirRvalue::Cast(op, to) => {
             let a = eval_operand_node(ctx, mir_fn, region, op, state)?;
+            let from = ctx.func.nodes[a].ty;
+            if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr)) && to.is_int()) {
+                return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
+            }
             let id = ctx.op(
                 region,
                 *to,
                 Op::Cast {
                     val: a,
                     to: *to,
-                    signed: to.is_signed(),
+                    signed: from.is_signed(),
                 },
             );
             Ok(MirVal::Scalar(id, *to))

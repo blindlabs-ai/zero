@@ -2,17 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{ElemTy, Function, NodeId, Op, ValueDomain};
+use crate::ir::{ElemTy, Function, NodeId, ValueDomain};
 use crate::tv::rvsdg_bv::{SharedBvInputs, allocate_shared_inputs, encode_function_bv};
 use crate::tv::smt2::{
-    SmtBuilder, TvError, TvVerdict, Z3Session, bv_u64, bveq, bvne, smt_and, smt_ite, smt_not,
-    smt_or,
+    SmtBuilder, TvError, TvVerdict, Z3Session, bv_u64, bveq, bvne, bvsle, smt_and, smt_ite,
+    smt_not, smt_or,
 };
 
-use super::ir_slice::{
-    ThetaContext, collect_outer_refs, collect_outer_refs_in_nodes, locate_theta_context,
-    slice_function_for_region,
-};
+use super::ir_slice::{ThetaContext, locate_theta_context, slice_function_for_region};
 use super::schema::{
     UntrustedWitness, WitnessBisimReceipt, WitnessBlockSpan, WitnessLoc, WitnessLoopCutpoint,
 };
@@ -21,6 +18,10 @@ use super::theta_exit::{ThetaExitCtx, verify_theta_exit};
 use super::theta_gamma::{
     CutSpec, CutState, append_gamma_base_checks, build_cut_state, check_state_matches_ir,
     collect_const_regs, encode_gamma_theta_base,
+};
+use super::theta_inv::{
+    BaseInvProbe, append_base_outer_checks, collect_outer_refs_plan, domain_pred,
+    refine_proven_domains,
 };
 use super::verify::{exec_dag_to_stops, init_local_state, run_negated_check};
 
@@ -40,20 +41,23 @@ pub(super) fn verify_single_theta(
     let ctx: ThetaContext = locate_theta_context(ir, cp.theta_node)?;
     let exit_pc = blk_map[&cp.exit_block_id].pc_start;
 
+    let outer_plan = collect_outer_refs_plan(ir, cp, &ctx, w)?;
+
     // 1. Base case: entry_pc -> header_pc (and exit_pc/Ret when Gamma-wrapped)
     let mut b_base = SmtBuilder::new();
     if uses_fp {
         b_base.mark_uses_fp();
     }
     let inputs = allocate_shared_inputs(&mut b_base, ir)?;
-    let init_nodes: Vec<NodeId> = cp.carry_slots.iter().map(|s| s.init_node).collect();
+    let mut base_nodes: Vec<NodeId> = cp.carry_slots.iter().map(|s| s.init_node).collect();
+    base_nodes.extend(outer_plan.inv_outer_locs.iter().map(|&(nid, ..)| nid));
     let (base_ir, skip_info) = if let Some(gw) = &ctx.gamma_wrap {
         let (b_ir, info) =
-            encode_gamma_theta_base(ir, cp, &ctx, gw, &init_nodes, &mut b_base, &inputs)?;
+            encode_gamma_theta_base(ir, cp, &ctx, gw, &base_nodes, &mut b_base, &inputs)?;
         (b_ir, Some(info))
     } else {
         let b_fn =
-            slice_function_for_region(ir, true, &[], &root_nodes[..ctx.anchor_pos], &init_nodes)?;
+            slice_function_for_region(ir, true, &[], &root_nodes[..ctx.anchor_pos], &base_nodes)?;
         (
             encode_function_bv(&mut b_base, &b_fn, "base_ir", &inputs)?,
             None,
@@ -130,86 +134,33 @@ pub(super) fn verify_single_theta(
             }
         }
     }
-    let mut outer_refs = BTreeSet::new();
-    collect_outer_refs(ir, cp.body_region, ir.root_region, &mut outer_refs);
-    if let Some(gw) = &ctx.gamma_wrap {
-        collect_outer_refs(ir, cp.body_region, gw.br_run, &mut outer_refs);
-    }
-    let post_non_proj: Vec<NodeId> = root_nodes[ctx.anchor_pos + 1..]
-        .iter()
-        .copied()
-        .filter(|&nid| {
-            !matches!(ir.nodes[nid].op, Op::Project { owner, .. } if owner == ctx.owner_node)
-        })
-        .collect();
-    collect_outer_refs_in_nodes(ir, &post_non_proj, ir.root_region, &mut outer_refs);
-    for &rid in &ir.regions[ir.root_region].results {
-        if ir.nodes[rid].region == ir.root_region
-            && !matches!(ir.nodes[rid].op, Op::Project { owner, .. } if owner == ctx.owner_node)
-            && !post_non_proj.contains(&rid)
-        {
-            outer_refs.insert(rid);
-        }
-    }
-    let mut inv_outer_locs = Vec::new();
-    for nid in outer_refs {
-        let n = &ir.nodes[nid];
-        if matches!(
-            n.op,
-            Op::ConstInt(_) | Op::ConstF32(_) | Op::MemInit | Op::BufPtr(_) | Op::SliceLen(_)
-        ) || matches!(n.op, Op::Project { owner, .. } if owner == ctx.owner_node)
-        {
-            continue;
-        }
-        let root_buf = ir.params.iter().any(|p| {
-            p.buf.is_some()
-                && ir.regions[ir.root_region]
-                    .arguments
-                    .iter()
-                    .position(|&a| a == nid)
-                    == ir.params.iter().position(|q| std::ptr::eq(q, p))
-        });
-        if !n.ty.is_mem_token() && !root_buf {
-            let loc = w.node_locs.get(&nid).copied().or_else(|| {
-                ctx.gamma_wrap.as_ref().and_then(|gw| {
-                    ir.regions[gw.br_run]
-                        .arguments
-                        .iter()
-                        .position(|&a| a == nid)
-                        .and_then(|k| w.node_locs.get(&gw.g_inputs[k]).copied())
-                })
-            });
-            let Some(l) = loc else {
-                return Err(TvError::LoweringStructure(format!(
-                    "outer ref {nid} missing loc"
-                )));
-            };
-            inv_outer_locs.push((nid, n.ty, n.ty.natural_domain(), l));
-        }
-    }
+    let mut inv_outer_locs = outer_plan.inv_outer_locs.clone();
     let stack_keys: Vec<i64> = pre_st.stack.keys().copied().collect();
     let mut const_regs =
         collect_const_regs(&pre_st, &buf_ptr_regs, &buf_len_locs, &inv_outer_locs, cp);
-    let hdr_cond = skip_info
-        .as_ref()
-        .map(|_| smt_or(&hdr_arms.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>()));
-    for &(r, c) in &const_regs {
-        let eq = bveq(&pre_st.regs[usize::from(r)].bv, &bv_u64(c, 64));
-        base_checks.push(match &hdr_cond {
-            Some(hc) => smt_ite(hc, &eq, "true"),
-            None => eq,
-        });
-        if let Some((skip_cond, skip_st)) = &skip_st_opt
-            && skip_st.regs[usize::from(r)].concrete == Some(c)
-        {
-            let sk_eq = bveq(&skip_st.regs[usize::from(r)].bv, &bv_u64(c, 64));
-            base_checks.push(smt_ite(skip_cond, &sk_eq, "true"));
+    let hdr_cond = skip_info.as_ref().map(|info| {
+        let is_le0 = bvsle(&base_ir.returns[0], &bv_u64(0, 64));
+        if info.gw.branch_idx == 0 {
+            is_le0
+        } else {
+            smt_not(&is_le0)
         }
-    }
+    });
+    append_base_outer_checks(
+        &ctx,
+        cp,
+        &outer_plan,
+        &base_ir,
+        &pre_st,
+        hdr_cond.as_ref(),
+        skip_st_opt.as_ref(),
+        &const_regs,
+        &mut base_checks,
+    )?;
 
     let v_base = run_negated_check(
         sess,
-        &mut b_base,
+        &mut b_base.clone(),
         &smt_not(&smt_and(&base_checks)),
         timeout_ms,
         uses_fp,
@@ -224,136 +175,200 @@ pub(super) fn verify_single_theta(
             verdict: v_base,
         });
     }
+    let mut exit_outer_locs = inv_outer_locs.clone();
 
     // 2. 1-Step Inductive Body: header_pc -> {header_pc, exit_pc}
     let body_reg = &ir.regions[cp.body_region];
     let body_stops: BTreeSet<usize> = [cp.header_pc, exit_pc].into_iter().collect();
     let mut v_body = TvVerdict::ProvenEquivalent;
-    for attempt in 0..2 {
-        let mut b_body = SmtBuilder::new();
-        if uses_fp {
-            b_body.mark_uses_fp();
-        }
-        let spec = CutSpec {
-            ir,
-            cp,
-            rsp_off: pre_st.rsp_off,
-            stack_keys: &stack_keys,
-            buf_ptr_regs: &buf_ptr_regs,
-            buf_len_locs: &buf_len_locs,
-            inv_outer_locs: &inv_outer_locs,
-            const_regs: &const_regs,
-        };
-        let CutState {
-            st: cut_st,
-            slot_syms,
-            mems: cut_mems,
-            lens: body_lens,
-            preserved: preserved_body,
-            outer_syms,
-        } = build_cut_state(&mut b_body, "ind", &spec)?;
-        let mut body_extra: Vec<(NodeId, ElemTy, ValueDomain)> = cp
-            .carry_slots
-            .iter()
-            .map(|s| (s.arg_node, s.elem_ty, s.elem_ty.natural_domain()))
-            .collect();
-        let mut body_scalars: Vec<String> = cp
-            .carry_slots
-            .iter()
-            .zip(&slot_syms)
-            .filter(|(s, _)| !s.elem_ty.is_mem_token())
-            .map(|(_, v)| v.clone())
-            .collect();
-        for (&(nid, ty, dom, _), sym) in inv_outer_locs.iter().zip(&outer_syms) {
-            body_extra.push((nid, ty, dom));
-            body_scalars.push(sym.clone());
-        }
-        let body_fn =
-            slice_function_for_region(ir, false, &body_extra, &body_reg.nodes, &body_reg.results)?;
-        let body_inputs = SharedBvInputs {
-            scalar_args: body_scalars,
-            buf_lens: body_lens,
-            initial_mems: cut_mems,
-            host_effects: BTreeMap::new(),
-        };
-        let body_ir = encode_function_bv(&mut b_body, &body_fn, "ind_ir", &body_inputs)?;
-        let body_dag = exec_dag_to_stops(
-            &mut b_body,
-            ir,
-            text,
-            w.code_len,
-            cp.header_pc,
-            cut_st.clone(),
-            &body_stops,
-            Some(cp.header_pc),
-            "ind_hw",
-        )?;
-        let ir_cont_true = bvne(&body_ir.returns[0], &bv_u64(0, 64));
-        let ir_cont_false = bveq(&body_ir.returns[0], &bv_u64(0, 64));
-        let back_arms = body_dag
-            .stopped
-            .get(&cp.header_pc)
-            .ok_or_else(|| TvError::LoweringStructure("Theta missing back-edge".to_owned()))?;
-        let exit_arms = body_dag
-            .stopped
-            .get(&exit_pc)
-            .ok_or_else(|| TvError::LoweringStructure("Theta missing exit edge".to_owned()))?;
-        let back_cond = smt_or(&back_arms.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>());
-        let exit_cond = smt_or(&exit_arms.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>());
-        let next_back = LocalState::merge_arms(&mut b_body, "ind_bk", back_arms)?;
-        let next_exit = LocalState::merge_arms(&mut b_body, "ind_ex", exit_arms)?;
-        let before_const = const_regs.len();
-        let before_len = buf_len_locs.len();
-        const_regs.retain(|&(r, c)| {
-            next_back.regs[usize::from(r)].concrete == Some(c)
-                && next_exit.regs[usize::from(r)].concrete == Some(c)
-        });
-        buf_len_locs.retain(|&(_, loc)| {
-            cut_st.read_loc(loc).ok().is_some_and(|cv| {
-                next_back.read_loc(loc).ok().as_deref() == Some(cv.as_str())
-                    && next_exit.read_loc(loc).ok().as_deref() == Some(cv.as_str())
-            })
-        });
-        if attempt == 0 && (const_regs.len() < before_const || buf_len_locs.len() < before_len) {
-            continue;
-        }
-        let check_step = |next: &LocalState| -> Result<String, TvError> {
-            if next.rsp_off != cut_st.rsp_off {
-                return Err(TvError::LoweringStructure(
-                    "Theta altered rsp_off".to_owned(),
-                ));
-            }
-            let mut c = vec![check_state_matches_ir(
-                next,
+    let mut carry_doms: Vec<ValueDomain> = cp
+        .carry_slots
+        .iter()
+        .map(|s| s.elem_ty.natural_domain())
+        .collect();
+    for round in 0..2 {
+        if round == 1 {
+            let mut probe = BaseInvProbe {
+                b_base: &b_base,
+                base_checks: &base_checks,
+                timeout_ms,
+                uses_fp,
+                total_ms,
+                max_ms,
+            };
+            let (refined_carries, refined_exit) = refine_proven_domains(
+                sess,
+                &mut probe,
+                ir,
                 cp,
-                &body_ir.returns[1..],
-                &body_ir.final_mems,
-                None,
-            )?];
-            for (loc, pv) in &preserved_body {
-                c.push(bveq(&next.read_loc(*loc)?, pv));
+                &pre_st,
+                hdr_cond.as_ref(),
+                skip_st_opt.as_ref(),
+                &mut inv_outer_locs,
+            )?;
+            let has_tight = cp
+                .carry_slots
+                .iter()
+                .zip(&refined_carries)
+                .any(|(s, &d)| !s.elem_ty.is_mem_token() && d != s.elem_ty.natural_domain())
+                || inv_outer_locs
+                    .iter()
+                    .any(|&(_, ty, dom, _)| dom != ty.natural_domain());
+            if !has_tight {
+                break;
             }
-            Ok(smt_and(&c))
-        };
-        let mut ind_conj = vec![
-            bveq(&back_cond, &ir_cont_true),
-            bveq(&exit_cond, &ir_cont_false),
-            smt_ite(&back_cond, &check_step(&next_back)?, "true"),
-            smt_ite(&exit_cond, &check_step(&next_exit)?, "true"),
-        ];
-        if !body_dag.trap_conds.is_empty() {
-            ind_conj.push(smt_not(&smt_or(&body_dag.trap_conds)));
+            carry_doms = refined_carries;
+            exit_outer_locs = refined_exit;
         }
-        v_body = run_negated_check(
-            sess,
-            &mut b_body,
-            &smt_not(&smt_and(&ind_conj)),
-            timeout_ms,
-            uses_fp,
-            total_ms,
-            max_ms,
-        )?;
-        break;
+        let cur_carry_doms = carry_doms.clone();
+        for attempt in 0..2 {
+            let mut b_body = SmtBuilder::new();
+            if uses_fp {
+                b_body.mark_uses_fp();
+            }
+            let spec = CutSpec {
+                ir,
+                cp,
+                rsp_off: pre_st.rsp_off,
+                stack_keys: &stack_keys,
+                buf_ptr_regs: &buf_ptr_regs,
+                buf_len_locs: &buf_len_locs,
+                inv_outer_locs: &inv_outer_locs,
+                const_regs: &const_regs,
+            };
+            let CutState {
+                st: cut_st,
+                slot_syms,
+                mems: cut_mems,
+                lens: body_lens,
+                preserved: preserved_body,
+                outer_syms,
+            } = build_cut_state(&mut b_body, "ind", &spec)?;
+            for ((slot, sym), &dom) in cp.carry_slots.iter().zip(&slot_syms).zip(&cur_carry_doms) {
+                if !slot.elem_ty.is_mem_token() && dom != slot.elem_ty.natural_domain() {
+                    b_body.assert_value_domain(sym, slot.elem_ty, dom);
+                }
+            }
+            let mut body_extra: Vec<(NodeId, ElemTy, ValueDomain)> = cp
+                .carry_slots
+                .iter()
+                .zip(&cur_carry_doms)
+                .map(|(s, &d)| (s.arg_node, s.elem_ty, d))
+                .collect();
+            let mut body_scalars: Vec<String> = cp
+                .carry_slots
+                .iter()
+                .zip(&slot_syms)
+                .filter(|(s, _)| !s.elem_ty.is_mem_token())
+                .map(|(_, v)| v.clone())
+                .collect();
+            for (&(nid, ty, dom, _), sym) in inv_outer_locs.iter().zip(&outer_syms) {
+                body_extra.push((nid, ty, dom));
+                body_scalars.push(sym.clone());
+            }
+            let body_fn = slice_function_for_region(
+                ir,
+                false,
+                &body_extra,
+                &body_reg.nodes,
+                &body_reg.results,
+            )?;
+            let body_inputs = SharedBvInputs {
+                scalar_args: body_scalars,
+                buf_lens: body_lens,
+                initial_mems: cut_mems,
+                host_effects: BTreeMap::new(),
+            };
+            let body_ir = encode_function_bv(&mut b_body, &body_fn, "ind_ir", &body_inputs)?;
+            let body_dag = exec_dag_to_stops(
+                &mut b_body,
+                ir,
+                text,
+                w.code_len,
+                cp.header_pc,
+                cut_st.clone(),
+                &body_stops,
+                Some(cp.header_pc),
+                "ind_hw",
+            )?;
+            let ir_cont_true = bvne(&body_ir.returns[0], &bv_u64(0, 64));
+            let ir_cont_false = bveq(&body_ir.returns[0], &bv_u64(0, 64));
+            let back_arms = body_dag
+                .stopped
+                .get(&cp.header_pc)
+                .ok_or_else(|| TvError::LoweringStructure("Theta missing back-edge".to_owned()))?;
+            let exit_arms = body_dag
+                .stopped
+                .get(&exit_pc)
+                .ok_or_else(|| TvError::LoweringStructure("Theta missing exit edge".to_owned()))?;
+            let back_cond = smt_or(&back_arms.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>());
+            let exit_cond = smt_or(&exit_arms.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>());
+            let next_back = LocalState::merge_arms(&mut b_body, "ind_bk", back_arms)?;
+            let next_exit = LocalState::merge_arms(&mut b_body, "ind_ex", exit_arms)?;
+            let before_const = const_regs.len();
+            let before_len = buf_len_locs.len();
+            const_regs.retain(|&(r, c)| {
+                next_back.regs[usize::from(r)].concrete == Some(c)
+                    && next_exit.regs[usize::from(r)].concrete == Some(c)
+            });
+            buf_len_locs.retain(|&(_, loc)| {
+                cut_st.read_loc(loc).ok().is_some_and(|cv| {
+                    next_back.read_loc(loc).ok().as_deref() == Some(cv.as_str())
+                        && next_exit.read_loc(loc).ok().as_deref() == Some(cv.as_str())
+                })
+            });
+            if attempt == 0 && (const_regs.len() < before_const || buf_len_locs.len() < before_len)
+            {
+                continue;
+            }
+            let check_step = |next: &LocalState, include_inv: bool| -> Result<String, TvError> {
+                if next.rsp_off != cut_st.rsp_off {
+                    return Err(TvError::LoweringStructure(
+                        "Theta altered rsp_off".to_owned(),
+                    ));
+                }
+                let mut c = vec![check_state_matches_ir(
+                    next,
+                    cp,
+                    &body_ir.returns[1..],
+                    &body_ir.final_mems,
+                    None,
+                )?];
+                for (loc, pv) in &preserved_body {
+                    c.push(bveq(&next.read_loc(*loc)?, pv));
+                }
+                if include_inv {
+                    for (slot, &dom) in cp.carry_slots.iter().zip(&cur_carry_doms) {
+                        if !slot.elem_ty.is_mem_token() && dom != slot.elem_ty.natural_domain() {
+                            c.push(domain_pred(&next.read_loc(slot.loc)?, slot.elem_ty, dom));
+                        }
+                    }
+                }
+                Ok(smt_and(&c))
+            };
+            let mut ind_conj = vec![
+                bveq(&back_cond, &ir_cont_true),
+                bveq(&exit_cond, &ir_cont_false),
+                smt_ite(&back_cond, &check_step(&next_back, true)?, "true"),
+                smt_ite(&exit_cond, &check_step(&next_exit, false)?, "true"),
+            ];
+            if !body_dag.trap_conds.is_empty() {
+                ind_conj.push(smt_not(&smt_or(&body_dag.trap_conds)));
+            }
+            v_body = run_negated_check(
+                sess,
+                &mut b_body,
+                &smt_not(&smt_and(&ind_conj)),
+                timeout_ms,
+                uses_fp,
+                total_ms,
+                max_ms,
+            )?;
+            break;
+        }
+        if v_body == TvVerdict::ProvenEquivalent {
+            break;
+        }
     }
     if v_body != TvVerdict::ProvenEquivalent {
         return Ok(WitnessBisimReceipt {
@@ -378,7 +393,7 @@ pub(super) fn verify_single_theta(
             stack_keys: &stack_keys,
             buf_ptr_regs: &buf_ptr_regs,
             buf_len_locs: &buf_len_locs,
-            inv_outer_locs: &inv_outer_locs,
+            inv_outer_locs: &exit_outer_locs,
             const_regs: &const_regs,
             skip_st_opt: &skip_st_opt,
         },

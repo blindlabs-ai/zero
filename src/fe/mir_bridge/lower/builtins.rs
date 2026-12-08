@@ -33,6 +33,9 @@ pub(super) fn try_lower_builtin_call(
     if try_lower_ref_scalar_op(ctx, mir_fn, region, callee, args, dest, state)? {
         return Ok(true);
     }
+    if super::bit_bytes::try_lower_bit_bytes_call(ctx, mir_fn, region, callee, args, dest, state)? {
+        return Ok(true);
+    }
     let method = super::iter::mir_callee_method(callee);
     if !is_arithmetic_builtin(method) {
         return Ok(false);

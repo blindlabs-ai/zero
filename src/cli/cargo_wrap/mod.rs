@@ -6,6 +6,7 @@ pub mod args;
 pub mod bridge;
 pub mod depinfo;
 pub mod discover;
+pub mod impl_scan;
 pub mod lex;
 pub mod splice;
 pub mod tv_seam;
@@ -109,18 +110,25 @@ fn sanitize_sym_fragment(s: &str) -> String {
 }
 
 fn match_discovered_fn(tree: &CrateTree, mir_name: &str, ir_fn: &Function) -> Option<usize> {
-    if let Some(idx) = tree
-        .fns
-        .iter()
-        .position(|d| d.qualified_mir_name == mir_name && d.params.len() == ir_fn.params.len())
-    {
+    if mir_name.contains("<impl at ") {
+        return impl_scan::match_impl_mir_fn(tree, mir_name, ir_fn);
+    }
+    if let Some(idx) = tree.fns.iter().position(|d| {
+        d.impl_line_range.is_none()
+            && d.qualified_mir_name == mir_name
+            && d.params.len() == ir_fn.params.len()
+    }) {
         return Some(idx);
     }
     let matches: Vec<usize> = tree
         .fns
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.fn_name == mir_name && d.params.len() == ir_fn.params.len())
+        .filter(|(_, d)| {
+            d.impl_line_range.is_none()
+                && d.fn_name == mir_name
+                && d.params.len() == ir_fn.params.len()
+        })
         .map(|(i, _)| i)
         .collect();
     if matches.len() == 1 {

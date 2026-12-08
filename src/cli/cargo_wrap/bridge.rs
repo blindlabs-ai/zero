@@ -35,7 +35,7 @@ fn strip_ws(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn elem_matches_rust(elem: ElemTy, rust_ty: &str) -> bool {
+pub(crate) fn elem_matches_rust(elem: ElemTy, rust_ty: &str) -> bool {
     let clean = strip_ws(rust_ty);
     match elem {
         ElemTy::U64 => clean == "u64" || clean == "usize",
@@ -44,18 +44,89 @@ fn elem_matches_rust(elem: ElemTy, rust_ty: &str) -> bool {
     }
 }
 
-fn slice_elem_matches(ty_str: &str, is_mut: bool, elem: ElemTy) -> bool {
-    let clean = strip_ws(ty_str);
-    let inner = if is_mut {
-        clean.strip_prefix("&mut[")
+pub(crate) fn strip_ref_ty(rust_ty: &str) -> Option<(bool, &str)> {
+    let mut s = rust_ty.trim().strip_prefix('&')?.trim_start();
+    if let Some(after_q) = s.strip_prefix('\'') {
+        let len = after_q
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        s = after_q[len..].trim_start();
+    }
+    if let Some(rest) = s.strip_prefix("mut")
+        && rest
+            .as_bytes()
+            .first()
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    {
+        return Some((true, rest.trim_start()));
+    }
+    Some((false, s.trim()))
+}
+
+fn strip_imm_ref(rust_ty: &str) -> Option<&str> {
+    let (is_mut, target) = strip_ref_ty(rust_ty)?;
+    (!is_mut).then_some(target)
+}
+
+fn parse_slice_or_array_ref(rust_ty: &str, want_mut: bool) -> Option<(&str, bool)> {
+    let (is_mut, body) = strip_ref_ty(rust_ty)?;
+    if is_mut != want_mut {
+        return None;
+    }
+    let inner = body.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if let Some((elem, _len)) = inner.split_once(';') {
+        Some((elem.trim(), true))
     } else {
-        clean.strip_prefix("&[")
-    };
-    let Some(rest) = inner.and_then(|s| s.strip_suffix(']')) else {
-        return false;
-    };
-    let elem_part = rest.split(';').next().unwrap_or(rest);
-    elem_matches_rust(elem, elem_part)
+        Some((inner, false))
+    }
+}
+
+fn parse_option_inner(rust_ret: &str) -> Option<&str> {
+    let t = rust_ret.trim();
+    const PREFIXES: [&str; 5] = [
+        "::core::option::Option<",
+        "core::option::Option<",
+        "::std::option::Option<",
+        "std::option::Option<",
+        "Option<",
+    ];
+    PREFIXES
+        .iter()
+        .find_map(|p| t.strip_prefix(p))
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::trim)
+}
+
+fn parse_pair_ret(rust_ret: &str) -> Option<(&str, &str)> {
+    let inner = rust_ret.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    let (mut dp, mut db, mut da, mut split) = (0isize, 0isize, 0isize, None);
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => dp += 1,
+            ')' => dp -= 1,
+            '[' => db += 1,
+            ']' => db -= 1,
+            '<' => da += 1,
+            '>' => da = (da - 1).max(0),
+            ',' if dp == 0 && db == 0 && da == 0 => {
+                if split.is_some() {
+                    return None;
+                }
+                split = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let idx = split?;
+    Some((inner[..idx].trim(), inner[idx + 1..].trim()))
+}
+
+enum ScalarArgKind {
+    Direct(String),
+    Char,
+    Deref(String),
+    DerefChar,
 }
 
 fn cast_ret(v: &str, ty: ElemTy, rust_ret: &str) -> String {
@@ -85,7 +156,8 @@ pub fn build_bridge_spec(
         ));
     }
     let mut buf_param_names = vec![String::new(); func.bufs.len()];
-    let mut scalar_indices = Vec::new();
+    let mut scalar_indices: Vec<(usize, String, ElemTy, ScalarArgKind)> = Vec::new();
+    let mut call_args_vec = Vec::with_capacity(df.params.len());
     let mut bridge_params = String::new();
     for (idx, (sp, ip)) in df.params.iter().zip(&func.params).enumerate() {
         if ip.ty.is_mem_token() {
@@ -94,25 +166,74 @@ pub fn build_bridge_spec(
         if idx > 0 {
             bridge_params.push_str(", ");
         }
-        let _ = write!(bridge_params, "{}: {}", sp.name, sp.ty.trim());
+        let bp_name = if sp.name == "self" {
+            "__zero_self"
+        } else {
+            sp.name.as_str()
+        };
         if let Some(bid) = ip.buf {
             let b = func.bufs.get(usize::from(bid)).ok_or("missing buf")?;
             let is_mut = matches!(b.access, BufAccess::MutNoAlias);
-            if !slice_elem_matches(&sp.ty, is_mut, b.elem_ty) {
+            let Some((elem_str, is_fixed)) = parse_slice_or_array_ref(&sp.ty, is_mut) else {
+                return Err(format!(
+                    "slice type mismatch on `{}` param `{}`: `{}` vs {:?}",
+                    df.fn_name, sp.name, sp.ty, b.elem_ty
+                ));
+            };
+            if !elem_matches_rust(b.elem_ty, elem_str) {
                 return Err(format!(
                     "slice type mismatch on `{}` param `{}`: `{}` vs {:?}",
                     df.fn_name, sp.name, sp.ty, b.elem_ty
                 ));
             }
-            buf_param_names[usize::from(bid)] = sp.name.clone();
+            let bp_ty = if is_mut {
+                format!("&mut [{elem_str}]")
+            } else {
+                format!("&[{elem_str}]")
+            };
+            let _ = write!(bridge_params, "{bp_name}: {bp_ty}");
+            let carg = if is_fixed {
+                if is_mut {
+                    format!("&mut {}[..]", sp.name)
+                } else {
+                    format!("&{}[..]", sp.name)
+                }
+            } else {
+                sp.name.clone()
+            };
+            call_args_vec.push(carg);
+            buf_param_names[usize::from(bid)] = bp_name.to_owned();
         } else {
-            if !elem_matches_rust(ip.ty, &sp.ty) {
+            let (bp_ty, kind) = if elem_matches_rust(ip.ty, &sp.ty) {
+                (
+                    sp.ty.trim().to_owned(),
+                    ScalarArgKind::Direct(strip_ws(&sp.ty)),
+                )
+            } else if ip.ty == ElemTy::U32 && strip_ws(&sp.ty) == "char" {
+                ("char".to_owned(), ScalarArgKind::Char)
+            } else if let Some(inner) = strip_imm_ref(&sp.ty) {
+                if elem_matches_rust(ip.ty, inner) {
+                    (
+                        format!("&{}", inner.trim()),
+                        ScalarArgKind::Deref(strip_ws(inner)),
+                    )
+                } else if ip.ty == ElemTy::U32 && strip_ws(inner) == "char" {
+                    ("&char".to_owned(), ScalarArgKind::DerefChar)
+                } else {
+                    return Err(format!(
+                        "scalar type mismatch on `{}` param `{}`: `{}` vs {:?}",
+                        df.fn_name, sp.name, sp.ty, ip.ty
+                    ));
+                }
+            } else {
                 return Err(format!(
                     "scalar type mismatch on `{}` param `{}`: `{}` vs {:?}",
                     df.fn_name, sp.name, sp.ty, ip.ty
                 ));
-            }
-            scalar_indices.push((idx, sp.name.clone(), strip_ws(&sp.ty), ip.ty));
+            };
+            let _ = write!(bridge_params, "{bp_name}: {bp_ty}");
+            call_args_vec.push(sp.name.clone());
+            scalar_indices.push((idx, bp_name.to_owned(), ip.ty, kind));
         }
     }
 
@@ -152,7 +273,7 @@ pub fn build_bridge_spec(
         }
     }
 
-    for (si, (_p_idx, pn, clean_ty, ty)) in scalar_indices.iter().enumerate() {
+    for (si, (_p_idx, pn, ty, kind)) in scalar_indices.iter().enumerate() {
         let Some(reg) = lf.scalar_param_regs.get(si) else {
             continue;
         };
@@ -160,12 +281,27 @@ pub fn build_bridge_spec(
             continue;
         }
         let at = abi_ty(*ty);
-        let arg = if *ty == ElemTy::Bool {
-            format!("u8::from({pn})")
-        } else if clean_ty == at {
-            pn.clone()
-        } else {
-            format!("{pn} as {at}")
+        let arg = match kind {
+            ScalarArgKind::Direct(clean_ty) => {
+                if *ty == ElemTy::Bool {
+                    format!("u8::from({pn})")
+                } else if clean_ty == at {
+                    pn.clone()
+                } else {
+                    format!("{pn} as {at}")
+                }
+            }
+            ScalarArgKind::Char => format!("{pn} as u32"),
+            ScalarArgKind::Deref(clean_inner) => {
+                if *ty == ElemTy::Bool {
+                    format!("u8::from(*{pn})")
+                } else if clean_inner == at {
+                    format!("*{pn}")
+                } else {
+                    format!("(*{pn} as {at})")
+                }
+            }
+            ScalarArgKind::DerefChar => format!("(*{pn} as u32)"),
         };
         push_arg(format!("s_{si}: {at}"), arg);
     }
@@ -184,6 +320,18 @@ pub fn build_bridge_spec(
                 return Err("return type mismatch: expected unit".into());
             }
             (String::new(), format!("{call};"), "()".to_owned(), None)
+        }
+        [ElemTy::Bool]
+            if parse_option_inner(&df.ret_ty).is_some_and(|inner| strip_ws(inner) == "()") =>
+        {
+            (
+                " -> u8".to_owned(),
+                format!(
+                    "if ({call} & 1) != 0 {{ ::core::option::Option::Some(()) }} else {{ ::core::option::Option::None }}"
+                ),
+                "::core::option::Option<()>".to_owned(),
+                None,
+            )
         }
         [t] => {
             if !elem_matches_rust(*t, &clean_ret) {
@@ -207,23 +355,46 @@ pub fn build_bridge_spec(
                 " -> ZeroRetF32Pair".to_owned(),
                 format!("let _r = {call}; (_r.0, _r.1)"),
                 "(f32, f32)".to_owned(),
-                Some("#[repr(C)] pub struct ZeroRetF32Pair(pub f32, pub f32);"),
+                Some("#[repr(C)] struct ZeroRetF32Pair(f32, f32);"),
+            )
+        }
+        [ElemTy::Bool, b] if *b != ElemTy::F32 && parse_option_inner(&df.ret_ty).is_some() => {
+            let inner = parse_option_inner(&df.ret_ty).unwrap_or("");
+            if !elem_matches_rust(*b, inner) {
+                return Err(format!("return Option mismatch: `{}` vs {b:?}", df.ret_ty));
+            }
+            let val_expr = cast_ret("_r.1", *b, inner);
+            (
+                " -> ZeroRetPair".to_owned(),
+                format!(
+                    "let _r = {call}; if (_r.0 & 1) != 0 {{ ::core::option::Option::Some({val_expr}) }} else {{ ::core::option::Option::None }}"
+                ),
+                format!("::core::option::Option<{inner}>"),
+                Some("#[repr(C)] struct ZeroRetPair(u64, u64);"),
             )
         }
         [a, b] if *a != ElemTy::F32 && *b != ElemTy::F32 => {
-            let expected = format!("({},{})", a.rust_name(), b.rust_name());
-            if clean_ret != expected {
-                return Err(format!("return tuple mismatch: expected {expected}"));
+            let Some((r0, r1)) = parse_pair_ret(&df.ret_ty) else {
+                return Err(format!(
+                    "return tuple mismatch: `{}` vs ({a:?}, {b:?})",
+                    df.ret_ty
+                ));
+            };
+            if !elem_matches_rust(*a, r0) || !elem_matches_rust(*b, r1) {
+                return Err(format!(
+                    "return tuple mismatch: `{}` vs ({a:?}, {b:?})",
+                    df.ret_ty
+                ));
             }
             (
                 " -> ZeroRetPair".to_owned(),
                 format!(
                     "let _r = {call}; ({}, {})",
-                    cast_ret("_r.0", *a, a.rust_name()),
-                    cast_ret("_r.1", *b, b.rust_name())
+                    cast_ret("_r.0", *a, r0),
+                    cast_ret("_r.1", *b, r1)
                 ),
                 df.ret_ty.trim().to_owned(),
-                Some("#[repr(C)] pub struct ZeroRetPair(pub u64, pub u64);"),
+                Some("#[repr(C)] struct ZeroRetPair(u64, u64);"),
             )
         }
         _ => return Err("unsupported multi-value return type".into()),
@@ -233,12 +404,7 @@ pub fn build_bridge_spec(
         fn_name: df.fn_name.clone(),
         symbol_name: symbol_name.to_owned(),
         extern_decl: format!("fn {symbol_name}({decls}){ret_decl};"),
-        call_args: df
-            .params
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
+        call_args: call_args_vec.join(", "),
         ret_expr,
         rust_ret_ty,
         bridge_params,
@@ -250,9 +416,14 @@ pub fn build_bridge_spec(
 #[must_use]
 pub fn emit_inline_unsafe_body(spec: &BridgeFnSpec, orig_newlines: usize) -> String {
     let pair = spec.pair_struct.unwrap_or("");
+    let self_bind = if spec.bridge_params.starts_with("__zero_self:") {
+        "let __zero_self = self; "
+    } else {
+        ""
+    };
     let pad = "\n".repeat(orig_newlines);
     format!(
-        "{{ {pair} unsafe extern \"C\" {{ {decl} }} {expr}{pad} }}",
+        "{{ {pair} {self_bind}unsafe extern \"C\" {{ {decl} }} {expr}{pad} }}",
         decl = spec.extern_decl,
         expr = spec.ret_expr
     )
@@ -268,7 +439,7 @@ pub fn emit_safe_bridge_body(
 ) -> String {
     let pad = "\n".repeat(orig_newlines);
     format!(
-        "{{ {bridge_crate}::call_{idx}({args}){pad} }}",
+        "{{ extern crate {bridge_crate} as __zw; __zw::call_{idx}({args}){pad} }}",
         args = spec.call_args
     )
 }

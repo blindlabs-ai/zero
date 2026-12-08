@@ -208,7 +208,9 @@ pub(super) fn check_state_matches_ir(
         }
     }
     for (bi, m) in ir_mems.iter().enumerate() {
-        c.push(bveq(&st.mems[bi], m));
+        if st.mems[bi] != *m {
+            c.push(bveq(&st.mems[bi], m));
+        }
     }
     Ok(smt_and(&c))
 }
@@ -373,7 +375,8 @@ pub(super) fn append_gamma_base_checks(
             })
             .collect();
         for (bi, decl) in ir.bufs.iter().enumerate() {
-            if matches!(decl.access, BufAccess::MutNoAlias) {
+            if matches!(decl.access, BufAccess::MutNoAlias) && st.mems[bi] != full_ir.final_mems[bi]
+            {
                 conj.push(bveq(&st.mems[bi], &full_ir.final_mems[bi]));
             }
         }

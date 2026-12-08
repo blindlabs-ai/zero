@@ -685,7 +685,10 @@ impl Function {
                     None
                 }
             }
-            Op::BitNot(x) if self.nodes.get(x).is_some_and(|n| n.ty == ElemTy::Bool) => {
+            Op::BitNot(x)
+                if node.ty == ElemTy::Bool
+                    && self.nodes.get(x).is_some_and(|n| n.ty == ElemTy::Bool) =>
+            {
                 self.eval_rel_bool_rec(state, x, depth + 1).map(|v| !v)
             }
             Op::BitAnd(a, b) => match (
@@ -693,7 +696,13 @@ impl Function {
                 self.eval_rel_bool_rec(state, b, depth + 1),
             ) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
-                (Some(true), Some(true)) => Some(true),
+                (Some(true), Some(true))
+                    if node.ty == ElemTy::Bool
+                        && self.nodes.get(a).is_some_and(|n| n.ty == ElemTy::Bool)
+                        && self.nodes.get(b).is_some_and(|n| n.ty == ElemTy::Bool) =>
+                {
+                    Some(true)
+                }
                 _ => None,
             },
             Op::BitOr(a, b) => match (
@@ -840,7 +849,10 @@ impl Function {
                     }
                 }
             }
-            Op::BitNot(x) if self.nodes.get(x).is_some_and(|n| n.ty == ElemTy::Bool) => {
+            Op::BitNot(x)
+                if node.ty == ElemTy::Bool
+                    && self.nodes.get(x).is_some_and(|n| n.ty == ElemTy::Bool) =>
+            {
                 self.refine_pred_state_rec(state, x, !truth, depth + 1);
             }
             Op::BitAnd(a, b) if truth => {
@@ -851,7 +863,12 @@ impl Function {
                 self.refine_pred_state_rec(state, a, false, depth + 1);
                 self.refine_pred_state_rec(state, b, false, depth + 1);
             }
-            Op::BitAnd(a, b) | Op::BitOr(a, b) => {
+            Op::BitAnd(a, b) | Op::BitOr(a, b)
+                if matches!(node.op, Op::BitOr(..))
+                    || (node.ty == ElemTy::Bool
+                        && self.nodes.get(a).is_some_and(|n| n.ty == ElemTy::Bool)
+                        && self.nodes.get(b).is_some_and(|n| n.ty == ElemTy::Bool)) =>
+            {
                 let mut s1 = state.clone();
                 let mut s2 = state.clone();
                 self.refine_pred_state_rec(&mut s1, a, truth, depth + 1);

@@ -232,6 +232,7 @@ pub(crate) fn parse_params(
     toks: &[Tok],
     lp: usize,
     rp: usize,
+    impl_self_ty: Option<&str>,
 ) -> Option<Vec<DiscoveredParam>> {
     if lp + 1 >= rp {
         return Some(Vec::new());
@@ -259,7 +260,14 @@ pub(crate) fn parse_params(
         parts.push(&slice[st..]);
     }
     let mut out = Vec::with_capacity(parts.len());
-    for part in parts.into_iter().filter(|p| !p.is_empty()) {
+    for (idx, part) in parts.into_iter().filter(|p| !p.is_empty()).enumerate() {
+        if idx == 0
+            && let Some(st_ty) = impl_self_ty
+            && let Some(sp) = super::impl_scan::try_parse_self_receiver(src, part, st_ty)
+        {
+            out.push(sp);
+            continue;
+        }
         let col = part.iter().position(|t| t.kind == TokKind::Punct(b':'))?;
         let (pat, tyt) = (&part[..col], &part[col + 1..]);
         if tyt.is_empty() {
@@ -272,10 +280,14 @@ pub(crate) fn parse_params(
             }
             _ => return None,
         };
-        if name == "_" || name == "self" {
+        if name == "_" || (name == "self" && impl_self_ty.is_none()) {
             return None;
         }
-        let ty = src[tyt[0].start..tyt[tyt.len() - 1].end].to_owned();
+        let raw_ty = &src[tyt[0].start..tyt[tyt.len() - 1].end];
+        let ty = match impl_self_ty {
+            Some(st_ty) => super::impl_scan::substitute_self_ty(raw_ty, st_ty),
+            None => raw_ty.to_owned(),
+        };
         if ty.starts_with("impl ") || ty.starts_with("dyn ") || ty.contains("fn(") {
             return None;
         }

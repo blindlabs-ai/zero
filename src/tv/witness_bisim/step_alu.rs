@@ -18,6 +18,17 @@ pub struct LocalFlags {
     pub of: String,
 }
 
+fn parse_cmp_cf_zf<'a>(cf: &'a str, zf: &'a str) -> Option<(&'a str, &'a str)> {
+    let inner = cf.strip_prefix("(bvult ")?.strip_suffix(')')?;
+    let (l, r) = inner.split_once(' ')?;
+    let atom = |s: &str| !s.is_empty() && !s.contains([' ', '(', ')']);
+    if atom(l) && atom(r) && zf == format!("(= {l} {r})") {
+        Some((l, r))
+    } else {
+        None
+    }
+}
+
 impl LocalFlags {
     pub fn initial() -> Self {
         Self {
@@ -38,6 +49,15 @@ impl LocalFlags {
     }
     pub fn eval_cc(&self, cc: u8) -> String {
         let pair = (cc >> 1) & 0x7;
+        if pair == 3
+            && let Some((l, r)) = parse_cmp_cf_zf(&self.cf, &self.zf)
+        {
+            return if (cc & 1) != 0 {
+                bvult(r, l)
+            } else {
+                smt_not(&bvult(r, l))
+            };
+        }
         let base = match pair {
             0 => self.of.clone(),
             1 => self.cf.clone(),

@@ -153,10 +153,27 @@ pub fn parse_mir_crate_text(mir_text: &str) -> Result<Vec<(String, Function)>, F
         .map(|(i, f)| (f.name.clone(), i))
         .collect();
     let n = mir_fns.len();
+    let diag = std::env::var("ZERO_WRAP_DIAG").as_deref() == Ok("1");
     let lower_one = |idx: usize| -> Option<(String, Function)> {
         let mf = &mir_fns[idx];
-        let f = lower::lower_mir_function(mf, &mir_fns, &fn_index, None, true).ok()?;
-        f.validate().ok().map(|()| (mf.name.clone(), f))
+        let f = match lower::lower_mir_function(mf, &mir_fns, &fn_index, None, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if diag {
+                    eprintln!("zero-wrap-diag: lower {} failed: {e}", mf.name);
+                }
+                return None;
+            }
+        };
+        match f.validate() {
+            Ok(()) => Some((mf.name.clone(), f)),
+            Err(e) => {
+                if diag {
+                    eprintln!("zero-wrap-diag: validate {} failed: {e}", mf.name);
+                }
+                None
+            }
+        }
     };
     let out: Vec<(String, Function)> = if n < 8 {
         (0..n).filter_map(lower_one).collect()

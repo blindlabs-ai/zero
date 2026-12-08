@@ -1,6 +1,7 @@
 //! Lowers parsed `MirFn` CFGs into `zero_ir::Function` RVSDG regions (`Gamma`/`Theta`/mem).
 
 mod adt;
+mod bit_bytes;
 mod builtins;
 pub(super) mod const_table;
 mod eval;
@@ -224,14 +225,26 @@ pub(super) fn lower_mir_function(
     for idx in 0..func.return_tys.len() {
         let exp_ty = func.return_tys[idx];
         let got_id = root_results[idx];
-        if func.nodes[got_id].ty != exp_ty {
+        let got_ty = func.nodes[got_id].ty;
+        if got_ty != exp_ty {
+            if got_ty.is_float()
+                || exp_ty.is_float()
+                || got_ty == ElemTy::Ptr
+                || exp_ty == ElemTy::Ptr
+                || got_ty.is_mem_token()
+                || exp_ty.is_mem_token()
+            {
+                return Err(FrontendError::new(format!(
+                    "unsupported return cast `{got_ty:?} -> {exp_ty:?}`"
+                )));
+            }
             let cast_id = func.op(
                 root,
                 exp_ty,
                 Op::Cast {
                     val: got_id,
                     to: exp_ty,
-                    signed: exp_ty.is_signed(),
+                    signed: got_ty.is_signed(),
                 },
             );
             root_results[idx] = cast_id;

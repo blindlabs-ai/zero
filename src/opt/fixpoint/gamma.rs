@@ -459,7 +459,7 @@ impl<'a> FixpointCtx<'a> {
             if branches.len() == 2 {
                 self.func.refine_pred_state(&mut br_st, pred, b_idx == 1);
                 if br_st.dbm.pack_count() > 0 {
-                    strip_non_int_dbm(self.func, &mut br_st);
+                    reduce_state_ints(self.func, &mut br_st);
                 }
             } else if b_idx + 1 < branches.len() {
                 let b_val = i128::try_from(b_idx).unwrap_or(TOP_HI);
