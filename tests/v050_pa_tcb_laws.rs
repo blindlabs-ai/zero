@@ -212,7 +212,7 @@ fn check_rel_with_pool(
 #[test]
 fn pa1_lean_zero_vex_mem_spec_sha256_and_theorems_locked() {
     let root = workspace::workspace_root();
-    assert_eq!(verify_workspace_lean_digests(&root), Ok(7));
+    assert_eq!(verify_workspace_lean_digests(&root), Ok(8));
     let spec_path = root.join("lean").join("ZeroVexMemSpec.lean");
     let bytes = fs::read(&spec_path).expect("read ZeroVexMemSpec.lean");
     assert!(

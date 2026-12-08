@@ -11,7 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::asm::{compile_aarch64_object, compile_wasm32, compile_x86_64_object, select_function};
-use crate::fe::{compile_crate_via_rustc_mir, parse_rust_fn_permissive, parse_rust_kernel};
+use crate::fe::{
+    compile_crate_via_rustc_mir, compile_standalone_pure_mir, parse_rust_fn_permissive,
+    parse_rust_kernel,
+};
 use crate::ir::{ArchProfile, DangerSignal, Function, RvsdgModule};
 use crate::opt::fixpoint::audit_fast::prove_audit_fast;
 use crate::opt::prove_and_optimize;
@@ -210,31 +213,6 @@ pub(crate) struct MirIndex {
     by_short_name: BTreeMap<String, Vec<(String, usize)>>,
     /// Number of files in this crate declaring a free function with `short_name`.
     free_fn_file_counts: BTreeMap<String, usize>,
-}
-
-fn crate_rel_mod_segs(crate_root: &Path, canon_file: &Path) -> Vec<String> {
-    let rel = canon_file.strip_prefix(crate_root).unwrap_or(canon_file);
-    let mut comps: Vec<String> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str().map(str::to_owned),
-            _ => None,
-        })
-        .collect();
-    if let Some(src_pos) = comps.iter().rposition(|s| s == "src") {
-        if crate_root.as_os_str().is_empty() || src_pos == 0 {
-            comps.drain(..=src_pos);
-        }
-    }
-    if let Some(last) = comps.last_mut() {
-        if let Some(stem) = last.strip_suffix(".rs") {
-            *last = stem.to_owned();
-        }
-        if matches!(last.as_str(), "lib" | "main" | "mod") {
-            comps.pop();
-        }
-    }
-    comps
 }
 
 fn strip_type_modifiers(mut lhs: &str) -> &str {
@@ -513,7 +491,7 @@ impl MirIndex {
         masked_lines: &[&str],
         func: &ScannedFn,
     ) -> Option<&Function> {
-        let file_mod = crate_rel_mod_segs(&self.crate_root, canon_file);
+        let file_mod = crate::fe::mir_bridge::crate_rel_mod_segs(&self.crate_root, canon_file);
         if func.full_name == func.short_name {
             return self
                 .lookup_free(&file_mod, &func.short_name)
@@ -748,26 +726,33 @@ pub(crate) fn build_crate_mir_map_verbose(
     files: &[(String, String)],
     verbose: bool,
 ) -> CrateMirMap {
-    let mut groups: BTreeMap<PathBuf, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<PathBuf, (BTreeMap<String, usize>, Vec<(String, String)>)> =
+        BTreeMap::new();
     for (path, src) in files {
         let Ok(canon) = fs::canonicalize(path) else {
             continue;
         };
         if let Some(root) = crate_root_of(&canon) {
-            let counts = groups.entry(root).or_default();
+            let (counts, crate_files) = groups.entry(root).or_default();
             for fname in collect_free_fn_names(src) {
                 *counts.entry(fname).or_insert(0) += 1;
             }
+            crate_files.push((canon.to_string_lossy().into_owned(), src.clone()));
         }
     }
-    let roots: Vec<(PathBuf, BTreeMap<String, usize>)> = groups.into_iter().collect();
+    let roots: Vec<(PathBuf, BTreeMap<String, usize>, Vec<(String, String)>)> = groups
+        .into_iter()
+        .map(|(root, (counts, crate_files))| (root, counts, crate_files))
+        .collect();
     let total_roots = roots.len();
-    let built = parallel_map_indexed(&roots, |idx, (root, fn_counts)| {
+    let built = parallel_map_indexed(&roots, |idx, (root, fn_counts, crate_files)| {
         if verbose {
             let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("crate");
             eprintln!("[soma-exec] mir {}/{} crate={name}", idx + 1, total_roots);
         }
-        let lowered = compile_crate_via_rustc_mir(root).ok()?;
+        let lowered = compile_crate_via_rustc_mir(root)
+            .or_else(|_| compile_standalone_pure_mir(root, crate_files))
+            .ok()?;
         Some((
             root.clone(),
             MirIndex::build(root.clone(), lowered, fn_counts.clone()),

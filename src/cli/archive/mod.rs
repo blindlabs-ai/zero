@@ -6,6 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::thread;
+use std::time::Duration;
 
 use crate::asm::LoweredFunction;
 use crate::audit::scanner::{ScannedFn, collect_rust_files, scan_module_items};
@@ -105,31 +110,79 @@ pub(super) struct KernelEntry {
     pub(super) consts: String,
 }
 
-const ARCHIVE_TV_TIMEOUT_MS: u64 = 2_500;
+pub(crate) const ARCHIVE_TV_TIMEOUT_MS: u64 = 2_500;
 const ARCHIVE_TV_U32_TIMEOUT_MS: u32 = 2_500;
-const ARCHIVE_TV_WALL_MS: u64 = 10_000;
+pub(crate) const ARCHIVE_TV_WALL_MS: u64 = 10_000;
+const MAX_ORPHANED_TV_WORKERS: usize = 4;
+static ORPHANED_TV_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-fn run_bundle_x86_tv_bounded(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport, String> {
-    let mut work = bundle.clone();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let res = verify_x86_bundle_bytes(&mut work, ARCHIVE_TV_TIMEOUT_MS).map(|rep| (work, rep));
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(std::time::Duration::from_millis(ARCHIVE_TV_WALL_MS)) {
-        Ok(Ok((updated, rep))) => {
-            *bundle = updated;
-            Ok(rep)
+struct TvWorkerSlot(Arc<AtomicU8>);
+
+impl Drop for TvWorkerSlot {
+    fn drop(&mut self) {
+        if self
+            .0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            == Err(2)
+        {
+            ORPHANED_TV_WORKERS.fetch_sub(1, Ordering::AcqRel);
         }
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err(format!(
-            "Z3 byte-level TV wall budget exceeded ({ARCHIVE_TV_WALL_MS}ms)"
-        )),
     }
 }
 
+/// Runs a Z3 TV job bounded by [`ARCHIVE_TV_WALL_MS`], capping orphaned timed-out workers.
+pub(crate) fn run_tv_bounded_wall<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if ORPHANED_TV_WORKERS.load(Ordering::Acquire) >= MAX_ORPHANED_TV_WORKERS {
+        return Err(format!(
+            "TV wall worker budget saturated ({MAX_ORPHANED_TV_WORKERS} orphaned workers)"
+        ));
+    }
+    let state = Arc::new(AtomicU8::new(0));
+    let worker_state = Arc::clone(&state);
+    let (tx, rx) = sync_channel(1);
+    thread::spawn(move || {
+        let _guard = TvWorkerSlot(worker_state);
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(Duration::from_millis(ARCHIVE_TV_WALL_MS)) {
+        Ok(res) => res,
+        Err(_) => {
+            ORPHANED_TV_WORKERS.fetch_add(1, Ordering::AcqRel);
+            if state
+                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                Err(format!(
+                    "Z3 byte-level TV wall budget exceeded ({ARCHIVE_TV_WALL_MS}ms)"
+                ))
+            } else {
+                ORPHANED_TV_WORKERS.fetch_sub(1, Ordering::AcqRel);
+                rx.try_recv().unwrap_or_else(|_| {
+                    Err(format!(
+                        "Z3 byte-level TV wall budget exceeded ({ARCHIVE_TV_WALL_MS}ms)"
+                    ))
+                })
+            }
+        }
+    }
+}
+
+/// Verifies `bundle` via bounded whole-function byte-level TV (`ARCHIVE_TV_WALL_MS` wall cap).
+pub(crate) fn verify_x86_bundle_tv_bounded(
+    bundle: &mut CertifiedFunctionBundle,
+) -> Result<ByteTvReport, String> {
+    let mut work = bundle.clone();
+    let (updated, rep) = run_tv_bounded_wall(move || {
+        verify_x86_bundle_bytes(&mut work, ARCHIVE_TV_TIMEOUT_MS).map(|rep| (work, rep))
+    })?;
+    *bundle = updated;
+    Ok(rep)
+}
+
 fn verify_bundle_tv(bundle: &mut CertifiedFunctionBundle) -> Result<ByteTvReport, String> {
-    let err = match run_bundle_x86_tv_bounded(bundle) {
+    let err = match verify_x86_bundle_tv_bounded(bundle) {
         Ok(rep) => return Ok(rep),
         Err(e) if e.contains("exceeded max_unroll") && !bundle.lowered.has_theta => e,
         Err(e) => return Err(e),

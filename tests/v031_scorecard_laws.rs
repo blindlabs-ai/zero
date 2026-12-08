@@ -157,7 +157,7 @@ fn passing_v031_scorecard_fixture() -> ZeroScorecard {
             online_elf_coverage: 1.0,
             dudect_probes: Vec::new(),
             dudect_constant_time_pass: true,
-            lean_locks_verified: 7,
+            lean_locks_verified: 8,
             all_6_lean_locks_ok: true,
             workspace_unlocked_clones: 0,
             pass: true,
@@ -271,8 +271,8 @@ fn law2_tri_regime_inflation_and_tcb_negative_knockouts() {
 #[test]
 fn law3_all_6_lean_sha256_locks_and_tamper_knockout() {
     let root = workspace_root();
-    let count = verify_workspace_lean_digests(&root).expect("7/7 lean locks must pass");
-    assert_eq!(count, 7);
+    let count = verify_workspace_lean_digests(&root).expect("8/8 lean locks must pass");
+    assert_eq!(count, 8);
     assert_eq!(LEAN_6_SHA256_LOCKS[1].1, LEAN_GUARDED_BAILOUT_SHA256);
 
     let tmp_root =
@@ -286,7 +286,7 @@ fn law3_all_6_lean_sha256_locks_and_tamper_knockout() {
     }
     assert_eq!(
         verify_workspace_lean_digests(&tmp_root).expect("clean copy"),
-        7
+        8
     );
 
     let tampered = tmp_lean.join("ZeroGuardedBailoutSpec.lean");
@@ -308,7 +308,7 @@ fn law4_v0302_v0303_v031_gate_boundary_knockouts() {
     assert!(json.contains("\"overall_pass\":true"));
     assert!(json.contains("\"soma_exec\":"));
     assert!(json.contains("\"tri_regime_holdout\":"));
-    assert!(json.contains("\"lean_locks_verified\":7"));
+    assert!(json.contains("\"lean_locks_verified\":8"));
 
     let mut cases: Vec<(&str, ZeroScorecard)> = Vec::new();
     let mut c = base.clone();

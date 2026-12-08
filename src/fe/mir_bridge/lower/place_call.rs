@@ -389,11 +389,7 @@ pub(super) fn lower_call(
     }
 
     if ctx.call_depth < 4 && !ctx.active_fns.contains(callee) {
-        if let Some(&callee_idx) = ctx
-            .fn_index
-            .get(callee)
-            .or_else(|| ctx.fn_index.get(method))
-        {
+        if let Some(callee_idx) = resolve_callee_idx(ctx, mir_fn, callee, method) {
             let callee_fn = &ctx.mir_fns[callee_idx];
             if callee_fn.blocks.len() <= 24 {
                 let mut callee_locals: Vec<Option<MirVal>> = vec![None; callee_fn.locals.len()];
@@ -466,10 +462,14 @@ pub(super) fn lower_call(
                     &mut callee_state,
                 );
                 ctx.cfg_steps = sub_ctx.cfg_steps;
-                if inline_res.is_ok() {
-                    state.mem = callee_state.mem;
-                    let ret = callee_state.locals[0].clone().unwrap_or(MirVal::Unit);
-                    return write_place(ctx, mir_fn, region, dest, ret, state);
+                match inline_res {
+                    Ok(_) => {
+                        state.mem = callee_state.mem;
+                        let ret = callee_state.locals[0].clone().unwrap_or(MirVal::Unit);
+                        return write_place(ctx, mir_fn, region, dest, ret, state);
+                    }
+                    Err(e) if !ctx.permissive => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
@@ -482,6 +482,113 @@ pub(super) fn lower_call(
     Err(FrontendError::new(format!(
         "unsupported MIR call `{callee}`"
     )))
+}
+
+fn resolve_callee_idx(
+    ctx: &MirCtx<'_>,
+    mir_fn: &MirFn,
+    callee: &str,
+    method: &str,
+) -> Option<usize> {
+    if let Some(&idx) = ctx
+        .fn_index
+        .get(callee)
+        .or_else(|| ctx.fn_index.get(method))
+    {
+        return Some(idx);
+    }
+    let ty_hint = extract_callee_type_hint(callee);
+    let caller_mod = mir_fn
+        .name
+        .split("<impl")
+        .next()
+        .unwrap_or("")
+        .trim_end_matches("::");
+    let suffix = format!("::{method}");
+    let mut matches: Vec<(bool, usize)> = Vec::new();
+    for (idx, cand) in ctx.mir_fns.iter().enumerate() {
+        if cand.name != method && !cand.name.ends_with(&suffix) {
+            continue;
+        }
+        if let Some(ty) = ty_hint {
+            let ret_matches = cand
+                .locals
+                .first()
+                .is_some_and(|d| raw_ty_matches_ident(&d.raw_ty, ty));
+            let self_matches = cand
+                .locals
+                .get(1)
+                .is_some_and(|d| raw_ty_matches_ident(&d.raw_ty, ty));
+            let name_matches = cand.name.contains(&format!("<{ty} "))
+                || cand.name.contains(&format!("<{ty}>"))
+                || cand.name.contains(&format!("::{ty}::"));
+            if !ret_matches && !self_matches && !name_matches {
+                continue;
+            }
+        } else if callee.contains("::") {
+            let seg = callee.trim_start_matches("crate::");
+            if !cand.name.ends_with(seg) {
+                continue;
+            }
+        }
+        let same_mod = !caller_mod.is_empty() && cand.name.starts_with(caller_mod);
+        matches.push((same_mod, idx));
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].1);
+    }
+    let scoped: Vec<usize> = matches
+        .iter()
+        .filter(|(same, _)| *same)
+        .map(|(_, i)| *i)
+        .collect();
+    (scoped.len() == 1).then(|| scoped[0])
+}
+
+fn extract_callee_type_hint(callee: &str) -> Option<&str> {
+    if let Some(rest) = callee.strip_prefix('<') {
+        let head = rest.split(" as ").next()?.trim();
+        let clean = head
+            .trim_start_matches('&')
+            .trim_start_matches("mut ")
+            .split('<')
+            .next()?
+            .trim();
+        let ident = clean.rsplit("::").next()?.trim();
+        return ident
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            .then_some(ident);
+    }
+    let prefix = callee.rsplit_once("::")?.0;
+    let clean = prefix.split("::<").next().unwrap_or(prefix).trim();
+    let ident = clean.rsplit("::").next()?.trim();
+    ident
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+        .then_some(ident)
+}
+
+fn raw_ty_matches_ident(raw: &str, ident: &str) -> bool {
+    let mut s = raw.trim();
+    while let Some(rest) = s
+        .strip_prefix('&')
+        .or_else(|| s.strip_prefix("*const "))
+        .or_else(|| s.strip_prefix("*mut "))
+    {
+        s = rest.trim_start();
+        if let Some(after_lt) = s.strip_prefix('\'') {
+            s = after_lt
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, r)| r)
+                .trim_start();
+        }
+        s = s.strip_prefix("mut ").unwrap_or(s).trim_start();
+    }
+    let base = s.split('<').next().unwrap_or(s).trim();
+    base == ident || base.rsplit("::").next() == Some(ident)
 }
 
 pub(super) fn is_iter_val(val: &MirVal) -> bool {

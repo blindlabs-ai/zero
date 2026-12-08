@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::ir::{ElemTy, EquivWitness, Function};
 use crate::tv::rvsdg_bv::{SharedBvInputs, StoreSlots};
 use crate::tv::smt2::{
-    SmtBuilder, TvError, bv_u64, bveq, extract, smt_and, smt_ite, smt_not, smt_or, zero_extend,
+    SmtBuilder, TvError, bv_u64, bveq, extract, smt_and, smt_ite, smt_not, smt_or,
 };
+use crate::tv::witness_bisim::verify::extract_hw_return_slots;
 use crate::tv::x86_decode::{
     ExecState, FlagsState, RAX, RDX, RegVal, RmOperand, StepCtx, X86AluOp, X86Op, decode_one_insn,
     init_exec_state, merge_exec_states, step_non_cf_op,
@@ -224,46 +225,6 @@ pub(crate) fn discover_x86_loops(
     }
 }
 
-fn extract_ret_slots(
-    builder: &mut SmtBuilder,
-    state: &ExecState,
-    ret_tys: &[ElemTy],
-    tag: &str,
-) -> Vec<String> {
-    let mut rets = Vec::with_capacity(ret_tys.len());
-    if ret_tys.len() >= 2 && ret_tys[0] == ElemTy::F32 && ret_tys[1] == ElemTy::F32 {
-        let xmm0 = &state.ymms[0];
-        rets.push(builder.define_bv(
-            &format!("{tag}_r0"),
-            64,
-            &zero_extend(32, &extract(31, 0, xmm0)),
-        ));
-        rets.push(builder.define_bv(
-            &format!("{tag}_r1"),
-            64,
-            &zero_extend(32, &extract(63, 32, xmm0)),
-        ));
-        return rets;
-    }
-    for (slot, &rty) in ret_tys.iter().take(2).enumerate() {
-        if rty == ElemTy::F32 {
-            rets.push(builder.define_bv(
-                &format!("{tag}_r{slot}"),
-                64,
-                &zero_extend(32, &extract(31, 0, &state.ymms[0])),
-            ));
-        } else {
-            let gpr = if slot == 0 || ret_tys[0] == ElemTy::F32 {
-                RAX
-            } else {
-                RDX
-            };
-            rets.push(state.regs[usize::from(gpr)].bv.clone());
-        }
-    }
-    rets
-}
-
 /// Symbolically steps an acyclic segment from `start_pc`, stopping at `Ret`,
 /// back-edges to `loop_header_pc`, or any PC in `stop_pcs`.
 pub(crate) fn step_x86_segment(
@@ -408,7 +369,14 @@ pub(crate) fn step_x86_segment(
                         state.rsp_off
                     )));
                 }
-                let rets = extract_ret_slots(builder, &state, &ret_tys, &tag);
+                let rets = extract_hw_return_slots(
+                    builder,
+                    &ret_tys,
+                    &state.regs[usize::from(RAX)].bv,
+                    &state.regs[usize::from(RDX)].bv,
+                    &state.ymms[0],
+                    &tag,
+                );
                 ret_arms.push((path_cond, rets, state.mems));
             }
             X86Op::Jmp { target } => {

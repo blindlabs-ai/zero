@@ -756,7 +756,7 @@ pub(super) fn parse_trailing_allocs(
     let mut i = start_idx;
     while i < lines.len() {
         let t = lines[i].trim();
-        if t.is_empty() || t.starts_with("//") {
+        if t.is_empty() || (t.starts_with("//") && t != "// MIR FOR CTFE") {
             i += 1;
             continue;
         }

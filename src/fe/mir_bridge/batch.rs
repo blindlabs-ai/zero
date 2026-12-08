@@ -31,21 +31,36 @@ pub fn compile_crate_via_rustc_mir(
     parse_mir_crate_text(&load_or_emit_crate_mir(crate_path)?)
 }
 
-pub(super) fn load_or_emit_crate_mir(crate_path: &Path) -> Result<String, FrontendError> {
-    let resolved = fs::canonicalize(crate_path).unwrap_or_else(|_| crate_path.to_path_buf());
+pub(super) fn cached_by_fp<T: Clone>(
+    cache: &OnceLock<Mutex<BTreeMap<String, (u64, T)>>>,
+    path: &Path,
+    compute_fp: impl FnOnce(&Path) -> u64,
+    build: impl FnOnce(&Path, u64) -> Result<T, FrontendError>,
+) -> Result<T, FrontendError> {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let key = resolved.to_string_lossy().into_owned();
-    let fp = compute_path_fingerprint(&resolved);
-    if let Ok(g) = cache_map().lock()
-        && let Some((cfp, text)) = g.get(&key)
+    let fp = compute_fp(&resolved);
+    let map = cache.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(g) = map.lock()
+        && let Some((cfp, val)) = g.get(&key)
         && *cfp == fp
     {
-        return Ok(text.clone());
+        return Ok(val.clone());
     }
-    let mir_text = emit_mir_for_path(&resolved, fp)?;
-    if let Ok(mut g) = cache_map().lock() {
-        g.insert(key, (fp, mir_text.clone()));
+    let val = build(&resolved, fp)?;
+    if let Ok(mut g) = map.lock() {
+        g.insert(key, (fp, val.clone()));
     }
-    Ok(mir_text)
+    Ok(val)
+}
+
+pub(super) fn load_or_emit_crate_mir(crate_path: &Path) -> Result<String, FrontendError> {
+    cached_by_fp(
+        &MIR_CACHE,
+        crate_path,
+        compute_path_fingerprint,
+        emit_mir_for_path,
+    )
 }
 
 fn emit_mir_for_path(path: &Path, fp: u64) -> Result<String, FrontendError> {

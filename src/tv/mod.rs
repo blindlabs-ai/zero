@@ -16,6 +16,7 @@ pub mod smt2_fp;
 pub mod smt2_fp_mem;
 pub(crate) mod smt2_prune;
 pub(crate) mod smt2_tactics;
+pub mod witness_bisim;
 pub mod x86_bv;
 pub mod x86_decode;
 pub use x86_decode as x86_decode_bv;

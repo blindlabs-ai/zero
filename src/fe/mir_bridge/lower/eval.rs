@@ -317,7 +317,7 @@ fn eval_rvalue_with_dest(
             }
             Ok(MirVal::Tuple(vals))
         }
-        MirRvalue::AdtAgg(variant, ops, is_braced) => {
+        MirRvalue::AdtAgg(variant, ops, _) => {
             let short = variant.rsplit("::").next().unwrap_or(variant);
             let is_option_dest = matches!(dest_ty, Some(MirTy::OptionTy(_)))
                 || (dest_ty.is_none() && variant.contains("Option"));
@@ -373,7 +373,8 @@ fn eval_rvalue_with_dest(
             }
             if !variant.contains("::")
                 || variant.starts_with("{closure@")
-                || (*is_braced && super::struct_scalar::is_braced_struct_variant(variant))
+                || matches!(dest_ty, Some(MirTy::Tuple(_)))
+                || super::struct_scalar::is_braced_struct_variant(variant)
             {
                 return Ok(MirVal::Tuple(vals));
             }

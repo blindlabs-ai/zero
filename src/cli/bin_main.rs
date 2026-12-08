@@ -83,6 +83,7 @@ const USAGE: &str = "Usage:\n  \
  zero mir <file.rs>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
+ zero cargo <build|run|test|bench> [args...]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
  zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
@@ -744,6 +745,12 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
 
 pub(super) fn main_entry() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if let Some(res) = super::cargo_wrap::try_handle_cargo_wrap(&args) {
+        return res.unwrap_or_else(|e| {
+            eprintln!("cargo-wrap failed: {e}");
+            ExitCode::from(1)
+        });
+    }
     let act = match parse_args(&args) {
         Ok(a) => a,
         Err(m) => {

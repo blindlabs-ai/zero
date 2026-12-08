@@ -21,6 +21,7 @@ pub mod leaf_inline;
 pub mod monoid_vec;
 pub mod poc_synth;
 pub mod scc_inline;
+pub mod storage_lattice;
 pub mod struct_soa;
 pub mod unroll;
 

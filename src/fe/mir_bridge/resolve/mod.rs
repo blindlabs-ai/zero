@@ -62,7 +62,7 @@ fn config_has_vendor_source(path: &Path) -> bool {
 
 fn has_cargo_vendor_config(crate_dir: &Path) -> bool {
     let mut cur = Some(crate_dir);
-    for _ in 0..4 {
+    for _ in 0..8 {
         let Some(dir) = cur else { break };
         if dir.join("vendor").is_dir()
             || config_has_vendor_source(&dir.join(".cargo/config.toml"))
@@ -99,13 +99,19 @@ fn preflight_offline_deps(
             {
                 continue;
             }
-            if let Some(rel) = dep.rel_path.as_ref()
-                && !cur_dir.join(rel).join("Cargo.toml").exists()
+            let explicit_path = dep
+                .abs_path
+                .clone()
+                .or_else(|| dep.rel_path.as_ref().map(|r| cur_dir.join(r)));
+            if let Some(ref p) = explicit_path
+                && !p.join("Cargo.toml").exists()
                 && dep.version_req == "*"
             {
                 return Err(FrontendError::new(format!(
-                    "offline_missing_dep: `{}` (path `{rel}`) not found for {}",
-                    dep.pkg_name, cur_info.pkg_name
+                    "offline_missing_dep: `{}` (path `{}`) not found for {}",
+                    dep.pkg_name,
+                    p.display(),
+                    cur_info.pkg_name
                 )));
             }
             let Some(dep_dir) = find_dep_dir(&cur_dir, dep, reg_roots) else {
@@ -748,6 +754,13 @@ fn resolve_dep_list(
 
 fn find_dep_dir(crate_dir: &Path, dep: &DepSpec, registry_roots: &[PathBuf]) -> Option<PathBuf> {
     if let Some(cand) = dep
+        .abs_path
+        .as_ref()
+        .filter(|p| p.join("Cargo.toml").exists())
+    {
+        return Some(cand.clone());
+    }
+    if let Some(cand) = dep
         .rel_path
         .as_ref()
         .map(|r| crate_dir.join(r))
@@ -755,13 +768,25 @@ fn find_dep_dir(crate_dir: &Path, dep: &DepSpec, registry_roots: &[PathBuf]) -> 
     {
         return Some(cand);
     }
-    let (p1, p2) = (
-        format!("{}-", dep.pkg_name),
-        format!("{}-", dep.pkg_name.replace('-', "_")),
-    );
+    let vendor_roots: Vec<PathBuf> = crate_dir
+        .ancestors()
+        .take(8)
+        .map(|d| d.join("vendor"))
+        .filter(|v| v.is_dir())
+        .collect();
+    let pkg_ident = dep.pkg_name.replace('-', "_");
+    for vroot in &vendor_roots {
+        for cand in [vroot.join(&dep.pkg_name), vroot.join(&pkg_ident)] {
+            if cand.join("Cargo.toml").exists() {
+                return Some(cand);
+            }
+        }
+    }
+    let (p1, p2) = (format!("{}-", dep.pkg_name), format!("{pkg_ident}-"));
     let mut best: Option<((u64, u64, u64), PathBuf)> = None;
-    for entry in registry_roots
+    for entry in vendor_roots
         .iter()
+        .chain(registry_roots.iter())
         .filter_map(|r| fs::read_dir(r).ok())
         .flatten()
         .flatten()

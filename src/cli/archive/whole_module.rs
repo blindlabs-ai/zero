@@ -553,7 +553,7 @@ type CompiledEntry = (
     u8,
 );
 
-fn is_spill_err(err: &str) -> bool {
+pub(crate) fn is_spill_err(err: &str) -> bool {
     err.contains("register spill") || err.contains("spilled hot registers")
 }
 
@@ -577,15 +577,25 @@ fn surviving_host_tags(func: &Function) -> String {
         .join(",")
 }
 
-fn try_compile_at_depth(
+pub(crate) struct PreparedFn {
+    pub(crate) func: Function,
+    pub(crate) witness: crate::opt::scc_inline::InlineWitness,
+    pub(crate) cb: u64,
+    pub(crate) ca: u64,
+    pub(crate) soa: usize,
+    pub(crate) adt: u8,
+    pub(crate) alive_ok: bool,
+}
+
+/// SSOT pre-RA stage shared by `--whole-module` and `zero cargo`: inline, protected
+/// collapse, SoA/ADT, aegraph elaboration and RA retry (`+0` TCB).
+pub(crate) fn prepare_whole_module_fn(
     cfg: &WholeModuleArchiveConfig,
     orig_mod: &RvsdgModule,
-    fallbacks: &BTreeMap<String, String>,
-    consts: &str,
     fid: usize,
     depth: usize,
     explicit_filter: bool,
-) -> Result<Option<CompiledEntry>, String> {
+) -> Result<Option<PreparedFn>, String> {
     let budget = InlineBudget {
         max_callee_nodes: cfg.max_callee_nodes,
         max_depth: depth,
@@ -660,17 +670,40 @@ fn try_compile_at_depth(
             cur_fn = split_fn;
         }
     }
-    let fb = fallbacks.get(&cur_fn.name).cloned().unwrap_or_default();
+    Ok(Some(PreparedFn {
+        func: cur_fn,
+        witness,
+        cb,
+        ca,
+        soa,
+        adt,
+        alive_ok,
+    }))
+}
+
+fn try_compile_at_depth(
+    cfg: &WholeModuleArchiveConfig,
+    orig_mod: &RvsdgModule,
+    fallbacks: &BTreeMap<String, String>,
+    consts: &str,
+    fid: usize,
+    depth: usize,
+    explicit_filter: bool,
+) -> Result<Option<CompiledEntry>, String> {
+    let Some(p) = prepare_whole_module_fn(cfg, orig_mod, fid, depth, explicit_filter)? else {
+        return Ok(None);
+    };
+    let fb = fallbacks.get(&p.func.name).cloned().unwrap_or_default();
     let entry = compile_kernel_entry(
-        cur_fn,
+        p.func,
         fb,
         consts.to_owned(),
         cfg.base.verify_tv,
         true,
-        witness.calls_eliminated,
-        alive_ok,
+        p.witness.calls_eliminated,
+        p.alive_ok,
     )?;
-    Ok(Some((entry, witness, cb, ca, soa, adt)))
+    Ok(Some((entry, p.witness, p.cb, p.ca, p.soa, p.adt)))
 }
 
 fn compile_fid_with_spill_rollback(

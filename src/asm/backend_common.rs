@@ -194,6 +194,19 @@ type LowerObjectFn<T> =
 type LowerObjectWithPoolFn<T> =
     fn(&LoweredFunction) -> Result<(Vec<u8>, Vec<BlockLoweringWitness>, usize, T), DangerSignal>;
 
+fn kernel_symbol_name(raw_name: &str) -> String {
+    if raw_name.starts_with("__zero_wrap_")
+        && raw_name.len() <= 128
+        && raw_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        raw_name.to_owned()
+    } else {
+        format!("zero_{raw_name}")
+    }
+}
+
 fn assemble_elf_object<T>(
     lf: &LoweredFunction,
     e_machine: u16,
@@ -206,7 +219,7 @@ fn assemble_elf_object<T>(
         .len()
         .checked_sub(const_pool_len)
         .ok_or_else(|| mal_bin("const_pool_len exceeds code_bytes length"))?;
-    let kernel_sym = format!("zero_{}", lf.name);
+    let kernel_sym = kernel_symbol_name(&lf.name);
     let syms = [ElfSymbol {
         name: kernel_sym.clone(),
         offset: 0,

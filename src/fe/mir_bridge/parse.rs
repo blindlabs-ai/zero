@@ -85,6 +85,7 @@ pub(super) fn parse_all_mir_functions(
         }
         i += 1;
     }
+    super::lower::struct_scalar::propagate_crate_struct_schemas(&mut fns);
     for mir_fn in &mut fns {
         for (&id, maybe_bytes) in &file_allocs {
             if let Some(bytes) = maybe_bytes {
@@ -636,13 +637,20 @@ fn is_strict_option_variant(head: &str) -> bool {
 }
 
 fn is_tuple_struct_ctor(s: &str) -> bool {
-    s.split_once('(').map(|(h, _)| h.trim()).is_some_and(|h| {
-        !h.is_empty()
-            && !h.contains(' ')
-            && h.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && super::parse_place::parse_binop_name(h).is_none()
-    })
+    let Some((raw_head, _)) = s.split_once('(') else {
+        return false;
+    };
+    let head = raw_head.trim();
+    if head.is_empty() || head.contains(' ') {
+        return false;
+    }
+    let last = head.rsplit("::").next().unwrap_or(head);
+    last.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && head.split("::").all(|seg| {
+            !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        && super::parse_place::parse_binop_name(last).is_none()
+        && super::lower::struct_scalar::is_braced_struct_variant(head)
 }
 
 fn try_parse_adt_aggregate(
@@ -650,7 +658,7 @@ fn try_parse_adt_aggregate(
     consts: &MirConstEnv<'_>,
     permissive: bool,
 ) -> Result<Option<MirRvalue>, FrontendError> {
-    if permissive && s.ends_with('}') {
+    if s.ends_with('}') && (permissive || !s.starts_with("{closure@")) {
         let open_opt = if s.starts_with("{closure@") {
             s.find('}')
                 .and_then(|c| s[c + 1..].find('{').map(|r| c + 1 + r))
@@ -661,21 +669,30 @@ fn try_parse_adt_aggregate(
             return Ok(None);
         };
         let head = s[..open].trim();
-        if head.is_empty() || head == "const" {
+        if head.is_empty()
+            || head == "const"
+            || (!permissive && !super::lower::struct_scalar::is_braced_struct_variant(head))
+        {
             return Ok(None);
         }
         let ops = split_top_level_commas(&s[open + 1..s.len() - 1])
             .into_iter()
             .map(str::trim)
             .filter(|f| !f.is_empty())
-            .map(|f| parse_adt_arg(f.split_once(':').map_or(f, |(_, v)| v.trim()), consts, true))
+            .map(|f| {
+                parse_adt_arg(
+                    f.split_once(':').map_or(f, |(_, v)| v.trim()),
+                    consts,
+                    permissive,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Some(MirRvalue::AdtAgg(head.to_owned(), ops, true)));
     }
     if s.ends_with(')')
         && !s.starts_with("copy ")
         && !s.starts_with("move ")
-        && (s.contains("::") || (permissive && is_tuple_struct_ctor(s)))
+        && (s.contains("::") || is_tuple_struct_ctor(s))
     {
         let Some(open) = s
             .rfind("::")
@@ -685,8 +702,8 @@ fn try_parse_adt_aggregate(
             return Ok(None);
         };
         let head = s[..open].trim();
-        if (!head.contains("::") && !(permissive && is_tuple_struct_ctor(s)))
-            || (!permissive && !is_strict_option_variant(head))
+        if (!head.contains("::") && !is_tuple_struct_ctor(s))
+            || (!permissive && !is_strict_option_variant(head) && !is_tuple_struct_ctor(s))
         {
             return Ok(None);
         }

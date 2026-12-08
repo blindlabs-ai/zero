@@ -8,17 +8,19 @@ mod lower;
 mod parse;
 mod parse_place;
 mod resolve;
+mod standalone;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fe::{FrontendError, parse_domain_annotations};
 use crate::ir::{ElemTy, Function, RvsdgModule};
 
 pub use batch::{cached_mir_crate_count, compile_crate_via_rustc_mir};
+pub use standalone::compile_standalone_pure_mir;
+pub(crate) use standalone::crate_rel_mod_segs;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -85,7 +87,12 @@ pub(super) fn emit_rs_mir_to_temp(
 
 pub(super) fn run_rustc_emit_mir(rs_path: &Path, mir_path: &Path) -> Result<(), FrontendError> {
     let cname = format!("zero_mir_{}", TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let out = Command::new("rustc")
+    let dir = rs_path
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let out = resolve::tool_command_for_dir(false, &dir)
         .args([
             "--crate-type",
             "lib",

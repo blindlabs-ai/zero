@@ -10,7 +10,7 @@ use crate::fe::builder::canonical_slice_len;
 use crate::ir::{ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
 
 /// Minimum number of scalar fields required for flat-struct ABI normalization.
-pub(crate) const MIN_FLAT_FIELDS: usize = 2;
+pub(crate) const MIN_FLAT_FIELDS: usize = 1;
 
 /// Maximum number of scalar fields permitted in a flat value struct.
 pub(crate) const MAX_FLAT_FIELDS: usize = 4;
@@ -28,12 +28,13 @@ pub struct FlatField {
     pub ty: ElemTy,
 }
 
-/// Canonical schema for a flat value struct with `2..=4` primitive scalar fields.
+/// Canonical schema for a flat value struct with `1..=4` primitive scalar fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlatStructSchema {
     pub name: String,
     pub fields: Vec<FlatField>,
     pub is_repr_c: bool,
+    pub is_tuple: bool,
 }
 
 impl FlatStructSchema {
@@ -139,18 +140,16 @@ impl FlatStructEnv {
         is_braced: bool,
         raw_fields: &[(String, Vec<String>)],
     ) -> bool {
-        if has_generics
-            || !is_braced
-            || !(MIN_FLAT_FIELDS..=MAX_FLAT_FIELDS).contains(&raw_fields.len())
-        {
+        if has_generics || !(MIN_FLAT_FIELDS..=MAX_FLAT_FIELDS).contains(&raw_fields.len()) {
             self.structs.remove(&name);
             self.rejected.insert(name);
             return false;
         }
         let mut seen = BTreeSet::new();
         let mut fields = Vec::with_capacity(raw_fields.len());
-        for (fname, ty_parts) in raw_fields {
-            if ty_parts.len() != 1 || !seen.insert(fname.as_str()) {
+        for (idx, (fname, ty_parts)) in raw_fields.iter().enumerate() {
+            let valid_name = is_braced || *fname == idx.to_string();
+            if !valid_name || ty_parts.len() != 1 || !seen.insert(fname.as_str()) {
                 self.structs.remove(&name);
                 self.rejected.insert(name);
                 return false;
@@ -172,9 +171,26 @@ impl FlatStructEnv {
                 name,
                 fields,
                 is_repr_c,
+                is_tuple: !is_braced,
             },
         );
         true
+    }
+
+    /// Validates and registers a `1..=4`-field tuple/newtype struct schema.
+    pub fn register_tuple_struct(
+        &mut self,
+        name: String,
+        is_repr_c: bool,
+        has_generics: bool,
+        raw_field_tys: &[Vec<String>],
+    ) -> bool {
+        let raw_fields: Vec<(String, Vec<String>)> = raw_field_tys
+            .iter()
+            .enumerate()
+            .map(|(i, tys)| (i.to_string(), tys.clone()))
+            .collect();
+        self.register_struct(name, is_repr_c, has_generics, false, &raw_fields)
     }
 
     /// Looks up a validated flat struct schema by name.

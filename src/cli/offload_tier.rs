@@ -5,17 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::asm::{ElfObjectSummary, LoweredFunction, verify_elf64_object};
+use crate::audit::catalyze::tiers::{CrateMirMap, build_crate_mir_map};
 use crate::audit::catalyze::{
     BlockerEntry, CatalyzeOptions, CatalyzeReport, FrontendTier, catalyze_dir,
 };
 use crate::audit::lint::{LintOptions, scan_crate_dir_with_opts};
 use crate::audit::scanner::{ScannedFn, load_crate_sources, scan_module_items};
-use crate::fe::{compile_crate_via_rustc_mir, parse_rust_kernel, parse_rust_module};
+use crate::fe::{parse_rust_kernel, parse_rust_module};
 use crate::ir::host_effect::{EffectClass, classify_rvsdg_op};
 use crate::ir::{ArchProfile, Function, Op};
 
@@ -252,18 +252,6 @@ fn rehydrate_kernel_fe(src: &str, fn_name: &str, line: usize) -> Option<Function
     parse_scanned_fn(src, &ls, &module_consts(&ls, &scan.fns), sf, true).ok()
 }
 
-fn match_mir_fn<'a>(mir_fns: &'a [(String, Function)], fn_name: &str) -> Option<&'a Function> {
-    let (short, suf) = (
-        fn_name.rsplit("::").next().unwrap_or(fn_name),
-        format!("::{fn_name}"),
-    );
-    mir_fns
-        .iter()
-        .find(|(m, f)| m == fn_name || m.ends_with(&suf) || f.name == fn_name)
-        .or_else(|| mir_fns.iter().find(|(_, f)| f.name == short))
-        .map(|(_, f)| f)
-}
-
 fn zipf_blockers(blockers: &[BlockerEntry]) -> Vec<ZipfBlockerBucket> {
     let mut map: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
     for b in blockers {
@@ -292,8 +280,8 @@ fn zipf_blockers(blockers: &[BlockerEntry]) -> Vec<ZipfBlockerBucket> {
 fn verify_native(
     cat: &CatalyzeReport,
     src_map: &BTreeMap<String, String>,
+    mir_map: &CrateMirMap,
 ) -> (usize, usize, Vec<FnOffloadRecord>) {
-    let mut mir: BTreeMap<PathBuf, Vec<(String, Function)>> = BTreeMap::new();
     let (mut nat, mut avx2, mut recs) = (0usize, 0usize, Vec::new());
     for c in &cat.certs {
         let cand = match c.frontend {
@@ -301,24 +289,18 @@ fn verify_native(
             FrontendTier::KernelFe => src_map
                 .get(&c.file)
                 .and_then(|s| rehydrate_kernel_fe(s, &c.fn_name, c.line)),
-            FrontendTier::RustcMir => fs::canonicalize(&c.file)
-                .ok()
-                .and_then(|cf| {
-                    cf.ancestors()
-                        .skip(1)
-                        .take(8)
-                        .find(|d| {
-                            fs::read_to_string(d.join("Cargo.toml"))
-                                .is_ok_and(|t| t.contains("[package]"))
-                        })
-                        .map(Path::to_path_buf)
-                })
-                .and_then(|r| {
-                    let list = mir
-                        .entry(r.clone())
-                        .or_insert_with(|| compile_crate_via_rustc_mir(&r).unwrap_or_default());
-                    match_mir_fn(list, &c.fn_name).cloned()
-                }),
+            FrontendTier::RustcMir => src_map.get(&c.file).and_then(|src| {
+                let (canon, mir_opt, masked) = mir_map.file_context(&c.file, src);
+                let mir_idx = mir_opt?;
+                let scan = scan_module_items(src, true);
+                let sf = scan
+                    .fns
+                    .iter()
+                    .find(|f| f.full_name == c.fn_name && f.line == c.line)
+                    .or_else(|| scan.fns.iter().find(|f| f.full_name == c.fn_name))?;
+                let masked_lines: Vec<&str> = masked.lines().collect();
+                mir_idx.lookup_masked(&canon, &masked_lines, sf).cloned()
+            }),
             FrontendTier::PermissiveSource => None,
         };
         let (tier, assessment) = match cand
@@ -353,9 +335,11 @@ pub fn audit_crate_offload(path: &Path) -> Result<AuditOffloadSummary, String> {
     let lint = scan_crate_dir_with_opts(path, &[], LintOptions::external_audit())?;
     let cl = run_soma_closed_loop_audit(path)?;
     let cat = catalyze_dir(path, &CatalyzeOptions::external_audit())?;
-    let src_map: BTreeMap<String, String> =
-        load_crate_sources(path, &[], true)?.into_iter().collect();
-    let (native_elf, avx2_offload_recommended, mut records) = verify_native(&cat, &src_map);
+    let files = load_crate_sources(path, &[], true)?;
+    let mir_map = build_crate_mir_map(&files);
+    let src_map: BTreeMap<String, String> = files.into_iter().collect();
+    let (native_elf, avx2_offload_recommended, mut records) =
+        verify_native(&cat, &src_map, &mir_map);
 
     let mut seen: BTreeSet<_> = records
         .iter()

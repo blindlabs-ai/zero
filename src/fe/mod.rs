@@ -143,6 +143,6 @@ pub use loop_norm::{
 };
 pub use mir_bridge::{
     compile_crate_via_rustc_mir, compile_source_via_rustc_mir,
-    compile_source_via_rustc_mir_permissive, compile_via_rustc_mir, parse_mir_crate_text,
-    parse_mir_module, parse_mir_module_permissive,
+    compile_source_via_rustc_mir_permissive, compile_standalone_pure_mir, compile_via_rustc_mir,
+    parse_mir_crate_text, parse_mir_module, parse_mir_module_permissive,
 };

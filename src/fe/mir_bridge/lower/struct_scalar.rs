@@ -8,12 +8,24 @@ use super::super::{MirFn, MirOperand, MirPlace, MirProj, MirRvalue, MirStmt, Mir
 
 const MAX_SCALARIZED_FIELDS: usize = 32;
 
-pub(super) fn is_braced_struct_variant(variant: &str) -> bool {
+pub(in crate::fe::mir_bridge) fn is_braced_struct_variant(variant: &str) -> bool {
     let segs: Vec<&str> = variant
         .split("::")
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with('<'))
         .collect();
+    let Some(&last) = segs.last() else {
+        return false;
+    };
+    if matches!(
+        last,
+        "Some" | "None" | "Ok" | "Err" | "Continue" | "Break" | "Less" | "Equal" | "Greater"
+    ) || segs
+        .iter()
+        .any(|s| matches!(*s, "Option" | "Result" | "ControlFlow" | "Ordering"))
+    {
+        return false;
+    }
     if segs.len() <= 1 {
         return true;
     }
@@ -26,6 +38,7 @@ struct FieldSchema {
     fields: BTreeMap<usize, Option<MirTy>>,
     nested: BTreeMap<usize, BTreeMap<usize, Option<MirTy>>>,
     max_field: Option<usize>,
+    is_tuple: bool,
 }
 
 impl FieldSchema {
@@ -48,6 +61,7 @@ impl FieldSchema {
     }
 
     fn merge_from(&mut self, other: &FieldSchema) {
+        self.is_tuple |= other.is_tuple;
         if let Some(m) = other.max_field {
             self.max_field = Some(self.max_field.map_or(m, |cur| cur.max(m)));
         }
@@ -175,7 +189,7 @@ pub(in crate::fe::mir_bridge) fn scalarize_mir_fn_locals(mir_fn: &mut MirFn) {
 
     for block in &mir_fn.blocks {
         for stmt in &block.stmts {
-            if let MirStmt::Assign(dest, MirRvalue::AdtAgg(variant, ops, true)) = stmt
+            if let MirStmt::Assign(dest, MirRvalue::AdtAgg(variant, ops, is_braced)) = stmt
                 && dest.projs.is_empty()
                 && dest.local < mir_fn.locals.len()
                 && !excluded.contains(&dest.local)
@@ -187,6 +201,8 @@ pub(in crate::fe::mir_bridge) fn scalarize_mir_fn_locals(mir_fn: &mut MirFn) {
                     &mir_fn.locals[dest.local].raw_ty,
                 )
             {
+                let ls = local_schemas.entry(dest.local).or_default();
+                ls.is_tuple |= !*is_braced;
                 for (idx, op) in ops.iter().enumerate() {
                     let op_ty = infer_operand_mir_ty(op, mir_fn);
                     local_schemas
@@ -194,35 +210,59 @@ pub(in crate::fe::mir_bridge) fn scalarize_mir_fn_locals(mir_fn: &mut MirFn) {
                         .or_default()
                         .merge_field(idx, &op_ty);
                     if let Some(raw_key) = base_raw {
-                        raw_schemas
-                            .entry(raw_key.to_owned())
-                            .or_default()
-                            .merge_field(idx, &op_ty);
+                        let rs = raw_schemas.entry(raw_key.to_owned()).or_default();
+                        rs.is_tuple |= !*is_braced;
+                        rs.merge_field(idx, &op_ty);
                     }
                 }
             }
         }
     }
 
+    apply_schemas_to_locals(mir_fn, &excluded, &raw_schemas, Some(&local_schemas));
+}
+
+fn is_flat_scalar_return_tuple(ty: &MirTy, is_tuple: bool) -> bool {
+    let MirTy::Tuple(fields) = ty else {
+        return false;
+    };
+    if !(1..=4).contains(&fields.len()) || !fields.iter().all(|f| matches!(f, MirTy::Scalar(_))) {
+        return false;
+    }
+    is_tuple || fields.len() == 1 || fields.windows(2).all(|w| w[0] == w[1])
+}
+
+fn apply_schemas_to_locals(
+    mir_fn: &mut MirFn,
+    excluded: &BTreeSet<usize>,
+    raw_schemas: &BTreeMap<String, FieldSchema>,
+    local_schemas: Option<&BTreeMap<usize, FieldSchema>>,
+) {
     for (idx, decl) in mir_fn.locals.iter_mut().enumerate() {
-        if idx == 0 || excluded.contains(&idx) {
+        if excluded.contains(&idx) {
             continue;
         }
         let Some((is_ptr, base_raw)) = eligible_struct_local(&decl.ty, &decl.raw_ty) else {
             continue;
         };
+        if idx == 0 && is_ptr {
+            continue;
+        }
         let mut combined = FieldSchema::default();
         if let Some(raw_key) = base_raw
             && let Some(rs) = raw_schemas.get(raw_key)
         {
             combined.merge_from(rs);
         }
-        if let Some(ls) = local_schemas.get(&idx) {
+        if let Some(ls) = local_schemas.and_then(|m| m.get(&idx)) {
             combined.merge_from(ls);
         }
         let Some(tuple_ty) = combined.build_tuple_ty() else {
             continue;
         };
+        if idx == 0 && !is_flat_scalar_return_tuple(&tuple_ty, combined.is_tuple) {
+            continue;
+        }
         if is_ptr {
             if let MirTy::PtrTo(mutable, _) = decl.ty {
                 decl.ty = MirTy::PtrTo(mutable, Box::new(tuple_ty));
@@ -230,6 +270,71 @@ pub(in crate::fe::mir_bridge) fn scalarize_mir_fn_locals(mir_fn: &mut MirFn) {
         } else {
             decl.ty = tuple_ty;
         }
+    }
+}
+
+pub(in crate::fe::mir_bridge) fn propagate_crate_struct_schemas(mir_fns: &mut [MirFn]) {
+    let mut crate_schemas: BTreeMap<String, FieldSchema> = BTreeMap::new();
+    let mut excluded_raw: BTreeSet<String> = BTreeSet::new();
+    for mir_fn in mir_fns.iter() {
+        let excluded = collect_excluded_locals(mir_fn);
+        for local in excluded {
+            if let Some(decl) = mir_fn.locals.get(local)
+                && let Some((_, Some(raw))) = eligible_struct_local(&decl.ty, &decl.raw_ty)
+            {
+                excluded_raw.insert(raw.to_owned());
+            }
+        }
+        for block in &mir_fn.blocks {
+            for stmt in &block.stmts {
+                if let MirStmt::Assign(dest, MirRvalue::AdtAgg(variant, _, false)) = stmt
+                    && dest.projs.is_empty()
+                    && is_braced_struct_variant(variant)
+                    && let Some(decl) = mir_fn.locals.get(dest.local)
+                    && let Some(raw_key) = unwrap_ref_raw_ty(&decl.raw_ty, false)
+                    && !raw_key.contains('<')
+                {
+                    crate_schemas
+                        .entry(raw_key.to_owned())
+                        .or_default()
+                        .is_tuple = true;
+                }
+            }
+        }
+        for decl in &mir_fn.locals {
+            let inner = match &decl.ty {
+                MirTy::Tuple(_) => Some(&decl.ty),
+                MirTy::PtrTo(_, p) if matches!(**p, MirTy::Tuple(_)) => Some(p.as_ref()),
+                _ => None,
+            };
+            if let Some(MirTy::Tuple(fields)) = inner
+                && (1..=4).contains(&fields.len())
+                && fields.iter().all(|f| matches!(f, MirTy::Scalar(_)))
+            {
+                let expect_ref = matches!(decl.ty, MirTy::PtrTo(_, _));
+                if let Some(raw_key) = unwrap_ref_raw_ty(&decl.raw_ty, expect_ref)
+                    && !raw_key.contains('<')
+                {
+                    let entry = crate_schemas.entry(raw_key.to_owned()).or_default();
+                    for (i, fty) in fields.iter().enumerate() {
+                        entry.merge_field(i, fty);
+                    }
+                }
+            }
+        }
+    }
+    crate_schemas.retain(|raw_key, schema| {
+        !excluded_raw.contains(raw_key)
+            && schema
+                .build_tuple_ty()
+                .is_some_and(|t| is_flat_scalar_return_tuple(&t, schema.is_tuple))
+    });
+    if crate_schemas.is_empty() {
+        return;
+    }
+    for mir_fn in mir_fns.iter_mut() {
+        let excluded = collect_excluded_locals(mir_fn);
+        apply_schemas_to_locals(mir_fn, &excluded, &crate_schemas, None);
     }
 }
 

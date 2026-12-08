@@ -13,6 +13,7 @@ pub(super) struct DepSpec {
     pub(super) pkg_name: String,
     pub(super) version_req: String,
     pub(super) rel_path: Option<String>,
+    pub(super) abs_path: Option<PathBuf>,
     pub(super) optional: bool,
     pub(super) default_features: bool,
     pub(super) from_workspace: bool,
@@ -27,6 +28,7 @@ impl DepSpec {
             pkg_name: alias.to_owned(),
             version_req: "*".to_owned(),
             rel_path: None,
+            abs_path: None,
             optional: false,
             default_features: true,
             from_workspace: false,
@@ -245,6 +247,9 @@ pub(super) fn parse_manifest(manifest: &Path) -> Result<ManifestInfo, FrontendEr
         }
         d
     };
+    let mut deps: Vec<DepSpec> = deps_map.into_iter().map(fix_tcfg).collect();
+    let mut build_deps: Vec<DepSpec> = build_deps_map.into_iter().map(fix_tcfg).collect();
+    expand_workspace_deps(manifest, &mut deps, &mut build_deps);
     Ok(ManifestInfo {
         pkg_name,
         pkg_version,
@@ -255,9 +260,104 @@ pub(super) fn parse_manifest(manifest: &Path) -> Result<ManifestInfo, FrontendEr
         lib_proc_macro,
         bins,
         features,
-        deps: deps_map.into_iter().map(fix_tcfg).collect(),
-        build_deps: build_deps_map.into_iter().map(fix_tcfg).collect(),
+        deps,
+        build_deps,
     })
+}
+
+fn expand_workspace_deps(manifest: &Path, deps: &mut [DepSpec], build_deps: &mut [DepSpec]) {
+    if !deps
+        .iter()
+        .chain(build_deps.iter())
+        .any(|d| d.from_workspace)
+    {
+        return;
+    }
+    let Some((ws_root, ws_deps)) = find_workspace_deps(manifest) else {
+        return;
+    };
+    for dep in deps.iter_mut().chain(build_deps.iter_mut()) {
+        if !dep.from_workspace {
+            continue;
+        }
+        let Some(ws) = ws_deps
+            .get(&dep.alias)
+            .or_else(|| ws_deps.get(&dep.pkg_name))
+        else {
+            continue;
+        };
+        if ws.pkg_name != ws.alias {
+            dep.pkg_name = ws.pkg_name.clone();
+        }
+        if dep.version_req == "*" && ws.version_req != "*" {
+            dep.version_req = ws.version_req.clone();
+        }
+        if let Some(ref rel) = ws.rel_path {
+            dep.abs_path = Some(ws_root.join(rel));
+        }
+        for feat in &ws.features {
+            if !dep.features.contains(feat) {
+                dep.features.push(feat.clone());
+            }
+        }
+        if !ws.default_features {
+            dep.default_features = false;
+        }
+        dep.from_workspace = false;
+    }
+}
+
+fn find_workspace_deps(manifest: &Path) -> Option<(PathBuf, BTreeMap<String, DepSpec>)> {
+    let mut cur = manifest.parent().and_then(Path::parent);
+    for _ in 0..8 {
+        let dir = cur?;
+        let cand = dir.join("Cargo.toml");
+        if let Ok(text) = fs::read_to_string(&cand) {
+            let map = parse_workspace_deps_table(&text);
+            if !map.is_empty() {
+                return Some((dir.to_path_buf(), map));
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn parse_workspace_deps_table(text: &str) -> BTreeMap<String, DepSpec> {
+    let mut out = BTreeMap::new();
+    let mut active_sub: Option<String> = None;
+    let mut in_ws_deps = false;
+    for raw in collect_toml_statements(text) {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let hdr = line.trim_matches(['[', ']']).trim();
+            in_ws_deps = hdr == "workspace.dependencies";
+            let parts = classify_section_parts(hdr);
+            active_sub =
+                (parts.len() == 3 && parts[0] == "workspace" && parts[1] == "dependencies")
+                    .then(|| parts[2].clone());
+            if let Some(ref alias) = active_sub {
+                out.entry(alias.clone())
+                    .or_insert_with(|| DepSpec::blank(alias, None));
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = split_toml_kv(line) else {
+            continue;
+        };
+        let (key, val) = (unquote_toml_str(k_raw.trim()), v_raw.trim());
+        if in_ws_deps {
+            out.insert(key.clone(), parse_inline_dep(&key, val, None));
+        } else if let Some(ref alias) = active_sub
+            && let Some(dep) = out.get_mut(alias)
+        {
+            apply_dep_field(dep, &key, val);
+        }
+    }
+    out
 }
 
 pub(in super::super) fn parse_crate_edition(manifest: &Path) -> String {

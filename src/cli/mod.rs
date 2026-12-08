@@ -9,6 +9,7 @@ mod bench_h2h_driver;
 pub mod bench_kernels;
 pub mod bench_multiblock;
 mod bin_main;
+pub mod cargo_wrap;
 pub mod closed_loop;
 pub mod h2h_soma;
 pub mod h2h_zipf;

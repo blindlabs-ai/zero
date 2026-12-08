@@ -1,0 +1,64 @@
+/// Returns the tuned Z3 4.15.1 `(check-sat...)` command for `body`.
+pub(crate) fn check_sat_tactic_cmd(body: &str, timeout_ms: Option<u32>, simd_bv: bool) -> String {
+    if (body.contains("(set-logic ALL)")
+        || body.contains("(set-logic QF_BVFP)")
+        || body.contains("(set-logic QF_ABVFP)"))
+        && let Some(ms) = timeout_ms
+        && ms >= 150
+    {
+        let bb_stage = "(try-for (then simplify ctx-simplify solve-eqs propagate-values elim-uncnstr ackermannize_bv fpa2bv aig bit-blast (if is-propositional sat smt)) ";
+        if body.len() > 24_000 {
+            let t_smt = (ms / 5).min(80).max(25);
+            let t_bb = (ms / 2).min(450).max(60);
+            let t_def = ms.saturating_sub(t_smt + t_bb).max(20);
+            return format!(
+                "(check-sat-using (or-else (try-for (then simplify ctx-simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr ackermannize_bv smt) {t_smt}) {bb_stage}{t_bb}) (try-for default {t_def})))\n"
+            );
+        }
+        let t_bb = (ms / 2).min(450).max(80);
+        let t_def = ms.saturating_sub(t_bb).max(20);
+        return format!(
+            "(check-sat-using (or-else {bb_stage}{t_bb}) (try-for default {t_def})))\n"
+        );
+    }
+    if body.contains("(set-logic QF_FP)")
+        || body.contains("(set-logic QF_BVFP)")
+        || body.contains("(_ FloatingPoint")
+    {
+        return "(check-sat)\n".to_owned();
+    }
+    if body.contains("(set-logic QF_ABV)")
+        && let Some(ms) = timeout_ms
+        && ms >= 100
+    {
+        let has_arx_ops = body.contains("bvlshr")
+            && body.contains("bvor")
+            && body.contains("bvxor")
+            && body.contains("bvadd")
+            && (body.contains("bvshl") || body.contains("concat"));
+        let is_arx = has_arx_ops
+            && ((ms <= 450 && body.len() > 8_192) || (ms <= 1_500 && body.len() > 24_000));
+        if is_arx {
+            return "(check-sat-using (try-for (then simplify ctx-simplify propagate-values solve-eqs ackermannize_bv smt) 40))\n".to_owned();
+        }
+        if ms >= 200 {
+            let t1 = (ms / 6).min(500).max(50);
+            return format!(
+                "(check-sat-using (or-else (try-for (then simplify ctx-simplify propagate-values solve-eqs ackermannize_bv smt) {t1}) (try-for (then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr smt) {t1}) (try-for (then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr ackermannize_bv aig bit-blast (if is-propositional sat smt)) {t1}) default))\n"
+            );
+        }
+    }
+    if body.contains("(set-logic QF_BV)")
+        && let Some(ms) = timeout_ms
+        && ms >= 200
+    {
+        let t1 = (ms / 5).min(600).max(200);
+        let pipeline = if simd_bv {
+            "(then (using-params simplify :flat false :mul2concat true) solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true :mul2concat true) propagate-values elim-uncnstr aig bit-blast sat)"
+        } else {
+            "(then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr aig bit-blast sat)"
+        };
+        return format!("(check-sat-using (or-else (try-for {pipeline} {t1}) default))\n");
+    }
+    "(check-sat)\n".to_owned()
+}
