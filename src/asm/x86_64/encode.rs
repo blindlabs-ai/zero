@@ -496,6 +496,8 @@ impl X86Builder {
                             | ElemTy::U32
                             | ElemTy::Bool
                     )
+                    && !(matches!(ty, ElemTy::I32 | ElemTy::U32)
+                        && super::scalar_ops::scalar_param_only_used_in_32bit_broadcast(lf, pr))
                 {
                     norm_gprs.push((pr, ty));
                 }

@@ -44,6 +44,26 @@ fn read_place_depth(
             state.locals.get(place.local),
             Some(Some(MirVal::Subslice(_, _, _, _) | MirVal::Ref(_)))
         );
+    if state.local_bufs.contains_key(&place.local)
+        && matches!(state.locals.get(place.local), Some(Some(MirVal::Ref(_))))
+    {
+        if place.projs.as_slice() == [MirProj::Deref, MirProj::Field(0)] {
+            let zero = ctx.func.push_node(region, ElemTy::U64, Op::ConstInt(0));
+            return read_buf_idx_node(ctx, region, place.local, zero, state);
+        }
+        if let [MirProj::Deref, MirProj::Field(0), MirProj::Index(idx_local)] =
+            place.projs.as_slice()
+        {
+            return read_buf_index(ctx, region, place.local, *idx_local, state);
+        }
+        if let [MirProj::Deref, MirProj::Field(0), MirProj::ConstIndex(c)] = place.projs.as_slice()
+        {
+            let cnode = ctx
+                .func
+                .push_node(region, ElemTy::U64, Op::ConstInt(*c as i64));
+            return read_buf_idx_node(ctx, region, place.local, cnode, state);
+        }
+    }
     if has_buf_or_subslice
         && place.projs.len() == 2
         && matches!(place.projs[0], MirProj::Deref)
@@ -407,14 +427,26 @@ fn write_place_depth(
         state.locals[place.local] = Some(val);
         return Ok(());
     }
+    let is_ref_buf = state.local_bufs.contains_key(&place.local)
+        && matches!(state.locals.get(place.local), Some(Some(MirVal::Ref(_))));
     let index_proj = match place.projs.as_slice() {
         [MirProj::Deref, MirProj::Index(i)] | [MirProj::Index(i)] => {
+            Some(read_idx_local(*i, state)?)
+        }
+        [MirProj::Deref, MirProj::Field(0), MirProj::Index(i)] if is_ref_buf => {
             Some(read_idx_local(*i, state)?)
         }
         [MirProj::Deref, MirProj::ConstIndex(c)] | [MirProj::ConstIndex(c)] => Some(
             ctx.func
                 .push_node(region, ElemTy::U64, Op::ConstInt(*c as i64)),
         ),
+        [MirProj::Deref, MirProj::Field(0), MirProj::ConstIndex(c)] if is_ref_buf => Some(
+            ctx.func
+                .push_node(region, ElemTy::U64, Op::ConstInt(*c as i64)),
+        ),
+        [MirProj::Deref, MirProj::Field(0)] if is_ref_buf => {
+            Some(ctx.func.push_node(region, ElemTy::U64, Op::ConstInt(0)))
+        }
         _ => None,
     };
     if let Some(idx_node) = index_proj {

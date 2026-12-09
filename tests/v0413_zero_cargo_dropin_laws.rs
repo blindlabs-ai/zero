@@ -68,11 +68,12 @@ fn zero_cli_bin() -> PathBuf {
     panic!("could not locate zero-cli binary near {}", exe.display());
 }
 
-fn run_zero_cargo(
+fn run_zero_cargo_env(
     proj: &Path,
     target_dir: &Path,
     zero_wrap: &str,
     strict: bool,
+    extra: &[(&str, &str)],
     cargo_args: &[&str],
 ) -> Output {
     let mut cmd = Command::new(zero_cli_bin());
@@ -81,6 +82,7 @@ fn run_zero_cargo(
         .args(cargo_args)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("ZERO_WRAP", zero_wrap)
+        .env_remove("ZERO_WRAP_ALL_FNS")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTUP_TOOLCHAIN");
@@ -89,7 +91,20 @@ fn run_zero_cargo(
     } else {
         cmd.env_remove("ZERO_WRAP_STRICT");
     }
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
     cmd.output().expect("spawn zero-cli cargo")
+}
+
+fn run_zero_cargo(
+    proj: &Path,
+    target_dir: &Path,
+    zero_wrap: &str,
+    strict: bool,
+    cargo_args: &[&str],
+) -> Output {
+    run_zero_cargo_env(proj, target_dir, zero_wrap, strict, &[], cargo_args)
 }
 
 fn write_file(path: &Path, contents: &str) {
@@ -686,11 +701,12 @@ fn verify_lib_kernels() {
         String::from_utf8_lossy(&base_out.stderr)
     );
 
-    let wrap_out = run_zero_cargo(
+    let wrap_out = run_zero_cargo_env(
         proj,
         &target_wrap,
         "1",
         true,
+        &[("ZERO_WRAP_ALL_FNS", "1")],
         &["test", "--release", "--offline"],
     );
     assert!(
@@ -779,11 +795,12 @@ fn main() {
     );
 
     let target_dir = proj.join("target_wrap");
-    let r1 = run_zero_cargo(
+    let r1 = run_zero_cargo_env(
         proj,
         &target_dir,
         "1",
         true,
+        &[("ZERO_WRAP_ALL_FNS", "1")],
         &["run", "--release", "--offline"],
     );
     assert!(
@@ -799,11 +816,12 @@ fn main() {
     thread::sleep(Duration::from_millis(50));
     write_file(&kernels_rs, &mk_kernels(29));
 
-    let r2 = run_zero_cargo(
+    let r2 = run_zero_cargo_env(
         proj,
         &target_dir,
         "1",
         true,
+        &[("ZERO_WRAP_ALL_FNS", "1")],
         &["run", "--release", "--offline"],
     );
     assert!(

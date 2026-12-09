@@ -2,9 +2,11 @@
 
 use crate::ir::{BufAccess, ElemTy, Function};
 
-use super::bridge::{elem_matches_rust, strip_ref_ty};
+use super::bridge::strip_ref_ty;
 use super::discover::{CrateTree, DiscoveredFn, DiscoveredParam};
 use super::lex::{ItemAttrs, Tok, TokKind, find_match, parse_params, txt};
+use super::receiver::{matches_buf_receiver, matches_scalar_receiver};
+use super::type_alias::{TypeAliasMap, elem_matches_rust, resolve_non_char_ty, resolve_rust_ty};
 
 /// Concrete `impl` block context active while scanning source tokens.
 #[derive(Clone, Debug)]
@@ -212,8 +214,8 @@ fn parse_mir_impl_name(mir_name: &str) -> Option<(Vec<&str>, &str, usize, &str)>
     Some((mod_path, rel_path, line, fn_name))
 }
 
-fn elem_compat(elem: ElemTy, rust_ty: &str) -> bool {
-    elem_matches_rust(elem, rust_ty)
+fn elem_compat(aliases: &TypeAliasMap, elem: ElemTy, rust_ty: &str) -> bool {
+    resolve_rust_ty(aliases, elem, rust_ty).is_some()
         || (elem == ElemTy::U32
             && rust_ty
                 .bytes()
@@ -221,15 +223,18 @@ fn elem_compat(elem: ElemTy, rust_ty: &str) -> bool {
                 .eq("char".bytes()))
 }
 
-fn params_abi_compatible(params: &[DiscoveredParam], ir_fn: &Function) -> bool {
-    if params.len() != ir_fn.params.len() {
+pub(crate) fn params_abi_compatible(tree: &CrateTree, df: &DiscoveredFn, ir_fn: &Function) -> bool {
+    if df.params.len() != ir_fn.params.len() {
         return false;
     }
-    for (sp, ip) in params.iter().zip(&ir_fn.params) {
+    for (sp, ip) in df.params.iter().zip(&ir_fn.params) {
         if let Some(bid) = ip.buf {
             let Some(b) = ir_fn.bufs.get(usize::from(bid)) else {
                 return false;
             };
+            if sp.name == "self" && matches_buf_receiver(tree, df, &sp.ty, b) {
+                continue;
+            }
             let want_mut = matches!(b.access, BufAccess::MutNoAlias);
             let Some((is_mut, body)) = strip_ref_ty(&sp.ty) else {
                 return false;
@@ -241,14 +246,18 @@ fn params_abi_compatible(params: &[DiscoveredParam], ir_fn: &Function) -> bool {
                 return false;
             };
             let elem_s = inner.split(';').next().unwrap_or(inner).trim();
-            if !elem_matches_rust(b.elem_ty, elem_s) {
+            if resolve_non_char_ty(&tree.type_aliases, b.elem_ty, elem_s).is_none()
+                && !elem_matches_rust(b.elem_ty, elem_s)
+            {
                 return false;
             }
-        } else if !elem_compat(ip.ty, &sp.ty) {
+        } else if sp.name == "self" && matches_scalar_receiver(tree, df, &sp.ty, ip.ty) {
+            continue;
+        } else if !elem_compat(&tree.type_aliases, ip.ty, &sp.ty) {
             let Some((false, inner)) = strip_ref_ty(&sp.ty) else {
                 return false;
             };
-            if !elem_compat(ip.ty, inner) {
+            if !elem_compat(&tree.type_aliases, ip.ty, inner) {
                 return false;
             }
         }
@@ -384,7 +393,7 @@ pub(crate) fn match_impl_mir_fn(
                 && tree.files[d.file_idx]
                     .orig_path
                     .ends_with(std::path::Path::new(rel_path))
-                && params_abi_compatible(&d.params, ir_fn)
+                && params_abi_compatible(tree, d, ir_fn)
         })
         .map(|(i, _)| i)
         .collect();

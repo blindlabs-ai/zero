@@ -251,7 +251,10 @@ pub(super) fn lower_mir_function(
         }
     }
     func.set_results(root, root_results);
-    let _ = crate::fe::normalize_counted_loops(&mut func);
+    let mut norm = func.clone();
+    if crate::fe::normalize_counted_loops(&mut norm) > 0 && norm.validate().is_ok() {
+        func = norm;
+    }
     Ok(func)
 }
 
@@ -342,6 +345,55 @@ fn lower_param_val(
                 ));
             }
             MirVal::Tuple(vals)
+        }
+        MirTy::PtrTo(true, inner)
+            if top_local.is_some()
+                && matches!(
+                    **inner,
+                    MirTy::Tuple(ref f) if f.len() == 1 && matches!(f[0], MirTy::Scalar(_))
+                ) =>
+        {
+            let MirTy::Tuple(ref f) = **inner else {
+                unreachable!()
+            };
+            let MirTy::Scalar(elem) = f[0] else {
+                unreachable!()
+            };
+            lower_ref_buf_param(
+                func,
+                pname,
+                true,
+                elem,
+                Some(1),
+                dom_override,
+                top_local,
+                local_bufs,
+            )
+        }
+        MirTy::PtrTo(mutable, inner)
+            if top_local.is_some()
+                && matches!(
+                    **inner,
+                    MirTy::Tuple(ref f)
+                        if f.len() == 1 && matches!(f[0], MirTy::Ref(_, _, Some(_), false))
+                ) =>
+        {
+            let MirTy::Tuple(ref f) = **inner else {
+                unreachable!()
+            };
+            let MirTy::Ref(_, elem, Some(len), false) = f[0] else {
+                unreachable!()
+            };
+            lower_ref_buf_param(
+                func,
+                pname,
+                *mutable,
+                elem,
+                Some(len),
+                dom_override,
+                top_local,
+                local_bufs,
+            )
         }
         MirTy::PtrTo(_, inner) if matches!(**inner, MirTy::Tuple(_)) => {
             let inner_val = lower_param_val(

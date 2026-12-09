@@ -384,12 +384,34 @@ pub(super) fn prune_loop_slots_and_dead_nodes(
     for_each_theta_site(func, protected, true, true, prune_site_slots)
 }
 
+fn root_val_dominates_site(func: &Function, site: &ThetaSite, root_val: NodeId) -> bool {
+    let Some(node) = func.nodes.get(root_val) else {
+        return false;
+    };
+    if node.region != func.root_region {
+        return false;
+    }
+    if matches!(node.op, Op::RegionArg { region, .. } if region == func.root_region) {
+        return true;
+    }
+    let anchor = site.outer_gamma.unwrap_or(site.theta_node);
+    let root_nodes = &func.regions[func.root_region].nodes;
+    let Some(val_pos) = root_nodes.iter().position(|&n| n == root_val) else {
+        return false;
+    };
+    let Some(anchor_pos) = root_nodes.iter().position(|&n| n == anchor) else {
+        return false;
+    };
+    val_pos < anchor_pos
+}
+
 fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<NodeId>) -> usize {
     let mut edits = 0usize;
     let mut subst = BTreeMap::new();
 
     // 1. Remap passthrough outer_gamma outputs directly to gamma_inputs.
     if let (Some(gid), Some(br0), Some(br1)) = (site.outer_gamma, site.br0, site.br1) {
+        let gamma_parent = func.nodes[gid].region;
         let out_len = func.regions[br0].results.len();
         let g_inputs = site.gamma_inputs.clone();
         for gs in 0..out_len {
@@ -398,7 +420,7 @@ fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<
             if let Some(gi) = func.regions[br0].arguments.iter().position(|&a| a == r0)
                 && func.regions[br1].arguments.get(gi).copied() == Some(r1)
             {
-                for &nid in &func.regions[func.root_region].nodes {
+                for &nid in &func.regions[gamma_parent].nodes {
                     if let Op::Project { owner, index } = func.nodes[nid].op
                         && owner == gid
                         && index == gs
@@ -430,6 +452,7 @@ fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<
             }
             if uses_pre[arg] > 0
                 && let Some(root_val) = resolve_to_root(func, site, arg)
+                && root_val_dominates_site(func, site, root_val)
                 && !protected.contains(&arg)
             {
                 subst.insert(arg, root_val);
@@ -441,9 +464,14 @@ fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<
 
     // 3. Prune dead outer_gamma outputs.
     if let (Some(gid), Some(br0), Some(br1)) = (site.outer_gamma, site.br0, site.br1) {
+        let gamma_parent = func.nodes[gid].region;
         let out_len = func.regions[br0].results.len();
         let mut live_gs = vec![false; out_len];
-        for &nid in &func.regions[func.root_region].nodes {
+        for &nid in func.regions[gamma_parent]
+            .nodes
+            .iter()
+            .chain(func.regions[gamma_parent].results.iter())
+        {
             if let Op::Project { owner, index } = func.nodes[nid].op
                 && owner == gid
                 && index < out_len
@@ -480,7 +508,7 @@ fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<
                     .map(|(_, x)| x)
                     .collect();
             }
-            for &nid in &func.regions[func.root_region].nodes {
+            for &nid in &func.regions[gamma_parent].nodes {
                 if let Op::Project { owner, index } = &mut func.nodes[nid].op
                     && *owner == gid
                 {
@@ -513,12 +541,29 @@ pub(super) fn prune_dead_theta_slots(
     let parent = func.nodes[theta_node].region;
     let mut arg_used = vec![false; func.nodes.len()];
     let mut ops = Vec::new();
-    for &nid in &func.regions[tb].nodes {
-        ops.clear();
-        func.nodes[nid].op.operands(&mut ops);
-        for &o in &ops {
-            if let Some(u) = arg_used.get_mut(o) {
-                *u = true;
+    for rid in crate::ir::util::reachable_regions_from(func, tb) {
+        let reg = &func.regions[rid];
+        for &nid in &reg.nodes {
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            for &o in &ops {
+                if let Some(u) = arg_used.get_mut(o) {
+                    *u = true;
+                }
+            }
+        }
+        for (&op_id, &guard_id) in &reg.proof_guards {
+            for id in [op_id, guard_id] {
+                if let Some(u) = arg_used.get_mut(id) {
+                    *u = true;
+                }
+            }
+        }
+        if rid != tb {
+            for &r in &reg.results {
+                if let Some(u) = arg_used.get_mut(r) {
+                    *u = true;
+                }
             }
         }
     }

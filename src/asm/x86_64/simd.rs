@@ -205,6 +205,7 @@ impl X86Builder {
                 (AluKind::Xor, _) => 0xEF,
                 (AluKind::And, _) => 0xDB,
                 (AluKind::Add, SelectedClass::VecI32x8) => 0xFE,
+                (AluKind::Sub, SelectedClass::VecI32x8) => 0xFA,
                 (AluKind::Add, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xD4,
                 (AluKind::Sub, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xFB,
                 _ => {

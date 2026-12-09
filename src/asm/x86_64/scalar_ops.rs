@@ -762,3 +762,63 @@ impl X86Builder {
         }
     }
 }
+
+pub(super) fn scalar_param_only_used_in_32bit_broadcast(
+    lf: &crate::asm::isle::LoweredFunction,
+    pr: PhysReg,
+) -> bool {
+    use crate::asm::isle::LoweredOp;
+    let mut bcast_uses = 0usize;
+    let op_reads = |op: &MachineOperand| matches!(op, MachineOperand::Reg(r) | MachineOperand::Mem { index: Some(r), .. } if *r == pr);
+    for blk in &lf.blocks {
+        for instr in &blk.instrs {
+            let ok = match &instr.op {
+                LoweredOp::Broadcast { src, elem_ty, .. } if matches!(src, MachineOperand::Reg(s) if *s == pr) =>
+                {
+                    bcast_uses += 1;
+                    matches!(elem_ty, ElemTy::I32 | ElemTy::U32 | ElemTy::F32)
+                }
+                LoweredOp::Broadcast { src, .. } | LoweredOp::Mov { src, .. } => !op_reads(src),
+                LoweredOp::Load { idx, .. }
+                | LoweredOp::LoadExtend { idx, .. }
+                | LoweredOp::Prefetch { idx, .. } => *idx != Some(pr),
+                LoweredOp::Store { idx, src, .. } => *idx != Some(pr) && *src != pr,
+                LoweredOp::StorePack { idx, lhs, rhs, .. } => {
+                    *idx != Some(pr) && *lhs != pr && *rhs != Some(pr)
+                }
+                LoweredOp::SliceLen { .. }
+                | LoweredOp::Jump { .. }
+                | LoweredOp::SpillLoad { .. }
+                | LoweredOp::VZeroUpper => true,
+                LoweredOp::Alu { lhs, rhs, .. } | LoweredOp::Cmp { lhs, rhs, .. } => {
+                    *lhs != pr && !op_reads(rhs)
+                }
+                LoweredOp::Unary { src, .. }
+                | LoweredOp::Cast { src, .. }
+                | LoweredOp::BarrettDiv { src, .. }
+                | LoweredOp::MersenneRem { src, .. }
+                | LoweredOp::SpillStore { src, .. }
+                | LoweredOp::BranchlessLsbXor { src, .. }
+                | LoweredOp::SimdHReduceSum { src, .. } => *src != pr,
+                LoweredOp::Select {
+                    cond, t_val, f_val, ..
+                } => *cond != pr && *t_val != pr && *f_val != pr,
+                LoweredOp::Fma { a, b, c, .. } => *a != pr && *b != pr && *c != pr,
+                LoweredOp::Shuffle { lhs, rhs, .. } => *lhs != pr && *rhs != pr,
+                LoweredOp::TrapIf { lhs, rhs, .. } | LoweredOp::CmpBranch { lhs, rhs, .. } => {
+                    *lhs != pr && !op_reads(rhs)
+                }
+                LoweredOp::BranchIf { cond, .. } => *cond != pr,
+                LoweredOp::Ret { vals } | LoweredOp::HostBarrier { args: vals, .. } => {
+                    !vals.contains(&pr)
+                }
+                LoweredOp::SimdMulI64Lo32 { lhs, rhs, .. } => *lhs != pr && !op_reads(rhs),
+                LoweredOp::SimdConstMask { lhs, .. } => *lhs != pr,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    bcast_uses > 0
+}

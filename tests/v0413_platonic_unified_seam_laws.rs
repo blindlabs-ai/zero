@@ -585,7 +585,7 @@ fn law1_and_law2_unmodified_torin_dropin_witness_first_telemetry() {
         !base_nm.contains("__zero_wrap_"),
         "baseline has wrap symbol"
     );
-    for f in ["torin_layout_pass", "torin_abs_mask", "image_pipe_pass"] {
+    for f in ["torin_layout_pass", "torin_abs_mask"] {
         assert!(
             wrap_nm
                 .lines()
@@ -608,7 +608,7 @@ fn law1_and_law2_unmodified_torin_dropin_witness_first_telemetry() {
         }
     }
     let relocs = tool_out("objdump", &["-R"], &b.wrap_bin);
-    for f in ["torin_layout_pass", "torin_abs_mask", "image_pipe_pass"] {
+    for f in ["torin_layout_pass", "torin_abs_mask"] {
         verify_sym_called(&wrap_nm, &dis, &relocs, f);
     }
     assert_ablation_equals_whole_module(&b);
@@ -620,17 +620,22 @@ fn law1_and_law2_unmodified_torin_dropin_witness_first_telemetry() {
         ms.is_some_and(|m| m < 50),
         "torin_abs_mask witness_z3_ms={ms:?}"
     );
-    let mut proven = 0usize;
     for f in [
         "clamp_bound",
         "resolve_axis",
         "merge_area",
         "image_pipe_pass",
     ] {
-        let (d, m) = manifest_entry(&manifest, f);
-        assert_eq!(d, WITNESS_TV_DOMAIN, "{f} not witness-proven");
-        assert!(m.is_some(), "{f} missing witness_z3_ms");
-        proven += 1;
+        assert!(
+            !wrap_nm
+                .lines()
+                .any(|l| l.contains("__zero_wrap_") && l.contains(f)),
+            "non-AVX2 kernel {f} should not splice by default"
+        );
+        assert!(
+            !manifest.contains(&format!("\"fn_name\":\"{f}\"")),
+            "non-AVX2 kernel {f} should not appear in default manifest"
+        );
     }
     // Honest fallback labelling: a kernel without a witness proof never claims the domain.
     let (ld, lm) = manifest_entry(&manifest, "torin_layout_pass");
@@ -643,9 +648,33 @@ fn law1_and_law2_unmodified_torin_dropin_witness_first_telemetry() {
         ld == WITNESS_TV_DOMAIN || ld == "z3_qf_bv_emitted_bytes_unsat",
         "torin_layout_pass shipped without a proof: {ld}"
     );
-    eprintln!(
-        "I3 manifest torin_layout_pass domain={ld} witness_z3_ms={lm:?} witness_proven_helpers={proven}"
+    eprintln!("I3 manifest torin_layout_pass domain={ld} witness_z3_ms={lm:?}");
+    // Counterfactual: ZERO_WRAP_ALL_FNS=1 forces leaf helpers to splice with WITNESS_TV_DOMAIN.
+    let all_tmp = TempDir::new("l2all");
+    write_file(&all_tmp.path.join("Cargo.toml"), CARGO_TOML);
+    write_file(&all_tmp.path.join("src/kernels.rs"), KERNELS_RS);
+    write_file(&all_tmp.path.join("src/main.rs"), MAIN_RS);
+    let tall = all_tmp.path.join("target_all");
+    let all_out = run_zero_cargo(&all_tmp.path, &tall, "1", &[("ZERO_WRAP_ALL_FNS", "1")]);
+    assert!(
+        all_out.status.success(),
+        "wrap-all: {}",
+        String::from_utf8_lossy(&all_out.stderr)
     );
+    let all_json = fs::read_to_string(find_manifest(&tall)).expect("manifest all");
+    for f in [
+        "clamp_bound",
+        "resolve_axis",
+        "merge_area",
+        "image_pipe_pass",
+    ] {
+        let (d, m) = manifest_entry(&all_json, f);
+        assert_eq!(
+            d, WITNESS_TV_DOMAIN,
+            "{f} not witness-proven under wrap-all"
+        );
+        assert!(m.is_some(), "{f} missing witness_z3_ms under wrap-all");
+    }
     // Counterfactual: TV off must not produce witness-domain telemetry.
     let off_tmp = TempDir::new("l2off");
     write_file(&off_tmp.path.join("Cargo.toml"), CARGO_TOML);

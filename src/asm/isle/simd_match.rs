@@ -740,15 +740,28 @@ fn try_match_vec_mem_load(
     ids: &[NodeId],
     class: SelectedClass,
     lane_base: usize,
+    ctx: &VecBuildCtx,
 ) -> Option<MachineOperand> {
-    if class != SelectedClass::VecI64x4 || ids.len() != 4 {
+    if !matches!(
+        class,
+        SelectedClass::VecU8x32
+            | SelectedClass::VecI16x16
+            | SelectedClass::VecI32x8
+            | SelectedClass::VecI64x4
+    ) {
+        return None;
+    }
+    let want_lanes = usize::from(class.lanes());
+    let want_bytes = (class.lane_bits() / 8) as u8;
+    if ids.len() != want_lanes || ctx.memo.iter().any(|(m, wm, _)| !*wm && m == ids) {
         return None;
     }
     let Op::Load { buf, idx, .. } = func.nodes[*ids.first()?].op else {
         return None;
     };
     let bdecl = func.bufs.get(usize::from(buf))?;
-    if buf == u8::MAX || bdecl.access != BufAccess::ReadOnly || bdecl.elem_ty.bytes() != 8 {
+    if buf == u8::MAX || bdecl.access != BufAccess::ReadOnly || bdecl.elem_ty.bytes() != want_bytes
+    {
         return None;
     }
     let Op::ConstInt(first_lane) = func.nodes[idx].op else {
@@ -771,6 +784,9 @@ fn try_match_vec_mem_load(
             return None;
         }
     }
+    if !load_group_single_use(func, ids) {
+        return None;
+    }
     let disp = (lane_base * usize::from(bdecl.elem_ty.bytes())) as i32;
     Some(MachineOperand::Mem {
         buf,
@@ -778,6 +794,37 @@ fn try_match_vec_mem_load(
         disp,
         elem_bytes: bdecl.elem_ty.bytes(),
     })
+}
+
+fn load_group_single_use(func: &crate::ir::Function, ids: &[NodeId]) -> bool {
+    let mut ops = Vec::with_capacity(4);
+    let mut counts = vec![0u8; ids.len()];
+    let mut bump = |op_id: NodeId| -> bool {
+        if let Some(pos) = ids.iter().position(|&id| id == op_id) {
+            counts[pos] = counts[pos].saturating_add(1);
+            if counts[pos] > 1 {
+                return false;
+            }
+        }
+        true
+    };
+    for reg in &func.regions {
+        for &nid in &reg.nodes {
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            for &op_id in &ops {
+                if !bump(op_id) {
+                    return false;
+                }
+            }
+        }
+        for &res_id in &reg.results {
+            if !bump(res_id) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn match_vec_binary(
@@ -845,17 +892,34 @@ fn match_vec_binary(
         env.map.profile,
         crate::ir::ArchProfile::X86_64Avx2 | crate::ir::ArchProfile::X86_64Avx512
     );
-    if crate::asm::x86_64::ENABLE_VEC_I64X4_MEM_FOLD
-        && is_x86
-        && class == SelectedClass::VecI64x4
-        && matches!(ak, AluKind::Add | AluKind::Sub)
-    {
-        if let Some(mem_op) = try_match_vec_mem_load(func, &rhs_ids, class, lane_base) {
+    let mem_fold_ok = is_x86
+        && (class != SelectedClass::VecI64x4 || crate::asm::x86_64::ENABLE_VEC_I64X4_MEM_FOLD)
+        && match ak {
+            AluKind::Xor | AluKind::Or | AluKind::And => matches!(
+                class,
+                SelectedClass::VecU8x32
+                    | SelectedClass::VecI16x16
+                    | SelectedClass::VecI32x8
+                    | SelectedClass::VecI64x4
+            ),
+            AluKind::Add | AluKind::Sub => {
+                matches!(class, SelectedClass::VecI32x8 | SelectedClass::VecI64x4)
+            }
+            _ => false,
+        };
+    if mem_fold_ok {
+        if let Some(mem_op) = try_match_vec_mem_load(func, &rhs_ids, class, lane_base, ctx) {
             let vl = match_vec_group(env, ctx, &lhs_ids, class, lane_base, false)?;
             return push_vec_alu(ctx, class, vec_elem, ak, vl, mem_op, Some(ids[0]));
         }
-        if ak == AluKind::Add
-            && let Some(mem_op) = try_match_vec_mem_load(func, &lhs_ids, class, lane_base)
+        let is_comm = matches!(ak, AluKind::Add | AluKind::And | AluKind::Or | AluKind::Xor);
+        let rhs_unhoisted_const = uniform_const(func, &rhs_ids).is_some_and(|c| {
+            !ctx.hoisted_consts.contains_key(&c)
+                && !ctx.memo.iter().any(|(m, wm, _)| !*wm && m == &rhs_ids)
+        });
+        if is_comm
+            && !rhs_unhoisted_const
+            && let Some(mem_op) = try_match_vec_mem_load(func, &lhs_ids, class, lane_base, ctx)
         {
             let vr = match_vec_group(env, ctx, &rhs_ids, class, lane_base, false)?;
             return push_vec_alu(ctx, class, vec_elem, ak, vr, mem_op, Some(ids[0]));

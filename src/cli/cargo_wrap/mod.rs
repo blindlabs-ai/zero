@@ -8,8 +8,11 @@ pub mod depinfo;
 pub mod discover;
 pub mod impl_scan;
 pub mod lex;
+pub mod profit;
+pub mod receiver;
 pub mod splice;
 pub mod tv_seam;
+pub mod type_alias;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -117,6 +120,7 @@ fn match_discovered_fn(tree: &CrateTree, mir_name: &str, ir_fn: &Function) -> Op
         d.impl_line_range.is_none()
             && d.qualified_mir_name == mir_name
             && d.params.len() == ir_fn.params.len()
+            && impl_scan::params_abi_compatible(tree, d, ir_fn)
     }) {
         return Some(idx);
     }
@@ -128,6 +132,7 @@ fn match_discovered_fn(tree: &CrateTree, mir_name: &str, ir_fn: &Function) -> Op
             d.impl_line_range.is_none()
                 && d.fn_name == mir_name
                 && d.params.len() == ir_fn.params.len()
+                && impl_scan::params_abi_compatible(tree, d, ir_fn)
         })
         .map(|(i, _)| i)
         .collect();
@@ -150,6 +155,7 @@ fn prepare_candidate_fn(
 
 /// Compiles `fid` at the deepest inline depth, rolling back on register spills.
 fn compile_with_spill_rollback(
+    tree: &CrateTree,
     orig_mod: &RvsdgModule,
     fid: usize,
     df_idx: usize,
@@ -167,10 +173,21 @@ fn compile_with_spill_rollback(
     });
     let mut last_err = None;
     for depth in (0..=cfg.max_inline_depth).rev() {
-        let Some(cur_fn) = prepare_candidate_fn(&cfg, orig_mod, fid, depth)? else {
-            return Ok(None);
+        let cur_fn = match prepare_candidate_fn(&cfg, orig_mod, fid, depth) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                if profit::trace_enabled() {
+                    eprintln!("zero-wrap: skip {} (prepare_none)", df.qualified_mir_name);
+                }
+                return Ok(None);
+            }
+            Err(e) if depth > 0 => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        match compile_one_kernel(df_idx, df, cur_fn, crate_hash16) {
+        match compile_one_kernel(tree, df_idx, df, cur_fn, crate_hash16) {
             Err(e) if depth > 0 && is_spill_err(&e) => {
                 last_err = Some(e);
             }
@@ -181,6 +198,7 @@ fn compile_with_spill_rollback(
 }
 
 fn compile_one_kernel(
+    tree: &CrateTree,
     df_idx: usize,
     df: &DiscoveredFn,
     mut cur_fn: Function,
@@ -194,18 +212,22 @@ fn compile_one_kernel(
     );
     cur_fn.name = sym_name.clone();
 
-    let (mut bundle, elf, _assess) = compile_and_classify_native_elf(&cur_fn)?;
-    let has_loop_or_vec = bundle.lowered.has_theta || bundle.lowered.packed_info.is_some();
-    let min_code_bytes = if env::var("ZERO_WRAP_ALL_FNS").as_deref() == Ok("1") {
-        1
-    } else {
-        24
-    };
-    let code_len = match &bundle.artifact {
-        CertifiedArtifact::X86Object(c) => c.witness.layout.code_len,
-        _ => 0,
-    };
-    if !has_loop_or_vec && code_len < min_code_bytes {
+    let (mut bundle, elf, assess) = compile_and_classify_native_elf(&cur_fn)?;
+    let decision = profit::should_splice(&assess, profit::wrap_all_enabled());
+    if !decision.splice {
+        if profit::trace_enabled() {
+            eprintln!(
+                "zero-wrap: profit_skip {} ({}) [tier={}, reason={}, has_theta={}, spills={}, packed={}, code_len={}]",
+                df.qualified_mir_name,
+                decision.reason,
+                assess.tier.as_str(),
+                assess.reason,
+                bundle.lowered.has_theta,
+                bundle.lowered.reg_map.spills,
+                bundle.lowered.packed_info.is_some(),
+                assess.code_len,
+            );
+        }
         return Ok(None);
     }
     let witness_z3_ms = verify_tv_bounded(&mut bundle)?;
@@ -217,7 +239,7 @@ fn compile_one_kernel(
         .first()
         .map(|s| s.name.clone())
         .unwrap_or(sym_name);
-    let spec = build_bridge_spec(df, &cur_fn, &bundle.lowered, &actual_sym)?;
+    let spec = build_bridge_spec(tree, df, &cur_fn, &bundle.lowered, &actual_sym)?;
     Ok(Some(CompiledKernel {
         df_idx,
         symbol_name: actual_sym,
@@ -320,21 +342,39 @@ fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
 
     let mut kernels = Vec::new();
     let mut seen_df = BTreeMap::new();
+    let trace = profit::trace_enabled();
     for (fid, mname) in mir_names.iter().enumerate() {
         let Some(df_idx) = match_discovered_fn(&tree, mname, &orig_mod.functions[fid]) else {
+            if trace {
+                eprintln!("zero-wrap: skip {mname} (unmatched_fn)");
+            }
             continue;
         };
         if !tree.fns[df_idx].eligible || seen_df.contains_key(&df_idx) {
+            if trace {
+                let why = if !tree.fns[df_idx].eligible {
+                    "ineligible_sig"
+                } else {
+                    "duplicate_df"
+                };
+                eprintln!("zero-wrap: skip {mname} ({why})");
+            }
             continue;
         }
-        match compile_with_spill_rollback(&orig_mod, fid, df_idx, &tree.fns[df_idx], &crate_hash16)
-        {
+        match compile_with_spill_rollback(
+            &tree,
+            &orig_mod,
+            fid,
+            df_idx,
+            &tree.fns[df_idx],
+            &crate_hash16,
+        ) {
             Ok(Some(compiled)) => {
                 seen_df.insert(df_idx, ());
                 kernels.push(compiled);
             }
             Ok(None) => {}
-            Err(e) if env::var("ZERO_WRAP_TRACE").as_deref() == Ok("1") => {
+            Err(e) if trace => {
                 eprintln!("zero-wrap: skipped {mname}: {e}");
             }
             Err(_) => {}
