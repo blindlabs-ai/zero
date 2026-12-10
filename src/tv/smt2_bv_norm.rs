@@ -1,12 +1,14 @@
 //! Bitvector lane decomposition, zero-literal tracking, and IEEE-754 strict-order
 //! algebraic identities for `SmtNormalizer`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::tv::sexpr::{
     SExpr, bv_mask, format_sexpr, parse_bv_lit, parse_sexpr_bv_lit, parse_single_sexpr,
 };
-use crate::tv::smt2::bv_u128;
+use crate::tv::smt2::{
+    SmtBuilder, bv_u64, bv_u128, bvadd, bvand, bvlshr, bvsub, bvxor, concat, extract, zero_extend,
+};
 
 use super::smt2_tactics::{parse_extend_op, simplify_not};
 
@@ -464,6 +466,206 @@ pub(crate) fn simplify_store_cse<'a>(
         return SExpr::lit(sym);
     }
     node
+}
+
+/// Sound definitional CSE and `0..=64` range-preserving truncation collapse
+/// for `bv_popcnt64` across IR and decoded x86 `SmtBuilder` encodings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopcntCseState {
+    bv_defs: HashMap<String, String>,
+    popcnt_cache: HashMap<(bool, String), String>,
+    popcnt_syms: HashSet<String>,
+    popcnt_truncs: HashMap<String, (u16, String)>,
+}
+
+impl PopcntCseState {
+    pub(crate) fn record_bv_def(&mut self, bits: u16, name: &str, canonical: &str) {
+        if bits == 64
+            && canonical.len() <= 512
+            && (canonical.starts_with("(bvxor ") || canonical.starts_with("(select "))
+        {
+            self.bv_defs.insert(name.to_owned(), canonical.to_owned());
+        } else if (8..=32).contains(&bits)
+            && !self.popcnt_syms.is_empty()
+            && let Some(SExpr::List(items)) = parse_single_sexpr(canonical)
+            && items.len() == 2
+            && let SExpr::List(ref op) = items[0]
+            && op.len() == 4
+            && op[0].is_atom("_")
+            && op[1].is_atom("extract")
+            && op[3].is_atom("0")
+            && let Ok(hi) = op[2].as_atom().unwrap_or("").parse::<u16>()
+            && hi + 1 == bits
+            && let Some(sym) = items[1].as_atom()
+            && self.popcnt_syms.contains(sym)
+        {
+            self.popcnt_truncs
+                .insert(name.to_owned(), (bits, sym.to_owned()));
+        }
+    }
+
+    pub(crate) fn collapse_zext_popcnt(&self, expr: &str) -> Option<String> {
+        if self.popcnt_syms.is_empty() {
+            return None;
+        }
+        let SExpr::List(items) = parse_single_sexpr(expr)? else {
+            return None;
+        };
+        if items.len() != 2 {
+            return None;
+        }
+        let SExpr::List(ref zop) = items[0] else {
+            return None;
+        };
+        let Some((false, extra)) = parse_extend_op(zop) else {
+            return None;
+        };
+        if let Some(inner_sym) = items[1].as_atom()
+            && let Some((w, pop_sym)) = self.popcnt_truncs.get(inner_sym)
+            && *w + extra == 64
+        {
+            return Some(pop_sym.clone());
+        }
+        let SExpr::List(ref ext_items) = items[1] else {
+            return None;
+        };
+        if ext_items.len() != 2 {
+            return None;
+        }
+        let SExpr::List(ref eop) = ext_items[0] else {
+            return None;
+        };
+        if eop.len() == 4
+            && eop[0].is_atom("_")
+            && eop[1].is_atom("extract")
+            && eop[3].is_atom("0")
+            && let Ok(hi) = eop[2].as_atom()?.parse::<u16>()
+            && (7..=63).contains(&hi)
+            && (hi + 1) + extra == 64
+            && let Some(sym) = ext_items[1].as_atom()
+            && self.popcnt_syms.contains(sym)
+        {
+            return Some(sym.to_owned());
+        }
+        None
+    }
+
+    fn resolve_and_canon<'a>(&'a self, node: SExpr<'a>, depth: u8) -> SExpr<'a> {
+        match node {
+            SExpr::Atom(s) => {
+                if depth < 4
+                    && let Some(def_str) = self.bv_defs.get(s.as_ref())
+                    && let Some(def_ast) = parse_single_sexpr(def_str.as_str())
+                {
+                    return self.resolve_and_canon(def_ast, depth + 1);
+                }
+                SExpr::Atom(s)
+            }
+            SExpr::List(items) => {
+                if items.len() == 3 && items[0].is_atom("bvxor") {
+                    let mut it = items.into_iter();
+                    let head = it.next().unwrap();
+                    let a = self.resolve_and_canon(it.next().unwrap(), depth);
+                    let b = self.resolve_and_canon(it.next().unwrap(), depth);
+                    let (sa, sb) = (format_sexpr(&a), format_sexpr(&b));
+                    if sa <= sb {
+                        SExpr::List(vec![head, a, b])
+                    } else {
+                        SExpr::List(vec![head, b, a])
+                    }
+                } else {
+                    SExpr::List(
+                        items
+                            .into_iter()
+                            .map(|c| self.resolve_and_canon(c, depth))
+                            .collect(),
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn canonicalize_popcnt_arg(&self, x: &str) -> String {
+        let Some(ast) = parse_single_sexpr(x) else {
+            return x.to_owned();
+        };
+        format_sexpr(&self.resolve_and_canon(ast, 0))
+    }
+
+    pub(crate) fn lookup_popcnt(&self, simd_bv: bool, canon_x: &str) -> Option<String> {
+        self.popcnt_cache
+            .get(&(simd_bv, canon_x.to_owned()))
+            .cloned()
+    }
+
+    pub(crate) fn insert_popcnt(&mut self, simd_bv: bool, canon_x: String, sym: &str) {
+        self.popcnt_syms.insert(sym.to_owned());
+        self.popcnt_cache.insert((simd_bv, canon_x), sym.to_owned());
+    }
+}
+
+fn extract_byte_over_bvxor(canon_x: &str, hi: u16, lo: u16) -> String {
+    if let Some(SExpr::List(items)) = parse_single_sexpr(canon_x)
+        && items.len() == 3
+        && items[0].is_atom("bvxor")
+    {
+        let ea = extract(hi, lo, &format_sexpr(&items[1]));
+        let eb = extract(hi, lo, &format_sexpr(&items[2]));
+        if ea <= eb {
+            return bvxor(&ea, &eb);
+        }
+        return bvxor(&eb, &ea);
+    }
+    extract(hi, lo, canon_x)
+}
+
+/// Pure `QF_BV` population count over a 64-bit bitvector, factorized per byte.
+#[must_use]
+pub fn bv_popcnt64(b: &mut SmtBuilder, x: &str) -> String {
+    let canon_x = b.popcnt_norm.canonicalize_popcnt_arg(x);
+    if let Some(hit) = b.popcnt_norm.lookup_popcnt(b.simd_bv_tactic, &canon_x) {
+        return hit;
+    }
+    let (mut acc, mut par) = (None::<String>, None::<String>);
+    for j in 0u16..8 {
+        let raw_bj = extract_byte_over_bvxor(&canon_x, 8 * j + 7, 8 * j);
+        let bj = b.normalize_term(&raw_bj, Some(8));
+        if bj == "#x00" {
+            continue;
+        }
+        let s = b.define_bv("pop_b", 8, &bj);
+        let s1 = b.define_bv("p8_1", 8, &bvsub(&s, &bvand(&bvlshr(&s, "#x01"), "#x55")));
+        let s2 = b.define_bv(
+            "p8_2",
+            8,
+            &bvadd(&bvand(&s1, "#x33"), &bvand(&bvlshr(&s1, "#x02"), "#x33")),
+        );
+        let p8 = b.define_bv("p8_3", 8, &bvand(&bvadd(&s2, &bvlshr(&s2, "#x04")), "#x0f"));
+        let p64 = zero_extend(56, &p8);
+        acc = Some(acc.map_or(p64.clone(), |a| bvadd(&a, &p64)));
+        if b.simd_bv_tactic {
+            for k in 0u16..8 {
+                let bk = b.normalize_term(&extract(k, k, &bj), Some(1));
+                if bk != "#b0" {
+                    par = Some(par.map_or(bk.clone(), |p| bvxor(&p, &bk)));
+                }
+            }
+        }
+    }
+    let res = if let Some(sum) = acc {
+        let s64 = b.define_bv("popcnt", 64, &sum);
+        if !b.simd_bv_tactic {
+            s64
+        } else {
+            let b0 = b.define_bv("pop_p0", 1, par.as_deref().unwrap_or("#b0"));
+            let hi = b.define_bv("pop_hi", 63, &extract(63, 1, &s64));
+            b.define_bv("popcnt", 64, &concat(&hi, &b0))
+        }
+    } else {
+        bv_u64(0, 64)
+    };
+    b.popcnt_norm.insert_popcnt(b.simd_bv_tactic, canon_x, &res);
+    res
 }
 
 #[cfg(test)]

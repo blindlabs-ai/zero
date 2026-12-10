@@ -18,10 +18,14 @@ mod prefix_gamma;
 mod ring;
 mod scan_lut;
 mod tail;
+mod twobuf_reduce;
+mod twobuf_reduce_aux;
 mod twobuf_scan;
 mod u8_lane_sum;
 mod write_once_latch;
 mod write_once_latch_expr;
+
+pub(super) use twobuf_reduce::lower_twobuf_reduce;
 
 use crate::ir::{ArchProfile, Function, RegMap};
 
@@ -128,6 +132,11 @@ pub(super) fn lower_vec_algebra_avx2(
     }
     if let Some(plan) = crate::opt::monoid_vec::classify_write_once_latch_raw(func) {
         return write_once_latch::lower_write_once_latch(func, map, profile, &plan);
+    }
+    if let Some(spec) = crate::monoid::classify_twobuf_reduce_raw(func)
+        && spec.is_directly_lowerable()
+    {
+        return twobuf_reduce::lower_twobuf_reduce(func, map, profile, &spec);
     }
     let plan = algebra_classify::classify_vec_algebra_avx2(func)?;
     match plan.kind {

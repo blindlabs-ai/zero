@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{ElemTy, NodeId, RegionId, ValueDomain};
+use crate::ir::{ElemTy, NodeId, ProofTier, RegionId, ValueDomain};
 
 /// Optional fixpoint-backed bounds oracle passed by `zero::opt` without pulling
 /// `crate::opt` into `crate::monoid`.
@@ -322,4 +322,110 @@ pub struct CanonVecAlgebraPlan {
     pub acc_slots: Vec<usize>,
     pub epilogue_op: MonoidEpilogueOp,
     pub delayed_arg_bufs: BTreeMap<NodeId, (u8, ElemTy)>,
+}
+
+/// Associative/product two-buffer reduction kernel operator (`PhiFunctor0D` narrow waist).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TwoBufReduceOp {
+    WidenMulU8I32,
+    SubSqU8I32,
+    Cosine3U8I32,
+    XorPopcntU64,
+    XorPopcntU8,
+    F32FmaDot,
+    F32L2Sq,
+}
+
+impl TwoBufReduceOp {
+    /// Returns `true` iff this variant requires `ZERO_ALLOW_FP_ASSOC=1`.
+    #[must_use]
+    pub const fn is_fp_assoc(self) -> bool {
+        matches!(self, Self::F32FmaDot | Self::F32L2Sq)
+    }
+
+    /// Stable tag string for diagnostics and plan signatures.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        const TAGS: [&str; 7] = [
+            "widen_mul_u8_i32",
+            "sub_sq_u8_i32",
+            "cosine3_u8_i32",
+            "xor_popcnt_u64",
+            "xor_popcnt_u8",
+            "f32_fma_dot",
+            "f32_l2_sq",
+        ];
+        TAGS[self as usize]
+    }
+}
+
+/// Optional scalar post-loop epilogue after a two-buffer `Theta` reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TwoBufPostEpilogue {
+    IdentityI32,
+    NegI32,
+    I32ToF32,
+    NegI32ToF32,
+    I32ToF32Neg,
+    Cosine3F32 { zero_guard: bool, fused_sqrt: bool },
+    IdentityU64,
+    IdentityF32,
+    NegF32,
+}
+
+impl TwoBufPostEpilogue {
+    /// Evaluates the scalar post-loop epilogue for 3-accumulator `Cosine3U8I32` sums.
+    #[must_use]
+    pub fn eval_cosine3_f32(dot: i32, norm1: i32, norm2: i32) -> f32 {
+        let denom = (norm1 as f32).sqrt() * (norm2 as f32).sqrt();
+        if denom == 0.0 {
+            0.0
+        } else {
+            (dot as f32) / denom
+        }
+    }
+}
+
+/// Canonical two-buffer RVSDG `Theta` reduction descriptor shared across
+/// `zero::monoid`, `zero::opt::monoid_vec`, and `zero::asm::isle::monoid_avx2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwoBufReduceSpec {
+    pub op: TwoBufReduceOp,
+    pub epilogue: TwoBufPostEpilogue,
+    pub loc: ThetaLoc,
+    pub iv: IvSpec,
+    pub slice_args: Vec<MonoidSliceArg>,
+    pub buf_a: u8,
+    pub buf_b: u8,
+    pub acc_slots: Vec<usize>,
+    pub out_buf: Option<u8>,
+    pub allow_fp_assoc: bool,
+    pub proof_tier: ProofTier,
+}
+
+impl TwoBufReduceSpec {
+    /// Returns `true` iff this spec is directly lowerable by `monoid_avx2`
+    /// without an external `f32` scalar post-loop epilogue (`vcvtsi2ss` / `sqrt`).
+    #[must_use]
+    pub const fn is_directly_lowerable(&self) -> bool {
+        match self.op {
+            TwoBufReduceOp::WidenMulU8I32 | TwoBufReduceOp::SubSqU8I32 => matches!(
+                self.epilogue,
+                TwoBufPostEpilogue::IdentityI32 | TwoBufPostEpilogue::NegI32
+            ),
+            TwoBufReduceOp::Cosine3U8I32 => {
+                matches!(self.epilogue, TwoBufPostEpilogue::IdentityI32)
+            }
+            TwoBufReduceOp::XorPopcntU64 | TwoBufReduceOp::XorPopcntU8 => {
+                matches!(self.epilogue, TwoBufPostEpilogue::IdentityU64)
+            }
+            TwoBufReduceOp::F32FmaDot | TwoBufReduceOp::F32L2Sq => {
+                self.allow_fp_assoc
+                    && matches!(
+                        self.epilogue,
+                        TwoBufPostEpilogue::IdentityF32 | TwoBufPostEpilogue::NegF32
+                    )
+            }
+        }
+    }
 }

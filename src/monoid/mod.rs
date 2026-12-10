@@ -15,6 +15,7 @@ pub mod epilogue;
 pub mod helpers;
 pub mod lut;
 pub mod nibble_lut;
+pub mod twobuf_reduce;
 pub mod types;
 
 pub use algebra::classify_vec_algebra_raw;
@@ -55,9 +56,13 @@ pub use nibble_lut::{
     factor_nibble_lut, nibble_lut_words, outer_guard_guarantees_lt, region_uses_val,
     resolve_theta_input_const, scan_regions_pure_gammas,
 };
+pub use twobuf_reduce::{
+    allow_fp_assoc_env, classify_twobuf_reduce_raw, classify_twobuf_reduce_with_fp_flag,
+    validate_twobuf_reduce_spec,
+};
 pub use types::{
     AdlerSpec, AlgebraFoldOp, BodyInventory, BoundsOracle, ByteClassPred, CanonMonoidPlan,
     CanonVecAlgebraKind, CanonVecAlgebraPlan, EarlyFlagSpec, IvSpec, MonoidEpilogueOp,
-    MonoidFoldOp, MonoidPlanSig, MonoidSliceArg, MonoidVecKind, ThetaLoc, WhyNotMonoid,
-    ZeroDLut8Plan,
+    MonoidFoldOp, MonoidPlanSig, MonoidSliceArg, MonoidVecKind, ThetaLoc, TwoBufPostEpilogue,
+    TwoBufReduceOp, TwoBufReduceSpec, WhyNotMonoid, ZeroDLut8Plan,
 };

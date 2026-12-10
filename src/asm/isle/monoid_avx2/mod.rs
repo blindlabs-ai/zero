@@ -38,6 +38,28 @@ pub fn has_zero_d_lut8(func: &Function) -> bool {
     func.validate().is_ok() && detect_0d_lut8(func).is_some()
 }
 
+fn avx2_buf_precheck(func: &Function, map: &RegMap, profile: ArchProfile) -> bool {
+    matches!(profile, ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512)
+        && map.stack_slots.is_empty()
+        && !func.bufs.is_empty()
+}
+
+/// Attempts direct two-buffer reduction lowering for a pre-classified
+/// [`crate::monoid::TwoBufReduceSpec`] (e.g. when `allow_fp_assoc` was
+/// explicitly opted in without mutating process-global env vars).
+#[must_use]
+pub fn try_lower_twobuf_reduce_spec(
+    func: &Function,
+    map: &RegMap,
+    profile: ArchProfile,
+    spec: &crate::monoid::TwoBufReduceSpec,
+) -> Option<LoweredFunction> {
+    if !avx2_buf_precheck(func, map, profile) || !spec.is_directly_lowerable() {
+        return None;
+    }
+    ops::lower_twobuf_reduce(func, map, profile, spec)
+}
+
 /// Attempts branchless AVX2 selection for structural monoid folds, byte-pred
 /// scans, 16-entry nibble LUT maps, and masked ring strides.
 pub(super) fn try_select_monoid_avx2(
@@ -46,10 +68,7 @@ pub(super) fn try_select_monoid_avx2(
     map: &RegMap,
     profile: ArchProfile,
 ) -> Option<LoweredFunction> {
-    if !matches!(profile, ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512)
-        || !map.stack_slots.is_empty()
-        || func.bufs.is_empty()
-    {
+    if !avx2_buf_precheck(func, map, profile) {
         return None;
     }
     if let Some(plan) = classify_monoid_theta_raw(func, None)
@@ -73,13 +92,9 @@ pub(super) fn try_select_vec_algebra_avx2(
     map: &RegMap,
     profile: ArchProfile,
 ) -> Option<LoweredFunction> {
-    if !matches!(profile, ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512)
-        || !map.stack_slots.is_empty()
-        || func.bufs.is_empty()
-    {
-        return None;
-    }
-    ops::lower_vec_algebra_avx2(func, map, profile)
+    avx2_buf_precheck(func, map, profile)
+        .then(|| ops::lower_vec_algebra_avx2(func, map, profile))
+        .flatten()
 }
 
 /// Runs critical-path SSA list scheduling on a single vector chunk.

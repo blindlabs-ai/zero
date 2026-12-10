@@ -413,7 +413,9 @@ pub(super) fn lower_cast_or_transmute_rvalue(
                 "bad transmute `{from:?}->{to:?}`"
             )));
         }
-    } else if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr)) && to.is_int()) {
+    } else if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr))
+        && (to.is_int() || (from.is_int() && from != ElemTy::Bool && to == ElemTy::F32)))
+    {
         return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
     }
     let id = ctx.op(

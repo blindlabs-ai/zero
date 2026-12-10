@@ -663,21 +663,29 @@ fn parse_rvalue(
             }
             return Err(FrontendError::new(format!("unsupported MIR cast `{rhs}`")));
         }
-        let ty_tok = rhs
-            .trim()
+        let rhs_t = rhs.trim();
+        let is_int_to_float = rhs_t.ends_with("(IntToFloat)");
+        let ty_tok = rhs_t
             .strip_suffix("(IntToInt)")
+            .or_else(|| rhs_t.strip_suffix("(IntToFloat)"))
             .or_else(|| {
                 permissive
-                    .then(|| rhs.trim().strip_suffix("(PointerExposeProvenance)"))
+                    .then(|| rhs_t.strip_suffix("(PointerExposeProvenance)"))
                     .flatten()
             })
             .map(str::trim);
-        let bare = (!rhs.contains('(')).then(|| rhs.trim());
+        let bare = (!rhs.contains('(')).then_some(rhs_t);
         let to = ty_tok.or(bare).and_then(|t| {
             if t == "char" {
                 Some(ElemTy::U32)
             } else {
-                ElemTy::from_rust_name(t).filter(|e| e.is_int())
+                ElemTy::from_rust_name(t).filter(|e| {
+                    if is_int_to_float {
+                        *e == ElemTy::F32
+                    } else {
+                        e.is_int()
+                    }
+                })
             }
         });
         if let Some(to) = to {

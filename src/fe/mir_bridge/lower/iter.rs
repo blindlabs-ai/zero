@@ -595,6 +595,27 @@ pub(super) fn step_iterator(
     callee_hint: &str,
     state: &mut LowerState,
 ) -> Result<(MirVal, NodeId, MirVal), FrontendError> {
+    step_iterator_inner(ctx, region, iter, callee_hint, state, false)
+}
+
+pub(super) fn step_iterator_in_bounds(
+    ctx: &mut MirCtx<'_>,
+    region: RegionId,
+    iter: MirVal,
+    callee_hint: &str,
+    state: &mut LowerState,
+) -> Result<(MirVal, NodeId, MirVal), FrontendError> {
+    step_iterator_inner(ctx, region, iter, callee_hint, state, true)
+}
+
+fn step_iterator_inner(
+    ctx: &mut MirCtx<'_>,
+    region: RegionId,
+    iter: MirVal,
+    callee_hint: &str,
+    state: &mut LowerState,
+    trusted_in_bounds: bool,
+) -> Result<(MirVal, NodeId, MirVal), FrontendError> {
     match iter {
         MirVal::Range(cur, end, ty, _) => {
             let cmp = cmp_kind_lt(ty.is_unsigned());
@@ -618,11 +639,37 @@ pub(super) fn step_iterator(
                 MirVal::Scalar(cur, ty),
             ))
         }
-        MirVal::SliceIter(buf, idx, _len, elem, _, offset, is_mut) => {
-            let (has_next, out_v) = read_iter_elem_at(ctx, region, &iter, idx, state)
-                .ok_or_else(|| FrontendError::new("slice iter unsupported backing"))?;
-            let one = ctx.ci(region, ElemTy::U64, 1);
-            let next_idx = emit_step_u64(ctx.func, region, idx, one, has_next);
+        MirVal::SliceIter(buf, idx, len, elem, _, offset, is_mut) => {
+            let resolved_len = resolve_region_arg_node(ctx, len);
+            let direct_ok = trusted_in_bounds
+                && offset.is_none()
+                && !is_mut
+                && (matches!(ctx.func.nodes[resolved_len].op, Op::SliceLen(b) if b == buf)
+                    || is_min_of_buf_len(ctx, resolved_len, buf));
+            let (has_next, out_v, next_idx) = if direct_ok {
+                let buf_len = crate::fe::buf_len_node(ctx.func, region, buf);
+                let chk =
+                    ctx.func
+                        .push_node(region, ElemTy::U64, Op::BoundsCheck { idx, len: buf_len });
+                let loaded = ctx.op(
+                    region,
+                    elem,
+                    Op::Load {
+                        mem: state.mem,
+                        buf,
+                        idx: chk,
+                    },
+                );
+                ctx.func.bind_proof_guard(region, loaded, chk);
+                let one = ctx.ci(region, ElemTy::U64, 1);
+                let inc = ctx.func.op(region, ElemTy::U64, Op::Add(idx, one));
+                (ctx.ci(region, ElemTy::Bool, 1), loaded, inc)
+            } else {
+                let (hn, ov) = read_iter_elem_at(ctx, region, &iter, idx, state)
+                    .ok_or_else(|| FrontendError::new("slice iter unsupported backing"))?;
+                let one = ctx.ci(region, ElemTy::U64, 1);
+                (hn, ov, emit_step_u64(ctx.func, region, idx, one, hn))
+            };
             let item = if is_mut {
                 let (raw_idx, guard_len) = match offset {
                     Some(off) => (
@@ -670,7 +717,7 @@ pub(super) fn step_iterator(
         }
         MirVal::EnumerateIter(count, _, inner) => {
             let (next_inner, has_next, item) =
-                step_iterator(ctx, region, *inner, callee_hint, state)?;
+                step_iterator_inner(ctx, region, *inner, callee_hint, state, trusted_in_bounds)?;
             let one = ctx.ci(region, ElemTy::U64, 1);
             let inc = ctx.op(region, ElemTy::U64, Op::Add(count, one));
             let next_count = ctx.op(
@@ -690,7 +737,7 @@ pub(super) fn step_iterator(
         }
         MirVal::CopiedIter(inner) => {
             let (next_inner, has_next, item) =
-                step_iterator(ctx, region, *inner, callee_hint, state)?;
+                step_iterator_inner(ctx, region, *inner, callee_hint, state, trusted_in_bounds)?;
             let copied_item = match item {
                 MirVal::BorrowedScalar(n, ty)
                 | MirVal::MutSliceElem {
@@ -705,8 +752,10 @@ pub(super) fn step_iterator(
             ))
         }
         MirVal::ZipIter(a, b) => {
-            let (next_a, has_a, item_a) = step_iterator(ctx, region, *a, callee_hint, state)?;
-            let (next_b, has_b, item_b) = step_iterator(ctx, region, *b, callee_hint, state)?;
+            let (next_a, has_a, item_a) =
+                step_iterator_inner(ctx, region, *a, callee_hint, state, trusted_in_bounds)?;
+            let (next_b, has_b, item_b) =
+                step_iterator_inner(ctx, region, *b, callee_hint, state, trusted_in_bounds)?;
             let has_next = ctx
                 .func
                 .push_node(region, ElemTy::Bool, Op::BitAnd(has_a, has_b));

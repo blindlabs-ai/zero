@@ -24,10 +24,11 @@ pub fn find_root_acc_node(func: &Function, loc: &ThetaLoc, acc_slot: usize) -> O
             return None;
         };
         let cont_reg = *branches.get(cont_br)?;
-        let out_idx = func.regions[cont_reg]
-            .results
-            .iter()
-            .position(|&r| r == proj.id)?;
+        let out_idx = func.regions[cont_reg].results.iter().position(|&r| {
+            r == proj.id
+                || (func.nodes[r].ty == func.nodes[proj.id].ty
+                    && unwrap_cast_only(func, r) == proj.id)
+        })?;
         cur_owner = gamma_id;
         cur_index = out_idx;
     }

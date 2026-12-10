@@ -75,6 +75,10 @@ pub fn resolve_to_root(func: &Function, loc: &ThetaLoc, mut nid: NodeId) -> Opti
         if node.region == func.root_region || matches!(node.op, Op::ConstInt(_) | Op::SliceLen(_)) {
             return Some(nid);
         }
+        if let Op::Broadcast { val, lanes: 1 } = node.op {
+            nid = val;
+            continue;
+        }
         if let Op::RegionArg { region, index } = node.op {
             if region == loc.theta_body
                 && func.regions.get(region)?.results.get(index + 1).copied() == Some(nid)
@@ -150,15 +154,13 @@ pub fn unwrap_idx_and_cast(func: &Function, nid: NodeId) -> NodeId {
     unwrap_idx_inner(func, nid, false)
 }
 
-/// Unwraps bounded chains of integer `Cast` nodes.
+/// Unwraps bounded chains of integer `Cast` and 1-lane `Broadcast` nodes.
 pub fn unwrap_cast_only(func: &Function, mut nid: NodeId) -> NodeId {
     for _ in 0..MAX_UNWRAP_DEPTH {
-        if let Op::Cast { val, to, .. } = func.nodes[nid].op
-            && to.is_int()
-        {
-            nid = val;
-        } else {
-            break;
+        match func.nodes[nid].op {
+            Op::Cast { val, to, .. } if to.is_int() => nid = val,
+            Op::Broadcast { val, lanes: 1 } => nid = val,
+            _ => break,
         }
     }
     nid

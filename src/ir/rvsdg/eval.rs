@@ -492,7 +492,7 @@ impl Function {
                     EvalVal::Ptr { .. } => return Err(ptr_value_escape_err(node.id)),
                 }
             }
-            Op::Cast { val, to, .. } => match env[*val] {
+            Op::Cast { val, to, signed } => match env[*val] {
                 EvalVal::Ptr { .. } => {
                     if *to == ElemTy::Ptr {
                         return Ok(env[*val]);
@@ -503,7 +503,18 @@ impl Function {
                     if *to == ElemTy::Ptr {
                         return Err(ptr_value_escape_err(node.id));
                     }
-                    to.cast_i64(x)
+                    let from = self.nodes[*val].ty;
+                    if from.is_int() && *to == ElemTy::F32 {
+                        let iv = from.cast_i128(i128::from(x));
+                        let f = if *signed {
+                            (iv as i64) as f32
+                        } else {
+                            (iv as u64) as f32
+                        };
+                        i64::from(f.to_bits())
+                    } else {
+                        to.cast_i64(x)
+                    }
                 }
             },
             Op::Fma(a, b, c) => {

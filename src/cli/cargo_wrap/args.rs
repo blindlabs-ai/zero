@@ -232,6 +232,76 @@ pub fn is_rustc_wrapper_call(args: &[String]) -> bool {
             .any(|a| a == "--crate-name" || a == "-vV" || a == "--emit")
 }
 
+/// Returns `true` when `ZERO_ALLOW_FP_ASSOC=1` opts into non-associative float vectorization.
+#[must_use]
+pub fn allow_fp_assoc_enabled() -> bool {
+    env::var("ZERO_ALLOW_FP_ASSOC").ok().as_deref() == Some("1")
+}
+
+fn parse_c_bool(val: &str) -> Option<bool> {
+    match val {
+        "y" | "yes" | "on" | "true" | "1" => Some(true),
+        "n" | "no" | "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn apply_c_overflow_flag(
+    v: &str,
+    opt_enabled: &mut bool,
+    debug_assertions: &mut bool,
+    overflow_checks: &mut Option<bool>,
+) {
+    if let Some(level) = v.strip_prefix("opt-level=") {
+        *opt_enabled = matches!(level, "1" | "2" | "3" | "s" | "z");
+    } else if v == "debug-assertions" {
+        *debug_assertions = true;
+    } else if let Some(b) = v.strip_prefix("debug-assertions=").and_then(parse_c_bool) {
+        *debug_assertions = b;
+    } else if v == "overflow-checks" {
+        *overflow_checks = Some(true);
+    } else if let Some(b) = v.strip_prefix("overflow-checks=").and_then(parse_c_bool) {
+        *overflow_checks = Some(b);
+    }
+}
+
+/// Returns `true` when `raw_args` selects an optimized release build without debug
+/// assertions or explicit `overflow-checks=on`.
+#[must_use]
+pub fn should_emit_overflow_checks_off(raw_args: &[String]) -> bool {
+    let mut opt_enabled = false;
+    let mut debug_assertions = false;
+    let mut overflow_checks = None;
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "-O" {
+            opt_enabled = true;
+        } else if a == "-C" {
+            if let Some(v) = raw_args.get(i + 1) {
+                apply_c_overflow_flag(
+                    v,
+                    &mut opt_enabled,
+                    &mut debug_assertions,
+                    &mut overflow_checks,
+                );
+                i += 1;
+            }
+        } else if let Some(v) = a.strip_prefix("-C") {
+            apply_c_overflow_flag(
+                v,
+                &mut opt_enabled,
+                &mut debug_assertions,
+                &mut overflow_checks,
+            );
+        } else if needs_next_val(a) {
+            i += 1;
+        }
+        i += 1;
+    }
+    opt_enabled && !debug_assertions && overflow_checks != Some(true)
+}
+
 /// Builds `rustc --emit=mir` arguments piggybacking Cargo's exact `--extern`/`-L`/`--cfg`/`--edition`.
 #[must_use]
 pub fn build_mir_emit_args(inv: &RustcInvocation, mir_out: &Path) -> Vec<String> {
@@ -296,6 +366,11 @@ pub fn build_mir_emit_args(inv: &RustcInvocation, mir_out: &Path) -> Vec<String>
         "--emit=mir".to_owned(),
         "-C".to_owned(),
         "opt-level=0".to_owned(),
+    ]);
+    if should_emit_overflow_checks_off(&inv.raw_args) {
+        out.extend(["-C".to_owned(), "overflow-checks=off".to_owned()]);
+    }
+    out.extend([
         "-A".to_owned(),
         "warnings".to_owned(),
         "-o".to_owned(),

@@ -337,6 +337,7 @@ const ARITHMETIC_BUILTINS: &[&str] = &[
     "leading_zeros",
     "sqrt",
     "mul_add",
+    "powi",
 ];
 
 fn is_arithmetic_builtin(method: &str) -> bool {
@@ -408,6 +409,15 @@ fn lower_scalar_builtin(
                 && ev[..3].iter().all(|&n| f.nodes[n].ty == ElemTy::F32) =>
         {
             f.op(r, ElemTy::F32, Op::Fma(ev[0], ev[1], ev[2]))
+        }
+        "powi"
+            if ev.len() >= 2
+                && ty == ElemTy::F32
+                && !callee.contains("f64")
+                && f.nodes[ev[0]].ty == ElemTy::F32
+                && matches!(f.nodes[ev[1]].op, Op::ConstInt(2)) =>
+        {
+            f.op(r, ElemTy::F32, Op::Mul(ev[0], ev[0]))
         }
         _ => return None,
     };
@@ -664,7 +674,7 @@ fn try_lower_ref_scalar_op(
     let (MirVal::Scalar(b, tb) | MirVal::BorrowedScalar(b, tb)) = rhs else {
         return Ok(false);
     };
-    if ta != tb || ta.is_float() {
+    if ta != tb || (ta.is_float() && (ta != ElemTy::F32 || !(3..=11).contains(&op_tag))) {
         return Ok(false);
     }
     let u = ta.is_unsigned();

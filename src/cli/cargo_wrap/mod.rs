@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod bridge_emit;
 pub mod depinfo;
 pub mod discover;
+pub mod epilogue;
 pub mod impl_scan;
 pub mod lex;
 pub mod profit;
@@ -29,18 +30,19 @@ use crate::cli::archive::whole_module::{
     WholeModuleArchiveConfig, is_spill_err, prepare_whole_module_fn,
 };
 use crate::cli::archive::{EmitArchiveConfig, emit_unix_ar_archive, verify_unix_ar_archive};
-use crate::cli::offload_tier::compile_and_classify_native_elf;
+use crate::cli::offload_tier::{compile_and_classify_native_elf, is_0d_vacuum_admissible};
 use crate::fe::mir_bridge::parse_mir_crate_text;
 use crate::ir::util::sha256_hex;
-use crate::ir::{Function, RvsdgModule};
+use crate::ir::{Function, ProofTier, RvsdgModule};
 
 use args::{RustcInvocation, build_mir_emit_args, build_shadow_rustc_args, is_rustc_wrapper_call};
-use bridge::{BridgeFnSpec, build_bridge_spec};
+use bridge::BridgeFnSpec;
 use bridge_emit::{
     compile_bridge_rlib, emit_hybrid_body, emit_inline_unsafe_body, emit_safe_bridge_body,
 };
 use depinfo::rewrite_dep_info;
 use discover::{CrateTree, DiscoveredFn, discover_crate_tree};
+use epilogue::{build_bridge_spec_with_epilogue, factor_post_epilogue};
 use splice::{BodySplice, write_shadow_tree};
 use tv_seam::verify_tv_bounded;
 
@@ -230,9 +232,20 @@ fn compile_one_kernel(
         sanitize_sym_fragment(&df.fn_name)
     );
     cur_fn.name = sym_name.clone();
+    let factored = factor_post_epilogue(&cur_fn);
+    let work_fn = factored.as_ref().map_or(&cur_fn, |f| &f.f_int);
 
-    let (mut bundle, elf, assess) = compile_and_classify_native_elf(&cur_fn)?;
-    let decision = profit::should_splice(&assess, profit::wrap_all_enabled());
+    let (mut bundle, elf, assess) = compile_and_classify_native_elf(work_fn)?;
+    if bundle.proof.trust_boundary.proof_tier == ProofTier::FloatApproxSafety
+        && !args::allow_fp_assoc_enabled()
+    {
+        if profit::trace_enabled() {
+            eprintln!("zero-wrap: skip {} (fp_assoc_off)", df.qualified_mir_name);
+        }
+        return Ok(None);
+    }
+    let wrap_all = profit::wrap_all_enabled();
+    let decision = profit::should_splice(&assess, wrap_all);
     if !decision.splice {
         if profit::trace_enabled() {
             eprintln!(
@@ -249,6 +262,20 @@ fn compile_one_kernel(
         }
         return Ok(None);
     }
+    if !wrap_all {
+        let short_fn = df.fn_name.rsplit("::").next().unwrap_or(&df.fn_name);
+        let is_inl = bridge_emit::fn_has_inline_attr(
+            &tree.files[df.file_idx].source,
+            df.body_start,
+            short_fn,
+        );
+        if !is_0d_vacuum_admissible(work_fn, &bundle.lowered, is_inl) {
+            if profit::trace_enabled() {
+                eprintln!("zero-wrap: vacuum_skip {}", df.qualified_mir_name);
+            }
+            return Ok(None);
+        }
+    }
     let witness_z3_ms = {
         let _tv_guard = acquire_tv_lock(out_dir);
         verify_tv_bounded(&mut bundle)?
@@ -261,13 +288,14 @@ fn compile_one_kernel(
         .first()
         .map(|s| s.name.clone())
         .unwrap_or(sym_name);
-    let spec = build_bridge_spec(
+    let spec = build_bridge_spec_with_epilogue(
         tree,
         df,
-        &cur_fn,
+        work_fn,
         &bundle.opt.optimized.func,
         &bundle.lowered,
         &actual_sym,
+        factored.as_ref().map(|f| f.epilogue),
     )?;
     Ok(Some(CompiledKernel {
         df_idx,

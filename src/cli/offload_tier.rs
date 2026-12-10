@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::asm::{ElfObjectSummary, LoweredFunction, verify_elf64_object};
+use crate::asm::{
+    ElfObjectSummary, LoweredFunction, LoweredInstr, LoweredOp, UnaryKind, verify_elf64_object,
+};
 use crate::audit::catalyze::tiers::{CrateMirMap, build_crate_mir_map};
 use crate::audit::catalyze::{
     BlockerEntry, CatalyzeOptions, CatalyzeReport, FrontendTier, catalyze_dir,
@@ -17,7 +19,7 @@ use crate::audit::lint::{LintOptions, scan_crate_dir_with_opts};
 use crate::audit::scanner::{ScannedFn, load_crate_sources, scan_module_items};
 use crate::fe::{parse_rust_kernel, parse_rust_module};
 use crate::ir::host_effect::{EffectClass, classify_rvsdg_op};
-use crate::ir::{ArchProfile, Function, Op};
+use crate::ir::{ArchProfile, ElemTy, Function, Op};
 
 use super::closed_loop::is_crypto_or_ct_candidate;
 use super::soma_exec::run_soma_closed_loop_audit;
@@ -108,6 +110,176 @@ pub struct AuditOffloadSummary {
     pub records: Vec<FnOffloadRecord>,
 }
 
+/// Zero-D analytical dispatch cost model grounded in `ZeroPhiMasterSpec.lean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VacuumCost {
+    pub c0d_scalar: u64,
+    pub c_guard_tax: u64,
+    pub c_vec_step: u64,
+}
+
+impl VacuumCost {
+    /// Returns `true` iff dispatch guard tax is at most 1% of scalar work and `w`-lane
+    /// vector step amortizes the guard tax.
+    #[must_use]
+    pub const fn vacuum_admissible(self, w: u64) -> bool {
+        let c0 = self.c0d_scalar as u128;
+        let tax = self.c_guard_tax as u128;
+        let step = self.c_vec_step as u128;
+        let lanes = w as u128;
+        lanes > 0 && 99 * (c0 + tax) <= 100 * c0 && step + tax <= lanes * c0
+    }
+}
+
+fn region_0d_cost(func: &Function, region_id: usize) -> u64 {
+    let Some(reg) = func.regions.get(region_id) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for &nid in &reg.nodes {
+        let Some(node) = func.nodes.get(nid) else {
+            continue;
+        };
+        let w = match &node.op {
+            Op::Load { .. } | Op::Store { .. } => 20,
+            Op::Mul(..) | Op::Div(..) | Op::Rem(..) | Op::Fma(..) | Op::FSqrt(..) => 100,
+            Op::Popcnt(..) | Op::Tzcnt(..) | Op::Lzcnt(..) => 80,
+            Op::Add(..) | Op::Sub(..) | Op::Neg(..) | Op::Cast { .. } => 15,
+            Op::Cmp(..)
+            | Op::Shl(..)
+            | Op::Shr(..)
+            | Op::Ushr(..)
+            | Op::BitAnd(..)
+            | Op::BitOr(..)
+            | Op::BitXor(..)
+            | Op::BitNot(..)
+            | Op::Select { .. }
+            | Op::Abs(..)
+            | Op::Min(..)
+            | Op::Max(..) => 25,
+            Op::Gamma { branches, .. } => 20u64.saturating_add(
+                branches
+                    .iter()
+                    .map(|&b| region_0d_cost(func, b))
+                    .sum::<u64>(),
+            ),
+            Op::Theta { body, .. } => 20u64.saturating_add(region_0d_cost(func, *body)),
+            _ => 0,
+        };
+        sum = sum.saturating_add(w);
+    }
+    sum
+}
+
+fn collect_top_theta_bodies(func: &Function, region_id: usize, out: &mut Vec<usize>) {
+    let Some(reg) = func.regions.get(region_id) else {
+        return;
+    };
+    for &nid in &reg.nodes {
+        let Some(node) = func.nodes.get(nid) else {
+            continue;
+        };
+        match &node.op {
+            Op::Theta { body, .. } => out.push(*body),
+            Op::Gamma { branches, .. } => {
+                for &b in branches {
+                    collect_top_theta_bodies(func, b, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Computes the 0D scalar/vector/guard cost triple from pure RVSDG `Theta` bodies (or root).
+#[must_use]
+pub fn compute_0d_vacuum_cost(
+    func: &Function,
+    is_inline_attr: bool,
+    is_hybrid_guarded: bool,
+) -> VacuumCost {
+    let mut theta_bodies = Vec::new();
+    collect_top_theta_bodies(func, func.root_region, &mut theta_bodies);
+    let mut c0d_scalar = if theta_bodies.is_empty() {
+        region_0d_cost(func, func.root_region)
+    } else {
+        theta_bodies
+            .into_iter()
+            .map(|b| region_0d_cost(func, b))
+            .sum()
+    };
+    if func.bufs.len() >= 2 {
+        c0d_scalar = c0d_scalar.saturating_add(180);
+    }
+    let c_guard_tax = if !is_hybrid_guarded {
+        0
+    } else if is_inline_attr {
+        4
+    } else {
+        1
+    };
+    let c_vec_step = c0d_scalar.saturating_mul(2);
+    VacuumCost {
+        c0d_scalar,
+        c_guard_tax,
+        c_vec_step,
+    }
+}
+
+fn has_theta_instr(lowered: &LoweredFunction, pred: impl Fn(&LoweredInstr) -> bool) -> bool {
+    lowered.has_theta && lowered.blocks.iter().any(|b| b.instrs.iter().any(&pred))
+}
+
+/// Returns `true` when `lowered` contains a hardware `popcnt` loop inside an `Op::Theta`.
+#[must_use]
+pub fn has_theta_hw_popcnt(lowered: &LoweredFunction) -> bool {
+    has_theta_instr(lowered, |i| {
+        matches!(
+            i.op,
+            LoweredOp::Unary {
+                op: UnaryKind::Popcnt,
+                ..
+            }
+        )
+    })
+}
+
+/// Returns `true` when `lowered` contains a vector `Fma` loop inside an `Op::Theta`.
+#[must_use]
+pub fn has_theta_avx2_fma(lowered: &LoweredFunction) -> bool {
+    has_theta_instr(lowered, |i| {
+        i.class.is_vec() && matches!(i.op, LoweredOp::Fma { .. })
+    })
+}
+
+/// Evaluates whether a lowered kernel satisfies the 0D vacuum-admissibility gate.
+#[must_use]
+pub fn is_0d_vacuum_admissible(
+    func: &Function,
+    lowered: &LoweredFunction,
+    is_inline_attr: bool,
+) -> bool {
+    let dyn_bufs = func.bufs.iter().filter(|b| b.known_len().is_none()).count();
+    let has_fma = has_theta_avx2_fma(lowered);
+    let is_hybrid = (lowered.packed_info.is_some() || has_fma) && matches!(dyn_bufs, 1 | 2);
+    let has_popcnt = has_theta_hw_popcnt(lowered);
+    let vec_w = if let Some(pi) = lowered.packed_info {
+        let elem_bytes = u64::from(pi.class.lane_bits() / 8).max(1);
+        (32 / elem_bytes).max(1)
+    } else if has_fma {
+        8
+    } else if has_popcnt {
+        if func.bufs.iter().any(|b| b.elem_ty == ElemTy::U8) {
+            32
+        } else {
+            4
+        }
+    } else {
+        0
+    };
+    compute_0d_vacuum_cost(func, is_inline_attr, is_hybrid).vacuum_admissible(vec_w)
+}
+
 /// Returns `true` when `func` contains any non-pure `HostEffect` operation.
 #[must_use]
 pub fn function_has_host_effects(func: &Function) -> bool {
@@ -179,6 +351,10 @@ pub fn assess_native_elf_offload(
         (Nat, leaf, "leaf_below_ffi_threshold")
     } else if hs {
         (Avx2, if hl { 2.50 } else { 1.45 }, "simd_packed_kernel")
+    } else if has_theta_hw_popcnt(lowered) {
+        (Avx2, 2.50, "hw_popcnt_loop")
+    } else if has_theta_avx2_fma(lowered) {
+        (Avx2, 2.50, "avx2_fma_loop")
     } else if hl {
         (Nat, 0.90, "scalar_loop_no_avx2_pack")
     } else if cr && has_offload_depth {

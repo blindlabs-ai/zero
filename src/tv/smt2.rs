@@ -8,6 +8,7 @@ use std::time::Instant;
 use crate::ir::{CmpKind, ElemTy, ValueDomain};
 
 use crate::tv::sexpr::is_zero_bv_lit;
+use crate::tv::smt2_bv_norm::PopcntCseState;
 use crate::tv::smt2_fp_mem::fp_cse::FpCseState;
 use crate::tv::smt2_fp_mem::{Z3SessionIo, invoke_z3_io};
 use crate::tv::smt2_tactics::{DefinePlan, SmtNormalizer, check_sat_tactic_cmd};
@@ -61,10 +62,11 @@ pub struct SmtBuilder {
     assertions: Vec<String>,
     uses_arrays: bool,
     uses_fp: bool,
-    simd_bv_tactic: bool,
+    pub(crate) simd_bv_tactic: bool,
     next_id: usize,
     tactics: SmtNormalizer,
     pub(crate) fp: FpCseState,
+    pub(crate) popcnt_norm: PopcntCseState,
 }
 
 impl Default for SmtBuilder {
@@ -86,6 +88,7 @@ impl SmtBuilder {
             next_id: 0,
             tactics: SmtNormalizer::new(),
             fp: Default::default(),
+            popcnt_norm: Default::default(),
         }
     }
 
@@ -123,6 +126,11 @@ impl SmtBuilder {
     }
 
     fn finish_define(&mut self, prefix: &str, expr: &str, bits: Option<u16>) -> String {
+        if bits == Some(64)
+            && let Some(pop_sym) = self.popcnt_norm.collapse_zext_popcnt(expr)
+        {
+            return pop_sym;
+        }
         let (sort, plan) = match bits {
             Some(w) => (bv_sort(w), self.tactics.prepare_bv(w, expr)),
             None => (
@@ -139,6 +147,7 @@ impl SmtBuilder {
                         if self.uses_fp {
                             self.fp.on_define(w, &name, &canonical);
                         }
+                        self.popcnt_norm.record_bv_def(w, &name, &canonical);
                         self.tactics.commit_bv(name.clone(), w, canonical);
                     }
                     None => self.tactics.commit_array(name.clone(), canonical),
@@ -209,7 +218,13 @@ impl SmtBuilder {
     /// Normalizes a term using the builder's hash-consed alias and concrete-store cache.
     #[must_use]
     pub fn normalize_term(&self, expr: &str, bits: Option<u16>) -> String {
-        self.tactics.normalize_term(expr, bits)
+        let norm = self.tactics.normalize_term(expr, bits);
+        if (bits == Some(64) || bits.is_none())
+            && let Some(pop_sym) = self.popcnt_norm.collapse_zext_popcnt(&norm)
+        {
+            return pop_sym;
+        }
+        norm
     }
 
     pub(crate) fn declarations(&self) -> &[String] {
@@ -751,11 +766,7 @@ pub fn saturating_pack_bv(val: &str, src_bits: u16, dst_ty: ElemTy) -> String {
     cast_bv64_to_elem_ty(&clamped, dst_ty)
 }
 
-/// Pure `QF_BV` population count over a 64-bit bitvector.
-#[must_use]
-pub fn bv_popcnt64(b: &mut SmtBuilder, x: &str) -> String {
-    bv_popcnt64_parts(b, x).0
-}
+pub use crate::tv::smt2_bv_norm::bv_popcnt64;
 
 pub(crate) fn bv_popcnt64_parts(b: &mut SmtBuilder, x: &str) -> (String, String, String) {
     let m1 = bv_u64(0x5555_5555_5555_5555, 64);

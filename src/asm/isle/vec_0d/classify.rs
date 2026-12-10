@@ -200,6 +200,20 @@ pub fn classify_theta_0d(
                     },
                     data_flow: DataFlow::ByteScan2Buf,
                 });
+            } else if crate::monoid::classify_twobuf_reduce_raw(func)
+                .is_some_and(|spec| spec.is_directly_lowerable())
+            {
+                routes.push(VecRoute {
+                    selector: LoopSelectorId::VecAlgebraAvx2,
+                    trip_mode: TripMode::Counted {
+                        bound_kind: if shape.gamma_count > 0 {
+                            CountedBoundKind::StripMined
+                        } else {
+                            CountedBoundKind::Symbolic
+                        },
+                    },
+                    data_flow: DataFlow::MonoidFold,
+                });
             }
         }
     }

@@ -191,7 +191,26 @@ pub fn build_hybrid_guards(
     buf_outer_expr: &[String],
     rust_ret_ty: &str,
 ) -> (Option<(String, usize)>, bool) {
-    let Some(pi) = lf.packed_info else {
+    let elem_bytes = if let Some(pi) = lf.packed_info {
+        let out_bytes = usize::from(pi.class.lane_bits() / 8).max(1);
+        let min_in_bytes = func
+            .bufs
+            .iter()
+            .filter(|b| b.known_len().is_none() && !matches!(b.access, BufAccess::MutNoAlias))
+            .map(|b| usize::from(b.elem_ty.bytes()).max(1))
+            .min()
+            .unwrap_or(out_bytes);
+        out_bytes.min(min_in_bytes)
+    } else if crate::cli::offload_tier::has_theta_hw_popcnt(lf)
+        || crate::cli::offload_tier::has_theta_avx2_fma(lf)
+    {
+        let has_byte_in = func.bufs.iter().any(|b| {
+            b.known_len().is_none()
+                && !matches!(b.access, BufAccess::MutNoAlias)
+                && matches!(b.elem_ty, ElemTy::U8 | ElemTy::I8)
+        });
+        if has_byte_in { 1 } else { 4 }
+    } else {
         return (None, false);
     };
     let dyn_lens: Vec<String> = func
@@ -207,7 +226,6 @@ pub fn build_hybrid_guards(
         [a, b] => format!("{a}.min({b})"),
         _ => return (None, false),
     };
-    let elem_bytes = usize::from(pi.class.lane_bits() / 8).max(1);
     let vec_width = (32 / elem_bytes).max(1);
     let bound_ret = strip_ws(rust_ret_ty) == "usize" && is_first_match_byte_scan(func, opt_func);
     (Some((guard_lhs, vec_width)), bound_ret)
@@ -278,12 +296,16 @@ pub fn emit_hybrid_body(
 #[must_use]
 pub fn bridge_rlib_source(specs: &[&BridgeFnSpec]) -> String {
     let mut src = String::from("#![no_std]\n");
-    let mut seen_pair = [false; 2];
+    let mut seen_pair = [false; 3];
     let mut ext = String::new();
     let mut fns = String::new();
     for (idx, s) in specs.iter().enumerate() {
         if let Some(ps) = s.pair_struct {
-            let slot = usize::from(ps.contains("F32"));
+            let slot = if ps.contains("ZeroCos3") {
+                2
+            } else {
+                usize::from(ps.contains("F32"))
+            };
             if !seen_pair[slot] {
                 seen_pair[slot] = true;
                 src.push_str(ps);

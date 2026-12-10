@@ -381,7 +381,12 @@ pub(super) fn resolve_mem_elem_idx(
             } else {
                 bvadd(&sc, &bv_i64(disp, 64))
             };
-            b.define_bv(&format!("{tag}_idx"), 64, &bvsdiv(&boff, &bv_i64(eb, 64)))
+            let elem_idx = if eb == 1 {
+                boff
+            } else {
+                bvsdiv(&boff, &bv_i64(eb, 64))
+            };
+            b.define_bv(&format!("{tag}_idx"), 64, &elem_idx)
         }
     } else {
         b.define_bv(&format!("{tag}_idx"), 64, &bv_i64(disp / eb, 64))
@@ -475,11 +480,43 @@ pub(super) fn read_scalar_rm(
             }
             MemTarget::General => {
                 let (bi, idx_bv) = resolve_mem_elem_idx(b, st, ir, addr, tag)?;
-                Ok(Some(LocalVal::sym(b.define_bv(
-                    &format!("{tag}_ld"),
-                    64,
-                    &extend_loaded(&arr_select(&st.mems[bi], &idx_bv), bits, signed),
-                ))))
+                let decl = &ir.bufs[bi];
+                let elem_bytes = usize::from(decl.elem_ty.bytes()).max(1);
+                let req_bytes = usize::from(bytes);
+                if req_bytes > elem_bytes && req_bytes.is_multiple_of(elem_bytes) {
+                    let elem_bits = u16::try_from(elem_bytes * 8).expect("elem bits fit u16");
+                    let n_elems = req_bytes / elem_bytes;
+                    let mut lanes = Vec::with_capacity(n_elems);
+                    for k in 0..n_elems {
+                        let idx_k = if k == 0 {
+                            idx_bv.clone()
+                        } else {
+                            bvadd(&idx_bv, &bv_u64(k as u64, 64))
+                        };
+                        let raw = arr_select(&st.mems[bi], &idx_k);
+                        let canon = cast_bv64_to_elem_ty(&raw, decl.elem_ty);
+                        lanes.push(extract_w(&canon, elem_bits));
+                    }
+                    let packed = concat_le_lanes(&lanes);
+                    let wide = if bits >= 64 {
+                        packed
+                    } else if signed {
+                        sign_extend(64 - bits, &packed)
+                    } else {
+                        zero_extend(64 - bits, &packed)
+                    };
+                    Ok(Some(LocalVal::sym(b.define_bv(
+                        &format!("{tag}_ld"),
+                        64,
+                        &wide,
+                    ))))
+                } else {
+                    Ok(Some(LocalVal::sym(b.define_bv(
+                        &format!("{tag}_ld"),
+                        64,
+                        &extend_loaded(&arr_select(&st.mems[bi], &idx_bv), bits, signed),
+                    ))))
+                }
             }
         },
     }

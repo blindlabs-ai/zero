@@ -10,17 +10,20 @@
 
 use std::env;
 
-use crate::cli::archive::{ARCHIVE_TV_WALL_MS, run_tv_bounded_wall, verify_x86_bundle_tv_bounded};
+use crate::cli::archive::{run_tv_bounded_wall, verify_x86_bundle_tv_bounded};
 use crate::cli::{CertifiedArtifact, CertifiedFunctionBundle};
 use crate::tv::smt2::{TvError, TvVerdict};
 use crate::tv::witness_bisim::{WitnessBisimReceipt, emit_untrusted_witness, verify_with_witness};
 
-/// Z3 per-query budget for witness bisimulation (`4 * timeout + 5_000 <= ARCHIVE_TV_WALL_MS`).
-pub const WITNESS_TV_TIMEOUT_MS: u64 = (ARCHIVE_TV_WALL_MS - 5_000) / 4;
+/// Z3 per-query budget for witness bisimulation (leaves `20s+` for `fallback_bytes`).
+pub const WITNESS_TV_TIMEOUT_MS: u64 = 2_500;
 /// `byte_tv_domain` label reserved for proofs produced by `verify_with_witness`.
 pub const WITNESS_TV_DOMAIN: &str = "z3_witness_bisim_unsat";
 /// `byte_tv_domain` label stamped when TV is explicitly disabled via `ZERO_WRAP_TV=0|off`.
 pub const TV_DISABLED_DOMAIN: &str = "tv_disabled_by_env";
+/// `byte_tv_domain` label stamped when `ZERO_ALLOW_FP_ASSOC=1` opts a `FloatApproxSafety`
+/// kernel into TCB-verified structural/bounds/ELF64 safety without bit-exact Z3 equivalence.
+pub const FP_ASSOC_OPT_IN_DOMAIN: &str = "fp_assoc_opt_in_tcb_structural";
 
 fn witness_first(bundle: &CertifiedFunctionBundle) -> Result<WitnessBisimReceipt, TvError> {
     let (CertifiedArtifact::X86Object(c) | CertifiedArtifact::X86Exec(c)) = &bundle.artifact else {
@@ -54,6 +57,12 @@ pub fn verify_tv_bounded_with(
     let tv_mode = env::var("ZERO_WRAP_TV").unwrap_or_default();
     if tv_mode == "0" || tv_mode == "off" {
         bundle.proof.trust_boundary.byte_tv_domain = TV_DISABLED_DOMAIN.to_owned();
+        return Ok(None);
+    }
+    if bundle.proof.trust_boundary.proof_tier == crate::ir::ProofTier::FloatApproxSafety
+        && super::args::allow_fp_assoc_enabled()
+    {
+        bundle.proof.trust_boundary.byte_tv_domain = FP_ASSOC_OPT_IN_DOMAIN.to_owned();
         return Ok(None);
     }
     let name = bundle.opt.optimized.func.name.clone();

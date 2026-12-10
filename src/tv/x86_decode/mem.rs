@@ -6,7 +6,7 @@ use crate::ir::{ElemTy, Function};
 use crate::tv::rvsdg_bv::SharedBvInputs;
 use crate::tv::smt2::{
     SmtBuilder, TvError, arr_select, arr_store, bv_i64, bv_u64, bvadd, bvmul, bvsdiv,
-    cast_bv64_to_elem_ty, concat, extract, zero_extend,
+    cast_bv64_to_elem_ty, concat, extract, sign_extend, zero_extend,
 };
 
 use super::{ExecState, MemAddr, RSP, RegVal, RmOperand};
@@ -107,11 +107,12 @@ fn resolve_mem_elem_idx(
             } else {
                 bvadd(&scaled, &bv_i64(total_disp, 64))
             };
-            builder.define_bv(
-                &format!("{tag}_idx"),
-                64,
-                &bvsdiv(&byte_off, &bv_i64(elem_bytes, 64)),
-            )
+            let elem_idx = if elem_bytes == 1 {
+                byte_off
+            } else {
+                bvsdiv(&byte_off, &bv_i64(elem_bytes, 64))
+            };
+            builder.define_bv(&format!("{tag}_idx"), 64, &elem_idx)
         };
         let conc_idx = if total_disp % elem_bytes == 0 {
             idx_val.concrete.and_then(|c| {
@@ -224,6 +225,42 @@ pub(super) fn read_rm(
 
             let (b_idx, idx_bv, conc_idx) = resolve_mem_elem_idx(builder, state, ir, addr, tag)?;
             let decl = &ir.bufs[b_idx];
+            let elem_bytes = usize::from(decl.elem_ty.bytes()).max(1);
+            let req_bytes = usize::from(bytes);
+            if req_bytes > elem_bytes && req_bytes.is_multiple_of(elem_bytes) {
+                let elem_bits = u16::try_from(elem_bytes * 8).expect("elem bits fit u16");
+                let dom = decl.domain.meet(decl.elem_ty.natural_domain());
+                let num_elems = req_bytes / elem_bytes;
+                let mut lanes = Vec::with_capacity(num_elems);
+                for lane in 0..num_elems {
+                    let lane_idx = match conc_idx {
+                        Some(k) => bv_u64(k + lane as u64, 64),
+                        None if lane == 0 => idx_bv.clone(),
+                        None => bvadd(&idx_bv, &bv_u64(lane as u64, 64)),
+                    };
+                    let raw = arr_select(&state.mems[b_idx], &lane_idx);
+                    let canon = cast_bv64_to_elem_ty(&raw, decl.elem_ty);
+                    let canon_sym = builder.define_bv(&format!("{tag}_canon{lane}"), 64, &canon);
+                    builder.assert_value_domain(&canon_sym, decl.elem_ty, dom);
+                    let lane_bv = if elem_bits == 64 {
+                        canon_sym
+                    } else {
+                        extract(elem_bits - 1, 0, &canon_sym)
+                    };
+                    lanes.push(lane_bv);
+                }
+                let packed = concat_le_lanes(&lanes);
+                let total_bits = u16::try_from(req_bytes * 8).expect("bits fit u16");
+                let wide = if total_bits >= 64 {
+                    packed
+                } else if signed {
+                    sign_extend(64 - total_bits, &packed)
+                } else {
+                    zero_extend(64 - total_bits, &packed)
+                };
+                let final_bv = builder.define_bv(&format!("{tag}_ldwide"), 64, &wide);
+                return Ok((RegVal::sym(final_bv), false));
+            }
             let sel_idx = match conc_idx {
                 Some(k) => bv_u64(k, 64),
                 None => idx_bv,

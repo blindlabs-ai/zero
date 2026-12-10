@@ -7,8 +7,8 @@ use crate::tv::smt2::{
 };
 use crate::tv::x86_decode::mem::{concat_le_lanes, extract_w, zext_to_64};
 use crate::tv::x86_decode::vex::{
-    encode_vex_perm2i128, encode_vex_pmovmskb, encode_vex_pshufb, encode_vex_shift_imm,
-    encode_vex_unpack,
+    encode_vex_extend, encode_vex_perm2i128, encode_vex_pmovmskb, encode_vex_pshufb,
+    encode_vex_shift_imm, encode_vex_unpack,
 };
 use crate::tv::x86_decode::{VecAluKind, X86Op};
 
@@ -84,6 +84,24 @@ pub(super) fn step_vex_int(
             }
             st.ymms[usize::from(dst)] =
                 b.define_bv(tag, 256, &if l == 0 { zero_extend(128, &acc) } else { acc });
+        }
+        X86Op::VexExtend {
+            dst,
+            rm,
+            src_bits,
+            dst_bits,
+            signed,
+            l,
+        } => {
+            let total_bits = if l != 0 { 256u16 } else { 128u16 };
+            let num_lanes = total_bits / u16::from(dst_bits);
+            let src_bytes = u8::try_from(usize::from(num_lanes) * usize::from(src_bits / 8))
+                .map_err(|_| TvError::LoweringStructure("vex extend size overflow".to_owned()))?;
+            let Some(src) = read_vec_rm(b, st, ir, text, code_len, rm, src_bytes, tag)? else {
+                return Ok(true);
+            };
+            st.ymms[usize::from(dst)] =
+                encode_vex_extend(b, &src, src_bits, dst_bits, signed, l, tag);
         }
         X86Op::VexVecAlu {
             kind,
