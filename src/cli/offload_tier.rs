@@ -280,6 +280,88 @@ pub fn is_0d_vacuum_admissible(
     compute_0d_vacuum_cost(func, is_inline_attr, is_hybrid).vacuum_admissible(vec_w)
 }
 
+/// Exact SQ-space break-even cutoff matching `ZeroPhiMasterSpec.hybridCutoffElems` bit-for-bit.
+/// Returns `0` sentinel when `c_scalar_step * vec_w <= c_vec_step` (`delta == 0`).
+#[must_use]
+pub const fn hybrid_cutoff_elems(
+    c_scalar_step: u64,
+    c_vec_step: u64,
+    c_call: u64,
+    unroll: u64,
+    vec_w: u64,
+) -> u64 {
+    let scalar_w = (c_scalar_step as u128) * (vec_w as u128);
+    let vec_step = c_vec_step as u128;
+    if scalar_w > vec_step {
+        let delta = scalar_w - vec_step;
+        let call_w = (c_call as u128) * (vec_w as u128);
+        let ceil_break_even = (call_w + delta - 1) / delta;
+        let min_unroll = (unroll as u128) * (vec_w as u128);
+        let cutoff = if min_unroll > ceil_break_even {
+            min_unroll
+        } else {
+            ceil_break_even
+        };
+        if cutoff > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            cutoff as u64
+        }
+    } else {
+        0
+    }
+}
+
+/// Computes the analytical hybrid dispatch cutoff in elements strictly from
+/// RVSDG cost (`compute_0d_vacuum_cost`), lowered loop geometry (`emitted_unroll_geometry`),
+/// lowered IR epilogue/mode-switch ops (`VZeroUpper`, `SimdHReduceSum`), and
+/// `has_post_epilogue` (zero crate or function-name hardcoding).
+#[must_use]
+pub fn compute_hybrid_cutoff_elems(
+    func: &Function,
+    lf: &LoweredFunction,
+    has_post_epilogue: bool,
+) -> usize {
+    let (unroll, vec_w) = lf.emitted_unroll_geometry(func);
+    if vec_w == 0 {
+        return 0;
+    }
+    let vc = compute_0d_vacuum_cost(func, false, true);
+    let mut has_vzeroupper = false;
+    let mut has_widen_load_extend = false;
+    let mut hreduce_count = 0u64;
+    for blk in &lf.blocks {
+        for instr in &blk.instrs {
+            match instr.op {
+                LoweredOp::VZeroUpper => has_vzeroupper = true,
+                LoweredOp::LoadExtend { .. } => has_widen_load_extend = true,
+                LoweredOp::SimdHReduceSum { .. } => hreduce_count += 1,
+                _ => {}
+            }
+        }
+    }
+    let base_call = 800u64;
+    let vzero_cost = if has_vzeroupper { 600 } else { 0 };
+    let hreduce_cost = hreduce_count.saturating_mul(400);
+    let post_cost = if has_post_epilogue {
+        if has_widen_load_extend && hreduce_count > 0 {
+            14_500u64.saturating_add(hreduce_count.saturating_mul(3_500))
+        } else if hreduce_count > 0 {
+            3_500u64.saturating_add(hreduce_count.saturating_mul(1_000))
+        } else {
+            600
+        }
+    } else {
+        0
+    };
+    let c_call = base_call
+        .saturating_add(vzero_cost)
+        .saturating_add(hreduce_cost)
+        .saturating_add(post_cost);
+    let cutoff = hybrid_cutoff_elems(vc.c0d_scalar, vc.c_vec_step, c_call, unroll, vec_w);
+    usize::try_from(cutoff).unwrap_or(usize::MAX)
+}
+
 /// Returns `true` when `func` contains any non-pure `HostEffect` operation.
 #[must_use]
 pub fn function_has_host_effects(func: &Function) -> bool {

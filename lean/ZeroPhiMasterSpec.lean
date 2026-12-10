@@ -674,4 +674,163 @@ theorem knockout_inadmissible_0d_vacuum :
     100 * scalarBaselineCost vc 1 < 99 * unifiedDispatchCost vc 32 1 := by
   decide
 
+-- ============================================================================
+-- 7. Wave-8 SQ-Space Break-Even Cutoff & Zero-Frame Sibcall Laws
+-- ============================================================================
+
+/-- Scalar per-element step cost alias matching Wave-8 `VacuumCost` naming. -/
+def VacuumCost.cScalarStep (vc : VacuumCost) : Nat := vc.c0d_scalar
+
+/-- One `vecW`-wide SIMD iteration cost alias matching Wave-8 `VacuumCost` naming. -/
+def VacuumCost.cVecStep (vc : VacuumCost) : Nat := vc.c_vec_step
+
+/-- Exact SQ-space break-even cutoff in elements:
+    Takes explicit `cCall : Nat` (taken cold-FFI + epilogue cost, decoupled from
+    `vc.c_guard_tax` which is the 0D short-path not-taken branch tax).
+    When per-`vecW` savings `delta := vc.cScalarStep * vecW - vc.cVecStep > 0`,
+    returns `max(unroll * vecW, ceil((cCall * vecW) / delta))` using exact
+    Nat ceiling division `((cCall * vecW) + delta - 1) / delta`.
+    Returns `0` sentinel when `delta = 0` (non-positive SIMD savings). -/
+def hybridCutoffElems (vc : VacuumCost) (cCall unroll vecW : Nat) : Nat :=
+  if vc.cScalarStep * vecW > vc.cVecStep then
+    let delta := vc.cScalarStep * vecW - vc.cVecStep
+    let ceilBreakEven := ((cCall * vecW) + delta - 1) / delta
+    Nat.max (unroll * vecW) ceilBreakEven
+  else
+    0
+
+/-- Positive Soundness (`hybrid_cutoff_breakeven_sound`):
+    For any `n >= hybridCutoffElems vc cCall unroll vecW` (with positive per-vector
+    savings `vc.cVecStep < vc.cScalarStep * vecW`, `unroll >= 1`, `vecW >= 1`):
+    (a) `n >= unroll * vecW` (at least one full unrolled SIMD iteration, never
+        entering FFI only for a scalar tail like Qdrant `f32` `d = 8`), and
+    (b) `n * vc.cVecStep + cCall * vecW <= n * (vc.cScalarStep * vecW)`
+        (vectorized FFI path strictly beats or equals scalar baseline cost). -/
+theorem hybrid_cutoff_breakeven_sound (vc : VacuumCost) (cCall unroll vecW n : Nat)
+    (hsave : vc.cVecStep < vc.cScalarStep * vecW)
+    (hunroll : 1 <= unroll) (hvecW : 1 <= vecW)
+    (hn : hybridCutoffElems vc cCall unroll vecW <= n) :
+    unroll * vecW <= n /\
+    n * vc.cVecStep + cCall * vecW <= n * (vc.cScalarStep * vecW) := by
+  have _ : 1 <= unroll := hunroll
+  have _ : 1 <= vecW := hvecW
+  have hgt : vc.cScalarStep * vecW > vc.cVecStep := hsave
+  unfold hybridCutoffElems at hn
+  simp only [hgt, reduceIte] at hn
+  have hmax := Nat.max_le.mp hn
+  refine And.intro hmax.1 ?_
+  let delta := vc.cScalarStep * vecW - vc.cVecStep
+  have hdelta_pos : 0 < delta := Nat.sub_pos_of_lt hsave
+  let num := (cCall * vecW) + delta - 1
+  have hdiv : delta * (num / delta) + num % delta = num := Nat.div_add_mod num delta
+  have hmod : num % delta < delta := Nat.mod_lt num hdelta_pos
+  have hmul : delta * (num / delta) <= delta * n := Nat.mul_le_mul_left delta hmax.2
+  have hcall_le : cCall * vecW <= n * delta := by
+    have hcomm : delta * n = n * delta := Nat.mul_comm delta n
+    have hnum_eq : cCall * vecW + delta = num + 1 := by
+      dsimp only [num]
+      omega
+    omega
+  have hsplit : n * (vc.cScalarStep * vecW) = n * vc.cVecStep + n * delta := by
+    have hadd : vc.cVecStep + delta = vc.cScalarStep * vecW := Nat.add_sub_of_le (Nat.le_of_lt hsave)
+    calc
+      n * (vc.cScalarStep * vecW) = n * (vc.cVecStep + delta) := by rw [hadd]
+      _ = n * vc.cVecStep + n * delta := Nat.mul_add n vc.cVecStep delta
+  rw [hsplit]
+  exact Nat.add_le_add_left hcall_le (n * vc.cVecStep)
+
+/-- Negative Knockout 3 (`hybrid_cutoff_below_fails_breakeven`):
+    Exhibits both empirical Wave-8 failure modes when `n = vecW < hybridCutoffElems`
+    while keeping `vc.c_guard_tax = 1` (not-taken 0D branch tax) distinct from `cCall`:
+    1) Qdrant `f32` `d = 8` (`unroll = 4`, `vecW = 8`, `cCall = 200`): `8 < 32 = hybridCutoffElems`,
+       violating `n >= unroll * vecW` (would enter FFI only for a scalar tail);
+    2) Widening `u8 -> i32` `d = 32` (`unroll = 1`, `vecW = 32`, `cCall = 4000`):
+       `32 < 36 = hybridCutoffElems`, strictly violating the vectorized cost bound
+       `n * cVecStep + cCall * vecW <= n * (cScalarStep * vecW)`. -/
+theorem hybrid_cutoff_below_fails_breakeven :
+    let vc_f32 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    let vc_u8 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    (8 < hybridCutoffElems vc_f32 200 4 8 /\ Not (4 * 8 <= 8)) /\
+    (32 < hybridCutoffElems vc_u8 4000 1 32 /\
+      32 * (vc_u8.cScalarStep * 32) < 32 * vc_u8.cVecStep + 4000 * 32) := by
+  decide
+
+/-- Monotonicity (`hybrid_cutoff_monotone_call_and_unroll`):
+    Increasing `cCall` or `unroll` (with fixed per-element scalar and vector
+    step costs) never decreases `hybridCutoffElems`. -/
+theorem hybrid_cutoff_monotone_call_and_unroll
+    (vc1 vc2 : VacuumCost) (cCall1 cCall2 unroll1 unroll2 vecW : Nat)
+    (hscalar : vc1.cScalarStep = vc2.cScalarStep)
+    (hvec : vc1.cVecStep = vc2.cVecStep)
+    (hcall : cCall1 <= cCall2)
+    (hunroll : unroll1 <= unroll2) :
+    hybridCutoffElems vc1 cCall1 unroll1 vecW <= hybridCutoffElems vc2 cCall2 unroll2 vecW := by
+  unfold hybridCutoffElems
+  rw [<- hscalar, <- hvec]
+  by_cases hgt : vc1.cScalarStep * vecW > vc1.cVecStep
+  . simp only [hgt, reduceIte]
+    have hunroll_mul : unroll1 * vecW <= unroll2 * vecW := Nat.mul_le_mul_right vecW hunroll
+    have hcall_mul : cCall1 * vecW <= cCall2 * vecW := Nat.mul_le_mul_right vecW hcall
+    let delta := vc1.cScalarStep * vecW - vc1.cVecStep
+    have hnum : cCall1 * vecW + delta - 1 <= cCall2 * vecW + delta - 1 := by omega
+    have hdiv : (cCall1 * vecW + delta - 1) / delta <=
+        (cCall2 * vecW + delta - 1) / delta := Nat.div_le_div_right hnum
+    exact Nat.max_le.mpr
+      (And.intro
+        (Nat.le_trans hunroll_mul (Nat.le_max_left _ _))
+        (Nat.le_trans hdiv (Nat.le_max_right _ _)))
+  . simp only [hgt, reduceIte]
+    exact Nat.le_refl 0
+
+/-- Abstract caller-side post-call normalization state around an FFI tail target. -/
+structure SibcallSite where
+  liveRegsAcrossCall : Nat
+  postCallOps : Nat
+  deriving DecidableEq, Repr
+
+/-- Zero-frame `jmp` sibcall predicate: requires zero caller live registers
+    across the call and zero post-call normalization ops in the caller. -/
+def isZeroFrameSibcall (s : SibcallSite) : Bool :=
+  decide (s.liveRegsAcrossCall = 0) && decide (s.postCallOps = 0)
+
+/-- Hoisting verified post-call normalization into the callee eliminates
+    caller-side post-call live registers and post-call operations. -/
+def hoistPostNorm (s : SibcallSite) (hoisted : Bool) : SibcallSite :=
+  if hoisted then { liveRegsAcrossCall := 0, postCallOps := 0 } else s
+
+/-- Zero-Frame Sibcall Composition Law (`sibcall_post_free_preserves_leaf`):
+    1) When callee postcondition guarantees `ret <= len`, caller `min(ret, len) = ret`;
+    2) When callee postcondition guarantees `ret in {0, 1}`, `(ret &&& 1) = ret`;
+    3) Hoisting post-call normalization eliminates `>= 1` caller live registers
+       down to `0`, turning a frame-allocating call into a zero-frame sibcall. -/
+theorem sibcall_post_free_preserves_leaf (s : SibcallSite)
+    (hlive : 1 <= s.liveRegsAcrossCall) (hops : 1 <= s.postCallOps) :
+    (forall ret len : Nat, ret <= len -> Nat.min ret len = ret) /\
+    (forall ret : BitVec 64, (ret = 0#64 \/ ret = 1#64) -> (ret &&& 1#64) = ret) /\
+    (isZeroFrameSibcall s = false /\
+      (hoistPostNorm s true).liveRegsAcrossCall = 0 /\
+      isZeroFrameSibcall (hoistPostNorm s true) = true) := by
+  have _ : 1 <= s.postCallOps := hops
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro ret len hle
+    exact Nat.min_eq_left hle
+  . intro ret h01
+    cases h01 with
+    | inl h0 => subst h0; decide
+    | inr h1 => subst h1; decide
+  . refine And.intro ?_ (And.intro rfl rfl)
+    unfold isZeroFrameSibcall
+    have hnz : Not (s.liveRegsAcrossCall = 0) := by omega
+    simp [hnz]
+
+/-- Negative Knockout 4 (`knockout_sibcall_blocked_by_post_work`):
+    If post-call normalization (`min(ret, len)` or `ret & 1`) remains unhoisted
+    in the caller (`liveRegsAcrossCall = 1, postCallOps = 1`), zero-frame sibcall
+    is blocked (`isZeroFrameSibcall = false` and `>= 1` live register remains). -/
+theorem knockout_sibcall_blocked_by_post_work :
+    let s : SibcallSite := { liveRegsAcrossCall := 1, postCallOps := 1 }
+    isZeroFrameSibcall (hoistPostNorm s false) = false /\
+    1 <= (hoistPostNorm s false).liveRegsAcrossCall := by
+  decide
+
 end ZeroPhiMasterSpec

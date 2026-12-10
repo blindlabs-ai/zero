@@ -654,7 +654,7 @@ pub fn xor_popcnt_u64(a: &[u64], b: &[u64]) -> usize {
     )
     .expect("build_bridge_spec f32");
     let orig_f32 = &tree_lib.files[df_f32.file_idx].source[df_f32.body_start..df_f32.body_end];
-    assert!(emit_hybrid_body(Some("__zw_bridge"), 0, &spec_f32, orig_f32).is_some());
+    assert!(emit_hybrid_body(Some("__zw_bridge"), 0, &spec_f32, orig_f32, true).is_some());
 }
 
 #[test]

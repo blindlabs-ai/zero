@@ -30,7 +30,7 @@ use crate::cli::archive::whole_module::{
     WholeModuleArchiveConfig, is_spill_err, prepare_whole_module_fn,
 };
 use crate::cli::archive::{EmitArchiveConfig, emit_unix_ar_archive, verify_unix_ar_archive};
-use crate::cli::offload_tier::{compile_and_classify_native_elf, is_0d_vacuum_admissible};
+use crate::cli::offload_tier::compile_and_classify_native_elf;
 use crate::fe::mir_bridge::parse_mir_crate_text;
 use crate::ir::util::sha256_hex;
 use crate::ir::{Function, ProofTier, RvsdgModule};
@@ -54,6 +54,8 @@ struct CompiledKernel {
     tcb_check_ns: u64,
     byte_tv_domain: String,
     witness_z3_ms: Option<u64>,
+    allow_inline_wrap: bool,
+    mask_cutoff: bool,
     spec: BridgeFnSpec,
 }
 
@@ -262,19 +264,11 @@ fn compile_one_kernel(
         }
         return Ok(None);
     }
-    if !wrap_all {
-        let short_fn = df.fn_name.rsplit("::").next().unwrap_or(&df.fn_name);
-        let is_inl = bridge_emit::fn_has_inline_attr(
-            &tree.files[df.file_idx].source,
-            df.body_start,
-            short_fn,
-        );
-        if !is_0d_vacuum_admissible(work_fn, &bundle.lowered, is_inl) {
-            if profit::trace_enabled() {
-                eprintln!("zero-wrap: vacuum_skip {}", df.qualified_mir_name);
-            }
-            return Ok(None);
+    if !wrap_all && !bridge_emit::is_fn_0d_vacuum_admissible(df, work_fn, &bundle.lowered) {
+        if profit::trace_enabled() {
+            eprintln!("zero-wrap: vacuum_skip {}", df.qualified_mir_name);
         }
+        return Ok(None);
     }
     let witness_z3_ms = {
         let _tv_guard = acquire_tv_lock(out_dir);
@@ -297,6 +291,8 @@ fn compile_one_kernel(
         &actual_sym,
         factored.as_ref().map(|f| f.epilogue),
     )?;
+    let allow_inline_wrap = bridge_emit::ir_allows_inline_wrap(work_fn, &bundle.lowered);
+    let mask_cutoff = bridge_emit::ir_is_byte_hw_popcnt(work_fn, &bundle.lowered);
     Ok(Some(CompiledKernel {
         df_idx,
         symbol_name: actual_sym,
@@ -305,6 +301,8 @@ fn compile_one_kernel(
         tcb_check_ns: bundle.tcb_check_ns,
         byte_tv_domain: bundle.proof.trust_boundary.byte_tv_domain.clone(),
         witness_z3_ms,
+        allow_inline_wrap,
+        mask_cutoff,
         spec,
     }))
 }
@@ -475,24 +473,31 @@ fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
         .enumerate()
         .map(|(idx, k)| {
             let df = &tree.fns[k.df_idx];
-            let orig_body = &tree.files[df.file_idx].source[df.body_start..df.body_end];
+            let file_src = &tree.files[df.file_idx].source;
+            let orig_body = &file_src[df.body_start..df.body_end];
             let orig_nl = orig_body.bytes().filter(|&b| b == b'\n').count();
             let bridge_opt = forbid_unsafe.then_some(bridge_crate.as_str());
-            let (body, preserve_param_mut) =
-                if let Some(hybrid) = emit_hybrid_body(bridge_opt, idx, &k.spec, orig_body) {
-                    (hybrid, true)
-                } else if forbid_unsafe {
-                    (
-                        emit_safe_bridge_body(&bridge_crate, idx, &k.spec, orig_nl),
-                        false,
-                    )
-                } else {
-                    (emit_inline_unsafe_body(&k.spec, orig_nl), false)
-                };
+            let inline_ok =
+                bridge_emit::should_inject_inline(df, file_src, orig_body, k.allow_inline_wrap);
+            let mask_cutoff = !inline_ok && k.mask_cutoff;
+            let (body, preserve_param_mut, inject_inline) = if let Some(hybrid) =
+                emit_hybrid_body(bridge_opt, idx, &k.spec, orig_body, mask_cutoff)
+            {
+                (hybrid, true, inline_ok)
+            } else if forbid_unsafe {
+                (
+                    emit_safe_bridge_body(&bridge_crate, idx, &k.spec, orig_nl),
+                    false,
+                    false,
+                )
+            } else {
+                (emit_inline_unsafe_body(&k.spec, orig_nl), false, false)
+            };
             BodySplice {
                 fn_idx: k.df_idx,
                 replacement_body: body,
                 preserve_param_mut,
+                inject_inline,
             }
         })
         .collect();

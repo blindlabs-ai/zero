@@ -26,6 +26,13 @@ pub struct DiscoveredFn {
     pub params: Vec<DiscoveredParam>,
     pub ret_ty: String,
     pub eligible: bool,
+    pub is_pub: bool,
+    pub has_any_pub: bool,
+    pub has_inline_attr: bool,
+    pub has_inline_never_attr: bool,
+    pub is_extern_abi: bool,
+    pub has_no_mangle_or_export: bool,
+    pub item_insert_pos: usize,
     pub impl_self_ty: Option<String>,
     pub impl_line_range: Option<(usize, usize)>,
 }
@@ -125,13 +132,20 @@ impl DiscoverState {
             0usize,
             None::<super::impl_scan::ImplContext>,
         );
-        let (mut attrs, mut quals, mut vis_st, mut i) =
-            (ItemAttrs::default(), [false; 4], None::<usize>, 0usize);
-        let reset = |a: &mut ItemAttrs, q: &mut [bool; 4], v: &mut Option<usize>| {
-            *a = ItemAttrs::default();
-            *q = [false; 4];
-            *v = None;
-        };
+        let (mut attrs, mut quals, mut vis_st, mut vis_pub, mut i) = (
+            ItemAttrs::default(),
+            [false; 4],
+            None::<usize>,
+            [false; 2],
+            0usize,
+        );
+        let reset =
+            |a: &mut ItemAttrs, q: &mut [bool; 4], v: &mut Option<usize>, p: &mut [bool; 2]| {
+                *a = ItemAttrs::default();
+                *q = [false; 4];
+                *v = None;
+                *p = [false; 2];
+            };
 
         while i < toks.len() {
             let t = &toks[i];
@@ -194,7 +208,7 @@ impl DiscoverState {
                     }
                     None => {}
                 }
-                reset(&mut attrs, &mut quals, &mut vis_st);
+                reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 i += 1;
                 continue;
             }
@@ -202,7 +216,7 @@ impl DiscoverState {
                 if t.kind == TokKind::Punct(b'{') {
                     skip = 1;
                 }
-                reset(&mut attrs, &mut quals, &mut vis_st);
+                reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 i += 1;
                 continue;
             }
@@ -222,7 +236,7 @@ impl DiscoverState {
                 })
             {
                 i = find_match(toks, i + 2, delim.0, delim.1) + 1;
-                reset(&mut attrs, &mut quals, &mut vis_st);
+                reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 continue;
             }
             let kw = txt(src, t);
@@ -231,12 +245,14 @@ impl DiscoverState {
             }
             match kw {
                 "pub" => {
+                    vis_pub[1] = true;
                     i = if toks
                         .get(i + 1)
                         .is_some_and(|x| x.kind == TokKind::Punct(b'('))
                     {
                         find_match(toks, i + 1, b'(', b')') + 1
                     } else {
+                        vis_pub[0] = true;
                         i + 1
                     }
                 }
@@ -260,7 +276,7 @@ impl DiscoverState {
                     }
                     if toks.get(i).is_some_and(|x| x.kind == TokKind::Punct(b'{')) {
                         skip = 1;
-                        reset(&mut attrs, &mut quals, &mut vis_st);
+                        reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                         i += 1;
                     }
                 }
@@ -274,7 +290,7 @@ impl DiscoverState {
                         sstack.push(ScopeFrame::Impl(cur_impl.take()));
                         cur_impl = Some(hdr);
                         i = lbrace + 1;
-                        reset(&mut attrs, &mut quals, &mut vis_st);
+                        reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                         continue;
                     }
                     while i < toks.len()
@@ -286,7 +302,7 @@ impl DiscoverState {
                         skip = 1;
                     }
                     i += 1;
-                    reset(&mut attrs, &mut quals, &mut vis_st);
+                    reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 }
                 "macro_rules" => {
                     if toks
@@ -311,7 +327,7 @@ impl DiscoverState {
                         }
                         i += 1;
                     }
-                    reset(&mut attrs, &mut quals, &mut vis_st);
+                    reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 }
                 "trait" | "struct" | "enum" | "union" => {
                     while i < toks.len()
@@ -323,7 +339,7 @@ impl DiscoverState {
                         skip = 1;
                     }
                     i += 1;
-                    reset(&mut attrs, &mut quals, &mut vis_st);
+                    reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 }
                 "mod" if toks.get(i + 1).is_some_and(|x| x.kind == TokKind::Ident) => {
                     let mname = txt(src, &toks[i + 1]).to_owned();
@@ -386,7 +402,7 @@ impl DiscoverState {
                     } else {
                         i = after;
                     }
-                    reset(&mut attrs, &mut quals, &mut vis_st);
+                    reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 }
                 "fn" if toks.get(i + 1).is_some_and(|x| x.kind == TokKind::Ident) => {
                     let (next_i, df_opt) = super::impl_scan::parse_fn_item(
@@ -394,16 +410,18 @@ impl DiscoverState {
                         src,
                         toks,
                         i,
+                        vis_st.unwrap_or(t.start),
                         &mstack,
                         cur_impl.as_ref(),
                         &attrs,
                         &quals,
+                        vis_pub,
                     );
                     if let Some(df) = df_opt {
                         self.tree.fns.push(df);
                     }
                     i = next_i;
-                    reset(&mut attrs, &mut quals, &mut vis_st);
+                    reset(&mut attrs, &mut quals, &mut vis_st, &mut vis_pub);
                 }
                 _ => i += 1,
             }

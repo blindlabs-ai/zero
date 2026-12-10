@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::asm::LoweredFunction;
+use crate::asm::{LoweredFunction, LoweredOp};
 use crate::ir::{BufAccess, ElemTy, Function};
 use crate::monoid::{
     CanonVecAlgebraKind, MonoidEpilogueOp, MonoidVecKind, classify_monoid_theta_raw,
@@ -16,6 +16,7 @@ use crate::monoid::{
 use crate::opt::monoid_vec::normalize_monoid_theta_ir;
 
 use super::bridge::BridgeFnSpec;
+use super::discover::DiscoveredFn;
 use super::lex::{TokKind, tokenize_rust, txt};
 use super::type_alias::strip_ws;
 
@@ -62,7 +63,7 @@ pub fn build_hybrid_guard(
     lf: &LoweredFunction,
     buf_outer_expr: &[String],
 ) -> Option<(String, usize)> {
-    build_hybrid_guards(func, func, lf, buf_outer_expr, "").0
+    build_hybrid_guards(func, func, lf, buf_outer_expr, "", false).0
 }
 
 /// Returns `true` when the `fn` item ending at `body_start` carries `#[inline]` or `#[inline(always)]`.
@@ -190,29 +191,14 @@ pub fn build_hybrid_guards(
     lf: &LoweredFunction,
     buf_outer_expr: &[String],
     rust_ret_ty: &str,
+    has_post_epilogue: bool,
 ) -> (Option<(String, usize)>, bool) {
-    let elem_bytes = if let Some(pi) = lf.packed_info {
-        let out_bytes = usize::from(pi.class.lane_bits() / 8).max(1);
-        let min_in_bytes = func
-            .bufs
-            .iter()
-            .filter(|b| b.known_len().is_none() && !matches!(b.access, BufAccess::MutNoAlias))
-            .map(|b| usize::from(b.elem_ty.bytes()).max(1))
-            .min()
-            .unwrap_or(out_bytes);
-        out_bytes.min(min_in_bytes)
-    } else if crate::cli::offload_tier::has_theta_hw_popcnt(lf)
-        || crate::cli::offload_tier::has_theta_avx2_fma(lf)
+    if lf.packed_info.is_none()
+        && !crate::cli::offload_tier::has_theta_hw_popcnt(lf)
+        && !crate::cli::offload_tier::has_theta_avx2_fma(lf)
     {
-        let has_byte_in = func.bufs.iter().any(|b| {
-            b.known_len().is_none()
-                && !matches!(b.access, BufAccess::MutNoAlias)
-                && matches!(b.elem_ty, ElemTy::U8 | ElemTy::I8)
-        });
-        if has_byte_in { 1 } else { 4 }
-    } else {
         return (None, false);
-    };
+    }
     let dyn_lens: Vec<String> = func
         .bufs
         .iter()
@@ -226,9 +212,12 @@ pub fn build_hybrid_guards(
         [a, b] => format!("{a}.min({b})"),
         _ => return (None, false),
     };
-    let vec_width = (32 / elem_bytes).max(1);
+    let cutoff = crate::cli::offload_tier::compute_hybrid_cutoff_elems(func, lf, has_post_epilogue);
+    if cutoff == 0 {
+        return (None, false);
+    }
     let bound_ret = strip_ws(rust_ret_ty) == "usize" && is_first_match_byte_scan(func, opt_func);
-    (Some((guard_lhs, vec_width)), bound_ret)
+    (Some((guard_lhs, cutoff)), bound_ret)
 }
 
 /// Returns `true` when `inner` begins with a Rust `#![...]` inner attribute
@@ -246,6 +235,121 @@ fn starts_with_inner_attr(mut s: &str) -> bool {
     }
 }
 
+/// Returns `true` when IR is a single-slice non-reduction kernel safe for `#[inline]`.
+#[must_use]
+pub fn ir_allows_inline_wrap(func: &Function, lf: &LoweredFunction) -> bool {
+    if func.bufs.len() != 1
+        || crate::cli::offload_tier::has_theta_hw_popcnt(lf)
+        || crate::cli::offload_tier::has_theta_avx2_fma(lf)
+    {
+        return false;
+    }
+    !lf.blocks.iter().any(|b| {
+        b.instrs
+            .iter()
+            .any(|i| matches!(i.op, LoweredOp::SimdHReduceSum { .. }))
+    })
+}
+
+/// Returns `true` when IR is a multi-slice hardware `popcnt` kernel over `u8` inputs.
+#[must_use]
+pub fn ir_is_byte_hw_popcnt(func: &Function, lf: &LoweredFunction) -> bool {
+    crate::cli::offload_tier::has_theta_hw_popcnt(lf)
+        && func.bufs.iter().filter(|b| b.known_len().is_none()).count() >= 2
+        && (func.bufs.iter().any(|b| b.elem_ty == ElemTy::U8)
+            || lf.buf_elems.iter().any(|t| *t == ElemTy::U8))
+}
+
+fn orig_body_refs_file_static(file_src: &str, orig_body: &str) -> bool {
+    let ftoks = tokenize_rust(file_src);
+    let mut statics = Vec::new();
+    for i in 0..ftoks.len() {
+        if ftoks[i].kind != TokKind::Ident || txt(file_src, &ftoks[i]) != "static" {
+            continue;
+        }
+        let mut ni = i + 1;
+        if ftoks
+            .get(ni)
+            .is_some_and(|t| t.kind == TokKind::Ident && txt(file_src, t) == "mut")
+        {
+            ni += 1;
+        }
+        if let Some(nt) = ftoks.get(ni)
+            && nt.kind == TokKind::Ident
+            && ftoks
+                .get(ni + 1)
+                .is_some_and(|t| t.kind == TokKind::Punct(b':'))
+        {
+            statics.push(txt(file_src, nt));
+        }
+    }
+    if statics.is_empty() {
+        return false;
+    }
+    tokenize_rust(orig_body)
+        .iter()
+        .any(|t| t.kind == TokKind::Ident && statics.contains(&txt(orig_body, t)))
+}
+
+/// Returns `true` when splicing `#[inline]` onto a short-path hybrid wrapper is ABI-safe
+/// and restricted to `pub` single-slice non-reduction leaf predicates (`<= 256` B)
+/// that do not reference file-declared `static` items.
+#[must_use]
+pub fn should_inject_inline(
+    df: &DiscoveredFn,
+    file_src: &str,
+    orig_body: &str,
+    ir_allows: bool,
+) -> bool {
+    df.is_pub
+        && ir_allows
+        && !df.has_inline_attr
+        && !df.has_inline_never_attr
+        && !df.is_extern_abi
+        && !df.has_no_mangle_or_export
+        && orig_body.len() <= 256
+        && !orig_body_refs_file_static(file_src, orig_body)
+}
+
+/// Returns `true` when `df`/`func` passes the 0D vacuum admissibility gate, rejecting
+/// private `#[inline(never)]` helpers and private non-`#[inline]` 2-register `ZeroRetPair`
+/// helpers with 1-2 dynamic slice arguments.
+#[must_use]
+pub fn is_fn_0d_vacuum_admissible(
+    df: &DiscoveredFn,
+    func: &Function,
+    lowered: &LoweredFunction,
+) -> bool {
+    let dyn_bufs = func.bufs.iter().filter(|b| b.known_len().is_none()).count();
+    let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    if matches!(dyn_bufs, 1 | 2)
+        && ((!df.is_pub && df.has_inline_never_attr)
+            || (!df.has_any_pub && !df.has_inline_attr && non_mem_rets >= 2))
+    {
+        return false;
+    }
+    crate::cli::offload_tier::is_0d_vacuum_admissible(func, lowered, df.has_inline_attr)
+}
+
+fn inner_guard_len_expr(spec: &BridgeFnSpec, cond_lhs: &str) -> String {
+    for (bp, outer) in &spec.inline_binds {
+        if let Some(rest) = cond_lhs.strip_prefix(outer.as_str()) {
+            return format!("{bp}{rest}");
+        }
+    }
+    cond_lhs.to_owned()
+}
+
+fn wrap_bound_ret_expr(spec: &BridgeFnSpec) -> String {
+    if spec.bound_ret_by_guard_len
+        && let Some((cond_lhs, _)) = &spec.hybrid_guard
+    {
+        let inner_len = inner_guard_len_expr(spec, cond_lhs);
+        return format!("({}).min({inner_len})", spec.ret_expr);
+    }
+    spec.ret_expr.clone()
+}
+
 /// Emits a line-preserving minimal hybrid `>= vec_width` body with direct guarded FFI/bridge
 /// dispatch so short inputs inline the original body directly without a double-call thunk.
 #[must_use]
@@ -254,6 +358,7 @@ pub fn emit_hybrid_body(
     idx: usize,
     spec: &BridgeFnSpec,
     orig_body: &str,
+    mask_cutoff: bool,
 ) -> Option<String> {
     let (cond_lhs, vec_width) = spec.hybrid_guard.as_ref()?;
     let orig_inner = orig_body
@@ -262,14 +367,9 @@ pub fn emit_hybrid_body(
     if starts_with_inner_attr(orig_inner) {
         return None;
     }
-    let min_suffix = if spec.bound_ret_by_guard_len {
-        format!(".min({cond_lhs})")
-    } else {
-        String::new()
-    };
     let fast_expr = if let Some(bc) = bridge_crate {
         format!(
-            "extern crate {bc} as __zw; __zw::call_{idx}({args}){min_suffix}",
+            "extern crate {bc} as __zw; __zw::call_{idx}({args})",
             args = spec.hybrid_call_args,
         )
     } else {
@@ -279,16 +379,24 @@ pub fn emit_hybrid_body(
         } else {
             format!(" -> {}", spec.rust_ret_ty)
         };
+        let inner_expr = wrap_bound_ret_expr(spec);
         format!(
-            "#[cold] #[inline(never)] fn __zw_fast({params}){ret} {{ {pair}unsafe extern \"C\" {{ {decl} }} {expr} }} __zw_fast({args}){min_suffix}",
+            "#[cold] #[inline(never)] fn __zw_fast({params}){ret} {{ {pair}unsafe extern \"C\" {{ {decl} }} {inner_expr} }} __zw_fast({args})",
             params = spec.bridge_params,
             decl = spec.extern_decl,
-            expr = spec.ret_expr,
             args = spec.hybrid_call_args,
         )
     };
+    let cond = if mask_cutoff
+        && let Some((a, b_rest)) = cond_lhs.split_once(".min(")
+        && let Some(b) = b_rest.strip_suffix(')')
+    {
+        format!("({a} >= {vec_width}) & ({b} >= {vec_width})")
+    } else {
+        format!("{cond_lhs} >= {vec_width}")
+    };
     Some(format!(
-        "{{ if {cond_lhs} >= {vec_width} {{ return {{ {fast_expr} }}; }} {orig_inner} }}"
+        "{{ if {cond} {{ return {{ {fast_expr} }}; }} {orig_inner} }}"
     ))
 }
 
@@ -323,11 +431,11 @@ pub fn bridge_rlib_source(specs: &[&BridgeFnSpec]) -> String {
         } else {
             "#[inline]\n"
         };
+        let expr = wrap_bound_ret_expr(s);
         let _ = writeln!(
             fns,
             "{attrs}pub fn call_{idx}({params}){ret} {{\n    {expr}\n}}",
             params = s.bridge_params,
-            expr = s.ret_expr
         );
     }
     let _ = writeln!(src, "unsafe extern \"C\" {{\n{ext}}}\n{fns}");

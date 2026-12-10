@@ -1208,6 +1208,103 @@ pub struct LoweredFunction {
     pub has_theta: bool,
 }
 
+impl LoweredFunction {
+    /// Infers exact emitted `(unroll, vec_w)` loop geometry directly from `blocks`,
+    /// `packed_info`, and `func` buffer element types (zero crate/fn hardcoding).
+    #[must_use]
+    pub fn emitted_unroll_geometry(&self, func: &Function) -> (u64, u64) {
+        let mut best_fma: Option<(u64, u64)> = None;
+        let mut best_widen: Option<(u64, u64)> = None;
+        let mut best_popcnt: Option<(u64, u64)> = None;
+        for blk in &self.blocks {
+            let is_self_loop = blk.instrs.iter().any(|i| {
+                matches!(
+                    i.op,
+                    LoweredOp::CmpBranch { target_block, .. } if target_block == blk.id
+                )
+            });
+            if !is_self_loop {
+                continue;
+            }
+            let (mut fma_ops, mut fma_lanes, mut widen_lanes) = (0u64, 0u64, 0u64);
+            let (mut popcnt_ops, mut max_iv_step) = (0u64, 0u64);
+            for instr in &blk.instrs {
+                match instr.op {
+                    LoweredOp::Fma { .. } if instr.class.is_vec() => {
+                        fma_ops += 1;
+                        fma_lanes = fma_lanes.max(u64::from(instr.class.lanes()));
+                    }
+                    LoweredOp::LoadExtend {
+                        idx: Some(_),
+                        lanes,
+                        ..
+                    } if lanes >= 8 => {
+                        widen_lanes = widen_lanes.max(u64::from(lanes));
+                    }
+                    LoweredOp::Unary {
+                        op: UnaryKind::Popcnt,
+                        elem_ty: ElemTy::U64,
+                        ..
+                    } => popcnt_ops += 1,
+                    LoweredOp::Alu {
+                        kind: AluKind::Add,
+                        rhs: MachineOperand::Imm(step),
+                        ..
+                    } if instr.class == SelectedClass::Scalar64 && step > 0 => {
+                        max_iv_step = max_iv_step.max(step as u64);
+                    }
+                    _ => {}
+                }
+            }
+            if fma_ops > 0 && fma_lanes > 0 {
+                let cand = (fma_ops, fma_lanes);
+                if best_fma.is_none_or(|b| cand.0 * cand.1 > b.0 * b.1) {
+                    best_fma = Some(cand);
+                }
+            }
+            if widen_lanes > 0 {
+                let unroll = (max_iv_step / widen_lanes).max(1);
+                let cand = (unroll, widen_lanes);
+                if best_widen.is_none_or(|b| cand.0 * cand.1 > b.0 * b.1) {
+                    best_widen = Some(cand);
+                }
+            }
+            if popcnt_ops >= 2 {
+                let has_byte_in = func
+                    .bufs
+                    .iter()
+                    .any(|b| matches!(b.elem_ty, ElemTy::U8 | ElemTy::I8))
+                    || self
+                        .buf_elems
+                        .iter()
+                        .any(|t| matches!(t, ElemTy::U8 | ElemTy::I8));
+                let cand = if has_byte_in {
+                    (popcnt_ops, 8)
+                } else {
+                    (2, popcnt_ops.max(4))
+                };
+                if best_popcnt.is_none_or(|b| cand.0 * cand.1 > b.0 * b.1) {
+                    best_popcnt = Some(cand);
+                }
+            }
+        }
+        if let Some(geom) = best_fma.or(best_widen).or(best_popcnt) {
+            return geom;
+        }
+        if let Some(pi) = self.packed_info {
+            return (1, u64::from(pi.lanes.max(1)));
+        }
+        (1, 0)
+    }
+
+    /// Returns the minimum emitted vector-loop stride `unroll * vec_w` in elements.
+    #[must_use]
+    pub fn vec_unroll_elems(&self, func: &Function) -> u16 {
+        let (unroll, vec_w) = self.emitted_unroll_geometry(func);
+        u16::try_from(unroll.saturating_mul(vec_w)).unwrap_or(u16::MAX)
+    }
+}
+
 #[must_use]
 pub fn node_domain(
     func: &Function,

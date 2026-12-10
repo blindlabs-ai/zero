@@ -17,7 +17,7 @@ use zero::tcb::sha256_hex;
 
 /// Exact SHA-256 hex digest of `lean/ZeroPhiMasterSpec.lean`.
 pub const LEAN_PHI_MASTER_SPEC_SHA256: &str =
-    "e602ec7909442085838c13fbaa0ab4788e6617ef3db5a0728aac1cfac485556f";
+    "72b2e3a74ba5e734f4e4bb0ddca09ec40fd441985f650230bfc7d8dcdd8da0bf";
 
 /// Parametric Platonic 0D-to-1D Functor mirroring `ZeroPhiMasterSpec.PhiFunctor0D`.
 struct PhiFunctor0D<In, M, Out, FMap, FOp, FProj> {

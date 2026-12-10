@@ -8,7 +8,7 @@ use crate::tv::smt2::{
     TvError, arr_select, arr_store, bv_abs, bv_cmp_u64, bv_i64, bv_lzcnt64, bv_popcnt64, bv_smax,
     bv_smin, bv_tzcnt64, bv_u64, bv_umax, bv_umin, bvadd, bvand, bvashr, bveq, bvlshr, bvmul,
     bvneg, bvnot, bvor, bvsdiv, bvshl, bvsrem, bvsub, bvudiv, bvurem, bvxor, cast_bv64_to_elem_ty,
-    encode_barrett_64, extract, saturating_pack_bv, smt_ite,
+    encode_barrett_64, extract, saturating_pack_bv, smt_and, smt_ite,
 };
 
 use super::EncodeCtx;
@@ -417,7 +417,12 @@ pub(super) fn lookup_env(
 #[must_use]
 pub fn return_values_equal(src_expr: &str, tgt_expr: &str, ty: ElemTy) -> String {
     let bits = ty.bits();
-    if bits == 0 || bits >= 64 {
+    if ty == ElemTy::Bool {
+        smt_and(&[
+            bveq(&extract(0, 0, src_expr), &extract(0, 0, tgt_expr)),
+            bveq(&extract(7, 1, tgt_expr), "#b0000000"),
+        ])
+    } else if bits == 0 || bits >= 64 {
         bveq(src_expr, tgt_expr)
     } else {
         let hi = u16::from(bits - 1);

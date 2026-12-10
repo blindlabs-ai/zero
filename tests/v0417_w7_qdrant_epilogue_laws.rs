@@ -357,12 +357,13 @@ fn law1_epilogue_factoring_z3_and_nostd_bridge_parity() {
 
         let df = &tree.fns[df_idx];
         let orig_body = &tree.files[df.file_idx].source[df.body_start..df.body_end];
-        let body = emit_hybrid_body(Some(&bridge_crate), specs.len(), &spec, orig_body)
+        let body = emit_hybrid_body(Some(&bridge_crate), specs.len(), &spec, orig_body, true)
             .expect("hybrid body expected");
         splices.push(BodySplice {
             fn_idx: df_idx,
             replacement_body: body,
             preserve_param_mut: true,
+            inject_inline: false,
         });
         ar_objs.push((format!("{actual_sym}.o"), obj.elf_bytes.clone()));
         specs.push(spec);

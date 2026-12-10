@@ -155,6 +155,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
         hybrid_call_args: "s".to_owned(),
         hybrid_guard: Some(("s.len()".to_owned(), 32)),
         bound_ret_by_guard_len: false,
+        has_post_epilogue: true,
         pair_struct: Some("#[repr(C)] struct Pair(u64, u64);"),
         inline_binds: Vec::new(),
     };
@@ -163,6 +164,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
         0,
         &dummy_spec,
         "{\n    let mut i = 0usize;\n    None\n}",
+        false,
     )
     .expect("normal body yields hybrid");
     assert!(
@@ -188,6 +190,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
         0,
         &dummy_spec,
         "{\n    let mut i = 0usize;\n    None\n}",
+        false,
     )
     .expect("normal unsafe body yields hybrid");
     assert!(
@@ -204,6 +207,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
             0,
             &dummy_spec,
             "{ #![allow(unused_variables)] let x = 0; None }",
+            false,
         ),
         None,
         "leading #![...] inner attribute must fall back cleanly to unconditional splice"
@@ -214,6 +218,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
             0,
             &dummy_spec,
             "{\n    /* lead comment */\n    #![allow(unused_variables)]\n    None\n}",
+            false,
         ),
         None,
         "comment-preceded #![...] inner attribute must also fall back cleanly"
@@ -772,6 +777,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &fm_b.lowered,
         &["s".to_owned()],
         "usize",
+        false,
     );
     assert_eq!(fm_guard, Some(("s.len()".to_owned(), 32)));
     assert!(
@@ -787,6 +793,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &all_b.lowered,
         &["s".to_owned()],
         "bool",
+        false,
     );
     assert_eq!(all_guard, Some(("s.len()".to_owned(), 32)));
     assert!(!all_bound);
@@ -799,6 +806,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &bool_b.lowered,
         &["s".to_owned()],
         "bool",
+        false,
     );
     assert_eq!(bool_guard, Some(("s.len()".to_owned(), 32)));
     assert!(!bool_bound);
@@ -812,11 +820,12 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &nib_b.lowered,
         &["s".to_owned()],
         "usize",
+        false,
     );
     assert_eq!(nib_guard, Some(("s.len()".to_owned(), 32)));
     assert!(nib_bound);
 
-    // Packed u64 reduction uses element width (32 / 8 = 4 elements).
+    // Packed u64 reduction uses analytical VacuumCost cutoff (>= vec_w=4 elements).
     let sum_fn = get_fn("sum_u64");
     let (sum_b, _, _) = compile_and_classify_native_elf(sum_fn).expect("compile sum_u64");
     let (sum_guard, sum_bound) = build_hybrid_guards(
@@ -825,10 +834,17 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &sum_b.lowered,
         &["s".to_owned()],
         "usize",
+        false,
     );
+    let expected_sum_cutoff =
+        zero::cli::offload_tier::compute_hybrid_cutoff_elems(sum_fn, &sum_b.lowered, false);
+    assert!(expected_sum_cutoff >= 4);
     assert_eq!(
         sum_guard,
-        sum_b.lowered.packed_info.map(|_| ("s.len()".to_owned(), 4))
+        sum_b
+            .lowered
+            .packed_info
+            .map(|_| ("s.len()".to_owned(), expected_sum_cutoff))
     );
     assert!(!sum_bound);
 
@@ -841,6 +857,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &two_b.lowered,
         &["a".to_owned(), "b".to_owned()],
         "bool",
+        false,
     );
     assert_eq!(two_guard, Some(("a.len().min(b.len())".to_owned(), 32)));
     assert!(!two_bound);
@@ -854,6 +871,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &mut_b.lowered,
         &["dst".to_owned()],
         "()",
+        false,
     );
     assert_eq!(
         mut_guard,
@@ -873,6 +891,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         &fixed_b.lowered,
         &["src".to_owned(), "out".to_owned()],
         "()",
+        false,
     );
     assert_eq!((fixed_guard.clone(), fixed_bound), (None, false));
     assert_ne!(fixed_guard, fm_guard);
@@ -891,20 +910,21 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         hybrid_call_args: "s".to_owned(),
         hybrid_guard: Some(("s.len()".to_owned(), 32)),
         bound_ret_by_guard_len: true,
+        has_post_epilogue: false,
         pair_struct: None,
         inline_binds: Vec::new(),
     };
-    let safe_bound = emit_hybrid_body(Some("__zw_b"), 0, &bound_spec, "{ 0 }").unwrap();
+    let safe_bound = emit_hybrid_body(Some("__zw_b"), 0, &bound_spec, "{ 0 }", false).unwrap();
     assert_eq!(
         safe_bound,
-        "{ if s.len() >= 32 { return { extern crate __zw_b as __zw; __zw::call_0(s).min(s.len()) }; }  0  }"
+        "{ if s.len() >= 32 { return { extern crate __zw_b as __zw; __zw::call_0(s) }; }  0  }"
     );
-    let unsafe_bound = emit_hybrid_body(None, 0, &bound_spec, "{ 0 }").unwrap();
+    let unsafe_bound = emit_hybrid_body(None, 0, &bound_spec, "{ 0 }", false).unwrap();
     assert!(
         unsafe_bound
             .starts_with("{ if s.len() >= 32 { return { #[cold] #[inline(never)] fn __zw_fast")
     );
-    assert!(unsafe_bound.contains("__zw_fast(s).min(s.len()) }; }"));
+    assert!(unsafe_bound.contains(".min(s.len()) } __zw_fast(s) }; }"));
     for bad in ["wrapping_sub", "compiler_fence", "== 0"] {
         assert!(
             !safe_bound.contains(bad),
@@ -924,6 +944,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         0,
         &bool_spec,
         "{ s.iter().all(|&b| b <= 1) }",
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -931,7 +952,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         "{ if s.len() >= 32 { return { extern crate __zw_b as __zw; __zw::call_0(s) }; }  s.iter().all(|&b| b <= 1)  }"
     );
     let unsafe_bool =
-        emit_hybrid_body(None, 0, &bool_spec, "{ s.iter().all(|&b| b <= 1) }").unwrap();
+        emit_hybrid_body(None, 0, &bool_spec, "{ s.iter().all(|&b| b <= 1) }", false).unwrap();
     assert!(
         unsafe_bool
             .starts_with("{ if s.len() >= 32 { return { #[cold] #[inline(never)] fn __zw_fast")
@@ -942,20 +963,21 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
     let two_spec = BridgeFnSpec {
         fn_name: "icmp".to_owned(),
         symbol_name: "__zw_icmp".to_owned(),
-        extern_decl: "fn __zw_icmp(a: *const u8, la: u64, b: *const u8, lb: u64) -> u8;".to_owned(),
-        call_args: "a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64".to_owned(),
-        ret_expr: "(__zw_icmp(a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64) & 1) != 0"
+        extern_decl: "fn __zw_icmp(a: *const u8, la: u64, b: *const u8, lb: u64) -> bool;"
             .to_owned(),
+        call_args: "a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64".to_owned(),
+        ret_expr: "__zw_icmp(a.as_ptr(), a.len() as u64, b.as_ptr(), b.len() as u64)".to_owned(),
         rust_ret_ty: "bool".to_owned(),
         bridge_params: "a: &str, b: &str".to_owned(),
         bridge_param_names: vec!["a".to_owned(), "b".to_owned()],
         hybrid_call_args: "a, b".to_owned(),
         hybrid_guard: Some(("a.len().min(b.len())".to_owned(), 32)),
         bound_ret_by_guard_len: false,
+        has_post_epilogue: false,
         pair_struct: None,
         inline_binds: Vec::new(),
     };
-    let safe_two = emit_hybrid_body(Some("__zw_b"), 1, &two_spec, "{ a == b }").unwrap();
+    let safe_two = emit_hybrid_body(Some("__zw_b"), 1, &two_spec, "{ a == b }", false).unwrap();
     assert_eq!(
         safe_two,
         "{ if a.len().min(b.len()) >= 32 { return { extern crate __zw_b as __zw; __zw::call_1(a, b) }; }  a == b  }"

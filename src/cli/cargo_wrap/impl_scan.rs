@@ -353,10 +353,12 @@ pub(crate) fn parse_fn_item(
     src: &str,
     toks: &[Tok],
     i: usize,
+    item_insert_pos: usize,
     mstack: &[String],
     cur_impl: Option<&ImplContext>,
     attrs: &ItemAttrs,
     quals: &[bool; 4],
+    vis_pub: [bool; 2],
 ) -> (usize, Option<DiscoveredFn>) {
     let fname = txt(src, &toks[i + 1]).to_owned();
     let (mut cur, mut has_gen) = (i + 2, false);
@@ -454,6 +456,13 @@ pub(crate) fn parse_fn_item(
             params,
             ret_ty,
             eligible,
+            is_pub: vis_pub[0],
+            has_any_pub: vis_pub[1],
+            has_inline_attr: attrs.has_inline,
+            has_inline_never_attr: attrs.has_inline_never,
+            is_extern_abi: quals[3],
+            has_no_mangle_or_export: attrs.no_mangle,
+            item_insert_pos,
             impl_self_ty: cur_impl.map(|c| c.self_ty.clone()),
             impl_line_range: cur_impl.map(|c| (c.start_line, c.end_line)),
         }),

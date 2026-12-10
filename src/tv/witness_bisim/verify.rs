@@ -306,7 +306,7 @@ pub(super) fn run_negated_check(
 
 pub(super) fn val_eq_for_ty(a: &str, b: &str, ty: ElemTy) -> String {
     let bits = ty.bits();
-    if ty == ElemTy::F32 || bits == 0 || bits >= 64 {
+    if ty == ElemTy::F32 || ty == ElemTy::Bool || bits == 0 || bits >= 64 {
         return_values_equal(a, b, ty)
     } else {
         bveq(

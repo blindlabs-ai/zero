@@ -27,6 +27,7 @@ pub struct BridgeFnSpec {
     pub hybrid_call_args: String,
     pub hybrid_guard: Option<(String, usize)>,
     pub bound_ret_by_guard_len: bool,
+    pub has_post_epilogue: bool,
     pub pair_struct: Option<&'static str>,
     pub inline_binds: Vec<(String, String)>,
 }
@@ -356,9 +357,9 @@ pub fn build_bridge_spec(
             if parse_option_inner(&df.ret_ty).is_some_and(|inner| strip_ws(inner) == "()") =>
         {
             (
-                " -> u8".to_owned(),
+                " -> bool".to_owned(),
                 format!(
-                    "if ({call} & 1) != 0 {{ ::core::option::Option::Some(()) }} else {{ ::core::option::Option::None }}"
+                    "if {call} {{ ::core::option::Option::Some(()) }} else {{ ::core::option::Option::None }}"
                 ),
                 "::core::option::Option<()>".to_owned(),
                 None,
@@ -367,11 +368,13 @@ pub fn build_bridge_spec(
         [t] => {
             let prim_ret = resolve_non_char_ty(aliases, *t, &df.ret_ty)
                 .ok_or_else(|| format!("return mismatch: `{}` vs {t:?}", df.ret_ty))?;
-            let at = abi_ty(*t);
+            let at = if *t == ElemTy::Bool {
+                "bool"
+            } else {
+                abi_ty(*t)
+            };
             let clean_prim = strip_ws(&prim_ret);
-            let expr = if *t == ElemTy::Bool {
-                format!("({call} & 1) != 0")
-            } else if strip_ws(at) == clean_prim {
+            let expr = if *t == ElemTy::Bool || strip_ws(at) == clean_prim {
                 call
             } else {
                 format!("({call}) as {clean_prim}")
@@ -397,7 +400,7 @@ pub fn build_bridge_spec(
             (
                 " -> ZeroRetPair".to_owned(),
                 format!(
-                    "let _r = {call}; if (_r.0 & 1) != 0 {{ ::core::option::Option::Some({val_expr}) }} else {{ ::core::option::Option::None }}"
+                    "let _r = {call}; if (_r.0 as u8) != 0 {{ ::core::option::Option::Some({val_expr}) }} else {{ ::core::option::Option::None }}"
                 ),
                 format!("::core::option::Option<{prim_inner}>"),
                 Some("#[repr(C)] struct ZeroRetPair(u64, u64);"),
@@ -428,8 +431,16 @@ pub fn build_bridge_spec(
         _ => return Err("unsupported multi-value return type".into()),
     };
 
-    let (hybrid_guard, bound_ret_by_guard_len) =
-        super::bridge_emit::build_hybrid_guards(func, opt_func, lf, &buf_outer_expr, &rust_ret_ty);
+    let has_post_epilogue =
+        rust_ret_ty.starts_with("::core::option::Option<") || ret_expr.contains(" as f32");
+    let (hybrid_guard, bound_ret_by_guard_len) = super::bridge_emit::build_hybrid_guards(
+        func,
+        opt_func,
+        lf,
+        &buf_outer_expr,
+        &rust_ret_ty,
+        has_post_epilogue,
+    );
 
     Ok(BridgeFnSpec {
         fn_name: df.fn_name.clone(),
@@ -443,6 +454,7 @@ pub fn build_bridge_spec(
         hybrid_call_args: hybrid_args_vec.join(", "),
         hybrid_guard,
         bound_ret_by_guard_len,
+        has_post_epilogue,
         pair_struct,
         inline_binds,
     })

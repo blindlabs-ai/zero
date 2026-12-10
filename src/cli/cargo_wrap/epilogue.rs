@@ -197,6 +197,14 @@ fn sqrt_ss_expr(arg: &str) -> String {
     )
 }
 
+fn refresh_post_epilogue_cutoff(spec: &mut BridgeFnSpec, f_int: &Function, lf: &LoweredFunction) {
+    spec.has_post_epilogue = true;
+    spec.hybrid_guard = spec.hybrid_guard.take().and_then(|(lhs, _)| {
+        let cutoff = crate::cli::offload_tier::compute_hybrid_cutoff_elems(f_int, lf, true);
+        (cutoff > 0).then_some((lhs, cutoff))
+    });
+}
+
 /// Builds a [`BridgeFnSpec`] for `f_int`, re-attaching `epilogue` when factored.
 pub fn build_bridge_spec_with_epilogue(
     tree: &CrateTree,
@@ -226,6 +234,7 @@ pub fn build_bridge_spec_with_epilogue(
                 _ => format!("({call_expr}) as f32"),
             };
             spec.rust_ret_ty = "f32".to_owned();
+            refresh_post_epilogue_cutoff(&mut spec, f_int, lf);
             Ok(spec)
         }
         TwoBufPostEpilogue::Cosine3F32 {
@@ -256,6 +265,7 @@ pub fn build_bridge_spec_with_epilogue(
             } else {
                 format!("{call_bind}; {div_expr}")
             };
+            refresh_post_epilogue_cutoff(&mut spec, f_int, lf);
             Ok(spec)
         }
         other => Err(format!("unsupported factored epilogue: {other:?}")),

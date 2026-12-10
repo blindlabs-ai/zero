@@ -183,6 +183,8 @@ pub(crate) struct ItemAttrs {
     pub(crate) cfg_test: bool,
     pub(crate) is_test: bool,
     pub(crate) no_mangle: bool,
+    pub(crate) has_inline: bool,
+    pub(crate) has_inline_never: bool,
     pub(crate) path_lit: Option<(usize, usize, String)>,
 }
 
@@ -214,7 +216,14 @@ pub(crate) fn scan_attr(
     if !inner {
         a.is_test |= cmp == "test" || cmp.ends_with("::test");
         a.cfg_test |= cmp.contains("cfg(test)");
-        a.no_mangle |= cmp == "no_mangle" || cmp.starts_with("export_name=");
+        a.no_mangle |= cmp == "no_mangle"
+            || cmp == "unsafe(no_mangle)"
+            || cmp.starts_with("export_name=")
+            || cmp.starts_with("unsafe(export_name=")
+            || cmp.starts_with("link_section=")
+            || cmp.starts_with("unsafe(link_section=");
+        a.has_inline |= cmp == "inline" || cmp == "inline(always)";
+        a.has_inline_never |= cmp == "inline(never)";
         if body.len() >= 3
             && txt(src, &body[0]) == "path"
             && body[1].kind == TokKind::Punct(b'=')

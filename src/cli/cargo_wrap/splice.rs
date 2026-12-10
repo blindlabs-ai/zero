@@ -12,6 +12,7 @@ pub struct BodySplice {
     pub fn_idx: usize,
     pub replacement_body: String,
     pub preserve_param_mut: bool,
+    pub inject_inline: bool,
 }
 
 /// Output of [`write_shadow_tree`].
@@ -138,6 +139,13 @@ pub fn write_shadow_tree(
         }
         let df = &tree.fns[sp.fn_idx];
         let edits = &mut per_file_edits[df.file_idx];
+        if sp.inject_inline {
+            edits.push((
+                df.item_insert_pos,
+                df.item_insert_pos,
+                "#[inline] ".to_owned(),
+            ));
+        }
         edits.push((df.body_start, df.body_end, sp.replacement_body.clone()));
         if !sp.preserve_param_mut {
             for p in &df.params {
