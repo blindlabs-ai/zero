@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
+use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
 use crate::tv::rvsdg_bv::{
     EncodedFunctionBv, SharedBvInputs, encode_function_bv_bounded_with_partition,
 };
-use crate::tv::smt2::{SmtBuilder, TvError, bv_u64, bvne, bvsle, smt_and, smt_not};
+use crate::tv::smt2::{
+    SmtBuilder, TvError, bv_u64, bvne, bvsle, smt_and, smt_ite, smt_not, smt_or,
+};
 
 use super::step_ir_clone::{clone_body_step, clone_epilogue, clone_prefix_enter, clone_zero_trip};
 
@@ -231,17 +233,27 @@ pub(crate) fn encode_ir_k_steps(
     k: usize,
     tag: &str,
 ) -> Result<IrKStepOut, TvError> {
+    let cont_nid = slices.body_step_fn.regions[slices.body_step_fn.root_region].results[0];
+    // Pure counted loops (bare Ult/Lt bound check) cannot early-exit before k-1
+    // under P_inv (i + k <= lim); skipping cur_alive ITEs avoids QF_ABVFP blowup.
+    let gate_early_exit = !matches!(
+        slices.body_step_fn.nodes[cont_nid].op,
+        Op::Cmp(CmpKind::Ult | CmpKind::Lt, _, _)
+    );
+    let mut raw_slots = sym_slots.to_vec();
+    let mut raw_mems = sym_mems.to_vec();
     let mut cur_slots = sym_slots.to_vec();
     let mut cur_mems = sym_mems.to_vec();
     let mut step_conts = Vec::with_capacity(k);
     let mut bound_preconds = Vec::new();
+    let mut cur_alive: Option<String> = None;
     for step in 0..k {
-        let mut scalar_args = cur_slots.clone();
+        let mut scalar_args = raw_slots.clone();
         scalar_args.extend_from_slice(&base_inputs.scalar_args);
         let step_in = SharedBvInputs {
             scalar_args,
             buf_lens: base_inputs.buf_lens.clone(),
-            initial_mems: cur_mems.clone(),
+            initial_mems: raw_mems.clone(),
             host_effects: BTreeMap::new(),
         };
         let (out, _, bounds, _) = encode_function_bv_bounded_with_partition(
@@ -251,19 +263,54 @@ pub(crate) fn encode_ir_k_steps(
             &step_in,
             1,
         )?;
-        bound_preconds.extend(bounds);
         let cont_pred = builder.define_bool(
             &format!("{tag}_cont_{step}"),
             &bvne(&out.returns[0], &bv_u64(0, 64)),
         );
-        step_conts.push(cont_pred);
-        cur_slots = slices
+        step_conts.push(cont_pred.clone());
+        let next_raw_slots: Vec<String> = slices
             .plan
             .scalar_slots
             .iter()
             .map(|&s| out.returns[s + 1].clone())
             .collect();
-        cur_mems = out.final_mems;
+        let next_raw_mems = out.final_mems;
+        if gate_early_exit && let Some(alive) = cur_alive.as_ref() {
+            for b in bounds {
+                bound_preconds.push(smt_or(&[smt_not(alive), b]));
+            }
+            for (idx, out_s) in next_raw_slots.iter().enumerate() {
+                if out_s != &cur_slots[idx] {
+                    let ite = smt_ite(alive, out_s, &cur_slots[idx]);
+                    cur_slots[idx] = builder.define_bv(&format!("{tag}_k{step}_s{idx}"), 64, &ite);
+                }
+            }
+            for (idx, out_m) in next_raw_mems.iter().enumerate() {
+                if out_m != &cur_mems[idx] {
+                    let ite = smt_ite(alive, out_m, &cur_mems[idx]);
+                    cur_mems[idx] = builder.define_array(&format!("{tag}_k{step}_m{idx}"), &ite);
+                }
+            }
+            if step + 1 < k {
+                raw_slots = next_raw_slots;
+                raw_mems = next_raw_mems;
+                cur_alive = Some(builder.define_bool(
+                    &format!("{tag}_alive_{step}"),
+                    &smt_and(&[alive.clone(), cont_pred]),
+                ));
+            }
+        } else {
+            bound_preconds.extend(bounds);
+            if step + 1 < k {
+                raw_slots = next_raw_slots.clone();
+                raw_mems = next_raw_mems.clone();
+                if gate_early_exit {
+                    cur_alive = Some(cont_pred);
+                }
+            }
+            cur_slots = next_raw_slots;
+            cur_mems = next_raw_mems;
+        }
     }
     Ok(IrKStepOut {
         step_conts,

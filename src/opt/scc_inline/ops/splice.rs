@@ -211,11 +211,29 @@ impl<'a> SpliceCtx<'a> {
 
         let guards = self.callee.regions[src_rid].proof_guards.clone();
         for (op_id, guard_id) in guards {
-            if let (Some(mo), Some(mg)) = (self.callee_map[op_id], self.callee_map[guard_id]) {
+            if let (Some(mo), Some(mg)) = (
+                self.callee_map.get(op_id).copied().flatten(),
+                self.callee_map.get(guard_id).copied().flatten(),
+            ) {
                 self.dst.regions[dst_rid].proof_guards.insert(mo, mg);
             }
         }
         Ok(())
+    }
+
+    /// Maps dead/detached nodes left in `callee.nodes` after pruning/lowering
+    /// so every entry in `0..callee.nodes.len()` receives an injective caller ID
+    /// without polluting live `dst.regions` node lists.
+    fn map_detached_nodes(&mut self, dst_rid: RegionId) {
+        for nid in 0..self.callee.nodes.len() {
+            if self.callee_map[nid].is_none() {
+                let mapped = match &self.callee.nodes[nid].op {
+                    Op::MemInit => self.mapped_mem,
+                    _ => self.push_node(dst_rid, ElemTy::I64, Op::ConstInt(0), false, None),
+                };
+                self.callee_map[nid] = Some(mapped);
+            }
+        }
     }
 }
 
@@ -255,6 +273,7 @@ pub(crate) fn splice_callee_at_site(
         added: 0,
     };
     ctx.splice_region(callee.root_region, dst_rid, true, Some(out_nodes))?;
+    ctx.map_detached_nodes(dst_rid);
 
     let last_mem = callee.regions[callee.root_region]
         .nodes

@@ -133,6 +133,7 @@ pub(super) fn lower_natural_loop(
 
     let mut run_state = state.clone();
     run_state.apply_region_args(&shape, &run_args);
+    ctx.pending_region_inputs.insert(br_run, inputs.clone());
 
     let theta_body = ctx
         .func
@@ -146,6 +147,8 @@ pub(super) fn lower_natural_loop(
     }
     let mut t_state = run_state.clone();
     t_state.apply_region_args(&shape, &theta_args);
+    ctx.pending_region_inputs
+        .insert(theta_body, run_args.clone());
     if crate::fe::is_guard_candidate(ctx.func, pred) {
         t_state.branch_guard = Some(pred);
     }
@@ -162,7 +165,8 @@ pub(super) fn lower_natural_loop(
         }
     }
 
-    let seg_exit = lower_cfg_segment(
+    let saved_merges = std::mem::take(&mut ctx.tracked_merges);
+    let seg_exit_res = lower_cfg_segment(
         ctx,
         mir_fn,
         theta_body,
@@ -170,7 +174,9 @@ pub(super) fn lower_natural_loop(
         &stop_bbs,
         Some(lp.header),
         &mut t_state,
-    )?;
+    );
+    ctx.tracked_merges = saved_merges;
+    let seg_exit = seg_exit_res?;
 
     let (continue_pred, normal_exit_node) = match seg_exit {
         SegmentExit::StopReached(s) if s == lp.header => {
@@ -629,6 +635,7 @@ pub(super) fn is_pure_rvalue(rval: &MirRvalue) -> bool {
         | MirRvalue::UnaryNeg(op)
         | MirRvalue::UnaryNot(op)
         | MirRvalue::Cast(op, _)
+        | MirRvalue::Transmute(op, _)
         | MirRvalue::PtrMetadata(op) => is_pure_operand(op),
         MirRvalue::Binary(op, a, b) => {
             !matches!(

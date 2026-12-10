@@ -235,12 +235,165 @@ pub(super) fn find_switch_merge(
     ctx: &MirCtx<'_>,
     bb: usize,
     stop_bbs: &BTreeSet<usize>,
+) -> Option<(usize, bool)> {
+    if let Some(m) = ctx.ipdom.get(bb).copied().flatten()
+        && !stop_bbs.contains(&m)
+        && !mir_fn.blocks[m].is_cleanup
+        && !matches!(mir_fn.blocks[m].term, MirTerm::Unreachable)
+    {
+        return Some((m, true));
+    }
+    find_earliest_switch_join(mir_fn, ctx, bb, stop_bbs).map(|m| (m, false))
+}
+
+fn can_reach_without_stop(
+    mir_fn: &MirFn,
+    start: usize,
+    target: usize,
+    stop_bbs: &BTreeSet<usize>,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start];
+    let mut succs = Vec::new();
+    while let Some(u) = stack.pop() {
+        if u == target {
+            return true;
+        }
+        if stop_bbs.contains(&u) || !seen.insert(u) {
+            continue;
+        }
+        let Some(blk) = mir_fn.blocks.get(u).filter(|b| !b.is_cleanup) else {
+            continue;
+        };
+        succs.clear();
+        term_succs(&blk.term, &mut succs);
+        stack.extend(succs.iter().copied());
+    }
+    false
+}
+
+fn find_earliest_switch_join(
+    mir_fn: &MirFn,
+    ctx: &MirCtx<'_>,
+    bb: usize,
+    stop_bbs: &BTreeSet<usize>,
 ) -> Option<usize> {
-    ctx.ipdom.get(bb).copied().flatten().filter(|&m| {
-        !stop_bbs.contains(&m)
-            && !mir_fn.blocks[m].is_cleanup
-            && !matches!(mir_fn.blocks[m].term, MirTerm::Unreachable)
-    })
+    let MirTerm::SwitchInt(_, targets, otherwise) = &mir_fn.blocks.get(bb)?.term else {
+        return None;
+    };
+    let is_live = |t: usize| {
+        mir_fn
+            .blocks
+            .get(t)
+            .is_some_and(|b| !b.is_cleanup && !matches!(b.term, MirTerm::Unreachable))
+    };
+    let mut roots = Vec::new();
+    for &(_, t) in targets {
+        if t != bb && !stop_bbs.contains(&t) && is_live(t) && !roots.contains(&t) {
+            roots.push(t);
+        }
+    }
+    if *otherwise != bb
+        && !stop_bbs.contains(otherwise)
+        && is_live(*otherwise)
+        && !roots.contains(otherwise)
+    {
+        roots.push(*otherwise);
+    }
+    if roots.len() < 2 || roots.len() > 64 || mir_fn.blocks.len() > 512 {
+        return None;
+    }
+
+    let n = mir_fn.blocks.len();
+    let mut reach_count = vec![0usize; n];
+    let mut max_dist = vec![0usize; n];
+    let mut sum_dist = vec![0usize; n];
+    let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut normal_seed = Vec::new();
+    let mut succs = Vec::new();
+
+    for &root in &roots {
+        let mut dists = vec![usize::MAX; n];
+        let mut queue = std::collections::VecDeque::new();
+        dists[root] = 0;
+        queue.push_back(root);
+        while let Some(u) = queue.pop_front() {
+            let d = dists[u];
+            reach_count[u] += 1;
+            max_dist[u] = max_dist[u].max(d);
+            sum_dist[u] += d;
+            let blk = &mir_fn.blocks[u];
+            if matches!(blk.term, MirTerm::Return) {
+                normal_seed.push(u);
+            }
+            succs.clear();
+            term_succs(&blk.term, &mut succs);
+            for &s in &succs {
+                if stop_bbs.contains(&s) {
+                    normal_seed.push(u);
+                } else if s != bb && s < n && is_live(s) {
+                    rev_edges[s].push(u);
+                    if dists[s] == usize::MAX {
+                        dists[s] = d + 1;
+                        queue.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut reaches_normal = vec![false; n];
+    for s in normal_seed {
+        if !reaches_normal[s] {
+            reaches_normal[s] = true;
+            let mut stack = vec![s];
+            while let Some(v) = stack.pop() {
+                for &p in &rev_edges[v] {
+                    if !reaches_normal[p] {
+                        reaches_normal[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best: Option<(usize, usize, usize, usize)> = None; // (reach, neg_max_d, neg_sum_d, node)
+    for c in 0..n {
+        if c == bb || stop_bbs.contains(&c) || reach_count[c] < 2 || !reaches_normal[c] {
+            continue;
+        }
+        if ctx
+            .loops
+            .values()
+            .any(|lp| lp.header != c && lp.body.contains(&c) && !lp.body.contains(&bb))
+        {
+            continue;
+        }
+        if can_reach_without_stop(mir_fn, c, bb, stop_bbs) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((br, bmd, bsd, bnode)) => {
+                (
+                    reach_count[c],
+                    usize::MAX - max_dist[c],
+                    usize::MAX - sum_dist[c],
+                    usize::MAX - c,
+                ) > (br, bmd, bsd, bnode)
+            }
+        };
+        if better {
+            best = Some((
+                reach_count[c],
+                usize::MAX - max_dist[c],
+                usize::MAX - sum_dist[c],
+                usize::MAX - c,
+            ));
+        }
+    }
+    best.map(|(_, _, _, inv_c)| usize::MAX - inv_c)
 }
 
 fn walk_subcfg<'a>(
@@ -335,6 +488,7 @@ fn visit_rvalue_reads(rval: &MirRvalue, out: &mut impl FnMut(usize)) {
         | MirRvalue::UnaryNeg(op)
         | MirRvalue::UnaryNot(op)
         | MirRvalue::Cast(op, _)
+        | MirRvalue::Transmute(op, _)
         | MirRvalue::PtrMetadata(op)
         | MirRvalue::RangeToAgg(op, _)
         | MirRvalue::RangeFromAgg(op, _)

@@ -40,6 +40,10 @@ pub(super) fn const_bool_val(
             Op::BitNot(inner) if node.ty == ElemTy::Bool => {
                 return const_bool_val(func, inner, const_bools, aliases).map(|b| !b);
             }
+            Op::Select { cond, t_val, f_val } if node.ty == ElemTy::Bool => {
+                let c = const_bool_val(func, cond, const_bools, aliases)?;
+                return const_bool_val(func, if c { t_val } else { f_val }, const_bools, aliases);
+            }
             _ => return None,
         }
     }

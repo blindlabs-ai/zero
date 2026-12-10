@@ -62,7 +62,8 @@ pub(super) fn try_lower_builtin_call(
         return Ok(true);
     }
 
-    let Some(node_id) = lower_scalar_builtin(ctx.func, region, method, ty, &evaled, state) else {
+    let Some(node_id) = lower_scalar_builtin(ctx.func, region, callee, method, ty, &evaled, state)
+    else {
         return Ok(false);
     };
     let out_ty = ctx.func.nodes[node_id].ty;
@@ -345,6 +346,7 @@ fn is_arithmetic_builtin(method: &str) -> bool {
 fn lower_scalar_builtin(
     f: &mut Function,
     r: RegionId,
+    callee: &str,
     m: &str,
     ty: ElemTy,
     ev: &[NodeId],
@@ -391,8 +393,22 @@ fn lower_scalar_builtin(
         "count_ones" if !ev.is_empty() => f.op(r, ElemTy::U32, Op::Popcnt(ev[0])),
         "trailing_zeros" if !ev.is_empty() => f.op(r, ElemTy::U32, Op::Tzcnt(ev[0])),
         "leading_zeros" if !ev.is_empty() => f.op(r, ElemTy::U32, Op::Lzcnt(ev[0])),
-        "sqrt" if !ev.is_empty() => f.op(r, ElemTy::F32, Op::FSqrt(ev[0])),
-        "mul_add" if ev.len() >= 3 => f.op(r, ElemTy::F32, Op::Fma(ev[0], ev[1], ev[2])),
+        "sqrt"
+            if !ev.is_empty()
+                && ty == ElemTy::F32
+                && !callee.contains("f64")
+                && f.nodes[ev[0]].ty == ElemTy::F32 =>
+        {
+            f.op(r, ElemTy::F32, Op::FSqrt(ev[0]))
+        }
+        "mul_add"
+            if ev.len() >= 3
+                && ty == ElemTy::F32
+                && !callee.contains("f64")
+                && ev[..3].iter().all(|&n| f.nodes[n].ty == ElemTy::F32) =>
+        {
+            f.op(r, ElemTy::F32, Op::Fma(ev[0], ev[1], ev[2]))
+        }
         _ => return None,
     };
     Some(n)
@@ -523,7 +539,13 @@ pub(super) fn try_lower_subslice_index(
     state: &mut LowerState,
 ) -> Result<bool, FrontendError> {
     let method = callee.rsplit("::").next().unwrap_or(callee);
-    if args.len() != 2 || (method != "index" && method != "index_mut") || !callee.contains("Index")
+    if args.len() != 2
+        || (method != "index" && method != "index_mut")
+        || !callee.contains("Index")
+        || callee.starts_with("<str as ")
+        || callee.contains("core::str::")
+        || callee.contains("::str as ")
+        || super::slice_ops::is_str_operand(mir_fn, &args[0])
     {
         return Ok(false);
     }
@@ -540,12 +562,13 @@ pub(super) fn try_lower_subslice_index(
     match idx_val {
         MirVal::RangeTo(end, _) => {
             emit_subslice_bound_assert(ctx.func, region, buf, end, outer_len, &mut state.mem);
+            let start = base_start.unwrap_or_else(|| ctx.ci(region, ElemTy::U64, 0));
             write_place(
                 ctx,
                 mir_fn,
                 region,
                 dest,
-                MirVal::Subslice(buf, base_start, end, elem),
+                MirVal::Subslice(buf, Some(start), end, elem),
                 state,
             )?;
             Ok(true)
@@ -564,7 +587,6 @@ pub(super) fn try_lower_subslice_index(
                 ctx.op(region, ElemTy::U64, Op::Sub(end, cur))
             };
             let new_start = match base_start {
-                None if is_zero => None,
                 None => Some(cur),
                 Some(st) if is_zero => Some(st),
                 Some(st) => Some(ctx.op(region, ElemTy::U64, Op::Add(st, cur))),
@@ -677,7 +699,7 @@ fn try_lower_ref_scalar_op(
     Ok(true)
 }
 
-fn const_usize_node(func: &Function, mut id: NodeId) -> Option<usize> {
+pub(super) fn const_usize_node(func: &Function, mut id: NodeId) -> Option<usize> {
     if let Op::Cast { val, .. } = func.nodes[id].op {
         id = val;
     }

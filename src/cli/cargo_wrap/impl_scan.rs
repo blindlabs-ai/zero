@@ -6,7 +6,77 @@ use super::bridge::strip_ref_ty;
 use super::discover::{CrateTree, DiscoveredFn, DiscoveredParam};
 use super::lex::{ItemAttrs, Tok, TokKind, find_match, parse_params, txt};
 use super::receiver::{matches_buf_receiver, matches_scalar_receiver};
-use super::type_alias::{TypeAliasMap, elem_matches_rust, resolve_non_char_ty, resolve_rust_ty};
+use super::struct_receiver::match_multi_struct_params;
+use super::type_alias::{
+    TypeAliasMap, elem_matches_rust, is_imm_str_ref, resolve_non_char_ty, resolve_rust_ty,
+};
+
+pub(crate) fn is_lifetime_tok(src: &str, t: &Tok) -> bool {
+    t.kind == TokKind::Ident && {
+        let w = txt(src, t);
+        w.starts_with('\'') && w.len() >= 2 && !w.ends_with('\'')
+    }
+}
+
+pub(crate) fn find_angle_end(toks: &[Tok], open_idx: usize) -> usize {
+    let mut da = 0isize;
+    for (k, t) in toks.iter().enumerate().skip(open_idx) {
+        match t.kind {
+            TokKind::Punct(b'<') => da += 1,
+            TokKind::Punct(b'>') if k == 0 || toks[k - 1].kind != TokKind::Punct(b'-') => {
+                da -= 1;
+                if da <= 0 {
+                    return k;
+                }
+            }
+            _ => {}
+        }
+    }
+    open_idx
+}
+
+fn is_lifetime_bound_item(src: &str, item: &[Tok]) -> bool {
+    let Some(first) = item.first() else {
+        return false;
+    };
+    if !is_lifetime_tok(src, first) {
+        return false;
+    }
+    if item.len() == 1 {
+        return true;
+    }
+    if item[1].kind != TokKind::Punct(b':') {
+        return false;
+    }
+    let mut expect_lt = true;
+    for t in &item[2..] {
+        if expect_lt {
+            if !is_lifetime_tok(src, t) {
+                return false;
+            }
+        } else if t.kind != TokKind::Punct(b'+') {
+            return false;
+        }
+        expect_lt = !expect_lt;
+    }
+    true
+}
+
+pub(crate) fn is_lifetime_only_list(src: &str, slice: &[Tok]) -> bool {
+    if slice.is_empty() {
+        return true;
+    }
+    let mut start = 0usize;
+    for (idx, t) in slice.iter().enumerate() {
+        if t.kind == TokKind::Punct(b',') {
+            if !is_lifetime_bound_item(src, &slice[start..idx]) {
+                return false;
+            }
+            start = idx + 1;
+        }
+    }
+    start == slice.len() || is_lifetime_bound_item(src, &slice[start..])
+}
 
 /// Concrete `impl` block context active while scanning source tokens.
 #[derive(Clone, Debug)]
@@ -224,18 +294,28 @@ fn elem_compat(aliases: &TypeAliasMap, elem: ElemTy, rust_ty: &str) -> bool {
 }
 
 pub(crate) fn params_abi_compatible(tree: &CrateTree, df: &DiscoveredFn, ir_fn: &Function) -> bool {
-    if df.params.len() != ir_fn.params.len() {
-        return false;
-    }
-    for (sp, ip) in df.params.iter().zip(&ir_fn.params) {
+    let mut ir_idx = 0usize;
+    for (sp_idx, sp) in df.params.iter().enumerate() {
+        if let Some(consumed) = match_multi_struct_params(tree, df, sp_idx, sp, ir_fn, ir_idx) {
+            ir_idx += consumed;
+            continue;
+        }
+        let Some(ip) = ir_fn.params.get(ir_idx) else {
+            return false;
+        };
         if let Some(bid) = ip.buf {
             let Some(b) = ir_fn.bufs.get(usize::from(bid)) else {
                 return false;
             };
-            if sp.name == "self" && matches_buf_receiver(tree, df, &sp.ty, b) {
+            if matches_buf_receiver(tree, df, &sp.ty, b) {
+                ir_idx += 1;
                 continue;
             }
             let want_mut = matches!(b.access, BufAccess::MutNoAlias);
+            if !want_mut && b.elem_ty == ElemTy::U8 && is_imm_str_ref(&tree.type_aliases, &sp.ty) {
+                ir_idx += 1;
+                continue;
+            }
             let Some((is_mut, body)) = strip_ref_ty(&sp.ty) else {
                 return false;
             };
@@ -251,7 +331,8 @@ pub(crate) fn params_abi_compatible(tree: &CrateTree, df: &DiscoveredFn, ir_fn: 
             {
                 return false;
             }
-        } else if sp.name == "self" && matches_scalar_receiver(tree, df, &sp.ty, ip.ty) {
+        } else if matches_scalar_receiver(tree, df, &sp.ty, ip.ty) {
+            ir_idx += 1;
             continue;
         } else if !elem_compat(&tree.type_aliases, ip.ty, &sp.ty) {
             let Some((false, inner)) = strip_ref_ty(&sp.ty) else {
@@ -261,8 +342,9 @@ pub(crate) fn params_abi_compatible(tree: &CrateTree, df: &DiscoveredFn, ir_fn: 
                 return false;
             }
         }
+        ir_idx += 1;
     }
-    true
+    ir_idx == ir_fn.params.len()
 }
 
 /// Parses a `fn` item starting at `toks[i] == "fn"`, returning `(next_tok_idx, Option<DiscoveredFn>)`.
@@ -282,10 +364,14 @@ pub(crate) fn parse_fn_item(
         .get(cur)
         .is_some_and(|x| x.kind == TokKind::Punct(b'<'))
     {
-        has_gen = true;
-        while cur < toks.len() && toks[cur].kind != TokKind::Punct(b'(') {
-            cur += 1;
+        let gt = find_angle_end(toks, cur);
+        if gt <= cur {
+            return (cur, None);
         }
+        if !is_lifetime_only_list(src, &toks[cur + 1..gt]) {
+            has_gen = true;
+        }
+        cur = gt + 1;
     }
     if !toks
         .get(cur)
@@ -294,7 +380,7 @@ pub(crate) fn parse_fn_item(
         return (cur, None);
     }
     let rp = find_match(toks, cur, b'(', b')');
-    let (mut k, mut r_st, mut r_ed) = (rp + 1, None, None);
+    let (mut k, mut r_st, mut r_ed, mut where_idx) = (rp + 1, None, None, None);
     if toks.get(k).is_some_and(|x| x.kind == TokKind::Punct(b'-'))
         && toks
             .get(k + 1)
@@ -307,12 +393,19 @@ pub(crate) fn parse_fn_item(
     }
     while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct(b'{') | TokKind::Punct(b';')) {
         if toks[k].kind == TokKind::Ident && txt(src, &toks[k]) == "where" {
-            has_gen = true;
+            if where_idx.is_none() {
+                where_idx = Some(k);
+            }
             if r_st.is_some() && r_ed.is_none() && k > 0 {
                 r_ed = Some(toks[k - 1].end);
             }
         }
         k += 1;
+    }
+    if let Some(wk) = where_idx
+        && !is_lifetime_only_list(src, &toks[wk + 1..k])
+    {
+        has_gen = true;
     }
     if !toks.get(k).is_some_and(|x| x.kind == TokKind::Punct(b'{')) {
         return (k + 1, None);

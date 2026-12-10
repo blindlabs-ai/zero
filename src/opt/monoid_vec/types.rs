@@ -3,6 +3,7 @@
 //! compositional `VecAlgebra` combinators.
 
 use crate::ir::{ElemTy, Function, NodeId, RegionId, RewriteTrace};
+pub use crate::monoid::types::TwoBufByteTransform;
 pub use crate::monoid::{
     AlgebraFoldOp, MonoidEpilogueOp, MonoidFoldOp, MonoidPlanSig, MonoidSliceArg, MonoidVecKind,
     WhyNotMonoid,
@@ -139,6 +140,8 @@ pub enum BytePredKind {
         buf_b: u8,
         off_a: Option<NodeId>,
         off_b: Option<NodeId>,
+        xform_a: TwoBufByteTransform,
+        xform_b: TwoBufByteTransform,
     },
 }
 

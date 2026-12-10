@@ -69,6 +69,7 @@ pub struct CrateTree {
     pub include_refs: Vec<IncludeRef>,
     pub type_aliases: super::type_alias::TypeAliasMap,
     pub receivers: super::receiver::ReceiverMap,
+    pub multi_receivers: super::struct_receiver::MultiReceiverMap,
 }
 
 struct DiscoverState {
@@ -427,6 +428,7 @@ pub fn discover_crate_tree(root_rs: &Path) -> Result<CrateTree, String> {
             include_refs: Vec::new(),
             type_aliases: BTreeMap::new(),
             receivers: BTreeMap::new(),
+            multi_receivers: BTreeMap::new(),
         },
         visited: BTreeMap::new(),
         mod_keys: BTreeSet::new(),
@@ -434,5 +436,7 @@ pub fn discover_crate_tree(root_rs: &Path) -> Result<CrateTree, String> {
     st.scan_file(&canon_root, &[], true)?;
     st.tree.type_aliases = super::type_alias::collect_crate_type_aliases(&st.tree);
     st.tree.receivers = super::receiver::collect_crate_receivers(&st.tree, &st.tree.type_aliases);
+    st.tree.multi_receivers =
+        super::struct_receiver::collect_multi_receivers(&st.tree, &st.tree.type_aliases);
     Ok(st.tree)
 }

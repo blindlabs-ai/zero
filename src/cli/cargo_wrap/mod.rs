@@ -4,6 +4,7 @@
 
 pub mod args;
 pub mod bridge;
+pub mod bridge_emit;
 pub mod depinfo;
 pub mod discover;
 pub mod impl_scan;
@@ -11,6 +12,7 @@ pub mod lex;
 pub mod profit;
 pub mod receiver;
 pub mod splice;
+pub mod struct_receiver;
 pub mod tv_seam;
 pub mod type_alias;
 
@@ -33,9 +35,9 @@ use crate::ir::util::sha256_hex;
 use crate::ir::{Function, RvsdgModule};
 
 use args::{RustcInvocation, build_mir_emit_args, build_shadow_rustc_args, is_rustc_wrapper_call};
-use bridge::{
-    BridgeFnSpec, build_bridge_spec, compile_bridge_rlib, emit_inline_unsafe_body,
-    emit_safe_bridge_body,
+use bridge::{BridgeFnSpec, build_bridge_spec};
+use bridge_emit::{
+    compile_bridge_rlib, emit_hybrid_body, emit_inline_unsafe_body, emit_safe_bridge_body,
 };
 use depinfo::rewrite_dep_info;
 use discover::{CrateTree, DiscoveredFn, discover_crate_tree};
@@ -119,7 +121,6 @@ fn match_discovered_fn(tree: &CrateTree, mir_name: &str, ir_fn: &Function) -> Op
     if let Some(idx) = tree.fns.iter().position(|d| {
         d.impl_line_range.is_none()
             && d.qualified_mir_name == mir_name
-            && d.params.len() == ir_fn.params.len()
             && impl_scan::params_abi_compatible(tree, d, ir_fn)
     }) {
         return Some(idx);
@@ -131,7 +132,6 @@ fn match_discovered_fn(tree: &CrateTree, mir_name: &str, ir_fn: &Function) -> Op
         .filter(|(_, d)| {
             d.impl_line_range.is_none()
                 && d.fn_name == mir_name
-                && d.params.len() == ir_fn.params.len()
                 && impl_scan::params_abi_compatible(tree, d, ir_fn)
         })
         .map(|(i, _)| i)
@@ -153,6 +153,23 @@ fn prepare_candidate_fn(
     Ok(prepare_whole_module_fn(cfg, orig_mod, fid, depth, false)?.map(|p| p.func))
 }
 
+/// Serializes bounded Z3 translation validation across concurrent `rustc`
+/// wrapper processes sharing the same Cargo profile directory so sibling
+/// builds do not oversubscribe CPU cores and trigger spurious TV timeouts.
+fn acquire_tv_lock(out_dir: &Path) -> Option<fs::File> {
+    let lock_dir = out_dir.parent().unwrap_or(out_dir);
+    let lock_path = lock_dir.join(".zero_wrap_tv.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 /// Compiles `fid` at the deepest inline depth, rolling back on register spills.
 fn compile_with_spill_rollback(
     tree: &CrateTree,
@@ -161,6 +178,7 @@ fn compile_with_spill_rollback(
     df_idx: usize,
     df: &DiscoveredFn,
     crate_hash16: &str,
+    out_dir: &Path,
 ) -> Result<Option<CompiledKernel>, String> {
     let tv_on = !matches!(env::var("ZERO_WRAP_TV").as_deref(), Ok("0" | "off"));
     let cfg = WholeModuleArchiveConfig::from_base(EmitArchiveConfig {
@@ -187,7 +205,7 @@ fn compile_with_spill_rollback(
             }
             Err(e) => return Err(e),
         };
-        match compile_one_kernel(tree, df_idx, df, cur_fn, crate_hash16) {
+        match compile_one_kernel(tree, df_idx, df, cur_fn, crate_hash16, out_dir) {
             Err(e) if depth > 0 && is_spill_err(&e) => {
                 last_err = Some(e);
             }
@@ -203,6 +221,7 @@ fn compile_one_kernel(
     df: &DiscoveredFn,
     mut cur_fn: Function,
     crate_hash16: &str,
+    out_dir: &Path,
 ) -> Result<Option<CompiledKernel>, String> {
     let key = format!("{crate_hash16}:{}", df.qualified_mir_name);
     let fn_hash8 = &sha256_hex(key.as_bytes())[..8];
@@ -230,7 +249,10 @@ fn compile_one_kernel(
         }
         return Ok(None);
     }
-    let witness_z3_ms = verify_tv_bounded(&mut bundle)?;
+    let witness_z3_ms = {
+        let _tv_guard = acquire_tv_lock(out_dir);
+        verify_tv_bounded(&mut bundle)?
+    };
     let CertifiedArtifact::X86Object(obj) = &bundle.artifact else {
         return Ok(None);
     };
@@ -239,7 +261,14 @@ fn compile_one_kernel(
         .first()
         .map(|s| s.name.clone())
         .unwrap_or(sym_name);
-    let spec = build_bridge_spec(tree, df, &cur_fn, &bundle.lowered, &actual_sym)?;
+    let spec = build_bridge_spec(
+        tree,
+        df,
+        &cur_fn,
+        &bundle.opt.optimized.func,
+        &bundle.lowered,
+        &actual_sym,
+    )?;
     Ok(Some(CompiledKernel {
         df_idx,
         symbol_name: actual_sym,
@@ -368,6 +397,7 @@ fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
             df_idx,
             &tree.fns[df_idx],
             &crate_hash16,
+            &out_dir,
         ) {
             Ok(Some(compiled)) => {
                 seen_df.insert(df_idx, ());
@@ -417,18 +447,24 @@ fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
         .enumerate()
         .map(|(idx, k)| {
             let df = &tree.fns[k.df_idx];
-            let orig_nl = tree.files[df.file_idx].source[df.body_start..df.body_end]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count();
-            let body = if forbid_unsafe {
-                emit_safe_bridge_body(&bridge_crate, idx, &k.spec, orig_nl)
-            } else {
-                emit_inline_unsafe_body(&k.spec, orig_nl)
-            };
+            let orig_body = &tree.files[df.file_idx].source[df.body_start..df.body_end];
+            let orig_nl = orig_body.bytes().filter(|&b| b == b'\n').count();
+            let bridge_opt = forbid_unsafe.then_some(bridge_crate.as_str());
+            let (body, preserve_param_mut) =
+                if let Some(hybrid) = emit_hybrid_body(bridge_opt, idx, &k.spec, orig_body) {
+                    (hybrid, true)
+                } else if forbid_unsafe {
+                    (
+                        emit_safe_bridge_body(&bridge_crate, idx, &k.spec, orig_nl),
+                        false,
+                    )
+                } else {
+                    (emit_inline_unsafe_body(&k.spec, orig_nl), false)
+                };
             BodySplice {
                 fn_idx: k.df_idx,
                 replacement_body: body,
+                preserve_param_mut,
             }
         })
         .collect();

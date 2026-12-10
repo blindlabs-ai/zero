@@ -136,7 +136,7 @@ pub(crate) fn detect_main_loop_stride(
             width: 64,
         } = insn.op
             && cmp_regs.contains(&r)
-            && matches!(imm, 4 | 8 | 16 | 32 | 64)
+            && matches!(imm, 4 | 8 | 16 | 32 | 64 | 128 | 256)
         {
             return Ok(imm as usize);
         }

@@ -116,6 +116,28 @@ pub fn function_has_host_effects(func: &Function) -> bool {
         .any(|n| classify_rvsdg_op(&n.op) != EffectClass::NativePure)
 }
 
+/// Returns `true` when `func` has at least one buffer parameter and every buffer parameter
+/// has a statically known byte length strictly below the 32-byte AVX2 vector width.
+fn all_param_bufs_below_avx2_width(func: &Function) -> bool {
+    let mut has_buf_param = false;
+    for p in &func.params {
+        let Some(bid) = p.buf else {
+            continue;
+        };
+        has_buf_param = true;
+        let Some(b) = func.bufs.get(usize::from(bid)) else {
+            return false;
+        };
+        let Some(len) = b.known_len() else {
+            return false;
+        };
+        if len.saturating_mul(usize::from(b.elem_ty.bytes())) >= 32 {
+            return false;
+        }
+    }
+    has_buf_param
+}
+
 /// Classifies a compiled pure native ELF64 kernel as `NativeElf` vs `Avx2OffloadRecommended`.
 #[must_use]
 pub fn assess_native_elf_offload(
@@ -151,7 +173,9 @@ pub fn assess_native_elf_offload(
         ratio
     };
     let has_offload_depth = hl || hs || direct_insns >= MIN_STRAIGHTLINE_OFFLOAD_INSNS;
-    let (tier, predicted_speedup, reason) = if !hl && !hs && direct_insns < MIN_LEAF_INSNS {
+    let (tier, predicted_speedup, reason) = if all_param_bufs_below_avx2_width(func) {
+        (Nat, 0.85, "static_buf_below_avx2_width")
+    } else if !hl && !hs && direct_insns < MIN_LEAF_INSNS {
         (Nat, leaf, "leaf_below_ffi_threshold")
     } else if hs {
         (Avx2, if hl { 2.50 } else { 1.45 }, "simd_packed_kernel")

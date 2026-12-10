@@ -749,10 +749,31 @@ fn analyze_theta(
         let acc_slot = non_mem_mut_slots[0];
         let tb_acc = breg.arguments[acc_slot];
         let acc_ty = func.nodes[tb_acc].ty;
-        if !matches!(
-            acc_ty,
-            ElemTy::I64 | ElemTy::U64 | ElemTy::I32 | ElemTy::U32
-        ) {
+        let next_acc = breg.results[acc_slot + 1];
+        let (red_op, elem_root) = super::ReductionOp::from_op(&func.nodes[next_acc].op, tb_acc)?;
+        let ty_ok = match red_op {
+            super::ReductionOp::Add => matches!(
+                acc_ty,
+                ElemTy::I64 | ElemTy::U64 | ElemTy::I32 | ElemTy::U32
+            ),
+            super::ReductionOp::BitXor | super::ReductionOp::BitOr => matches!(
+                acc_ty,
+                ElemTy::I64
+                    | ElemTy::U64
+                    | ElemTy::I32
+                    | ElemTy::U32
+                    | ElemTy::I16
+                    | ElemTy::U16
+                    | ElemTy::I8
+                    | ElemTy::U8
+            ),
+        };
+        if !ty_ok {
+            return None;
+        }
+        if red_op != super::ReductionOp::Add
+            && crate::monoid::classify_monoid_theta_raw(func, None).is_some()
+        {
             return None;
         }
         let acc_init = ctx.resolve_invariant(func, inputs[acc_slot])?;
@@ -762,17 +783,6 @@ fn analyze_theta(
                 _ => return None,
             }
         }
-        let next_acc = breg.results[acc_slot + 1];
-        let Op::Add(aa, ab) = func.nodes[next_acc].op else {
-            return None;
-        };
-        let elem_root = if aa == tb_acc {
-            ab
-        } else if ab == tb_acc {
-            aa
-        } else {
-            return None;
-        };
         if non_mem_ret_count != 1 {
             return None;
         }
@@ -800,30 +810,32 @@ fn analyze_theta(
             return None;
         }
         let rc = |n: NodeId| ctx.resolve_const(func, n, inputs, &breg.arguments);
-        let (vec_elem_root, hoisted_add) = if matches!(i_init, InvariantRef::Const(0)) {
-            match func.nodes[elem_root].op {
-                Op::Add(a, b) => {
-                    if let Some(c) = rc(b)
-                        && rc(a).is_none()
-                    {
-                        (a, c)
-                    } else if let Some(c) = rc(a)
-                        && rc(b).is_none()
-                    {
-                        (b, c)
-                    } else {
-                        (elem_root, 0)
+        let (vec_elem_root, hoisted_add) =
+            if red_op == super::ReductionOp::Add && matches!(i_init, InvariantRef::Const(0)) {
+                match func.nodes[elem_root].op {
+                    Op::Add(a, b) => {
+                        if let Some(c) = rc(b)
+                            && rc(a).is_none()
+                        {
+                            (a, c)
+                        } else if let Some(c) = rc(a)
+                            && rc(b).is_none()
+                        {
+                            (b, c)
+                        } else {
+                            (elem_root, 0)
+                        }
                     }
+                    _ => (elem_root, 0),
                 }
-                _ => (elem_root, 0),
-            }
-        } else {
-            (elem_root, 0)
-        };
-        let (vec_elem_root, hoisted_mul) = if matches!(
-            acc_ty,
-            ElemTy::I32 | ElemTy::U32 | ElemTy::I64 | ElemTy::U64
-        ) {
+            } else {
+                (elem_root, 0)
+            };
+        let (vec_elem_root, hoisted_mul) = if red_op == super::ReductionOp::Add
+            && matches!(
+                acc_ty,
+                ElemTy::I32 | ElemTy::U32 | ElemTy::I64 | ElemTy::U64
+            ) {
             match func.nodes[vec_elem_root].op {
                 Op::Mul(a, b) => {
                     if let Some(k) = rc(b)
@@ -862,6 +874,7 @@ fn analyze_theta(
             acc_ty,
             Some(root_acc_slot),
             LoopKind::Reduction {
+                op: red_op,
                 acc_init,
                 elem_root,
                 vec_elem_root,

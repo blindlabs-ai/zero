@@ -12,7 +12,8 @@ use crate::tv::x86_decode::ExecState;
 use crate::tv::x86_decode::cutpoint::eval::{EvalVal, ScriptData, parse_script_data};
 
 use super::frame_eval::{
-    X86PinLoc, eval_all_defs, eval_sym, eval_sym_val, mask_u64_for_ty, seed_init_env,
+    X86PinLoc, equalize_dyn_buf_lens, eval_all_defs, eval_sym, eval_sym_val, mask_u64_for_ty,
+    seed_init_env,
 };
 use super::step_ir::IrLoopSlices;
 use super::step_x86::mask_for_elem_ty;
@@ -259,6 +260,35 @@ impl ThetaLookupExt for super::step_ir::IrThetaPlan {
     }
 }
 
+fn is_header_const_under_cont(
+    ir: &Function,
+    body: crate::ir::RegionId,
+    orig_slot: usize,
+    t0_a: u64,
+) -> bool {
+    let breg = &ir.regions[body];
+    let Some(&cont_nid) = breg.results.first() else {
+        return false;
+    };
+    let Op::BitAnd(a, b) = ir.nodes[cont_nid].op else {
+        return false;
+    };
+    let (Some(&arg_id), Some(&res_id)) = (
+        breg.arguments.get(orig_slot),
+        breg.results.get(orig_slot + 1),
+    ) else {
+        return false;
+    };
+    [a, b].into_iter().any(|pred| {
+        (res_id == pred && t0_a == 1)
+            || (t0_a == 0 && matches!(ir.nodes[res_id].op, Op::BitNot(inner) if inner == pred))
+            || matches!(
+                ir.nodes[res_id].op,
+                Op::Select { cond, t_val, .. } if cond == pred && t_val == arg_id
+            )
+    })
+}
+
 /// Synthesizes `FrameMap` using structural analysis and 2-step SplitMix64
 /// concrete trace disambiguation over `(pro, step_ir, step_x86)`.
 pub(crate) fn synthesize_frame_map(
@@ -307,8 +337,16 @@ pub(crate) fn synthesize_frame_map(
         let mut rng =
             SplitMix64::new(0x5EED_0412_0001u64.wrapping_add((trace_idx as u64) * 0x9E37));
         let mut pro_env_opt = None;
-        for _attempt in 0..12 {
-            let init = seed_init_env(&pro_sd, ir, &mut rng, trace_idx == 1);
+        for attempt in 0..12 {
+            let mut init = seed_init_env(&pro_sd, ir, &mut rng, trace_idx == 1);
+            if attempt >= 8 {
+                equalize_dyn_buf_lens(
+                    &pro_sd,
+                    ir,
+                    &mut init,
+                    if trace_idx == 1 { 128 } else { 64 },
+                );
+            }
             let evaluated = eval_all_defs(&pro_sd, &init);
             if enter_cond == "true" || eval_sym(&pro_sd, &evaluated, enter_cond) != 0 {
                 pro_env_opt = Some(evaluated);
@@ -475,6 +513,7 @@ pub(crate) fn synthesize_frame_map(
         })
     };
 
+    let (ind_slot_pos, limit_slot_pos, limit_signed) = detect_ind_and_limit(slices);
     let mut used_locs = vec![false; x86_cands.len()];
     let mut slot_locs: Vec<Option<SlotLoc>> = vec![None; n_slots];
     // Pass 1: exact 6-tuple (t=0,1,2 across 2 SplitMix64 traces) match.
@@ -513,7 +552,21 @@ pub(crate) fn synthesize_frame_map(
         let ty = slices.plan.slot_tys[orig_slot];
         let t0_a = mask_u64_for_ty(ir_sigs[pos][0], ty);
         let t0_b = mask_u64_for_ty(ir_sigs[pos][3], ty);
+        if t0_a == t0_b && is_header_const_under_cont(ir, *body, orig_slot, t0_a) {
+            slot_locs[pos] = Some(SlotLoc::Const64(t0_a));
+            continue;
+        }
         let hint = reg_hint_loc(orig_slot);
+        let ir_mutates = ir_sigs[pos].iter().any(|&v| mask_u64_for_ty(v, ty) != t0_a);
+        let s = stride as u64;
+        let expected_ind: [u64; 6] = [
+            t0_a,
+            mask_u64_for_ty(t0_a.wrapping_add(s), ty),
+            mask_u64_for_ty(t0_a.wrapping_add(2 * s), ty),
+            t0_b,
+            mask_u64_for_ty(t0_b.wrapping_add(s), ty),
+            mask_u64_for_ty(t0_b.wrapping_add(2 * s), ty),
+        ];
         let mut best: Option<(usize, u8)> = None;
         for (c_idx, loc) in x86_cands.iter().enumerate() {
             if used_locs[c_idx] {
@@ -524,13 +577,25 @@ pub(crate) fn synthesize_frame_map(
             if (c0_a, c0_b) != (t0_a, t0_b) {
                 continue;
             }
+            let cand_6: [u64; 6] = std::array::from_fn(|k| mask_u64_for_ty(x86_sigs[c_idx][k], ty));
+            let x86_mutates = cand_6.iter().any(|&v| v != c0_a);
+            let ind_pen = if Some(pos) == ind_slot_pos && cand_6 != expected_ind {
+                16u8
+            } else {
+                0u8
+            };
+            let static_pen = if ir_mutates && !x86_mutates {
+                16u8
+            } else {
+                0u8
+            };
             let type_pref = match (ty == ElemTy::F32, loc) {
                 (true, SlotLoc::XmmLo32(_)) | (false, SlotLoc::Gpr(_)) => 0u8,
                 (_, SlotLoc::Stack64(_)) => 2u8,
                 _ => 1u8,
             };
             let hint_pen = if hint.as_ref() == Some(loc) { 0u8 } else { 4u8 };
-            let score = hint_pen + type_pref;
+            let score = ind_pen + static_pen + hint_pen + type_pref;
             if best.is_none_or(|(_, bs)| score < bs) {
                 best = Some((c_idx, score));
             }
@@ -538,7 +603,7 @@ pub(crate) fn synthesize_frame_map(
         if let Some((c_idx, _)) = best {
             used_locs[c_idx] = true;
             slot_locs[pos] = Some(x86_cands[c_idx].clone());
-        } else if slices.plan.invariant_slots[orig_slot] && t0_a == t0_b {
+        } else if ir_sigs[pos].iter().all(|&v| mask_u64_for_ty(v, ty) == t0_a) {
             slot_locs[pos] = Some(SlotLoc::Const64(t0_a));
         } else {
             return Err(TvError::LoweringStructure(format!(
@@ -547,8 +612,6 @@ pub(crate) fn synthesize_frame_map(
         }
     }
     let slot_locs: Vec<SlotLoc> = slot_locs.into_iter().map(Option::unwrap).collect();
-
-    let (ind_slot_pos, limit_slot_pos, limit_signed) = detect_ind_and_limit(slices);
     let shadow_ivs = detect_shadow_ivs(slices, ind_slot_pos, pro_ir_slots);
     Ok(FrameMap {
         slot_locs,

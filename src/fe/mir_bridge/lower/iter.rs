@@ -38,14 +38,16 @@ pub(super) fn subslice_to_slice_iter(
     elem: ElemTy,
     is_mut: bool,
 ) -> MirVal {
-    if let Some(lo) = start
+    let offset = start.filter(|&s| super::builtins::const_usize_node(func, s) != Some(0));
+    if let Some(lo) = offset
         && let Op::Sub(hi, s) = func.nodes[len].op
         && s == lo
+        && matches!(func.nodes[hi].op, Op::SliceLen(b) if b == buf)
     {
         return MirVal::SliceIter(buf, lo, hi, elem, lo, None, is_mut);
     }
     let zero = func.ci(region, ElemTy::U64, 0);
-    MirVal::SliceIter(buf, zero, len, elem, zero, start, is_mut)
+    MirVal::SliceIter(buf, zero, len, elem, zero, offset, is_mut)
 }
 
 pub(super) fn unwrap_val_refs(
@@ -244,6 +246,49 @@ fn emit_step_u64(
     )
 }
 
+fn resolve_region_arg_node(ctx: &MirCtx<'_>, mut nid: NodeId) -> NodeId {
+    let func = &*ctx.func;
+    for _ in 0..8 {
+        let Some(Op::RegionArg { region, index }) = func.nodes.get(nid).map(|n| &n.op) else {
+            break;
+        };
+        if let Some(&next) = ctx
+            .pending_region_inputs
+            .get(region)
+            .and_then(|v| v.get(*index))
+        {
+            nid = next;
+            continue;
+        }
+        let next = match func.regions[*region].kind {
+            RegionKind::ThetaBody { theta_node } => match &func.nodes[theta_node].op {
+                Op::Theta { inputs, .. } => inputs.get(*index).copied(),
+                _ => None,
+            },
+            RegionKind::GammaBranch { gamma_node, .. } => match &func.nodes[gamma_node].op {
+                Op::Gamma { inputs, .. } => inputs.get(*index).copied(),
+                _ => None,
+            },
+            _ => None,
+        };
+        match next {
+            Some(n) => nid = n,
+            None => break,
+        }
+    }
+    nid
+}
+
+fn is_min_of_buf_len(ctx: &MirCtx<'_>, nid: NodeId, buf: u8) -> bool {
+    let resolved = resolve_region_arg_node(ctx, nid);
+    matches!(
+        ctx.func.nodes.get(resolved).map(|n| &n.op),
+        Some(Op::Min(a, b))
+            if matches!(ctx.func.nodes[resolve_region_arg_node(ctx, *a)].op, Op::SliceLen(id) if id == buf)
+                || matches!(ctx.func.nodes[resolve_region_arg_node(ctx, *b)].op, Op::SliceLen(id) if id == buf)
+    )
+}
+
 fn read_iter_elem_at(
     ctx: &mut MirCtx<'_>,
     region: RegionId,
@@ -265,9 +310,26 @@ fn read_iter_elem_at(
                     emit_checked_slice_get(ctx, region, *buf, abs_idx, buf_len, *elem, state);
                 Some((in_b, v))
             } else {
-                Some(emit_checked_slice_get(
-                    ctx, region, *buf, idx_node, *len, *elem, state,
-                ))
+                let buf_len = crate::fe::buf_len_node(ctx.func, region, *buf);
+                let resolved_len = resolve_region_arg_node(ctx, *len);
+                if matches!(ctx.func.nodes[resolved_len].op, Op::SliceLen(b) if b == *buf) {
+                    Some(emit_checked_slice_get(
+                        ctx, region, *buf, idx_node, buf_len, *elem, state,
+                    ))
+                } else if is_min_of_buf_len(ctx, resolved_len, *buf) {
+                    Some(emit_checked_slice_get(
+                        ctx, region, *buf, idx_node, *len, *elem, state,
+                    ))
+                } else {
+                    let in_b = ctx.func.push_node(
+                        region,
+                        ElemTy::Bool,
+                        Op::Cmp(CmpKind::Ult, idx_node, *len),
+                    );
+                    let (_, v) =
+                        emit_checked_slice_get(ctx, region, *buf, idx_node, buf_len, *elem, state);
+                    Some((in_b, v))
+                }
             }
         }
         MirVal::ConstSliceIter(elem, len, bytes, _, _) => {
@@ -556,7 +618,7 @@ pub(super) fn step_iterator(
                 MirVal::Scalar(cur, ty),
             ))
         }
-        MirVal::SliceIter(buf, idx, len, elem, _, offset, is_mut) => {
+        MirVal::SliceIter(buf, idx, _len, elem, _, offset, is_mut) => {
             let (has_next, out_v) = read_iter_elem_at(ctx, region, &iter, idx, state)
                 .ok_or_else(|| FrontendError::new("slice iter unsupported backing"))?;
             let one = ctx.ci(region, ElemTy::U64, 1);
@@ -567,7 +629,7 @@ pub(super) fn step_iterator(
                         ctx.op(region, ElemTy::U64, Op::Add(off, idx)),
                         crate::fe::buf_len_node(ctx.func, region, buf),
                     ),
-                    None => (idx, len),
+                    None => (idx, crate::fe::buf_len_node(ctx.func, region, buf)),
                 };
                 MirVal::MutSliceElem {
                     buf,

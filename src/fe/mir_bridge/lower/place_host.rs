@@ -1,7 +1,5 @@
 //! `Op::HostEffect` lowering and typed opaque-value construction for MIR places and calls.
 
-use std::collections::BTreeMap;
-
 use super::FnEmit;
 use crate::ir::host_effect::{
     MIR_DROP, MIR_OPAQUE_TOP_ADT, MIR_OPAQUE_TOP_BORROWED, MIR_OPAQUE_TOP_OPTION,
@@ -12,7 +10,7 @@ use crate::ir::{ElemTy, Function, NodeId, Op, RegionId};
 use super::super::{MirFn, MirOperand, MirPlace, MirTy};
 use super::eval::eval_operand_val;
 use super::place::{resolve_operand_buf, write_place};
-use super::{LowerState, MirCtx, MirVal};
+use super::{LowerState, MirCtx, MirFnIndex, MirVal};
 use crate::fe::FrontendError;
 
 pub(super) fn collect_mir_val_args(val: &MirVal) -> Vec<NodeId> {
@@ -240,6 +238,7 @@ fn is_ref_slice_iter_or_const_local(
                 | MirVal::EnumerateIter(_, _, _)
                 | MirVal::CopiedIter(_)
                 | MirVal::ZipIter(_, _)
+                | MirVal::FilterIter(_, _, _, _)
                 | MirVal::Range(_, _, _, _)
                 | MirVal::RangeTo(_, _)
                 | MirVal::RangeFrom(_, _)
@@ -254,6 +253,8 @@ fn is_ref_slice_iter_or_const_local(
         || raw.contains("Enumerate<")
         || raw.contains("Copied<")
         || raw.contains("Zip<")
+        || raw.contains("Filter<")
+        || raw.contains("str::Bytes")
         || raw.contains("Range<")
         || raw.contains("Chars<")
 }
@@ -306,6 +307,8 @@ fn is_provably_non_drop_raw_ty(raw: &str, depth: usize) -> bool {
         || s.starts_with("core::slice::Iter")
         || s.starts_with("std::str::Chars")
         || s.starts_with("core::str::Chars")
+        || s.starts_with("std::str::Bytes")
+        || s.starts_with("core::str::Bytes")
     {
         return true;
     }
@@ -332,6 +335,8 @@ fn is_provably_non_drop_raw_ty(raw: &str, depth: usize) -> bool {
     for prefix in [
         "std::iter::Zip<",
         "core::iter::Zip<",
+        "std::iter::Filter<",
+        "core::iter::Filter<",
         "std::result::Result<",
         "core::result::Result<",
     ] {
@@ -439,7 +444,7 @@ pub(super) fn classify_mir_call_purity(
     args: &[MirOperand],
     dest: &MirPlace,
     mir_fn: &MirFn,
-    fn_index: &BTreeMap<String, usize>,
+    fn_index: &MirFnIndex<'_>,
 ) -> MirCallPurity {
     let has_impure_ty = |local: usize| {
         mir_fn.locals.get(local).is_some_and(|d| {
@@ -462,12 +467,9 @@ pub(super) fn classify_mir_call_purity(
         return MirCallPurity::ImpureHostEffect;
     }
     let method = super::iter::mir_callee_method(c);
-    let in_module = fn_index.contains_key(c)
+    let in_module = fn_index.by_name.contains_key(c)
         || (!is_external_std_or_sys_path(c)
-            && (fn_index.contains_key(method)
-                || fn_index
-                    .keys()
-                    .any(|k| super::iter::mir_callee_method(k) == method)));
+            && (fn_index.by_name.contains_key(method) || fn_index.methods.contains(method)));
     if in_module {
         return MirCallPurity::ModuleLocalPure;
     }

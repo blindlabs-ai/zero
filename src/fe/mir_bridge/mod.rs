@@ -147,11 +147,7 @@ pub fn parse_mir_crate_text(mir_text: &str) -> Result<Vec<(String, Function)>, F
     if mir_fns.is_empty() {
         return Err(FrontendError::new("no functions found in MIR crate dump"));
     }
-    let fn_index: BTreeMap<String, usize> = mir_fns
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.clone(), i))
-        .collect();
+    let fn_index = lower::MirFnIndex::new(&mir_fns);
     let n = mir_fns.len();
     let diag = std::env::var("ZERO_WRAP_DIAG").as_deref() == Ok("1");
     let lower_one = |idx: usize| -> Option<(String, Function)> {
@@ -221,11 +217,7 @@ fn parse_mir_module_impl(
     if mir_fns.is_empty() {
         return Err(FrontendError::new("no functions found in MIR output"));
     }
-    let fn_index: BTreeMap<String, usize> = mir_fns
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.clone(), i))
-        .collect();
+    let fn_index = lower::MirFnIndex::new(&mir_fns);
     let mut functions = Vec::with_capacity(mir_fns.len());
     for mf in &mir_fns {
         match lower::lower_mir_function(
@@ -333,6 +325,7 @@ pub(super) enum MirRvalue {
     UnaryNeg(MirOperand),
     UnaryNot(MirOperand),
     Cast(MirOperand, ElemTy),
+    Transmute(MirOperand, ElemTy),
     PtrMetadata(MirOperand),
     Discriminant(MirPlace),
     Ref(MirPlace),

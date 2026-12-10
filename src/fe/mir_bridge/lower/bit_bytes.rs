@@ -190,7 +190,11 @@ pub(super) fn try_lower_bit_bytes_call(
     dest: &MirPlace,
     state: &mut LowerState,
 ) -> Result<bool, FrontendError> {
-    if !(callee.starts_with("core::num::") || callee.starts_with("std::num::")) {
+    if !(callee.starts_with("core::num::")
+        || callee.starts_with("std::num::")
+        || callee.starts_with("core::f32::")
+        || callee.starts_with("std::f32::"))
+    {
         return Ok(false);
     }
     let method = super::iter::mir_callee_method(callee);
@@ -354,7 +358,74 @@ pub(super) fn try_lower_bit_bytes_call(
         return Ok(true);
     }
 
+    if method == "to_bits" && args.len() == 1 && !callee.contains("f64") {
+        let Ok(raw) = eval_operand_node(ctx, mir_fn, region, &args[0], state) else {
+            return Ok(false);
+        };
+        if ctx.func.nodes[raw].ty == ElemTy::F32 {
+            let res = ctx.op(
+                region,
+                ElemTy::U32,
+                Op::Cast {
+                    val: raw,
+                    to: ElemTy::U32,
+                    signed: false,
+                },
+            );
+            write_place(
+                ctx,
+                mir_fn,
+                region,
+                dest,
+                MirVal::Scalar(res, ElemTy::U32),
+                state,
+            )?;
+            return Ok(true);
+        }
+    }
+
     Ok(false)
+}
+
+pub(super) fn lower_cast_or_transmute_rvalue(
+    ctx: &mut MirCtx<'_>,
+    mir_fn: &MirFn,
+    region: RegionId,
+    op: &MirOperand,
+    to: ElemTy,
+    state: &mut LowerState,
+    is_transmute: bool,
+) -> Result<MirVal, FrontendError> {
+    let a = eval_operand_node(ctx, mir_fn, region, op, state)?;
+    let from = ctx.func.nodes[a].ty;
+    if is_transmute {
+        let is_bitcast_ty = |t: ElemTy| t == ElemTy::F32 || (t.is_int() && t != ElemTy::Bool);
+        // Directional `Bool -> U8|I8` is total and zero-extending (`false -> 0, true -> 1`);
+        // reverse `U8|I8 -> Bool` is UB on bytes >= 2 and stays strictly rejected.
+        let is_bool_to_byte = from == ElemTy::Bool && matches!(to, ElemTy::U8 | ElemTy::I8);
+        if !is_bool_to_byte
+            && (!is_bitcast_ty(from)
+                || !is_bitcast_ty(to)
+                || from.bits() != to.bits()
+                || (to == ElemTy::F32 && from != ElemTy::F32))
+        {
+            return Err(FrontendError::new(format!(
+                "bad transmute `{from:?}->{to:?}`"
+            )));
+        }
+    } else if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr)) && to.is_int()) {
+        return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
+    }
+    let id = ctx.op(
+        region,
+        to,
+        Op::Cast {
+            val: a,
+            to,
+            signed: from.is_signed(),
+        },
+    );
+    Ok(MirVal::Scalar(id, to))
 }
 
 pub(super) fn read_tuple_index(

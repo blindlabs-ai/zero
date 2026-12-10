@@ -212,23 +212,12 @@ fn eval_rvalue_with_dest(
             };
             Ok(MirVal::Scalar(id, ty))
         }
-        MirRvalue::Cast(op, to) => {
-            let a = eval_operand_node(ctx, mir_fn, region, op, state)?;
-            let from = ctx.func.nodes[a].ty;
-            if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr)) && to.is_int()) {
-                return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
-            }
-            let id = ctx.op(
-                region,
-                *to,
-                Op::Cast {
-                    val: a,
-                    to: *to,
-                    signed: from.is_signed(),
-                },
-            );
-            Ok(MirVal::Scalar(id, *to))
-        }
+        MirRvalue::Cast(op, to) => super::bit_bytes::lower_cast_or_transmute_rvalue(
+            ctx, mir_fn, region, op, *to, state, false,
+        ),
+        MirRvalue::Transmute(op, to) => super::bit_bytes::lower_cast_or_transmute_rvalue(
+            ctx, mir_fn, region, op, *to, state, true,
+        ),
         MirRvalue::PtrMetadata(op) => {
             if let Ok(buf_id) = resolve_operand_buf(op, state) {
                 let node = crate::fe::buf_len_node(ctx.func, region, buf_id);

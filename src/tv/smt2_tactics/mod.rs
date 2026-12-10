@@ -33,5 +33,7 @@ pub(crate) struct SmtNormalizer {
     sign_masks: HashMap<String, (String, u16)>,
     lanes: BvLaneNorm,
     seen_assertions: HashSet<String>,
+    nowrap_strides: HashMap<(String, u16), u128>,
+    unsigned_upper_bounds: Vec<(String, u16, u128, String)>,
     uses_fp: bool,
 }

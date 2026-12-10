@@ -124,43 +124,16 @@ pub(crate) fn scalarize_in_place_for_pipeline(
     if det.thetas.is_empty() {
         return Ok(None);
     }
-
-    let orig_len = func.nodes.len();
-    let mut out = func.clone();
-    let mut dirty = vec![false; orig_len];
-    let mut dead_loads = 0usize;
-    let mut forwarded = 0usize;
-    let mut total_rewritten = 0usize;
-
-    for theta in &det.thetas {
-        total_rewritten +=
-            scalarize_theta_in_place(&mut out, theta, &mut dirty, &mut dead_loads, &mut forwarded);
-    }
-
-    if total_rewritten == 0 {
-        return Ok(None);
-    }
-
-    let mut dummy_trace = RewriteTrace::default();
-    let remap = dce_compact(&mut out, &mut dummy_trace);
-    if out == *func {
-        return Ok(None);
-    }
-    out.validate()?;
-    let Ok(out_fix) = fixpoint::analyze_function_prevalidated(&out) else {
-        return Ok(None);
-    };
-
-    let mut out_to_in = BTreeMap::new();
-    for (orig_id, &is_dirty) in dirty.iter().enumerate() {
-        if !is_dirty
-            && let Some(new_id) = remap.get(orig_id).and_then(|x| *x)
-            && out.nodes.get(new_id).map(|n| n.region) == func.nodes.get(orig_id).map(|n| n.region)
-        {
-            out_to_in.insert(new_id, orig_id);
+    super::run_pipeline_transform(func, |out, dirty| {
+        let mut dead_loads = 0usize;
+        let mut forwarded = 0usize;
+        let mut total_rewritten = 0usize;
+        for theta in &det.thetas {
+            total_rewritten +=
+                scalarize_theta_in_place(out, theta, dirty, &mut dead_loads, &mut forwarded);
         }
-    }
-    Ok(Some((out, out_fix, out_to_in)))
+        total_rewritten > 0
+    })
 }
 
 fn buf_used_outside_thetas(func: &Function, buf: u8, theta_bodies: &BTreeSet<RegionId>) -> bool {

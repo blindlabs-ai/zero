@@ -13,7 +13,7 @@ use crate::tv::smt2_prune::prune_and_ackermannize;
 use crate::tv::smt2_tactics::check_sat_tactic_cmd;
 use crate::tv::x86_decode::cutpoint::solve_raw_partition_with_cutpoints_capped;
 
-/// Persistent pool of `z3 -smt2 -in` sessions bounded by `min(cpus, 8)` with
+/// Persistent pool of `z3 -smt2 -in` sessions bounded by `min(cpus, 4)` with
 /// a shared monotonic deadline and fail-closed timeout/EOF/parse hygiene.
 pub struct Z3Pool {
     z3_bin: String,
@@ -24,14 +24,27 @@ pub struct Z3Pool {
 }
 
 impl Z3Pool {
-    /// Creates a Z3 worker pool capped at `min(available_parallelism, 8)`.
+    /// Creates a Z3 worker pool capped at `min(available_parallelism, 4)`,
+    /// respecting `CARGO_BUILD_JOBS` (`min(jobs, 4)`) and bounded further by
+    /// `ZERO_Z3_WORKERS`.
     pub fn new(z3_path: Option<&Path>, timeout_ms: u32) -> Result<Self, TvError> {
         let z3_bin = resolve_z3_bin(z3_path)?;
-        let max_sessions = std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(8)
+            .min(4)
             .max(1);
+        let cargo_cap = std::env::var("CARGO_BUILD_JOBS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(4));
+        let base_cap = cargo_cap.map_or(avail, |n| n.min(avail)).max(1);
+        let env_cap = std::env::var("ZERO_Z3_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let max_sessions = env_cap.map_or(base_cap, |n| n.min(base_cap)).max(1);
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         Ok(Self {
             z3_bin,
@@ -40,6 +53,12 @@ impl Z3Pool {
             max_sessions,
             sessions: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Configured maximum number of concurrent Z3 worker sessions.
+    #[must_use]
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
     }
 
     /// Configured timeout in milliseconds.
@@ -137,185 +156,233 @@ impl Z3Pool {
             return Ok(TvVerdict::ProvenEquivalent);
         }
 
-        let (logic_line, body_lines) = split_logic_and_body(base_script);
-        let mut sess = self.checkout()?;
-        let rem = self.remaining_ms();
-        if rem <= 1 {
-            self.checkin(sess);
-            return Ok(TvVerdict::Unknown("timeout".to_owned()));
+        let prep = PreparedBase::new(base_script);
+        let mut ws = WorkerSession::default();
+        for slice in slices {
+            if let Some(verdict) =
+                self.check_one_slice(&mut ws, &prep, slice, slices.len(), simd_bv, nested_workers)?
+            {
+                if let Some(s) = ws.sess.take() {
+                    self.checkin(s);
+                }
+                return Ok(verdict);
+            }
         }
 
-        let mut preamble = String::with_capacity(body_lines.len() + 96);
+        if let Some(s) = ws.sess {
+            self.checkin(s);
+        }
+        Ok(TvVerdict::ProvenEquivalent)
+    }
+
+    fn prepare_session(&self, sess: &mut Z3Session, prep: &PreparedBase) -> Result<bool, TvError> {
+        let rem = self.remaining_ms();
+        if rem <= 1 {
+            return Ok(false);
+        }
+        let mut preamble = String::with_capacity(prep.body_lines.len() + 96);
         preamble.push_str("(reset)\n");
         let _ = writeln!(preamble, "(set-option :timeout {rem})");
-        preamble.push_str(&logic_line);
+        preamble.push_str(&prep.logic_line);
         preamble.push('\n');
-        preamble.push_str(&body_lines);
+        preamble.push_str(&prep.body_lines);
         if !preamble.ends_with('\n') {
             preamble.push('\n');
         }
-
         let wall_ms = u64::from(rem).saturating_add(750);
-        if let Err(err) = sess.run_raw_with_wall(&preamble, wall_ms) {
-            sess.kill_and_wait();
-            return map_io_failure(err);
-        }
+        sess.run_raw_with_wall(&preamble, wall_ms).map(|_| true)
+    }
 
-        let tactic_hint = format!("{logic_line}\n{body_lines}");
-        let uses_fp_or_arr = logic_line != "(set-logic QF_BV)";
-        let mut sess_opt = Some(sess);
-        for slice in slices {
-            let slice_rem = self.remaining_ms();
-            if slice_rem <= 1 {
-                if let Some(mut s) = sess_opt.take() {
-                    s.kill_and_wait();
-                }
-                return Ok(TvVerdict::Unknown("timeout".to_owned()));
-            }
-            let attempt_ms = if uses_fp_or_arr && slice_rem > 550 {
-                if slices.len() > 8 {
-                    slice_rem.min(300)
-                } else {
-                    slice_rem.min(400)
-                }
+    fn check_one_slice(
+        &self,
+        ws: &mut WorkerSession,
+        prep: &PreparedBase,
+        slice: &str,
+        num_slices: usize,
+        simd_bv: bool,
+        nested_workers: Option<usize>,
+    ) -> Result<Option<TvVerdict>, TvError> {
+        let slice_rem = self.remaining_ms();
+        if slice_rem <= 1 {
+            ws.kill();
+            return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
+        }
+        let attempt_ms = if prep.is_qf_abv {
+            if slice_rem > 2_200 {
+                slice_rem.min(2_000)
             } else {
                 slice_rem
-            };
-            let slice_wall = u64::from(attempt_ms).saturating_add(750);
-            let check_cmd = check_sat_tactic_cmd(&tactic_hint, Some(attempt_ms), simd_bv);
+            }
+        } else if prep.uses_fp && slice_rem > 550 {
+            if num_slices > 8 {
+                slice_rem.min(300)
+            } else {
+                slice_rem.min(400)
+            }
+        } else {
+            slice_rem
+        };
+        let slice_wall = u64::from(attempt_ms).saturating_add(750);
+
+        let mut pruned_script: Option<String> = None;
+        if self.timeout_ms <= 5_000
+            && prep.is_qf_abv
+            && prep.tactic_hint.len() > 24_000
+            && num_slices > 1
+        {
+            let single = format!("{}(assert {slice})\n", prep.tactic_hint);
+            let pruned = prune_and_ackermannize(&single);
+            if pruned.len() * 4 < single.len() * 3 || pruned.contains("(set-logic QF_BV)") {
+                pruned_script = Some(pruned);
+            }
+        }
+
+        let (cmd, needs_pop) = if let Some(pruned) = &pruned_script {
+            let check_cmd = check_sat_tactic_cmd(pruned, Some(attempt_ms), simd_bv);
+            let mut cmd = String::with_capacity(pruned.len() + check_cmd.len() + 64);
+            cmd.push_str("(reset)\n");
+            let _ = writeln!(cmd, "(set-option :timeout {attempt_ms})");
+            cmd.push_str(pruned);
+            if !cmd.ends_with('\n') {
+                cmd.push('\n');
+            }
+            cmd.push_str(&check_cmd);
+            ws.prepared = false;
+            (cmd, false)
+        } else {
+            let check_cmd = check_sat_tactic_cmd(&prep.tactic_hint, Some(attempt_ms), simd_bv);
             let mut cmd = String::with_capacity(slice.len() + check_cmd.len() + 64);
             let _ = writeln!(cmd, "(set-option :timeout {attempt_ms})");
             cmd.push_str("(push 1)\n(assert ");
             cmd.push_str(slice);
             cmd.push_str(")\n");
             cmd.push_str(&check_cmd);
+            (cmd, true)
+        };
 
-            let sess = match sess_opt.as_mut() {
-                Some(s) => s,
-                None => {
-                    let mut fresh = self.checkout()?;
-                    let rem_p = self.remaining_ms();
-                    if rem_p <= 1 {
-                        fresh.kill_and_wait();
-                        return Ok(TvVerdict::Unknown("timeout".to_owned()));
-                    }
-                    let mut pre = String::with_capacity(body_lines.len() + 96);
-                    pre.push_str("(reset)\n");
-                    let _ = writeln!(pre, "(set-option :timeout {rem_p})");
-                    pre.push_str(&logic_line);
-                    pre.push('\n');
-                    pre.push_str(&body_lines);
-                    if !pre.ends_with('\n') {
-                        pre.push('\n');
-                    }
-                    if let Err(err) =
-                        fresh.run_raw_with_wall(&pre, u64::from(rem_p).saturating_add(750))
-                    {
-                        fresh.kill_and_wait();
-                        return map_io_failure(err);
-                    }
-                    sess_opt.insert(fresh)
+        if ws.sess.is_none() {
+            ws.sess = Some(self.checkout()?);
+            ws.prepared = false;
+        }
+        if needs_pop && !ws.prepared {
+            let sess = ws.sess.as_mut().expect("session checked out");
+            match self.prepare_session(sess, prep) {
+                Ok(true) => ws.prepared = true,
+                Ok(false) => {
+                    ws.kill();
+                    return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
                 }
-            };
-
-            let out = match sess.run_raw_with_wall(&cmd, slice_wall) {
-                Ok(out) => out,
                 Err(err) => {
-                    if let Some(mut s) = sess_opt.take() {
-                        s.kill_and_wait();
-                    }
-                    return map_io_failure(err);
-                }
-            };
-            let status = out
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("");
-            match status {
-                "unsat" => {
-                    let pop_wall = u64::from(self.remaining_ms()).saturating_add(250);
-                    if let Err(err) = sess.run_raw_with_wall("(pop 1)\n", pop_wall) {
-                        if let Some(mut s) = sess_opt.take() {
-                            s.kill_and_wait();
-                        }
-                        return map_io_failure(err);
-                    }
-                }
-                "sat" => {
-                    let model_wall = u64::from(self.remaining_ms()).saturating_add(500);
-                    let model_out = match sess.run_raw_with_wall("(get-model)\n", model_wall) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            if let Some(mut s) = sess_opt.take() {
-                                s.kill_and_wait();
-                            }
-                            return map_io_failure(err);
-                        }
-                    };
-                    let trimmed = model_out.trim().to_owned();
-                    if trimmed.is_empty() {
-                        if let Some(mut s) = sess_opt.take() {
-                            s.kill_and_wait();
-                        }
-                        return Err(TvError::Z3Protocol(
-                            "Z3 returned sat without a model".to_owned(),
-                        ));
-                    }
-                    let pop_wall = u64::from(self.remaining_ms()).saturating_add(250);
-                    if sess.run_raw_with_wall("(pop 1)\n", pop_wall).is_ok() {
-                        if let Some(s) = sess_opt.take() {
-                            self.checkin(s);
-                        }
-                    } else if let Some(mut s) = sess_opt.take() {
-                        s.kill_and_wait();
-                    }
-                    return Ok(TvVerdict::Counterexample(trimmed));
-                }
-                "unknown" => {
-                    let rem_after = self.remaining_ms();
-                    let reason = if rem_after > 1 {
-                        sess.run_raw_with_wall(
-                            "(get-info :reason-unknown)\n",
-                            u64::from(rem_after).min(250),
-                        )
-                        .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    if let Some(mut s) = sess_opt.take() {
-                        s.kill_and_wait();
-                    }
-                    if self.remaining_ms() <= 5 {
-                        return Ok(TvVerdict::Unknown("timeout".to_owned()));
-                    }
-                    match self.solve_unknown_slice_fallback(
-                        &tactic_hint,
-                        slice,
-                        simd_bv,
-                        nested_workers,
-                    )? {
-                        TvVerdict::ProvenEquivalent => {}
-                        other => return Ok(other),
-                    }
-                    let _ = reason;
-                }
-                other => {
-                    if let Some(mut s) = sess_opt.take() {
-                        s.kill_and_wait();
-                    }
-                    return Err(TvError::Z3Protocol(format!(
-                        "unexpected Z3 status `{other}` (full output: `{}`)",
-                        out.trim()
-                    )));
+                    ws.kill();
+                    return map_io_failure(err).map(Some);
                 }
             }
         }
 
-        if let Some(s) = sess_opt {
-            self.checkin(s);
+        let out = match ws
+            .sess
+            .as_mut()
+            .expect("session available")
+            .run_raw_with_wall(&cmd, slice_wall)
+        {
+            Ok(out) => out,
+            Err(err) => {
+                ws.kill();
+                return map_io_failure(err).map(Some);
+            }
+        };
+        let status = out
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        match status {
+            "unsat" => {
+                if needs_pop {
+                    let pop_wall = u64::from(self.remaining_ms()).saturating_add(250);
+                    if let Err(err) = ws
+                        .sess
+                        .as_mut()
+                        .expect("session available")
+                        .run_raw_with_wall("(pop 1)\n", pop_wall)
+                    {
+                        ws.kill();
+                        return map_io_failure(err).map(Some);
+                    }
+                }
+                Ok(None)
+            }
+            "sat" => {
+                let model_wall = u64::from(self.remaining_ms()).saturating_add(500);
+                let model_out = match ws
+                    .sess
+                    .as_mut()
+                    .expect("session available")
+                    .run_raw_with_wall("(get-model)\n", model_wall)
+                {
+                    Ok(m) => m,
+                    Err(err) => {
+                        ws.kill();
+                        return map_io_failure(err).map(Some);
+                    }
+                };
+                let trimmed = model_out.trim().to_owned();
+                if trimmed.is_empty() {
+                    ws.kill();
+                    return Err(TvError::Z3Protocol(
+                        "Z3 returned sat without a model".to_owned(),
+                    ));
+                }
+                if needs_pop {
+                    let pop_wall = u64::from(self.remaining_ms()).saturating_add(250);
+                    if ws
+                        .sess
+                        .as_mut()
+                        .expect("session available")
+                        .run_raw_with_wall("(pop 1)\n", pop_wall)
+                        .is_err()
+                    {
+                        ws.kill();
+                    }
+                }
+                Ok(Some(TvVerdict::Counterexample(trimmed)))
+            }
+            "unknown" => {
+                if needs_pop {
+                    let rem_after = self.remaining_ms();
+                    if rem_after > 1 {
+                        let _ = ws
+                            .sess
+                            .as_mut()
+                            .expect("session available")
+                            .run_raw_with_wall(
+                                "(get-info :reason-unknown)\n",
+                                u64::from(rem_after).min(250),
+                            );
+                    }
+                }
+                ws.kill();
+                if self.remaining_ms() <= 5 {
+                    return Ok(Some(TvVerdict::Unknown("timeout".to_owned())));
+                }
+                match self.solve_unknown_slice_fallback(
+                    &prep.tactic_hint,
+                    slice,
+                    simd_bv,
+                    nested_workers,
+                )? {
+                    TvVerdict::ProvenEquivalent => Ok(None),
+                    other => Ok(Some(other)),
+                }
+            }
+            other => {
+                ws.kill();
+                Err(TvError::Z3Protocol(format!(
+                    "unexpected Z3 status `{other}` (full output: `{}`)",
+                    out.trim()
+                )))
+            }
         }
-        Ok(TvVerdict::ProvenEquivalent)
     }
 
     fn solve_unknown_slice_fallback(
@@ -334,7 +401,7 @@ impl Z3Pool {
         let has_fp = pruned.contains("(_ FloatingPoint") || pruned.contains("(set-logic ALL)");
         if !has_fp {
             let is_arx = pruned.len() > 8_192
-                && ["bvshl", "bvlshr", "bvor", "bvadd"]
+                && ["bvshl", "bvlshr", "bvor", "bvxor", "bvadd"]
                     .iter()
                     .all(|o| pruned.contains(o));
             let try_ms = rem.min(if is_arx { 150 } else { 1_500 });
@@ -415,30 +482,44 @@ impl Z3Pool {
             return self.check_slices_push_pop(base_script, slices, simd_bv);
         }
         let workers = self.max_sessions.min(slices.len());
+        if workers <= 1 {
+            return self.check_slices_push_pop_inner(base_script, slices, simd_bv, Some(1));
+        }
+        let prep = PreparedBase::new(base_script);
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
+        let prep_ref = &prep;
+        let next_ref = &next;
+        let stop_ref = &stop;
         let results: Vec<Result<Option<(usize, TvVerdict)>, TvError>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
                     .map(|_| {
-                        scope.spawn(|| -> Result<Option<(usize, TvVerdict)>, TvError> {
-                            while !stop.load(Ordering::Relaxed) {
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                        scope.spawn(move || -> Result<Option<(usize, TvVerdict)>, TvError> {
+                            let mut ws = WorkerSession::default();
+                            let mut hit: Option<(usize, TvVerdict)> = None;
+                            while !stop_ref.load(Ordering::Relaxed) {
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                                 if idx >= slices.len() {
                                     break;
                                 }
-                                let verdict = self.check_slices_push_pop_inner(
-                                    base_script,
-                                    std::slice::from_ref(&slices[idx]),
+                                if let Some(verdict) = self.check_one_slice(
+                                    &mut ws,
+                                    prep_ref,
+                                    &slices[idx],
+                                    slices.len(),
                                     simd_bv,
                                     Some(1),
-                                )?;
-                                if verdict != TvVerdict::ProvenEquivalent {
-                                    stop.store(true, Ordering::Relaxed);
-                                    return Ok(Some((idx, verdict)));
+                                )? {
+                                    stop_ref.store(true, Ordering::Relaxed);
+                                    hit = Some((idx, verdict));
+                                    break;
                                 }
                             }
-                            Ok(None)
+                            if let Some(s) = ws.sess {
+                                self.checkin(s);
+                            }
+                            Ok(hit)
                         })
                     })
                     .collect();
@@ -478,6 +559,45 @@ impl Z3Pool {
             return Ok(TvVerdict::Unknown(u));
         }
         Ok(TvVerdict::ProvenEquivalent)
+    }
+}
+
+#[derive(Default)]
+struct WorkerSession {
+    sess: Option<Z3Session>,
+    prepared: bool,
+}
+
+impl WorkerSession {
+    fn kill(&mut self) {
+        if let Some(mut s) = self.sess.take() {
+            s.kill_and_wait();
+        }
+        self.prepared = false;
+    }
+}
+
+struct PreparedBase {
+    logic_line: String,
+    body_lines: String,
+    tactic_hint: String,
+    is_qf_abv: bool,
+    uses_fp: bool,
+}
+
+impl PreparedBase {
+    fn new(base_script: &str) -> Self {
+        let (logic_line, body_lines) = split_logic_and_body(base_script);
+        let tactic_hint = format!("{logic_line}\n{body_lines}");
+        let is_qf_abv = logic_line == "(set-logic QF_ABV)";
+        let uses_fp = logic_line != "(set-logic QF_BV)" && !is_qf_abv;
+        Self {
+            logic_line,
+            body_lines,
+            tactic_hint,
+            is_qf_abv,
+            uses_fp,
+        }
     }
 }
 

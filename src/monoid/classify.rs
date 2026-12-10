@@ -296,6 +296,49 @@ fn match_early_flag_project(
     })
 }
 
+fn dag_contains_load(func: &Function, body: RegionId, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(nid) = stack.pop() {
+        if !seen.insert(nid) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return false;
+        }
+        let Some(node) = func.nodes.get(nid) else {
+            return false;
+        };
+        if node.region != body {
+            continue;
+        }
+        match &node.op {
+            Op::Load { .. } => return true,
+            Op::Cast { val, .. } => stack.push(*val),
+            Op::BitNot(a) => stack.push(*a),
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Shl(a, b)
+            | Op::Shr(a, b)
+            | Op::Ushr(a, b)
+            | Op::BitAnd(a, b)
+            | Op::BitOr(a, b)
+            | Op::BitXor(a, b)
+            | Op::Cmp(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Op::Select { cond, t_val, f_val } => {
+                stack.push(*cond);
+                stack.push(*t_val);
+                stack.push(*f_val);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn match_direct_early_flag(
     func: &Function,
     loc: &ThetaLoc,
@@ -305,19 +348,34 @@ fn match_direct_early_flag(
     if func.nodes[cmp_node].ty != ElemTy::Bool {
         return None;
     }
-    let breg = &func.regions[body];
-    let flag_slot = breg.results.iter().skip(1).position(|&r| r == cmp_node)?;
-    if func.nodes[breg.arguments[flag_slot]].ty != ElemTy::Bool {
+    if !matches!(
+        func.nodes[cmp_node].op,
+        Op::Cmp(CmpKind::Eq | CmpKind::Ne, _, _)
+    ) && !dag_contains_load(func, body, cmp_node)
+    {
         return None;
     }
-    let init_ok = resolve_to_root(func, loc, loc.theta_inputs[flag_slot])
-        .and_then(|r| const_eval_i64(func, r))
-        == Some(1);
-    init_ok.then_some(EarlyFlagSpec {
+    let breg = &func.regions[body];
+    if let Some(flag_slot) = breg.results.iter().skip(1).position(|&r| r == cmp_node) {
+        if func.nodes[breg.arguments[flag_slot]].ty != ElemTy::Bool {
+            return None;
+        }
+        let init_ok = resolve_to_root(func, loc, loc.theta_inputs[flag_slot])
+            .and_then(|r| const_eval_i64(func, r))
+            == Some(1);
+        return init_ok.then_some(EarlyFlagSpec {
+            gamma_node: cmp_node,
+            cont_br: 1,
+            early_br: 0,
+            flag_slot: Some(flag_slot),
+            direct_cmp: Some(cmp_node),
+        });
+    }
+    dag_contains_load(func, body, cmp_node).then_some(EarlyFlagSpec {
         gamma_node: cmp_node,
         cont_br: 1,
         early_br: 0,
-        flag_slot: Some(flag_slot),
+        flag_slot: None,
         direct_cmp: Some(cmp_node),
     })
 }
@@ -339,17 +397,19 @@ fn collect_conjunctive_cmps(
         if func.nodes[nid].region != body {
             return false;
         }
+        if early_flag.is_none()
+            && nid != root
+            && let Some(ef) = match_direct_early_flag(func, loc, body, nid)
+        {
+            *early_flag = Some(ef);
+            continue;
+        }
         match func.nodes[nid].op {
             Op::BitAnd(a, b) if func.nodes[nid].ty == ElemTy::Bool => {
                 stack.push(b);
                 stack.push(a);
             }
-            Op::Cmp(CmpKind::Eq | CmpKind::Ne, _, _) if early_flag.is_none() => {
-                let Some(ef) = match_direct_early_flag(func, loc, body, nid) else {
-                    return false;
-                };
-                *early_flag = Some(ef);
-            }
+            Op::Cmp(CmpKind::Eq | CmpKind::Ne, _, _) => return false,
             Op::Cmp(ck, l, r) => {
                 let norm = match ck {
                     CmpKind::Ult | CmpKind::Lt => (ck, l, r),
@@ -737,12 +797,101 @@ fn is_non_carried_slot(
     true
 }
 
-/// Returns the non-IV, carried-state mutated slots in `loc.theta_body`.
-pub fn active_non_iv_mut_slots(
+fn is_non_carried_direct_cmp_slot(
+    func: &Function,
+    loc: &ThetaLoc,
+    body: RegionId,
+    iv_slot: usize,
+    tb_i: NodeId,
+    pred_node: NodeId,
+    slot: usize,
+) -> bool {
+    let breg = &func.regions[body];
+    let tb_arg = breg.arguments[slot];
+    let next_val = breg.results[slot + 1];
+    let next_i = breg.results[iv_slot + 1];
+    let is_complement_cmp = matches!(
+        (&func.nodes[next_val].op, &func.nodes[pred_node].op),
+        (Op::Cmp(CmpKind::Eq, la, lb), Op::Cmp(CmpKind::Ne, ra, rb))
+            | (Op::Cmp(CmpKind::Ne, la, lb), Op::Cmp(CmpKind::Eq, ra, rb))
+            if (la == ra && lb == rb) || (la == rb && lb == ra)
+    );
+    let is_inverted_bool = is_complement_cmp
+        || match func.nodes[next_val].op {
+            Op::Select { cond, t_val, f_val } => {
+                cond == pred_node
+                    && const_i64(func, t_val) == Some(0)
+                    && const_i64(func, f_val) == Some(1)
+            }
+            Op::Cmp(CmpKind::Eq, l, r) => {
+                (l == pred_node && const_i64(func, r) == Some(0))
+                    || (r == pred_node && const_i64(func, l) == Some(0))
+            }
+            _ => false,
+        };
+    let is_direct_bool =
+        func.nodes[next_val].ty == ElemTy::Bool && (next_val == pred_node || is_inverted_bool);
+    let is_direct_iv = func.nodes[next_val].ty == func.nodes[tb_i].ty
+        && (next_val == tb_i || next_val == next_i)
+        && next_val != tb_arg;
+    if breg.results.first() == Some(&tb_arg)
+        || (!is_direct_bool && !is_direct_iv && breg.results.first() == Some(&next_val))
+    {
+        return false;
+    }
+    if is_direct_bool {
+        let expected_init = if next_val == pred_node { 1 } else { 0 };
+        let init_ok = resolve_to_root(func, loc, loc.theta_inputs[slot])
+            .and_then(|r| const_eval_i64(func, r))
+            == Some(expected_init);
+        if !init_ok {
+            return false;
+        }
+    } else if !is_direct_iv {
+        let Op::Select { cond, t_val, f_val } = func.nodes[next_val].op else {
+            return false;
+        };
+        if cond != pred_node || t_val != tb_arg {
+            return false;
+        }
+        let hit_ok = const_i64(func, f_val).is_some() || f_val == tb_i || f_val == next_i;
+        if !hit_ok {
+            return false;
+        }
+    }
+    let mut ops = Vec::new();
+    for &nid in &breg.nodes {
+        ops.clear();
+        func.nodes[nid].op.operands(&mut ops);
+        if !is_direct_bool && !is_direct_iv && ops.contains(&next_val) {
+            return false;
+        }
+        if nid != next_val && ops.contains(&tb_arg) {
+            return false;
+        }
+        if let Op::Gamma { branches, .. } = &func.nodes[nid].op {
+            for &br in branches {
+                for &bn in &func.regions[br].nodes {
+                    ops.clear();
+                    func.nodes[bn].op.operands(&mut ops);
+                    if ops.contains(&tb_arg)
+                        || (!is_direct_bool && !is_direct_iv && ops.contains(&next_val))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn active_non_iv_mut_slots_inner(
     func: &Function,
     loc: &ThetaLoc,
     inv: &BodyInventory,
     iv: &IvSpec,
+    allow_direct_cmp_select: bool,
 ) -> Vec<usize> {
     inv.mut_slots
         .iter()
@@ -757,10 +906,40 @@ pub fn active_non_iv_mut_slots(
             if ef.flag_slot == Some(s) {
                 return false;
             }
-            if ef.direct_cmp.is_some() {
-                return true;
+            if let Some(pred_node) = ef.direct_cmp {
+                return !(allow_direct_cmp_select
+                    && is_non_carried_direct_cmp_slot(
+                        func,
+                        loc,
+                        loc.theta_body,
+                        iv.iv_slot,
+                        iv.tb_i,
+                        pred_node,
+                        s,
+                    ));
             }
             !is_non_carried_slot(func, loc.theta_body, ef.gamma_node, ef.cont_br, s)
         })
         .collect()
+}
+
+/// Returns the non-IV, carried-state mutated slots in `loc.theta_body`.
+pub fn active_non_iv_mut_slots(
+    func: &Function,
+    loc: &ThetaLoc,
+    inv: &BodyInventory,
+    iv: &IvSpec,
+) -> Vec<usize> {
+    active_non_iv_mut_slots_inner(func, loc, inv, iv, false)
+}
+
+/// Returns the non-IV, carried-state mutated slots, also treating `Select(direct_cmp, tb_arg, hit)`
+/// result slots as non-carried for `VecAlgebra` early-exit byte-class scans.
+pub fn active_non_iv_mut_slots_with_select(
+    func: &Function,
+    loc: &ThetaLoc,
+    inv: &BodyInventory,
+    iv: &IvSpec,
+) -> Vec<usize> {
+    active_non_iv_mut_slots_inner(func, loc, inv, iv, true)
 }

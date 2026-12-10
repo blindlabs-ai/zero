@@ -10,7 +10,7 @@ use super::super::{MirFn, MirOperand, MirPlace};
 use super::eval::eval_operand_val;
 use super::iter::{
     emit_checked_slice_get, eval_deref_arg_opt, iter_as_slice_val, mir_callee_method,
-    remaining_len_node, resolve_iter_target, step_iterator,
+    resolve_iter_target, step_iterator,
 };
 use super::place::{resolve_operand_buf, write_place};
 use super::place_host::emit_host_effect_call;
@@ -29,17 +29,7 @@ pub(super) fn lower_call(
     let method = mir_callee_method(callee);
     if method == "enumerate" && args.len() == 1 {
         if let Ok(inner) = eval_operand_val(ctx, mir_fn, region, &args[0], state)
-            && matches!(
-                inner,
-                MirVal::Range(_, _, _, _)
-                    | MirVal::SliceIter(_, _, _, _, _, _, _)
-                    | MirVal::ConstSliceIter(_, _, _, _, _)
-                    | MirVal::SliceChunks(_, _, _, _, _, _, _)
-                    | MirVal::EnumerateIter(_, _, _)
-                    | MirVal::CharsIter(_)
-                    | MirVal::CopiedIter(_)
-                    | MirVal::ZipIter(_, _)
-            )
+            && is_iter_val(&inner)
         {
             let zero = ctx.ci(region, ElemTy::U64, 0);
             return write_place(
@@ -84,6 +74,9 @@ pub(super) fn lower_call(
             );
         }
     }
+    if super::iter_fold::try_lower_filter_or_fold(ctx, mir_fn, region, callee, args, dest, state)? {
+        return Ok(());
+    }
     if super::iter_comb::try_lower_iter_combinator(ctx, mir_fn, region, callee, args, dest, state)?
     {
         return Ok(());
@@ -91,50 +84,18 @@ pub(super) fn lower_call(
     if super::builtins::try_lower_subslice_index(ctx, mir_fn, region, callee, args, dest, state)? {
         return Ok(());
     }
-    if method == "chars" && args.len() == 1 && callee.contains("str") {
-        let zero = ctx.ci(region, ElemTy::U64, 0);
-        let inner = if let Ok(buf_id) = resolve_operand_buf(&args[0], state) {
-            (ctx.func.bufs[usize::from(buf_id)].elem_ty == ElemTy::U8).then(|| {
-                let len = crate::fe::buf_len_node(ctx.func, region, buf_id);
-                MirVal::SliceIter(buf_id, zero, len, ElemTy::U8, zero, None, false)
-            })
-        } else if let Some(val) = eval_deref_arg_opt(ctx, mir_fn, region, &args[0], state) {
-            match val {
-                MirVal::Subslice(buf, start, len, ElemTy::U8) => {
-                    Some(super::iter::subslice_to_slice_iter(
-                        ctx.func,
-                        region,
-                        buf,
-                        start,
-                        len,
-                        ElemTy::U8,
-                        false,
-                    ))
-                }
-                MirVal::ConstTable(ElemTy::U8, len, bytes)
-                    if super::const_table::supports_const_table_get(
-                        ElemTy::U8,
-                        len,
-                        bytes.len(),
-                    ) =>
-                {
-                    Some(MirVal::ConstSliceIter(ElemTy::U8, len, bytes, zero, zero))
-                }
-                _ => None,
-            }
+    if matches!(method, "chars" | "bytes")
+        && args.len() == 1
+        && (callee.contains("str") || super::slice_ops::is_str_operand(mir_fn, &args[0]))
+        && let Some(inner_iter) =
+            super::str_iter::resolve_str_byte_iter(ctx, mir_fn, region, &args[0], state)
+    {
+        let out = if method == "chars" {
+            MirVal::CharsIter(Box::new(inner_iter))
         } else {
-            None
+            inner_iter
         };
-        if let Some(inner_iter) = inner {
-            return write_place(
-                ctx,
-                mir_fn,
-                region,
-                dest,
-                MirVal::CharsIter(Box::new(inner_iter)),
-                state,
-            );
-        }
+        return write_place(ctx, mir_fn, region, dest, out, state);
     }
     if ((callee.contains("IntoIterator") && callee.contains("into_iter"))
         || (callee.contains("slice") && matches!(method, "iter" | "iter_mut")))
@@ -147,17 +108,7 @@ pub(super) fn lower_call(
             )
             || (callee.contains("IntoIterator") && operand_is_mut_ref(mir_fn, &args[0]));
         if let Some(val) = eval_deref_arg_opt(ctx, mir_fn, region, &args[0], state) {
-            if matches!(
-                val,
-                MirVal::Range(_, _, _, _)
-                    | MirVal::SliceIter(_, _, _, _, _, _, _)
-                    | MirVal::ConstSliceIter(_, _, _, _, _)
-                    | MirVal::SliceChunks(_, _, _, _, _, _, _)
-                    | MirVal::EnumerateIter(_, _, _)
-                    | MirVal::CharsIter(_)
-                    | MirVal::CopiedIter(_)
-                    | MirVal::ZipIter(_, _)
-            ) {
+            if is_iter_val(&val) {
                 return write_place(ctx, mir_fn, region, dest, val, state);
             }
             if let MirVal::Subslice(buf, start, len, elem) = val {
@@ -208,6 +159,7 @@ pub(super) fn lower_call(
             || callee.contains("ChunksExact")
             || callee.contains("Chunks")
             || callee.contains("Chars")
+            || callee.contains("Bytes")
             || callee.contains("Copied")
             || callee.contains("Zip"))
     {
@@ -291,96 +243,16 @@ pub(super) fn lower_call(
             );
         }
     }
-    if method == "as_bytes" && args.len() == 1 {
-        if let Ok(ct @ MirVal::ConstTable(_, _, _)) =
-            eval_operand_val(ctx, mir_fn, region, &args[0], state)
-        {
-            return write_place(ctx, mir_fn, region, dest, ct, state);
-        }
-    }
-    if method == "is_empty" && args.len() == 1 {
-        if let Some((_, _, len, _)) =
-            super::builtins::resolve_slice_descriptor(ctx, mir_fn, region, &args[0], state)
-        {
-            let z = ctx.ci(region, ElemTy::U64, 0);
-            let eq = ctx.cmp(region, crate::ir::CmpKind::Eq, len, z);
-            return write_place(
-                ctx,
-                mir_fn,
-                region,
-                dest,
-                MirVal::Scalar(eq, ElemTy::Bool),
-                state,
-            );
-        }
-        if let Ok(MirVal::ConstTable(_, len, _)) =
-            eval_operand_val(ctx, mir_fn, region, &args[0], state)
-        {
-            let empty = ctx
-                .func
-                .push_node(region, ElemTy::Bool, Op::ConstInt(i64::from(len == 0)));
-            return write_place(
-                ctx,
-                mir_fn,
-                region,
-                dest,
-                MirVal::Scalar(empty, ElemTy::Bool),
-                state,
-            );
-        }
-    }
-    if method == "len" && args.len() == 1 {
-        if let Some((_, _, l, _)) =
-            super::builtins::resolve_slice_descriptor(ctx, mir_fn, region, &args[0], state)
-        {
-            return write_place(
-                ctx,
-                mir_fn,
-                region,
-                dest,
-                MirVal::Scalar(l, ElemTy::U64),
-                state,
-            );
-        }
-        if let Some(val) = eval_deref_arg_opt(ctx, mir_fn, region, &args[0], state) {
-            let l = match val {
-                MirVal::ConstTable(_, len, _) => Some(ctx.ci(region, ElemTy::U64, len as i64)),
-                MirVal::SliceMetaLen(n) => Some(ctx.ci(region, ElemTy::U64, n as i64)),
-                MirVal::SliceIter(_, idx, len, _, _, _, _) => {
-                    Some(remaining_len_node(ctx.func, region, idx, len))
-                }
-                MirVal::ConstSliceIter(_, len, _, idx, _) => {
-                    let ln = ctx
-                        .func
-                        .push_node(region, ElemTy::U64, Op::ConstInt(len as i64));
-                    Some(remaining_len_node(ctx.func, region, idx, ln))
-                }
-                _ => None,
-            };
-            if let Some(l) = l {
-                return write_place(
-                    ctx,
-                    mir_fn,
-                    region,
-                    dest,
-                    MirVal::Scalar(l, ElemTy::U64),
-                    state,
-                );
-            }
-        }
-        if let Some(n) = super::iter::fixed_array_operand_len(mir_fn, &args[0]) {
-            let l = ctx.ci(region, ElemTy::U64, n as i64);
-            return write_place(
-                ctx,
-                mir_fn,
-                region,
-                dest,
-                MirVal::Scalar(l, ElemTy::U64),
-                state,
-            );
-        }
+    if super::slice_ops::try_lower_slice_or_str_call(
+        ctx, mir_fn, region, callee, args, dest, state,
+    )? {
+        return Ok(());
     }
 
+    if super::str_iter::try_lower_str_or_ascii_call(ctx, mir_fn, region, callee, args, dest, state)?
+    {
+        return Ok(());
+    }
     if super::adt::try_lower_adt_call(ctx, mir_fn, region, callee, args, dest, state)? {
         return Ok(());
     }
@@ -389,6 +261,12 @@ pub(super) fn lower_call(
     }
 
     if ctx.call_depth < 4 && !ctx.active_fns.contains(callee) {
+        super::check_ir_budget(ctx.func)?;
+        if ctx.cfg_steps > 8192 {
+            return Err(FrontendError::new(
+                "MIR CFG lowering exceeded max step budget (8192)",
+            ));
+        }
         if let Some(callee_idx) = resolve_callee_idx(ctx, mir_fn, callee, method) {
             let callee_fn = &ctx.mir_fns[callee_idx];
             if callee_fn.blocks.len() <= 24 {
@@ -451,6 +329,8 @@ pub(super) fn lower_call(
                     cfg_steps: ctx.cfg_steps,
                     in_loop_body: ctx.in_loop_body,
                     active_fns: next_active,
+                    tracked_merges: Vec::new(),
+                    pending_region_inputs: ctx.pending_region_inputs.clone(),
                 };
                 let inline_res = lower_cfg_segment(
                     &mut sub_ctx,
@@ -469,7 +349,14 @@ pub(super) fn lower_call(
                         return write_place(ctx, mir_fn, region, dest, ret, state);
                     }
                     Err(e) if !ctx.permissive => return Err(e),
-                    Err(_) => {}
+                    Err(_) => {
+                        super::check_ir_budget(ctx.func)?;
+                        if ctx.cfg_steps > 8192 || ctx.cfg_depth > 64 {
+                            return Err(FrontendError::new(
+                                "MIR CFG lowering exceeded budget during call inline",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -484,7 +371,7 @@ pub(super) fn lower_call(
     )))
 }
 
-fn resolve_callee_idx(
+pub(super) fn resolve_callee_idx(
     ctx: &MirCtx<'_>,
     mir_fn: &MirFn,
     callee: &str,
@@ -492,11 +379,13 @@ fn resolve_callee_idx(
 ) -> Option<usize> {
     if let Some(&idx) = ctx
         .fn_index
+        .by_name
         .get(callee)
-        .or_else(|| ctx.fn_index.get(method))
+        .or_else(|| ctx.fn_index.by_name.get(method))
     {
         return Some(idx);
     }
+    let cand_indices = ctx.fn_index.by_suffix.get(method)?;
     let ty_hint = extract_callee_type_hint(callee);
     let caller_mod = mir_fn
         .name
@@ -506,7 +395,8 @@ fn resolve_callee_idx(
         .trim_end_matches("::");
     let suffix = format!("::{method}");
     let mut matches: Vec<(bool, usize)> = Vec::new();
-    for (idx, cand) in ctx.mir_fns.iter().enumerate() {
+    for &idx in cand_indices {
+        let cand = &ctx.mir_fns[idx];
         if cand.name != method && !cand.name.ends_with(&suffix) {
             continue;
         }
@@ -598,7 +488,10 @@ pub(super) fn is_iter_val(val: &MirVal) -> bool {
         | MirVal::ConstSliceIter(_, _, _, _, _)
         | MirVal::SliceChunks(_, _, _, _, _, _, _)
         | MirVal::CharsIter(_) => true,
-        MirVal::EnumerateIter(_, _, _) | MirVal::CopiedIter(_) | MirVal::ZipIter(_, _) => true,
+        MirVal::EnumerateIter(_, _, _)
+        | MirVal::CopiedIter(_)
+        | MirVal::ZipIter(_, _)
+        | MirVal::FilterIter(_, _, _, _) => true,
         _ => false,
     }
 }

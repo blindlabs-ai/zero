@@ -11,9 +11,13 @@ use crate::monoid::{
     unwrap_gamma_branch_arg, unwrap_idx_and_cast,
 };
 use crate::opt::fixpoint::FunctionFixpoint;
-use crate::opt::monoid_vec::types::{BytePredKind, TwoBufByteScanPlan};
+use crate::opt::monoid_vec::types::{BytePredKind, TwoBufByteScanPlan, TwoBufByteTransform};
 
 use super::classify::classify_with_norm;
+use super::twobuf_compound::{
+    normalize_twobuf_compound_clone, outer_guards_prove_buf_bound, outer_guards_prove_len_eq,
+};
+use super::twobuf_xform::{match_byte_cmp_xform, simplify_guarded_step_cmps};
 
 /// Classifies an RVSDG `Function` into a [`TwoBufByteScanPlan`] without running
 /// mutating pre-normalization (safe to call directly from `asm::isle`).
@@ -26,6 +30,19 @@ pub fn classify_twobuf_byte_scan_raw(
         return None;
     }
     let loc = locate_theta_site(func)?;
+    if let Some(plan) = classify_twobuf_byte_scan_inner(func, oracle, &loc) {
+        return Some(plan);
+    }
+    let norm = normalize_twobuf_compound_clone(func, &loc)?;
+    let norm_loc = locate_theta_site(&norm)?;
+    classify_twobuf_byte_scan_inner(&norm, oracle, &norm_loc)
+}
+
+fn classify_twobuf_byte_scan_inner(
+    func: &Function,
+    oracle: Option<&dyn BoundsOracle>,
+    loc: &ThetaLoc,
+) -> Option<TwoBufByteScanPlan> {
     let inv = scan_theta_body(func, loc.theta_body, &loc.theta_inputs)?;
     if inv.loads.len() != 2 || !inv.stores.is_empty() {
         return None;
@@ -40,53 +57,75 @@ pub fn classify_twobuf_byte_scan_raw(
     }
     let elem_ty = decl_a.elem_ty;
 
-    let (iv, folded_ef, iv_step_on_early, load_base) = extract_iv_and_folded_cmp(func, &loc)?;
+    let (iv, folded_ef, iv_step_on_early, load_base) = extract_iv_and_folded_cmp(func, loc)?;
     if iv.iv_stride != 1 || !iv.extra_iv_slots.is_empty() {
         return None;
     }
 
-    let off_a = extract_load_offset(func, &loc, idx_a, load_base, oracle)?;
-    let off_b = extract_load_offset(func, &loc, idx_b, load_base, oracle)?;
-    if !certify_two_load_bounds(func, oracle, &loc, &iv, (buf_a, off_a), (buf_b, off_b)) {
+    let off_a = extract_load_offset(func, loc, idx_a, load_base, oracle)?;
+    let off_b = extract_load_offset(func, loc, idx_b, load_base, oracle)?;
+    if !certify_two_load_bounds(func, oracle, loc, &iv, (buf_a, off_a), (buf_b, off_b)) {
         return None;
     }
 
     let (ld_a, ld_b) = find_two_load_nodes(func, loc.theta_body)?;
     let early_flag = iv.early_flag.or(folded_ef);
-    let active = active_non_iv_mut_slots(func, &loc, &inv, &iv);
+    let flag_slot = early_flag.and_then(|ef| ef.flag_slot);
+    let active: Vec<usize> = active_non_iv_mut_slots(func, loc, &inv, &iv)
+        .into_iter()
+        .filter(|&s| Some(s) != flag_slot && !is_dead_mutated_slot(func, loc, s))
+        .collect();
     if active.len() > 1 {
         return None;
     }
     let acc_slot = active.first().copied();
 
-    let (early_exit_on_eq, early_has_cmp) = match early_flag {
-        Some(ef) => (extract_early_exit_on_eq(func, ef, ld_a, ld_b)?, true),
-        None => (false, false),
+    let (early_exit, early_has_cmp) = match early_flag {
+        Some(ef) => (
+            Some(extract_early_exit_on_eq(
+                func,
+                loc,
+                &inv,
+                &iv,
+                ef,
+                (ld_a, ld_b),
+                (buf_a, buf_b),
+            )?),
+            true,
+        ),
+        None => (None, false),
     };
 
-    let (acc_exit_on_eq, init_acc) = match acc_slot {
+    let acc_res = match acc_slot {
         Some(slot) => {
-            let (aeq, init) =
-                validate_acc_slot(func, &loc, &inv, &iv, slot, (ld_a, ld_b), early_has_cmp)?;
-            if early_has_cmp && aeq != early_exit_on_eq {
+            let (aeq, init, ax_a, ax_b) = validate_acc_slot(
+                func,
+                loc,
+                &inv,
+                &iv,
+                slot,
+                (ld_a, ld_b),
+                (buf_a, buf_b),
+                early_has_cmp,
+            )?;
+            if let Some((eeq, ex_a, ex_b)) = early_exit
+                && (aeq != eeq || ax_a != ex_a || ax_b != ex_b)
+            {
                 return None;
             }
-            (Some(aeq), Some(init))
+            Some((aeq, init, ax_a, ax_b))
         }
-        None => (None, None),
+        None => None,
     };
 
-    if !early_has_cmp && acc_slot.is_none() {
-        return None;
-    }
-    let exit_on_eq = if early_has_cmp {
-        early_exit_on_eq
-    } else {
-        acc_exit_on_eq?
+    let (exit_on_eq, xform_a, xform_b) = match (early_exit, acc_res) {
+        (Some((eeq, x_a, x_b)), _) => (eeq, x_a, x_b),
+        (None, Some((aeq, _, x_a, x_b))) => (aeq, x_a, x_b),
+        (None, None) => return None,
     };
+    let init_acc = acc_res.map(|(_, init, _, _)| init);
 
-    let flag_slot = early_flag.and_then(|ef| ef.flag_slot);
-    if !validate_used_theta_slots(func, &loc, iv.iv_slot, acc_slot, flag_slot, early_has_cmp) {
+    if !validate_used_theta_slots(func, loc, iv.iv_slot, acc_slot, flag_slot, early_has_cmp) {
         return None;
     }
 
@@ -98,6 +137,8 @@ pub fn classify_twobuf_byte_scan_raw(
             buf_b,
             off_a,
             off_b,
+            xform_a,
+            xform_b,
         },
         loc: loc.clone(),
         theta_body: loc.theta_body,
@@ -217,12 +258,32 @@ fn extract_conditional_iv_step(
     cmp_node: NodeId,
 ) -> Option<NodeId> {
     match func.nodes[res_node].op {
-        Op::Select { cond, t_val, f_val }
+        Op::Select { cond, t_val, f_val } => {
+            let is_neg = match (&func.nodes[cond].op, &func.nodes[cmp_node].op) {
+                (Op::BitNot(inner), _) => *inner == cmp_node,
+                (Op::Cmp(ck1, l1, r1), Op::Cmp(ck2, l2, r2))
+                    if matches!(
+                        (*ck1, *ck2),
+                        (CmpKind::Eq, CmpKind::Ne) | (CmpKind::Ne, CmpKind::Eq)
+                    ) =>
+                {
+                    (*l1 == *l2 && *r1 == *r2) || (*l1 == *r2 && *r1 == *l2)
+                }
+                _ => false,
+            };
             if cond == cmp_node
                 && unwrap_cast_only(func, f_val) == tb_arg
-                && match_plus_one_add(func, t_val, tb_arg) =>
-        {
-            Some(t_val)
+                && match_plus_one_add(func, t_val, tb_arg)
+            {
+                Some(t_val)
+            } else if is_neg
+                && unwrap_cast_only(func, t_val) == tb_arg
+                && match_plus_one_add(func, f_val, tb_arg)
+            {
+                Some(f_val)
+            } else {
+                None
+            }
         }
         Op::Project { owner, index } if func.nodes[owner].region == body => {
             let Op::Gamma { pred, branches, .. } = &func.nodes[owner].op else {
@@ -456,11 +517,34 @@ fn extract_iv_and_folded_cmp(
         return None;
     }
     let cmp_node = eq_cmps[0];
-    if breg.results.iter().skip(1).any(|&r| r == cmp_node) {
-        return None;
+    let mut flag_slot = None;
+    let mut ops = Vec::new();
+    for (slot, &res) in breg.results.iter().skip(1).enumerate() {
+        if res != cmp_node {
+            continue;
+        }
+        let tb_arg = breg.arguments[slot];
+        if flag_slot.is_some()
+            || func.nodes[tb_arg].ty != ElemTy::Bool
+            || const_i64(func, loc.theta_inputs[slot]) != Some(1)
+            || breg.results.contains(&tb_arg)
+        {
+            return None;
+        }
+        for &nid in &breg.nodes {
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            if ops.contains(&tb_arg) {
+                return None;
+            }
+        }
+        flag_slot = Some(slot);
     }
 
     let mut tmp = func.clone();
+    if let Some(fs) = flag_slot {
+        tmp.regions[loc.theta_body].results[fs + 1] = breg.arguments[fs];
+    }
     let mut acc = rem[0];
     for &nxt in &rem[1..] {
         acc = tmp.push_node(loc.theta_body, ElemTy::Bool, Op::BitAnd(acc, nxt));
@@ -491,6 +575,7 @@ fn extract_iv_and_folded_cmp(
             }
         }
     }
+    simplify_guarded_step_cmps(func, loc, &mut tmp, &rem);
 
     let iv = extract_iv_with_outer_bounds(&tmp, loc)?;
     if iv.early_flag.is_some() {
@@ -502,44 +587,84 @@ fn extract_iv_and_folded_cmp(
         gamma_node: cmp_node,
         cont_br: 1,
         early_br: 0,
-        flag_slot: None,
+        flag_slot,
         direct_cmp: Some(cmp_node),
     };
     Some((iv, Some(ef), step_on_early, tb_i))
 }
 
-fn match_byte_cmp(
-    func: &Function,
-    cmp_node: NodeId,
-    ld_a: NodeId,
-    ld_b: NodeId,
-) -> Option<CmpKind> {
-    let Op::Cmp(ck, l, r) = func.nodes.get(cmp_node)?.op else {
-        return None;
-    };
-    if !matches!(ck, CmpKind::Eq | CmpKind::Ne) {
-        return None;
+fn is_dead_mutated_slot(func: &Function, loc: &ThetaLoc, slot: usize) -> bool {
+    let parent_reg = func.nodes[loc.theta_node].region;
+    if func.regions[parent_reg].nodes.iter().any(|&nid| {
+        matches!(
+            func.nodes[nid].op,
+            Op::Project { owner, index } if owner == loc.theta_node && index == slot
+        )
+    }) {
+        return false;
     }
-    let lu = unwrap_cast_only(func, l);
-    let ru = unwrap_cast_only(func, r);
-    ((lu == ld_a && ru == ld_b) || (lu == ld_b && ru == ld_a)).then_some(ck)
+    let breg = &func.regions[loc.theta_body];
+    let tb_arg = breg.arguments[slot];
+    let mut tainted = BTreeSet::from([tb_arg]);
+    let mut ops = Vec::new();
+    loop {
+        let prev_len = tainted.len();
+        for &nid in &breg.nodes {
+            if tainted.contains(&nid) {
+                continue;
+            }
+            ops.clear();
+            func.nodes[nid].op.operands(&mut ops);
+            if !ops.iter().any(|op| tainted.contains(op)) {
+                continue;
+            }
+            if matches!(
+                func.nodes[nid].op,
+                Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::HostEffect { .. }
+                    | Op::SafetyAssert { .. }
+                    | Op::BoundsCheck { .. }
+                    | Op::Alloc { .. }
+                    | Op::Free { .. }
+                    | Op::CheckGen { .. }
+                    | Op::Init { .. }
+                    | Op::Gamma { .. }
+                    | Op::Theta { .. }
+            ) {
+                return false;
+            }
+            tainted.insert(nid);
+        }
+        if tainted.len() == prev_len {
+            break;
+        }
+    }
+    !breg
+        .results
+        .iter()
+        .enumerate()
+        .any(|(idx, r)| idx != slot + 1 && tainted.contains(r))
 }
 
 fn extract_early_exit_on_eq(
     func: &Function,
+    loc: &ThetaLoc,
+    inv: &BodyInventory,
+    iv: &IvSpec,
     ef: EarlyFlagSpec,
-    ld_a: NodeId,
-    ld_b: NodeId,
-) -> Option<bool> {
+    loads: (NodeId, NodeId),
+    bufs: (u8, u8),
+) -> Option<(bool, TwoBufByteTransform, TwoBufByteTransform)> {
     if let Some(cmp_node) = ef.direct_cmp {
-        let ck = match_byte_cmp(func, cmp_node, ld_a, ld_b)?;
-        Some(ck == CmpKind::Ne)
+        let (ck, xa, xb) = match_byte_cmp_xform(func, loc, inv, iv, cmp_node, loads, bufs)?;
+        Some((ck == CmpKind::Ne, xa, xb))
     } else {
         let Op::Gamma { pred, .. } = &func.nodes.get(ef.gamma_node)?.op else {
             return None;
         };
-        let ck = match_byte_cmp(func, *pred, ld_a, ld_b)?;
-        Some((ck == CmpKind::Eq) == (ef.early_br == 1))
+        let (ck, xa, xb) = match_byte_cmp_xform(func, loc, inv, iv, *pred, loads, bufs)?;
+        Some(((ck == CmpKind::Eq) == (ef.early_br == 1), xa, xb))
     }
 }
 
@@ -581,7 +706,7 @@ fn sentinel_unreachable_by_iv(
     }
     if leaves
         .iter()
-        .any(|&lb| same_root_or_const(func, loc, lb, init_root))
+        .any(|&lb| same_root_or_const(func, loc, lb, init_root, false))
     {
         return true;
     }
@@ -607,9 +732,9 @@ fn validate_acc_slot(
     iv: &IvSpec,
     acc_slot: usize,
     loads: (NodeId, NodeId),
+    bufs: (u8, u8),
     early_has_cmp: bool,
-) -> Option<(bool, NodeId)> {
-    let (ld_a, ld_b) = loads;
+) -> Option<(bool, NodeId, TwoBufByteTransform, TwoBufByteTransform)> {
     let breg = &func.regions[loc.theta_body];
     let tb_acc = breg.arguments[acc_slot];
     let next_acc = breg.results[acc_slot + 1];
@@ -649,12 +774,12 @@ fn validate_acc_slot(
 
     let init_root = resolve_to_root(func, loc, loc.theta_inputs[acc_slot])?;
 
-    if let Some(ck) = match_byte_cmp(func, cond, ld_a, ld_b) {
+    if let Some((ck, xa, xb)) = match_byte_cmp_xform(func, loc, inv, iv, cond, loads, bufs) {
         if !early_has_cmp {
             return None;
         }
         let exit_on_eq = (ck == CmpKind::Eq) == update_on_true;
-        return Some((exit_on_eq, init_root));
+        return Some((exit_on_eq, init_root, xa, xb));
     }
 
     if update_on_true
@@ -671,9 +796,9 @@ fn validate_acc_slot(
         if !sentinel_unreachable_by_iv(func, loc, iv, init_root) {
             return None;
         }
-        let ck = match_byte_cmp(func, byte_c, ld_a, ld_b)?;
+        let (ck, xa, xb) = match_byte_cmp_xform(func, loc, inv, iv, byte_c, loads, bufs)?;
         let exit_on_eq = ck == CmpKind::Eq;
-        return Some((exit_on_eq, init_root));
+        return Some((exit_on_eq, init_root, xa, xb));
     }
 
     None
@@ -813,16 +938,35 @@ fn is_buf_len_node(func: &Function, nid: NodeId, buf_id: u8, known_len: Option<u
     false
 }
 
-fn same_root_or_const(func: &Function, loc: &ThetaLoc, a: NodeId, b: NodeId) -> bool {
-    let au = unwrap_cast_only(func, a);
-    let bu = unwrap_cast_only(func, b);
+pub(super) fn same_root_or_const(
+    func: &Function,
+    loc: &ThetaLoc,
+    a: NodeId,
+    b: NodeId,
+    strip_bounds: bool,
+) -> bool {
+    let unwrap = |n| {
+        if strip_bounds {
+            unwrap_idx_and_cast(func, n)
+        } else {
+            unwrap_cast_only(func, n)
+        }
+    };
+    let au = unwrap(a);
+    let bu = unwrap(b);
     if au == bu {
         return true;
     }
-    if resolve_to_root(func, loc, au) == resolve_to_root(func, loc, bu) {
-        return true;
+    match (
+        resolve_to_root(func, loc, au),
+        resolve_to_root(func, loc, bu),
+    ) {
+        (Some(ra), Some(rb)) if ra == rb => true,
+        _ => matches!(
+            (const_eval_i64(func, au), const_eval_i64(func, bu)),
+            (Some(x), Some(y)) if x == y
+        ),
     }
-    matches!((const_eval_i64(func, au), const_eval_i64(func, bu)), (Some(x), Some(y)) if x == y)
 }
 
 fn collect_guard_terms(
@@ -877,14 +1021,14 @@ fn outer_guards_prove_off_le_len(
                 matches!(ck, CmpKind::Ult | CmpKind::Ule | CmpKind::Lt | CmpKind::Le)
             };
             if is_le
-                && same_root_or_const(func, loc, l, off_root)
+                && same_root_or_const(func, loc, l, off_root, false)
                 && is_buf_len_node(func, r, buf_id, known_len)
             {
                 return true;
             }
             if is_ge
                 && is_buf_len_node(func, l, buf_id, known_len)
-                && same_root_or_const(func, loc, r, off_root)
+                && same_root_or_const(func, loc, r, off_root, false)
             {
                 return true;
             }
@@ -920,10 +1064,10 @@ fn outer_guards_prove_lim_le_sub(
                 CmpKind::Uge | CmpKind::Ugt | CmpKind::Ge | CmpKind::Gt => (r, l),
                 _ => continue,
             };
-            if same_root_or_const(func, loc, lhs, lim)
+            if same_root_or_const(func, loc, lhs, lim, false)
                 && let Op::Sub(len_n, sub_off) = func.nodes[unwrap_cast_only(func, rhs)].op
                 && is_buf_len_node(func, len_n, buf_id, known_len)
-                && same_root_or_const(func, loc, sub_off, off_root)
+                && same_root_or_const(func, loc, sub_off, off_root, false)
             {
                 return true;
             }
@@ -976,8 +1120,10 @@ fn certify_offset_bound(
             continue;
         }
         if let Op::Sub(len_n, sub_off) = func.nodes[unwrap_cast_only(func, lb)].op
-            && is_buf_len_node(func, len_n, buf_id, known_len)
-            && same_root_or_const(func, loc, sub_off, off_root)
+            && (is_buf_len_node(func, len_n, buf_id, known_len)
+                || unwrap_len_buf_node(func, len_n)
+                    .is_some_and(|other| outer_guards_prove_len_eq(func, loc, other, buf_id)))
+            && same_root_or_const(func, loc, sub_off, off_root, false)
         {
             return true;
         }
@@ -986,6 +1132,13 @@ fn certify_offset_bound(
         }
     }
     false
+}
+
+fn unwrap_len_buf_node(func: &Function, nid: NodeId) -> Option<u8> {
+    match func.nodes.get(unwrap_cast_only(func, nid))?.op {
+        Op::SliceLen(b) => Some(b),
+        _ => None,
+    }
 }
 
 fn certify_two_load_bounds(
@@ -998,7 +1151,10 @@ fn certify_two_load_bounds(
 ) -> bool {
     for (buf, off) in [load_a, load_b] {
         let ok = match off {
-            None => certify_bounds_with_dbm(func, oracle, iv.tb_i, &iv.bound_nodes, &[buf], 1),
+            None => {
+                certify_bounds_with_dbm(func, oracle, iv.tb_i, &iv.bound_nodes, &[buf], 1)
+                    || outer_guards_prove_buf_bound(func, loc, &iv.bound_nodes, buf)
+            }
             Some(off_root) => certify_offset_bound(func, oracle, loc, iv, buf, off_root),
         };
         if !ok {

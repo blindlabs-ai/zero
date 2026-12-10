@@ -8,7 +8,7 @@ use crate::ir::host_effect::{
 use crate::ir::{ElemTy, NodeId, Op, RegionId};
 
 use super::super::{MirFn, MirOperand, MirPlace, MirProj};
-use super::place_host::{emit_opaque_proj, opaque_top_val_for_ty};
+use super::place_host::{emit_host_val_and_barrier, emit_opaque_proj, opaque_top_val_for_ty};
 use super::{LowerState, MirCtx, MirVal};
 use crate::fe::FrontendError;
 
@@ -48,8 +48,11 @@ fn read_place_depth(
         && matches!(state.locals.get(place.local), Some(Some(MirVal::Ref(_))))
     {
         if place.projs.as_slice() == [MirProj::Deref, MirProj::Field(0)] {
-            let zero = ctx.func.push_node(region, ElemTy::U64, Op::ConstInt(0));
-            return read_buf_idx_node(ctx, region, place.local, zero, state);
+            if is_scalar_field0_wrapper(mir_fn, place.local) {
+                let zero = ctx.func.push_node(region, ElemTy::U64, Op::ConstInt(0));
+                return read_buf_idx_node(ctx, region, place.local, zero, state);
+            }
+            return Ok(MirVal::Ref(place.local));
         }
         if let [MirProj::Deref, MirProj::Field(0), MirProj::Index(idx_local)] =
             place.projs.as_slice()
@@ -110,6 +113,59 @@ fn read_place_depth(
                 }
             },
             MirProj::Field(field) => match cur {
+                MirVal::Ref(target) => {
+                    if *field == 0
+                        && state.local_bufs.contains_key(&target)
+                        && !is_scalar_field0_wrapper(mir_fn, target)
+                    {
+                        MirVal::Ref(target)
+                    } else {
+                        match read_local_or_init(ctx, mir_fn, region, target, state)? {
+                            MirVal::Tuple(items) => {
+                                if let Some(v) = items.get(*field).cloned() {
+                                    v
+                                } else if ctx.permissive {
+                                    opaque_top_val_for_ty(ctx, region, None, state)
+                                } else {
+                                    return Err(FrontendError::new(format!(
+                                        "tuple field {field} OOB"
+                                    )));
+                                }
+                            }
+                            MirVal::PtrBox(inner) => match *inner {
+                                MirVal::Tuple(items) => {
+                                    if let Some(v) = items.get(*field).cloned() {
+                                        v
+                                    } else if ctx.permissive {
+                                        opaque_top_val_for_ty(ctx, region, None, state)
+                                    } else {
+                                        return Err(FrontendError::new(format!(
+                                            "tuple field {field} OOB"
+                                        )));
+                                    }
+                                }
+                                ref other if ctx.permissive => {
+                                    emit_opaque_proj(ctx, region, other, MIR_OPAQUE_FIELD, state)
+                                }
+                                _ => {
+                                    return Err(FrontendError::new(format!(
+                                        "field access on non-tuple _{}",
+                                        place.local
+                                    )));
+                                }
+                            },
+                            ref other if ctx.permissive => {
+                                emit_opaque_proj(ctx, region, other, MIR_OPAQUE_FIELD, state)
+                            }
+                            _ => {
+                                return Err(FrontendError::new(format!(
+                                    "field access on non-tuple _{}",
+                                    place.local
+                                )));
+                            }
+                        }
+                    }
+                }
                 MirVal::Tuple(items) => {
                     if let Some(v) = items.get(*field).cloned() {
                         v
@@ -314,12 +370,13 @@ fn read_buf_index(
     read_buf_idx_node(ctx, region, base, idx_node, state)
 }
 
-fn read_buf_id_idx_node(
+fn emit_checked_buf_op(
     ctx: &mut MirCtx<'_>,
     region: RegionId,
     buf_id: u8,
     idx_node: NodeId,
-    state: &LowerState,
+    store_val: Option<NodeId>,
+    state: &mut LowerState,
 ) -> MirVal {
     let elem = ctx.func.bufs[usize::from(buf_id)].elem_ty;
     let len_node = crate::fe::buf_len_node(ctx.func, region, buf_id);
@@ -331,17 +388,56 @@ fn read_buf_id_idx_node(
             len: len_node,
         },
     );
-    let loaded = ctx.op(
-        region,
-        elem,
-        Op::Load {
-            mem: state.mem,
-            buf: buf_id,
-            idx: checked,
-        },
-    );
-    ctx.func.bind_proof_guard(region, loaded, checked);
-    MirVal::Scalar(loaded, elem)
+    if let Some(val_node) = store_val {
+        let stored = ctx.op(
+            region,
+            ElemTy::MemToken,
+            Op::Store {
+                mem: state.mem,
+                buf: buf_id,
+                idx: checked,
+                val: val_node,
+            },
+        );
+        ctx.func.bind_proof_guard(region, stored, checked);
+        state.mem = stored;
+        MirVal::Unit
+    } else {
+        let loaded = ctx.op(
+            region,
+            elem,
+            Op::Load {
+                mem: state.mem,
+                buf: buf_id,
+                idx: checked,
+            },
+        );
+        ctx.func.bind_proof_guard(region, loaded, checked);
+        MirVal::Scalar(loaded, elem)
+    }
+}
+
+fn resolve_local_or_place_buf(base: usize, state: &LowerState) -> Result<u8, FrontendError> {
+    resolve_local_buf(base, state).or_else(|_| {
+        resolve_place_buf_depth(
+            &MirPlace {
+                local: base,
+                projs: Vec::new(),
+            },
+            state,
+            0,
+        )
+    })
+}
+
+fn read_buf_id_idx_node(
+    ctx: &mut MirCtx<'_>,
+    region: RegionId,
+    buf_id: u8,
+    idx_node: NodeId,
+    state: &mut LowerState,
+) -> MirVal {
+    emit_checked_buf_op(ctx, region, buf_id, idx_node, None, state)
 }
 
 fn read_subslice_idx_node(
@@ -385,7 +481,20 @@ fn read_buf_idx_node(
     if let Some(sub) = resolve_local_subslice(base, state) {
         return Ok(read_subslice_idx_node(ctx, region, sub, idx_node, state));
     }
-    let buf_id = resolve_local_buf(base, state)?;
+    let Ok(buf_id) = resolve_local_or_place_buf(base, state) else {
+        if ctx.permissive {
+            return Ok(emit_opaque_proj(
+                ctx,
+                region,
+                &MirVal::Scalar(idx_node, ElemTy::U64),
+                MIR_OPAQUE_INDEX,
+                state,
+            ));
+        }
+        return Err(FrontendError::new(format!(
+            "local _{base} does not point to a buffer"
+        )));
+    };
     Ok(read_buf_id_idx_node(ctx, region, buf_id, idx_node, state))
 }
 
@@ -451,6 +560,26 @@ fn write_place_depth(
     };
     if let Some(idx_node) = index_proj {
         return write_buf_idx_node(ctx, region, place.local, idx_node, val, state);
+    }
+
+    if let Some((last, prefix)) = place.projs.split_last()
+        && matches!(last, MirProj::Index(_) | MirProj::ConstIndex(_))
+    {
+        let prefix_place = MirPlace {
+            local: place.local,
+            projs: prefix.to_vec(),
+        };
+        if let Ok(buf_id) = resolve_place_buf_depth(&prefix_place, state, depth + 1) {
+            let idx_node = match last {
+                MirProj::Index(i) => read_idx_local(*i, state)?,
+                MirProj::ConstIndex(c) => {
+                    ctx.func
+                        .push_node(region, ElemTy::U64, Op::ConstInt(*c as i64))
+                }
+                _ => unreachable!(),
+            };
+            return write_buf_id_idx_node(ctx, region, buf_id, idx_node, val, state);
+        }
     }
 
     if place.projs.first() == Some(&MirProj::Deref) {
@@ -571,6 +700,30 @@ fn update_nested_val(existing: Option<MirVal>, projs: &[MirProj], val: MirVal) -
     }
 }
 
+fn extract_store_scalar_or_barrier(
+    ctx: &mut MirCtx<'_>,
+    region: RegionId,
+    idx_node: NodeId,
+    val: MirVal,
+    state: &mut LowerState,
+) -> Result<Option<NodeId>, FrontendError> {
+    match val {
+        MirVal::Scalar(id, _) => Ok(Some(id)),
+        _ if ctx.permissive => {
+            let _ = emit_host_val_and_barrier(
+                ctx,
+                region,
+                ElemTy::U64,
+                MIR_OPAQUE_INDEX,
+                vec![idx_node],
+                state,
+            );
+            Ok(None)
+        }
+        _ => Err(FrontendError::new("store non-scalar into buffer")),
+    }
+}
+
 fn write_buf_idx_node(
     ctx: &mut MirCtx<'_>,
     region: RegionId,
@@ -579,11 +732,10 @@ fn write_buf_idx_node(
     val: MirVal,
     state: &mut LowerState,
 ) -> Result<(), FrontendError> {
-    let val_node = match val {
-        MirVal::Scalar(id, _) => id,
-        _ => {
-            return Err(FrontendError::new("store non-scalar into buffer"));
-        }
+    let Some(val_node) =
+        extract_store_scalar_or_barrier(ctx, region, idx_node, val.clone(), state)?
+    else {
+        return Ok(());
     };
     if let Some((buf_id, start, len, elem)) = resolve_local_subslice(base, state) {
         let coerced = crate::fe::kernel_fe::shared::coerce_node(ctx.func, region, val_node, elem);
@@ -612,28 +764,37 @@ fn write_buf_idx_node(
         }
         return Ok(());
     }
-    let buf_id = resolve_local_buf(base, state)?;
-    let len_node = crate::fe::buf_len_node(ctx.func, region, buf_id);
-    let checked = ctx.op(
-        region,
-        ElemTy::U64,
-        Op::BoundsCheck {
-            idx: idx_node,
-            len: len_node,
-        },
-    );
-    let stored = ctx.op(
-        region,
-        ElemTy::MemToken,
-        Op::Store {
-            mem: state.mem,
-            buf: buf_id,
-            idx: checked,
-            val: val_node,
-        },
-    );
-    ctx.func.bind_proof_guard(region, stored, checked);
-    state.mem = stored;
+    let Ok(buf_id) = resolve_local_or_place_buf(base, state) else {
+        if ctx.permissive {
+            let _ = emit_host_val_and_barrier(
+                ctx,
+                region,
+                ElemTy::U64,
+                MIR_OPAQUE_INDEX,
+                vec![idx_node, val_node],
+                state,
+            );
+            return Ok(());
+        }
+        return Err(FrontendError::new(format!(
+            "local _{base} does not point to a buffer"
+        )));
+    };
+    write_buf_id_idx_node(ctx, region, buf_id, idx_node, val, state)
+}
+
+fn write_buf_id_idx_node(
+    ctx: &mut MirCtx<'_>,
+    region: RegionId,
+    buf_id: u8,
+    idx_node: NodeId,
+    val: MirVal,
+    state: &mut LowerState,
+) -> Result<(), FrontendError> {
+    let Some(val_node) = extract_store_scalar_or_barrier(ctx, region, idx_node, val, state)? else {
+        return Ok(());
+    };
+    let _ = emit_checked_buf_op(ctx, region, buf_id, idx_node, Some(val_node), state);
     Ok(())
 }
 
@@ -688,6 +849,25 @@ fn resolve_place_buf_depth(
                 _ => None,
             },
             MirProj::Field(field) => match cur {
+                Some(MirVal::Ref(target))
+                    if *field == 0 && state.local_bufs.contains_key(target) =>
+                {
+                    cur
+                }
+                Some(MirVal::Ref(target)) => {
+                    match state.locals.get(*target).and_then(|v| v.as_ref()) {
+                        Some(MirVal::Tuple(items)) => items.get(*field),
+                        Some(MirVal::PtrBox(inner)) => match inner.as_ref() {
+                            MirVal::Tuple(items) => items.get(*field),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                Some(MirVal::PtrBox(inner)) => match inner.as_ref() {
+                    MirVal::Tuple(items) => items.get(*field),
+                    _ => None,
+                },
                 Some(MirVal::Tuple(items)) => items.get(*field),
                 Some(MirVal::Enum(_, payload)) => match payload.as_ref() {
                     MirVal::Tuple(items) => items.get(*field),
@@ -751,4 +931,19 @@ pub(super) fn resolve_local_buf(id: usize, state: &LowerState) -> Result<u8, Fro
     Err(FrontendError::new(format!(
         "local _{id} does not point to a buffer"
     )))
+}
+
+fn is_scalar_field0_wrapper(mir_fn: &MirFn, local: usize) -> bool {
+    let Some(decl) = mir_fn.locals.get(local) else {
+        return false;
+    };
+    let inner = match &decl.ty {
+        super::super::MirTy::PtrTo(_, inner) => inner.as_ref(),
+        other => other,
+    };
+    matches!(
+        inner,
+        super::super::MirTy::Tuple(fields)
+            if fields.len() == 1 && matches!(fields[0], super::super::MirTy::Scalar(_))
+    )
 }

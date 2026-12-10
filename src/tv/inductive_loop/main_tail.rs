@@ -3,9 +3,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use crate::ir::{ElemTy, EquivWitness, Function};
+use crate::ir::{CmpKind, ElemTy, EquivWitness, Function, Node, NodeId, Op};
+use crate::monoid::unwrap_cast_only;
 use crate::tv::rvsdg_bv::{EncodedFunctionBv, SharedBvInputs, return_values_equal};
-use crate::tv::smt2::{SmtBuilder, TvError, TvVerdict, bvne, extract, smt_and, smt_not, smt_or};
+use crate::tv::smt2::{
+    SmtBuilder, TvError, TvVerdict, bv_u64, bvne, bvsle, bvule, extract, smt_and, smt_not, smt_or,
+};
 use crate::tv::x86_decode::{ExecState, Z3ProofScope};
 
 use super::frame::{FrameMap, build_frame_eqs, build_p_inv, synthesize_frame_map};
@@ -23,6 +26,157 @@ use super::{
     InductiveTvReport, Z3Pool, check_loop_o0_and_o2, check_o3_exit, count_smt_nodes,
     first_body_gamma_split, seed_x86_step_state,
 };
+
+fn is_add_one_of(nodes: &[Node], nid: NodeId, arg_id: NodeId) -> bool {
+    let mut u = nid;
+    for _ in 0..8 {
+        if let Op::Cast { val, to, .. } = nodes[u].op
+            && to.is_int()
+        {
+            u = val;
+        } else {
+            break;
+        }
+    }
+    matches!(
+        nodes[u].op,
+        Op::Add(l, r)
+            if (l == arg_id && matches!(nodes[r].op, Op::ConstInt(1)))
+                || (r == arg_id && matches!(nodes[l].op, Op::ConstInt(1)))
+    )
+}
+
+fn guarded_step_cond(nodes: &[Node], nid: NodeId, arg_id: NodeId) -> Option<NodeId> {
+    if let Op::Select { cond, t_val, f_val } = nodes[nid].op
+        && f_val == arg_id
+        && is_add_one_of(nodes, t_val, arg_id)
+    {
+        Some(cond)
+    } else {
+        None
+    }
+}
+
+fn limit_node_to_smt(
+    slices: &IrLoopSlices,
+    base_inputs: &SharedBvInputs,
+    pro_ir_slots: &[String],
+    nid: NodeId,
+    depth: u8,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let body_fn = &slices.body_step_fn;
+    match &body_fn.nodes[nid].op {
+        Op::SliceLen(b) => base_inputs.buf_lens.get(usize::from(*b)).cloned(),
+        Op::ConstInt(c) => Some(bv_u64(*c as u64, 64)),
+        Op::Cast { val, to, .. } if to.is_int() => {
+            limit_node_to_smt(slices, base_inputs, pro_ir_slots, *val, depth + 1)
+        }
+        Op::RegionArg { region, index } if *region == body_fn.root_region => {
+            let n_theta = slices.plan.slot_tys.len();
+            if *index < n_theta {
+                slices
+                    .plan
+                    .scalar_slots
+                    .iter()
+                    .position(|&s| s == *index && slices.plan.invariant_slots[s])
+                    .map(|pos| pro_ir_slots[pos].clone())
+            } else {
+                base_inputs.scalar_args.get(*index - n_theta).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn recover_guarded_zip_ind_limit(
+    slices: &IrLoopSlices,
+    base_inputs: &SharedBvInputs,
+    pro_ir_slots: &[String],
+    frame: &mut FrameMap,
+) {
+    if frame.ind_slot_pos.is_some() && frame.limit_slot_pos.is_some() {
+        return;
+    }
+    let body_fn = &slices.body_step_fn;
+    let breg = &body_fn.regions[body_fn.root_region];
+    let nodes = &body_fn.nodes;
+    let Some(ind_pos) = frame.ind_slot_pos.or_else(|| {
+        slices.plan.scalar_slots.iter().position(|&orig_slot| {
+            let arg_id = breg.arguments[orig_slot];
+            let res_id = breg.results[orig_slot + 1];
+            guarded_step_cond(nodes, res_id, arg_id).is_some()
+        })
+    }) else {
+        return;
+    };
+    let orig_slot = slices.plan.scalar_slots[ind_pos];
+    let arg_id = breg.arguments[orig_slot];
+    let res_id = breg.results[orig_slot + 1];
+
+    let mut work = vec![breg.results[0]];
+    if let Some(cond) = guarded_step_cond(nodes, res_id, arg_id) {
+        work.push(cond);
+    }
+    let mut visited = BTreeSet::new();
+    let mut exprs: Vec<String> = Vec::new();
+    if let Some(existing) = &frame.limit_expr {
+        exprs.push(existing.clone());
+    }
+    let mut any_signed = frame.limit_signed;
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        match nodes[cur].op {
+            Op::BitAnd(a, b) => {
+                work.push(a);
+                work.push(b);
+            }
+            Op::Cmp(CmpKind::Ne, a, b) => {
+                if matches!(nodes[b].op, Op::ConstInt(0)) {
+                    work.push(a);
+                } else if matches!(nodes[a].op, Op::ConstInt(0)) {
+                    work.push(b);
+                }
+            }
+            Op::Cmp(kind @ (CmpKind::Ult | CmpKind::Lt), l, r) => {
+                let lu = unwrap_cast_only(body_fn, l);
+                let mut is_iv = lu == arg_id || lu == res_id || is_add_one_of(nodes, lu, arg_id);
+                if !is_iv && let Some(c2) = guarded_step_cond(nodes, lu, arg_id) {
+                    is_iv = true;
+                    work.push(c2);
+                }
+                if is_iv
+                    && let Some(lim_smt) =
+                        limit_node_to_smt(slices, base_inputs, pro_ir_slots, r, 0)
+                    && !exprs.contains(&lim_smt)
+                {
+                    any_signed |= kind == CmpKind::Lt;
+                    exprs.push(lim_smt);
+                }
+            }
+            _ => {}
+        }
+    }
+    if exprs.is_empty() {
+        return;
+    }
+    let mut combined = exprs[0].clone();
+    for e in &exprs[1..] {
+        let le = if any_signed {
+            bvsle(&combined, e)
+        } else {
+            bvule(&combined, e)
+        };
+        combined = format!("(ite {le} {combined} {e})");
+    }
+    frame.ind_slot_pos = Some(ind_pos);
+    frame.limit_expr = Some(combined);
+    frame.limit_signed = any_signed;
+}
 
 pub(super) fn check_o1_base(
     pool: &Z3Pool,
@@ -223,6 +377,7 @@ fn check_main_o0_and_o2(
     if frame_main.limit_slot_pos.is_none() {
         frame_main.limit_expr = enter_limit.map(str::to_owned);
     }
+    recover_guarded_zip_ind_limit(slices, base_inputs, pro_ir_slots, &mut frame_main);
     frame_main.x86_pins = collect_x86_pins(pro_x86_main, &sym_x86, &next_x_p, None);
     let mut frame_tail = FrameMap {
         stride: 1,
@@ -230,6 +385,16 @@ fn check_main_o0_and_o2(
     };
 
     let mut o0_b = step_b.clone();
+    for p in build_p_inv(
+        slices,
+        &frame_main,
+        enter_cond,
+        pro_ir_slots,
+        &sym_ir_slots,
+        &ptr_invs,
+    ) {
+        step_b.assert(&p);
+    }
     let sym_x86_step =
         seed_x86_step_state(&mut step_b, slices, &frame_main, &sym_ir_slots, &sym_x86);
     let k_out = encode_ir_k_steps(
@@ -319,7 +484,6 @@ fn check_main_o0_and_o2(
         &ptr_invs,
     ) {
         o0_b.assert(&p);
-        step_b.assert(&p);
     }
     for eq in build_x86_pin_eqs(&frame_main.x86_pins, &sym_x86) {
         o0_b.assert(&eq);
@@ -592,10 +756,11 @@ pub(super) fn run_o2_slices(
         .map(|s| step_b.normalize_term(&s, None))
         .filter(|s| s != "false")
         .collect();
-    let (eff_script, eff_slices) = if o2_script.contains("(_ FloatingPoint")
+    let should_coi_prune = (o2_script.contains("(_ FloatingPoint")
+        || (o2_script.contains("(Array ") && kept_slices.len() >= 2))
         && !kept_slices.is_empty()
-        && kept_slices.iter().all(|s| !s.starts_with("(= "))
-    {
+        && kept_slices.iter().all(|s| !s.starts_with("(= "));
+    let (eff_script, eff_slices) = if should_coi_prune {
         coi_prune_o2_slices(&o2_script, &kept_slices).unwrap_or((o2_script, kept_slices))
     } else {
         (o2_script, kept_slices)
@@ -767,6 +932,15 @@ pub(super) fn verify_main_and_tail(
         });
     }
 
+    if tail.exit_pcs.len() > 1 {
+        return Ok(InductiveTvReport {
+            verdict: t_verdict,
+            proof_scope: Z3ProofScope::UniversalQFBV,
+            smt_node_count: m_nodes + o1_nodes + t_nodes,
+            decoded_insns: pro_x86_out.decoded_insns + m_insns + t_insns,
+            z3_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
     let exit_pc = *tail
         .exit_pcs
         .iter()

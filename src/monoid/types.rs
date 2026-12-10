@@ -59,6 +59,57 @@ pub enum MonoidVecKind {
     },
 }
 
+/// Semantic per-byte transform applied to a loaded byte before two-buffer comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TwoBufByteTransform {
+    Identity,
+    AsciiLower,
+    AsciiUpper,
+}
+
+impl TwoBufByteTransform {
+    /// Applies this transform to a single unsigned byte.
+    #[must_use]
+    pub const fn apply_u8(self, b: u8) -> u8 {
+        match self {
+            Self::Identity => b,
+            Self::AsciiLower => b.to_ascii_lowercase(),
+            Self::AsciiUpper => b.to_ascii_uppercase(),
+        }
+    }
+}
+
+/// Canonical finite-basis byte-class predicate over `u8` (`[u64; 4]` truth table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ByteClassPred {
+    /// Dynamic runtime needle comparison (`b == needle` if `!negate`, `b != needle` if `negate`).
+    DynamicEq { negate: bool },
+    /// Small constant byte set (`len in 1..=4`).
+    /// `hit_on_member == true`: early-exit when `b in bytes[..len]`.
+    /// `hit_on_member == false`: continue when `b in bytes[..len]` (early-exit otherwise).
+    ConstSet {
+        bytes: [u8; 4],
+        len: u8,
+        hit_on_member: bool,
+    },
+    /// Contiguous unsigned byte range `[lo, hi]` with `0 <= hi - lo <= 254`.
+    /// `hit_on_in_range == true`: early-exit when `lo <= b <= hi`.
+    /// `hit_on_in_range == false`: continue when `lo <= b <= hi` (early-exit otherwise).
+    Range {
+        lo: u8,
+        hi: u8,
+        hit_on_in_range: bool,
+    },
+    /// Langdale-Lemire 2-nibble `vpshufb` LUT (`<= 8` distinct non-zero row classes).
+    /// Byte `b` matches iff `(lo_lut[(b & 0xF) as usize] & hi_lut[(b >> 4) as usize]) != 0`.
+    /// `hit_on_nonzero == true`: early-exit on match; `false`: continue on match.
+    NibbleLut {
+        lo_lut: [u8; 16],
+        hi_lut: [u8; 16],
+        hit_on_nonzero: bool,
+    },
+}
+
 /// Buffer/slice argument accessed inside a certified monoid plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonoidSliceArg {

@@ -209,6 +209,21 @@ pub(super) fn seed_init_env(
     env
 }
 
+pub(super) fn equalize_dyn_buf_lens(
+    sd: &ScriptData,
+    ir: &Function,
+    env: &mut [EvalVal],
+    eq_len: u64,
+) {
+    for (b_idx, decl) in ir.bufs.iter().enumerate() {
+        if decl.known_len().is_none()
+            && let Some(idx) = find_input_decl(sd, &format!("buf_len_{b_idx}"))
+        {
+            env[idx] = EvalVal::Bv(u128::from(eq_len), 64);
+        }
+    }
+}
+
 /// Unmodified x86-64 storage location pinned to its prologue SMT expression by `P_inv_x86`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum X86PinLoc {

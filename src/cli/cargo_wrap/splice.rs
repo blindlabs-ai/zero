@@ -11,6 +11,7 @@ use super::discover::CrateTree;
 pub struct BodySplice {
     pub fn_idx: usize,
     pub replacement_body: String,
+    pub preserve_param_mut: bool,
 }
 
 /// Output of [`write_shadow_tree`].
@@ -76,17 +77,37 @@ pub fn write_shadow_tree(
         shadowed[f_idx] = true;
     }
 
+    let mut has_child_refs = vec![false; tree.files.len()];
+    for md in &tree.mod_decls {
+        if !md.is_cfg_test {
+            has_child_refs[md.file_idx] = true;
+        }
+    }
+    for ir in &tree.include_refs {
+        let lit = &tree.files[ir.file_idx].source[ir.lit_start..ir.lit_end];
+        if super::lex::unquote_str(lit).is_some_and(|s| Path::new(&s).is_relative()) {
+            has_child_refs[ir.file_idx] = true;
+        }
+    }
+
     let mut changed = true;
     while changed {
         changed = false;
         for md in &tree.mod_decls {
             if !md.is_cfg_test
                 && let Some(&target_idx) = path_to_idx.get(&md.target_path)
-                && shadowed[target_idx]
-                && !shadowed[md.file_idx]
             {
-                shadowed[md.file_idx] = true;
-                changed = true;
+                if shadowed[target_idx] && !shadowed[md.file_idx] {
+                    shadowed[md.file_idx] = true;
+                    changed = true;
+                } else if shadowed[md.file_idx]
+                    && !shadowed[target_idx]
+                    && md.target_path.file_name().and_then(|s| s.to_str()) != Some("mod.rs")
+                    && has_child_refs[target_idx]
+                {
+                    shadowed[target_idx] = true;
+                    changed = true;
+                }
             }
         }
         for ir in &tree.include_refs {
@@ -118,9 +139,11 @@ pub fn write_shadow_tree(
         let df = &tree.fns[sp.fn_idx];
         let edits = &mut per_file_edits[df.file_idx];
         edits.push((df.body_start, df.body_end, sp.replacement_body.clone()));
-        for p in &df.params {
-            if let Some((ms, me)) = p.mut_kw_span {
-                edits.push((ms, me, " ".repeat(me - ms)));
+        if !sp.preserve_param_mut {
+            for p in &df.params {
+                if let Some((ms, me)) = p.mut_kw_span {
+                    edits.push((ms, me, " ".repeat(me - ms)));
+                }
             }
         }
     }

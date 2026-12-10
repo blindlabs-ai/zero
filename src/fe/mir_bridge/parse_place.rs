@@ -100,7 +100,20 @@ pub(super) fn parse_mir_const_with_consts(
         return Ok(match res {
             ConstResolved::Scalar(val, ty) => MirOperand::ConstInt(val, ty),
             ConstResolved::Table(elem, len, bytes) => MirOperand::ConstTable(elem, len, bytes),
+            ConstResolved::RangeInclusive(lo, hi, ty) => {
+                let mut bytes = Vec::new();
+                let _ = super::lower::const_table::encode_le_scalar(lo, ty, &mut bytes);
+                let _ = super::lower::const_table::encode_le_scalar(hi, ty, &mut bytes);
+                MirOperand::ConstTable(
+                    ty,
+                    super::lower::const_table::RANGE_INCLUSIVE_SENTINEL_LEN,
+                    bytes,
+                )
+            }
         });
+    }
+    if consts.is_known_fn_item(s) {
+        return Ok(MirOperand::ConstUnit);
     }
     if let Some(op) = parse_extended_mir_const(s, consts) {
         return Ok(op);
@@ -110,6 +123,18 @@ pub(super) fn parse_mir_const_with_consts(
     } else {
         Err(FrontendError::new(format!("unsupported MIR constant: {s}")))
     }
+}
+
+fn str_ref_indirection(ty_s: &str) -> Option<bool> {
+    let (mut1, inner1) = super::consts_prim::strip_ref_or_raw_ptr(ty_s)?;
+    if mut1 {
+        return None;
+    }
+    if inner1 == "str" {
+        return Some(false);
+    }
+    let (mut2, inner2) = super::consts_prim::strip_ref_or_raw_ptr(inner1)?;
+    (!mut2 && inner2 == "str").then_some(true)
 }
 
 fn parse_extended_mir_const(s: &str, consts: &MirConstEnv<'_>) -> Option<MirOperand> {
@@ -128,7 +153,13 @@ fn parse_extended_mir_const(s: &str, consts: &MirConstEnv<'_>) -> Option<MirOper
             .strip_prefix("alloc")
             .and_then(|n| n.parse().ok())
     {
-        return Some(MirOperand::ConstAlloc(alloc_id, parse_mir_ty(ty_s.trim())));
+        let ty_trimmed = ty_s.trim();
+        if let Some(is_double_ref) = str_ref_indirection(ty_trimmed)
+            && let Some(bytes) = consts.resolve_ascii_str_alloc(alloc_id, is_double_ref)
+        {
+            return Some(MirOperand::ConstTable(ElemTy::U8, bytes.len(), bytes));
+        }
+        return Some(MirOperand::ConstAlloc(alloc_id, parse_mir_ty(ty_trimmed)));
     }
     let str_lit = s.strip_prefix('b').unwrap_or(s);
     if str_lit.starts_with('"')
@@ -298,15 +329,23 @@ pub(super) fn parse_mir_ty(s: &str) -> MirTy {
     parse_mir_ty_depth(s, 0)
 }
 
+fn scalar_or_char_ty(s: &str) -> Option<ElemTy> {
+    if s == "char" {
+        Some(ElemTy::U32)
+    } else {
+        ElemTy::from_rust_name(s)
+    }
+}
+
 fn parse_slice_or_array_ty(inner: &str, mutable: bool) -> MirTy {
     if let Some((es, ls)) = super::consts_prim::split_top_level_semicolon(inner) {
         let len = parse_i64_lit(ls.trim()).map(|v| v.max(0) as usize);
-        match ElemTy::from_rust_name(es.trim()) {
+        match scalar_or_char_ty(es.trim()) {
             Some(elem) => MirTy::Ref(mutable, elem, len, false),
             None => MirTy::NonScalarRef(mutable, len, false),
         }
     } else {
-        match ElemTy::from_rust_name(inner.trim()) {
+        match scalar_or_char_ty(inner.trim()) {
             Some(elem) => MirTy::Ref(mutable, elem, None, true),
             None => MirTy::NonScalarRef(mutable, None, true),
         }
@@ -608,9 +647,9 @@ pub(super) fn split_cast_as(s: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn split_call_arrow(s: &str) -> Option<(&str, &str)> {
-    split_top_level_at(s, |src, i, ch| {
-        (ch == '-' && src.get(i..)?.starts_with("->"))
-            .then(|| Some((src.get(..i)?.trim(), src.get(i + 2..)?.trim())))
+    visit_top_level(s, true, |i, ch, d, _| {
+        (d == 0 && ch == '-' && s.get(i..)?.starts_with("->"))
+            .then(|| Some((s.get(..i)?.trim(), s.get(i + 2..)?.trim())))
             .flatten()
     })
 }
@@ -754,6 +793,108 @@ pub(super) fn collect_line_field_hints(line: &str, out: &mut Vec<MirFieldHint>) 
     }
 }
 
+fn parse_alloc_header(t: &str) -> Option<(usize, Option<usize>)> {
+    let (id_s, meta) = t
+        .strip_prefix("alloc")
+        .filter(|_| t.ends_with('{'))
+        .and_then(|r| r.split_once('('))?;
+    let alloc_id = id_s.trim().parse::<usize>().ok()?;
+    let exp_sz = meta
+        .split("size:")
+        .nth(1)
+        .and_then(|s| s.split([',', ')']).next())
+        .and_then(|n| n.trim().parse::<usize>().ok());
+    Some((alloc_id, exp_sz))
+}
+
+fn alloc_line_payload(bl: &str) -> &str {
+    let sep = if bl.contains('\u{2502}') {
+        '\u{2502}'
+    } else {
+        '|'
+    };
+    let mut parts = bl.split(sep);
+    let first = parts.next().unwrap_or("");
+    match (parts.next(), parts.next()) {
+        (Some(mid), Some(_)) => mid,
+        (Some(sec), None) if first.trim_start().starts_with("0x") => sec,
+        _ => first,
+    }
+}
+
+fn parse_str_ptr_line(bl: &str) -> Option<(usize, usize)> {
+    let mid = alloc_line_payload(bl);
+    let (lo, hi) = (mid.find('\u{257e}')?, mid.find('\u{257c}')?);
+    if hi <= lo {
+        return None;
+    }
+    let ptr_tok = mid[lo + '\u{257e}'.len_utf8()..hi].trim_matches(['\u{2500}', ' ']);
+    let target_s = ptr_tok.strip_prefix("alloc")?;
+    let target_num = target_s
+        .strip_suffix("<imm>")
+        .or_else(|| target_s.strip_suffix("<mut>"))
+        .unwrap_or(target_s);
+    if target_num.is_empty() || !target_num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let target_id = target_num.parse::<usize>().ok()?;
+    let mut len_bytes = [0u8; 8];
+    let mut n = 0usize;
+    for tok in mid[hi + '\u{257c}'.len_utf8()..].split_whitespace() {
+        if n >= 8 || tok.len() != 2 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        len_bytes[n] = u8::from_str_radix(tok, 16).ok()?;
+        n += 1;
+    }
+    (n == 8)
+        .then(|| usize::try_from(u64::from_le_bytes(len_bytes)).ok())
+        .flatten()
+        .map(|len| (target_id, len))
+}
+
+pub(super) fn parse_str_ptr_allocs(
+    lines: &[&str],
+    out: &mut BTreeMap<usize, Option<(usize, usize)>>,
+) {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let Some((alloc_id, exp_sz)) = parse_alloc_header(lines[i].trim()) else {
+            i += 1;
+            continue;
+        };
+        i += 1;
+        let (mut found, mut invalid, mut seen) = (None, exp_sz != Some(16), 0usize);
+        while i < lines.len() {
+            let bl = lines[i].trim();
+            i += 1;
+            if bl == "}" {
+                break;
+            }
+            if !invalid && !bl.is_empty() {
+                seen += 1;
+                if seen == 1 {
+                    found = parse_str_ptr_line(bl);
+                }
+                if seen > 1 || found.is_none() {
+                    invalid = true;
+                }
+            }
+        }
+        if !invalid && let Some(entry) = found {
+            out.entry(alloc_id)
+                .and_modify(|cur| {
+                    if *cur != Some(entry) {
+                        *cur = None;
+                    }
+                })
+                .or_insert(Some(entry));
+        } else if out.contains_key(&alloc_id) {
+            out.insert(alloc_id, None);
+        }
+    }
+}
+
 pub(super) fn parse_trailing_allocs(
     lines: &[&str],
     start_idx: usize,
@@ -766,21 +907,9 @@ pub(super) fn parse_trailing_allocs(
             i += 1;
             continue;
         }
-        let Some((id_s, meta)) = t
-            .strip_prefix("alloc")
-            .filter(|_| t.ends_with('{'))
-            .and_then(|r| r.split_once('('))
-        else {
+        let Some((alloc_id, exp_sz)) = parse_alloc_header(t) else {
             break;
         };
-        let Ok(alloc_id) = id_s.trim().parse::<usize>() else {
-            break;
-        };
-        let exp_sz = meta
-            .split("size:")
-            .nth(1)
-            .and_then(|s| s.split([',', ')']).next())
-            .and_then(|n| n.trim().parse::<usize>().ok());
         i += 1;
         let (mut bytes, mut valid) = (Vec::new(), exp_sz.is_some_and(|sz| sz > 0 && sz <= 4096));
         while i < lines.len() {
@@ -796,19 +925,7 @@ pub(super) fn parse_trailing_allocs(
                 valid = false;
                 continue;
             }
-            let sep = if bl.contains('\u{2502}') {
-                '\u{2502}'
-            } else {
-                '|'
-            };
-            let mut parts = bl.split(sep);
-            let first = parts.next().unwrap_or("");
-            let hex_part = match (parts.next(), parts.next()) {
-                (Some(mid), Some(_)) => mid,
-                (Some(sec), None) if first.trim_start().starts_with("0x") => sec,
-                _ => first,
-            };
-            for tok in hex_part.split_whitespace() {
+            for tok in alloc_line_payload(bl).split_whitespace() {
                 if tok.len() == 2
                     && tok.bytes().all(|b| b.is_ascii_hexdigit())
                     && let Ok(b) = u8::from_str_radix(tok, 16)

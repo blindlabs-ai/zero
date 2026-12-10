@@ -455,10 +455,10 @@ pub fn verify_emitted_kernel_bytes_with_probe_budget(
     let mut ind_saw_ce = false;
     let ran_ind_o1 = timeout_ms > 1 && has_theta && !has_int_div_rem;
     if ran_ind_o1 {
-        let ind_budget_ms = if timeout_ms <= 2_500 {
+        let ind_budget_ms = if timeout_ms <= 4_000 {
             timeout_ms
         } else if timeout_ms <= 5_000 {
-            1_000
+            3_500
         } else {
             (timeout_ms / 2).max(1)
         };

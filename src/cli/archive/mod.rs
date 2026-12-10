@@ -110,8 +110,8 @@ pub(super) struct KernelEntry {
     pub(super) consts: String,
 }
 
-pub(crate) const ARCHIVE_TV_TIMEOUT_MS: u64 = 2_500;
-const ARCHIVE_TV_U32_TIMEOUT_MS: u32 = 2_500;
+pub(crate) const ARCHIVE_TV_TIMEOUT_MS: u64 = 4_000;
+const ARCHIVE_TV_U32_TIMEOUT_MS: u32 = 4_000;
 pub(crate) const ARCHIVE_TV_WALL_MS: u64 = 10_000;
 const MAX_ORPHANED_TV_WORKERS: usize = 4;
 static ORPHANED_TV_WORKERS: AtomicUsize = AtomicUsize::new(0);

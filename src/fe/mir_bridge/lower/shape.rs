@@ -44,6 +44,10 @@ impl MirVal {
         ) || matches!(
             self,
             Self::ZipIter(a, b) if a.is_region_state_val() && b.is_region_state_val()
+        ) || matches!(
+            self,
+            Self::FilterIter(inner, _, env, _)
+                if inner.is_region_state_val() && env.is_region_state_val()
         )
     }
 
@@ -99,6 +103,10 @@ impl MirVal {
                 a.collect_nodes(out);
                 b.collect_nodes(out);
             }
+            Self::FilterIter(inner, _, env, _) => {
+                inner.collect_nodes(out);
+                env.collect_nodes(out);
+            }
             Self::OpaqueSliceLen(id) => out.push((*id, u)),
             Self::Buf(_)
             | Self::ConstTable(..)
@@ -150,6 +158,9 @@ impl MirVal {
             Self::EnumerateIter(_, _, x) => Self::EnumerateIter(take(cur), take(cur), rec(x, cur)),
             Self::CopiedIter(x) => Self::CopiedIter(rec(x, cur)),
             Self::ZipIter(a, b) => Self::ZipIter(rec(a, cur), rec(b, cur)),
+            Self::FilterIter(inner, tag, env, char_byte_mode) => {
+                Self::FilterIter(rec(inner, cur), tag.clone(), rec(env, cur), *char_byte_mode)
+            }
             Self::PtrBox(x) => Self::PtrBox(rec(x, cur)),
             Self::OpaqueSliceLen(_) => Self::OpaqueSliceLen(take(cur)),
             Self::Buf(_)
@@ -172,6 +183,7 @@ impl MirVal {
                 a.commit_pending_steps();
                 b.commit_pending_steps();
             }
+            Self::FilterIter(inner, _, _, _) => inner.commit_pending_steps(),
             Self::EnumerateIter(c, p, x) => {
                 *c = *p;
                 x.commit_pending_steps();
@@ -307,36 +319,36 @@ pub(super) fn collect_switch_live_locals(
     mir_fn: &MirFn,
     region: RegionId,
     bb: usize,
-    merge_bb: Option<usize>,
+    merge_info: Option<(usize, bool)>,
     stop_bbs: &BTreeSet<usize>,
     active_loop: Option<usize>,
     state: &mut LowerState,
 ) -> Result<Vec<usize>, FrontendError> {
     let mut branch_stop = stop_bbs.clone();
-    if let Some(m) = merge_bb {
+    if let Some((m, _)) = merge_info {
         branch_stop.insert(m);
     }
     let mut assigned = collect_assigned_locals_in_subcfg(mir_fn, bb, &branch_stop);
     close_ref_targets(&mut assigned, state);
 
     let empty = BTreeSet::new();
-    let mut live_out = if let Some(m) = merge_bb {
-        collect_upward_exposed_reads(mir_fn, m, &empty)
-    } else {
-        let mut out = BTreeSet::new();
+    let mut live_out = BTreeSet::new();
+    if let Some((m, _)) = merge_info {
+        live_out.extend(collect_upward_exposed_reads(mir_fn, m, &empty));
+    }
+    if !matches!(merge_info, Some((_, true))) {
         for s in collect_reachable_stops(mir_fn, bb, stop_bbs) {
-            out.extend(collect_upward_exposed_reads(mir_fn, s, &empty));
+            live_out.extend(collect_upward_exposed_reads(mir_fn, s, &empty));
         }
         if active_loop.is_none()
             || (assigned.contains(&0) && state.locals.first().is_some_and(Option::is_some))
         {
             let keep_ret = !mir_fn.locals.is_empty() && !matches!(mir_fn.locals[0].ty, MirTy::Unit);
             if keep_ret {
-                out.insert(0);
+                live_out.insert(0);
             }
         }
-        out
-    };
+    }
     close_ref_targets(&mut live_out, state);
 
     let n_locals = mir_fn.locals.len();

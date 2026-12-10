@@ -38,6 +38,9 @@ pub(in crate::fe::mir_bridge) fn encode_le_scalar(
     true
 }
 
+const MAX_CONST_TABLE_U64_WORDS: usize = 16;
+pub(in crate::fe::mir_bridge) const RANGE_INCLUSIVE_SENTINEL_LEN: usize = usize::MAX;
+
 pub(super) fn supports_const_table_get(elem: ElemTy, len: usize, byte_len: usize) -> bool {
     if elem.is_float() || elem == ElemTy::Ptr || elem == ElemTy::MemToken {
         return false;
@@ -48,12 +51,18 @@ pub(super) fn supports_const_table_get(elem: ElemTy, len: usize, byte_len: usize
     if len.checked_mul(sz) != Some(byte_len) {
         return false;
     }
-    len <= 32
-        || (elem == ElemTy::Bool && len <= 256)
-        || ((elem == ElemTy::U8 || elem == ElemTy::I8) && len <= 64)
+    if elem == ElemTy::Bool {
+        return len <= MAX_CONST_TABLE_U64_WORDS * 64;
+    }
+    let elems_per_word = 8 / sz;
+    len <= MAX_CONST_TABLE_U64_WORDS * elems_per_word
 }
 
-pub(super) fn decode_le_scalar(bytes: &[u8], idx: usize, elem: ElemTy) -> Option<i64> {
+pub(in crate::fe::mir_bridge) fn decode_le_scalar(
+    bytes: &[u8],
+    idx: usize,
+    elem: ElemTy,
+) -> Option<i64> {
     let sz = elem_byte_size(elem)?;
     let s = bytes.get(idx.checked_mul(sz)?..idx.checked_add(1)?.checked_mul(sz)?)?;
     match elem {
@@ -149,9 +158,9 @@ pub(super) fn eval_const_table_index(
         },
     );
 
-    if elem == ElemTy::Bool && len <= 256 {
+    if elem == ElemTy::Bool && len <= MAX_CONST_TABLE_U64_WORDS * 64 {
         let n_words = len.div_ceil(64);
-        let mut words = [0u64; 4];
+        let mut words = [0u64; MAX_CONST_TABLE_U64_WORDS];
         for (i, &b) in bytes.iter().enumerate() {
             if b != 0 {
                 words[i / 64] |= 1u64 << (i % 64);
@@ -174,49 +183,42 @@ pub(super) fn eval_const_table_index(
         return Some(MirVal::Scalar(res, ElemTy::Bool));
     }
 
-    if (elem == ElemTy::U8 || elem == ElemTy::I8) && len <= 64 {
-        let n_words = len.div_ceil(8);
+    if supports_const_table_get(elem, len, bytes.len()) {
+        let elems_per_word = 8 / sz;
+        let n_words = len.div_ceil(elems_per_word);
         let mut words = vec![0u64; n_words];
-        for (i, &b) in bytes.iter().enumerate() {
-            words[i / 8] |= u64::from(b) << ((i % 8) * 8);
+        for (i, chunk) in bytes.chunks_exact(sz).enumerate() {
+            let mut raw = 0u64;
+            for (b_idx, &byte) in chunk.iter().enumerate() {
+                raw |= u64::from(byte) << (b_idx * 8);
+            }
+            words[i / elems_per_word] |= raw << ((i % elems_per_word) * sz * 8);
         }
         let word = if n_words == 1 {
             func.ci(region, ElemTy::U64, words[0] as i64)
         } else {
-            let three = func.ci(region, ElemTy::U64, 3);
-            let word_idx = func.op(region, ElemTy::U64, Op::Ushr(checked, three));
+            let word_shift = elems_per_word.trailing_zeros() as i64;
+            let word_idx = if word_shift == 0 {
+                checked
+            } else {
+                let sh = func.ci(region, ElemTy::U64, word_shift);
+                func.op(region, ElemTy::U64, Op::Ushr(checked, sh))
+            };
             select_u64_words(func, region, word_idx, &words)
         };
-        let mask7 = func.ci(region, ElemTy::U64, 7);
-        let byte_idx = func.op(region, ElemTy::U64, Op::BitAnd(checked, mask7));
-        let three = func.ci(region, ElemTy::U64, 3);
-        let bit_shift = func.op(region, ElemTy::U64, Op::Shl(byte_idx, three));
-        let shifted = func.op(region, ElemTy::U64, Op::Ushr(word, bit_shift));
-        let maskff = func.ci(region, ElemTy::U64, 0xFF);
-        let byte_u64 = func.op(region, ElemTy::U64, Op::BitAnd(shifted, maskff));
-        let res = coerce_node(func, region, byte_u64, elem);
-        return Some(MirVal::Scalar(res, elem));
-    }
-
-    if len <= 32 {
-        let last = decode_le_scalar(bytes, len - 1, elem)?;
-        let mut acc = func.ci(region, elem, last);
-        for i in (0..len - 1).rev() {
-            let ci = func.ci(region, ElemTy::U64, i as i64);
-            let cond = func.cmp(region, CmpKind::Eq, checked, ci);
-            let vi = decode_le_scalar(bytes, i, elem)?;
-            let v_node = func.ci(region, elem, vi);
-            acc = func.op(
-                region,
-                elem,
-                Op::Select {
-                    cond,
-                    t_val: v_node,
-                    f_val: acc,
-                },
-            );
+        if sz == 8 {
+            let res = coerce_node(func, region, word, elem);
+            return Some(MirVal::Scalar(res, elem));
         }
-        return Some(MirVal::Scalar(acc, elem));
+        let lane_mask = func.ci(region, ElemTy::U64, (elems_per_word - 1) as i64);
+        let lane_idx = func.op(region, ElemTy::U64, Op::BitAnd(checked, lane_mask));
+        let bit_mul = func.ci(region, ElemTy::U64, i64::from((sz * 8).trailing_zeros()));
+        let bit_shift = func.op(region, ElemTy::U64, Op::Shl(lane_idx, bit_mul));
+        let shifted = func.op(region, ElemTy::U64, Op::Ushr(word, bit_shift));
+        let elem_mask = func.ci(region, ElemTy::U64, ((1u64 << (sz * 8)) - 1) as i64);
+        let val_u64 = func.op(region, ElemTy::U64, Op::BitAnd(shifted, elem_mask));
+        let res = coerce_node(func, region, val_u64, elem);
+        return Some(MirVal::Scalar(res, elem));
     }
 
     None
@@ -305,22 +307,25 @@ fn select_u64_words(
     word_idx: NodeId,
     words: &[u64],
 ) -> NodeId {
-    let mut acc = func.ci(region, ElemTy::U64, words[words.len() - 1] as i64);
-    for (i, &w) in words[..words.len() - 1].iter().enumerate().rev() {
-        let ci = func.ci(region, ElemTy::U64, i as i64);
-        let cond = func.cmp(region, CmpKind::Eq, word_idx, ci);
-        let wi = func.ci(region, ElemTy::U64, w as i64);
-        acc = func.op(
-            region,
-            ElemTy::U64,
-            Op::Select {
-                cond,
-                t_val: wi,
-                f_val: acc,
-            },
-        );
+    select_u64_words_range(func, region, word_idx, words, 0)
+}
+
+fn select_u64_words_range(
+    func: &mut Function,
+    region: RegionId,
+    word_idx: NodeId,
+    words: &[u64],
+    base: usize,
+) -> NodeId {
+    if words.len() == 1 {
+        return func.ci(region, ElemTy::U64, words[0] as i64);
     }
-    acc
+    let mid = words.len() / 2;
+    let t_val = select_u64_words_range(func, region, word_idx, &words[..mid], base);
+    let f_val = select_u64_words_range(func, region, word_idx, &words[mid..], base + mid);
+    let split = func.ci(region, ElemTy::U64, (base + mid) as i64);
+    let cond = func.cmp(region, CmpKind::Ult, word_idx, split);
+    func.op(region, ElemTy::U64, Op::Select { cond, t_val, f_val })
 }
 
 pub(super) fn const_table_host_args(

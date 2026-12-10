@@ -5,6 +5,7 @@ use crate::ir::{
     AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOperand, NodeId, PhysReg, RegMap,
 };
 use crate::monoid::const_eval_i64;
+use crate::monoid::types::TwoBufByteTransform;
 use crate::opt::monoid_vec::{BytePredKind, TwoBufByteScanPlan};
 
 use super::ctx::CtxStep::{Load, Unary};
@@ -81,6 +82,69 @@ fn materialize_load_addr(
     }
 }
 
+#[derive(Clone, Copy)]
+enum XformTarget {
+    Vec {
+        vt: PhysReg,
+        v_9a: PhysReg,
+        v_20: PhysReg,
+        v_3f: Option<PhysReg>,
+        v_1f: Option<PhysReg>,
+    },
+    Scalar {
+        r_sub: PhysReg,
+        r_cond: PhysReg,
+    },
+}
+
+fn emit_byte_xform(
+    ctx: &mut super::super::types::LowerCtx,
+    blk: usize,
+    reg: PhysReg,
+    xform: TwoBufByteTransform,
+    target: XformTarget,
+) {
+    let (lo, fold_op, use_v3f) = match xform {
+        TwoBufByteTransform::Identity => return,
+        TwoBufByteTransform::AsciiLower => (i64::from(b'A'), A::Or, true),
+        TwoBufByteTransform::AsciiUpper => (i64::from(b'a'), A::Xor, false),
+    };
+    match target {
+        XformTarget::Vec {
+            vt,
+            v_9a,
+            v_20,
+            v_3f,
+            v_1f,
+        } => {
+            let v_off = if use_v3f {
+                v_3f.expect("v_3f")
+            } else {
+                v_1f.expect("v_1f")
+            };
+            ctx.alu_r(blk, S::VecU8x32, A::Add, [vt, reg, v_off], E::U8);
+            ctx.cmp(blk, S::VecU8x32, C::Gt, vt, v_9a, Reg(vt), E::U8, true);
+            ctx.alu_r(blk, S::VecU8x32, A::And, [vt, vt, v_20], E::U8);
+            ctx.alu_r(blk, S::VecU8x32, fold_op, [reg, reg, vt], E::U8);
+        }
+        XformTarget::Scalar { r_sub, r_cond } => {
+            ctx.alu_i(blk, S::Scalar64, A::Sub, [r_sub, reg], lo, E::U64);
+            ctx.cmp(
+                blk,
+                S::Scalar64,
+                C::Ule,
+                r_cond,
+                r_sub,
+                MachineOperand::Imm(25),
+                E::U64,
+                false,
+            );
+            ctx.alu_i(blk, S::Scalar64, fold_op, [r_sub, reg], 0x20, E::U64);
+            ctx.select(blk, reg, r_cond, r_sub, reg, E::U64);
+        }
+    }
+}
+
 /// Lowers a certified [`TwoBufByteScanPlan`] to `vpcmpeqb + vpmovmskb + [not] + tzcnt`.
 pub(super) fn lower_twobuf_byte_scan(
     func: &Function,
@@ -94,10 +158,14 @@ pub(super) fn lower_twobuf_byte_scan(
         buf_b,
         off_a,
         off_b,
+        xform_a,
+        xform_b,
     } = plan.pred
     else {
         return None;
     };
+    let has_xform =
+        xform_a != TwoBufByteTransform::Identity || xform_b != TwoBufByteTransform::Identity;
     let ety = plan.elem_ty;
 
     let mut pre = EarlyScanPre::new(
@@ -159,13 +227,77 @@ pub(super) fn lower_twobuf_byte_scan(
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
     );
-    sc.ctx.emit_steps(
-        sc.vec_blk,
-        &[
-            Load(S::VecU8x32, va, buf_a, Some(idx_a), disp_a, ety, 32),
-            Load(S::VecU8x32, vb, buf_b, Some(idx_b), disp_b, ety, 32),
-        ],
-    );
+    if has_xform {
+        let vec_entry = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
+        let v_9a = sc.ctx.alloc_vec()?;
+        let v_20 = sc.ctx.alloc_vec()?;
+        sc.ctx.bcast_seq(
+            vec_entry,
+            S::VecU8x32,
+            E::U8,
+            32,
+            &[
+                (v_9a, MachineOperand::Imm(0x9A)),
+                (v_20, MachineOperand::Imm(0x20)),
+            ],
+        );
+        let v_3f = if xform_a == TwoBufByteTransform::AsciiLower
+            || xform_b == TwoBufByteTransform::AsciiLower
+        {
+            let v = sc.ctx.alloc_vec()?;
+            sc.ctx.bcast(
+                vec_entry,
+                S::VecU8x32,
+                v,
+                MachineOperand::Imm(0x3F),
+                E::U8,
+                32,
+            );
+            Some(v)
+        } else {
+            None
+        };
+        let v_1f = if xform_a == TwoBufByteTransform::AsciiUpper
+            || xform_b == TwoBufByteTransform::AsciiUpper
+        {
+            let v = sc.ctx.alloc_vec()?;
+            sc.ctx.bcast(
+                vec_entry,
+                S::VecU8x32,
+                v,
+                MachineOperand::Imm(0x1F),
+                E::U8,
+                32,
+            );
+            Some(v)
+        } else {
+            None
+        };
+        sc.ctx.emit_steps(
+            sc.vec_blk,
+            &[
+                Load(S::VecU8x32, va, buf_a, Some(idx_a), disp_a, ety, 32),
+                Load(S::VecU8x32, vb, buf_b, Some(idx_b), disp_b, ety, 32),
+            ],
+        );
+        let vec_target = XformTarget::Vec {
+            vt: vcmp,
+            v_9a,
+            v_20,
+            v_3f,
+            v_1f,
+        };
+        emit_byte_xform(&mut sc.ctx, sc.vec_blk, va, xform_a, vec_target);
+        emit_byte_xform(&mut sc.ctx, sc.vec_blk, vb, xform_b, vec_target);
+    } else {
+        sc.ctx.emit_steps(
+            sc.vec_blk,
+            &[
+                Load(S::VecU8x32, va, buf_a, Some(idx_a), disp_a, ety, 32),
+                Load(S::VecU8x32, vb, buf_b, Some(idx_b), disp_b, ety, 32),
+            ],
+        );
+    }
     sc.ctx.cmp(
         sc.vec_blk,
         S::VecU8x32,
@@ -191,6 +323,34 @@ pub(super) fn lower_twobuf_byte_scan(
             Load(S::Scalar64, sc.r_b, buf_b, Some(idx_b), disp_b, ety, 1),
         ],
     );
+    let tail_scratch = if has_xform {
+        if ety == E::I8 {
+            sc.ctx.alu_i(
+                sc.tail_blk,
+                S::Scalar64,
+                A::And,
+                [sc.r_mask, sc.r_mask],
+                0xFF,
+                E::U64,
+            );
+            sc.ctx.alu_i(
+                sc.tail_blk,
+                S::Scalar64,
+                A::And,
+                [sc.r_b, sc.r_b],
+                0xFF,
+                E::U64,
+            );
+        }
+        let r_sub = sc.ctx.alloc_gpr()?;
+        let r_cond = sc.ctx.alloc_gpr()?;
+        let scalar_target = XformTarget::Scalar { r_sub, r_cond };
+        emit_byte_xform(&mut sc.ctx, sc.tail_blk, sc.r_mask, xform_a, scalar_target);
+        emit_byte_xform(&mut sc.ctx, sc.tail_blk, sc.r_b, xform_b, scalar_target);
+        Some((r_sub, r_cond))
+    } else {
+        None
+    };
     sc.ctx.cbr_r(
         sc.tail_blk,
         if exit_on_eq { C::Eq } else { C::Ne },
@@ -198,6 +358,10 @@ pub(super) fn lower_twobuf_byte_scan(
         sc.r_b,
         sc.hit_exit,
     );
+    if let Some((r_sub, r_cond)) = tail_scratch {
+        sc.ctx.free_gpr(r_sub);
+        sc.ctx.free_gpr(r_cond);
+    }
 
     let mut extra_step_regs = Vec::with_capacity(2);
     if let Some(da) = dyn_a {

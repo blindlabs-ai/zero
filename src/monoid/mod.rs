@@ -5,6 +5,7 @@
 //! Zero-dep narrow waist: depends ONLY on `std` and `crate::ir`.
 
 pub mod algebra;
+pub mod byte_class;
 pub mod classes;
 pub mod classify;
 pub mod const_eval;
@@ -13,14 +14,22 @@ pub mod diagnose;
 pub mod epilogue;
 pub mod helpers;
 pub mod lut;
+pub mod nibble_lut;
 pub mod types;
 
 pub use algebra::classify_vec_algebra_raw;
+pub use byte_class::{
+    ByteScanEnv, SymByteVal, byte_class_hit_mask, classify_byte_hit_mask, eval_byte_scan_node,
+    eval_byte_scan_node_with_bounds, extract_byte_class_pred_for_scan,
+    extract_byte_class_pred_from_expr,
+};
 pub use classes::{
-    classify_byte_pred_scan, classify_early_exit_byte_pred_scan, classify_monoid_theta_raw,
+    classify_byte_pred_scan, classify_early_exit_byte_pred_scan,
+    classify_early_exit_byte_pred_scan_ext, classify_monoid_theta_raw,
 };
 pub use classify::{
-    active_non_iv_mut_slots, extract_iv_and_bounds, locate_theta_site, scan_theta_body,
+    active_non_iv_mut_slots, active_non_iv_mut_slots_with_select, extract_iv_and_bounds,
+    locate_theta_site, scan_theta_body,
 };
 pub use const_eval::{
     const_eval_i64, const_i64, is_cold_fail_branch, is_post_exit_cold_gamma, is_pure_passthrough,
@@ -41,8 +50,14 @@ pub use helpers::{
     dag_references_node,
 };
 pub use lut::{classify_lut16_map, detect_0d_lut8};
+pub use nibble_lut::{
+    build_byte_class_pred_node, collect_inductive_lt_bounds, direct_iv_only_used_on_hit,
+    factor_nibble_lut, nibble_lut_words, outer_guard_guarantees_lt, region_uses_val,
+    resolve_theta_input_const, scan_regions_pure_gammas,
+};
 pub use types::{
-    AdlerSpec, AlgebraFoldOp, BodyInventory, BoundsOracle, CanonMonoidPlan, CanonVecAlgebraKind,
-    CanonVecAlgebraPlan, EarlyFlagSpec, IvSpec, MonoidEpilogueOp, MonoidFoldOp, MonoidPlanSig,
-    MonoidSliceArg, MonoidVecKind, ThetaLoc, WhyNotMonoid, ZeroDLut8Plan,
+    AdlerSpec, AlgebraFoldOp, BodyInventory, BoundsOracle, ByteClassPred, CanonMonoidPlan,
+    CanonVecAlgebraKind, CanonVecAlgebraPlan, EarlyFlagSpec, IvSpec, MonoidEpilogueOp,
+    MonoidFoldOp, MonoidPlanSig, MonoidSliceArg, MonoidVecKind, ThetaLoc, WhyNotMonoid,
+    ZeroDLut8Plan,
 };

@@ -1,18 +1,16 @@
 //! ABI matching and safe/unsafe FFI bridge emission for spliced `zero cargo` kernels.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::asm::LoweredFunction;
 use crate::ir::{BufAccess, ElemTy, Function, RegClass};
 
 use super::discover::{CrateTree, DiscoveredFn};
 use super::receiver::{bridge_buf_receiver, bridge_scalar_receiver};
+use super::struct_receiver::bridge_multi_struct_params;
 use super::type_alias::{
-    parse_option_inner, parse_pair_ret, parse_slice_or_array_ref, resolve_non_char_ty,
-    resolve_rust_ty, strip_ws,
+    is_imm_str_ref, parse_option_inner, parse_pair_ret, parse_slice_or_array_ref,
+    resolve_non_char_ty, resolve_rust_ty, strip_ws,
 };
 
 /// Exact C-ABI and Rust-bridge call specification for one compiled kernel.
@@ -25,8 +23,12 @@ pub struct BridgeFnSpec {
     pub ret_expr: String,
     pub rust_ret_ty: String,
     pub bridge_params: String,
+    pub bridge_param_names: Vec<String>,
+    pub hybrid_call_args: String,
+    pub hybrid_guard: Option<(String, usize)>,
+    pub bound_ret_by_guard_len: bool,
     pub pair_struct: Option<&'static str>,
-    pub self_expr: Option<String>,
+    pub inline_binds: Vec<(String, String)>,
 }
 
 fn abi_ty(ty: ElemTy) -> &'static str {
@@ -74,9 +76,9 @@ fn cast_ret(v: &str, ty: ElemTy, prim_ret: &str) -> String {
     match ty {
         ElemTy::Bool => format!("({v} & 1) != 0"),
         ElemTy::F32 => format!("f32::from_bits({v} as u32)"),
-        ElemTy::U64 if clean == "usize" => format!("({v} as usize)"),
-        ElemTy::I64 if clean == "isize" => format!("({v} as isize)"),
-        _ => format!("({v} as {})", ty.rust_name()),
+        ElemTy::U64 if clean == "usize" => format!("{v} as usize"),
+        ElemTy::I64 if clean == "isize" => format!("{v} as isize"),
+        _ => format!("{v} as {}", ty.rust_name()),
     }
 }
 
@@ -85,78 +87,132 @@ pub fn build_bridge_spec(
     tree: &CrateTree,
     df: &DiscoveredFn,
     func: &Function,
+    opt_func: &Function,
     lf: &LoweredFunction,
     symbol_name: &str,
 ) -> Result<BridgeFnSpec, String> {
-    if func.params.len() != df.params.len() {
-        return Err(format!(
-            "param count mismatch for `{}`: src={} ir={}",
-            df.fn_name,
-            df.params.len(),
-            func.params.len()
-        ));
-    }
     let mut buf_param_names = vec![String::new(); func.bufs.len()];
-    let mut scalar_indices: Vec<(usize, String, ElemTy, ScalarArgKind)> = Vec::new();
-    let mut call_args_vec = Vec::with_capacity(df.params.len());
-    let mut self_expr = None;
+    let mut buf_outer_expr = vec![String::new(); func.bufs.len()];
+    let mut buf_read_only = vec![false; func.bufs.len()];
+    let mut buf_is_str = vec![false; func.bufs.len()];
+    let mut scalar_indices: Vec<(String, ElemTy, ScalarArgKind)> = Vec::new();
+    let mut call_args_vec = Vec::with_capacity(func.params.len());
+    let mut hybrid_args_vec = Vec::with_capacity(func.params.len());
+    let mut bridge_param_names = Vec::with_capacity(func.params.len());
+    let mut inline_binds = Vec::new();
     let mut bridge_params = String::new();
     let aliases = &tree.type_aliases;
-    for (idx, (sp, ip)) in df.params.iter().zip(&func.params).enumerate() {
+    let mut push_bp = |name: &str, ty: &str| {
+        if !bridge_params.is_empty() {
+            bridge_params.push_str(", ");
+        }
+        let _ = write!(bridge_params, "{name}: {ty}");
+        bridge_param_names.push(name.to_owned());
+    };
+    let mut ir_idx = 0usize;
+    for (sp_idx, sp) in df.params.iter().enumerate() {
+        if let Some((consumed, bindings)) =
+            bridge_multi_struct_params(tree, df, sp_idx, sp, func, ir_idx)
+        {
+            for b in bindings {
+                push_bp(&b.bp_name, &b.bp_ty);
+                call_args_vec.push(b.carg.clone());
+                hybrid_args_vec.push(b.carg.clone());
+                inline_binds.push((b.bp_name.clone(), b.carg.clone()));
+                if let Some(bid) = b.buf_id {
+                    buf_param_names[usize::from(bid)] = b.bp_name;
+                    buf_outer_expr[usize::from(bid)] = b.carg;
+                    buf_read_only[usize::from(bid)] = b.read_only_mut_buf;
+                } else if let Some((elem_ty, is_char, clean)) = b.scalar_ty {
+                    let kind = if is_char {
+                        ScalarArgKind::Char
+                    } else {
+                        ScalarArgKind::Direct(clean)
+                    };
+                    scalar_indices.push((b.bp_name, elem_ty, kind));
+                }
+            }
+            ir_idx += consumed;
+            continue;
+        }
+        let ip = func
+            .params
+            .get(ir_idx)
+            .ok_or_else(|| format!("param count mismatch for `{}`", df.fn_name))?;
         if ip.ty.is_mem_token() {
             return Err("unexpected MemToken param".into());
         }
-        if idx > 0 {
-            bridge_params.push_str(", ");
-        }
-        let bp_name = if sp.name == "self" {
-            "__zero_self"
+        let safe_bp = if sp.name == "self" {
+            "__zero_self".to_owned()
         } else {
-            sp.name.as_str()
+            sp.name.clone()
         };
         if let Some(bid) = ip.buf {
             let b = func.bufs.get(usize::from(bid)).ok_or("missing buf")?;
             let is_mut = matches!(b.access, BufAccess::MutNoAlias);
-            let (bp_ty, carg) = if sp.name == "self"
-                && let Some(rc) = bridge_buf_receiver(tree, df, &sp.ty, b)
-            {
-                self_expr = Some(rc.1.clone());
-                rc
-            } else {
-                let (elem_str, is_fixed) =
-                    parse_slice_or_array_ref(&sp.ty, is_mut).ok_or_else(|| {
-                        format!("slice type mismatch on `{}` `{}`", df.fn_name, sp.name)
-                    })?;
-                let elem_prim =
-                    resolve_non_char_ty(aliases, b.elem_ty, elem_str).ok_or_else(|| {
-                        format!("slice elem mismatch on `{}` `{}`", df.fn_name, sp.name)
-                    })?;
-                let bp = if is_mut {
-                    format!("&mut [{elem_prim}]")
-                } else {
-                    format!("&[{elem_prim}]")
-                };
-                let ca = if is_fixed {
-                    if is_mut {
-                        format!("&mut {}[..]", sp.name)
-                    } else {
-                        format!("&{}[..]", sp.name)
+            let (bp_name, bp_ty, carg, harg, outer_len_expr) =
+                if let Some(rc) = bridge_buf_receiver(tree, df, &sp.name, &sp.ty, b) {
+                    let bn = format!("__zw_p{sp_idx}");
+                    inline_binds.push((bn.clone(), rc.1.clone()));
+                    (bn, rc.0, rc.1.clone(), rc.1.clone(), rc.1)
+                } else if !is_mut && b.elem_ty == ElemTy::U8 && is_imm_str_ref(aliases, &sp.ty) {
+                    buf_is_str[usize::from(bid)] = true;
+                    if sp.name == "self" {
+                        inline_binds.push((safe_bp.clone(), sp.name.clone()));
                     }
+                    (
+                        safe_bp,
+                        "&str".to_owned(),
+                        sp.name.clone(),
+                        sp.name.clone(),
+                        sp.name.clone(),
+                    )
                 } else {
-                    sp.name.clone()
+                    let (elem_str, is_fixed) = parse_slice_or_array_ref(&sp.ty, is_mut)
+                        .ok_or_else(|| {
+                            format!("slice type mismatch on `{}` `{}`", df.fn_name, sp.name)
+                        })?;
+                    let elem_prim =
+                        resolve_non_char_ty(aliases, b.elem_ty, elem_str).ok_or_else(|| {
+                            format!("slice elem mismatch on `{}` `{}`", df.fn_name, sp.name)
+                        })?;
+                    let bp = if is_mut {
+                        format!("&mut [{elem_prim}]")
+                    } else {
+                        format!("&[{elem_prim}]")
+                    };
+                    let ca = if is_fixed {
+                        if is_mut {
+                            format!("&mut {}[..]", sp.name)
+                        } else {
+                            format!("&{}[..]", sp.name)
+                        }
+                    } else {
+                        sp.name.clone()
+                    };
+                    let ha = if is_mut && !is_fixed {
+                        format!("&mut *{}", sp.name)
+                    } else {
+                        ca.clone()
+                    };
+                    if sp.name == "self" {
+                        inline_binds.push((safe_bp.clone(), ca.clone()));
+                    }
+                    (safe_bp, bp, ca, ha, sp.name.clone())
                 };
-                (bp, ca)
-            };
-            let _ = write!(bridge_params, "{bp_name}: {bp_ty}");
+            push_bp(&bp_name, &bp_ty);
             call_args_vec.push(carg);
-            buf_param_names[usize::from(bid)] = bp_name.to_owned();
+            hybrid_args_vec.push(harg);
+            buf_param_names[usize::from(bid)] = bp_name;
+            buf_outer_expr[usize::from(bid)] = outer_len_expr;
         } else {
-            let (bp_ty, kind, carg) = if sp.name == "self"
-                && let Some((prim, se)) = bridge_scalar_receiver(tree, df, &sp.ty, ip.ty)
+            let (bp_name, bp_ty, kind, carg) = if let Some((prim, se)) =
+                bridge_scalar_receiver(tree, df, &sp.name, &sp.ty, ip.ty)
             {
-                self_expr = Some(se.clone());
+                let bn = format!("__zw_p{sp_idx}");
+                inline_binds.push((bn.clone(), se.clone()));
                 let c = strip_ws(&prim);
-                (prim, ScalarArgKind::Direct(c), se)
+                (bn, prim, ScalarArgKind::Direct(c), se)
             } else if let Some(prim) = resolve_rust_ty(aliases, ip.ty, &sp.ty) {
                 let c = strip_ws(&prim);
                 let k = if ip.ty == ElemTy::U32 && c == "char" {
@@ -164,7 +220,10 @@ pub fn build_bridge_spec(
                 } else {
                     ScalarArgKind::Direct(c)
                 };
-                (prim, k, sp.name.clone())
+                if sp.name == "self" {
+                    inline_binds.push((safe_bp.clone(), sp.name.clone()));
+                }
+                (safe_bp, prim, k, sp.name.clone())
             } else if let Some(inner) = strip_imm_ref(&sp.ty) {
                 let Some(prim) = resolve_rust_ty(aliases, ip.ty, inner) else {
                     return Err(format!("scalar mismatch `{}` `{}`", df.fn_name, sp.name));
@@ -175,14 +234,27 @@ pub fn build_bridge_spec(
                 } else {
                     (format!("&{prim}"), ScalarArgKind::Deref(c))
                 };
-                (bt, k, sp.name.clone())
+                if sp.name == "self" {
+                    inline_binds.push((safe_bp.clone(), sp.name.clone()));
+                }
+                (safe_bp, bt, k, sp.name.clone())
             } else {
                 return Err(format!("scalar mismatch `{}` `{}`", df.fn_name, sp.name));
             };
-            let _ = write!(bridge_params, "{bp_name}: {bp_ty}");
-            call_args_vec.push(carg);
-            scalar_indices.push((idx, bp_name.to_owned(), ip.ty, kind));
+            push_bp(&bp_name, &bp_ty);
+            call_args_vec.push(carg.clone());
+            hybrid_args_vec.push(carg);
+            scalar_indices.push((bp_name, ip.ty, kind));
         }
+        ir_idx += 1;
+    }
+    if ir_idx != func.params.len() {
+        return Err(format!(
+            "param count mismatch for `{}`: ir_used={} ir={}",
+            df.fn_name,
+            ir_idx,
+            func.params.len()
+        ));
     }
 
     let mut decls = String::new();
@@ -202,6 +274,12 @@ pub fn build_bridge_spec(
             .filter(|s| !s.is_empty())
             .ok_or("unbound buffer param")?;
         let is_mut = matches!(b.access, BufAccess::MutNoAlias);
+        let ro_mut = buf_read_only.get(bid).copied().unwrap_or(false);
+        let access_expr = if buf_is_str.get(bid).copied().unwrap_or(false) {
+            format!("{pn}.as_bytes()")
+        } else {
+            pn.clone()
+        };
         let (pt, mt) = if is_mut {
             ("*mut", "as_mut_ptr")
         } else {
@@ -209,19 +287,24 @@ pub fn build_bridge_spec(
         };
         if lf.reg_map.buf_regs.is_empty() || lf.reg_map.buf_regs.contains_key(&(bid as u8)) {
             let at = abi_ty(b.elem_ty);
-            let a = if at == b.elem_ty.rust_name() {
-                format!("{pn}.{mt}()")
+            let a = if ro_mut {
+                format!("{access_expr}.as_ptr() as *mut {at}")
+            } else if at == b.elem_ty.rust_name() {
+                format!("{access_expr}.{mt}()")
             } else {
-                format!("{pn}.{mt}() as {pt} {at}")
+                format!("{access_expr}.{mt}() as {pt} {at}")
             };
             push_arg(format!("b_{bid}: {pt} {at}"), a);
         }
         if lf.buf_dyn_len.get(bid).copied().unwrap_or(false) {
-            push_arg(format!("l_{bid}: u64"), format!("{pn}.len() as u64"));
+            push_arg(
+                format!("l_{bid}: u64"),
+                format!("{access_expr}.len() as u64"),
+            );
         }
     }
 
-    for (si, (_p_idx, pn, ty, kind)) in scalar_indices.iter().enumerate() {
+    for (si, (pn, ty, kind)) in scalar_indices.iter().enumerate() {
         let Some(reg) = lf.scalar_param_regs.get(si) else {
             continue;
         };
@@ -246,10 +329,10 @@ pub fn build_bridge_spec(
                 } else if clean_inner == at {
                     format!("*{pn}")
                 } else {
-                    format!("(*{pn} as {at})")
+                    format!("*{pn} as {at}")
                 }
             }
-            ScalarArgKind::DerefChar => format!("(*{pn} as u32)"),
+            ScalarArgKind::DerefChar => format!("*{pn} as u32"),
         };
         push_arg(format!("s_{si}: {at}"), arg);
     }
@@ -291,7 +374,7 @@ pub fn build_bridge_spec(
             } else if strip_ws(at) == clean_prim {
                 call
             } else {
-                format!("({call} as {clean_prim})")
+                format!("({call}) as {clean_prim}")
             };
             (format!(" -> {at}"), expr, prim_ret, None)
         }
@@ -345,6 +428,9 @@ pub fn build_bridge_spec(
         _ => return Err("unsupported multi-value return type".into()),
     };
 
+    let (hybrid_guard, bound_ret_by_guard_len) =
+        super::bridge_emit::build_hybrid_guards(func, opt_func, lf, &buf_outer_expr, &rust_ret_ty);
+
     Ok(BridgeFnSpec {
         fn_name: df.fn_name.clone(),
         symbol_name: symbol_name.to_owned(),
@@ -353,115 +439,11 @@ pub fn build_bridge_spec(
         ret_expr,
         rust_ret_ty,
         bridge_params,
+        bridge_param_names,
+        hybrid_call_args: hybrid_args_vec.join(", "),
+        hybrid_guard,
+        bound_ret_by_guard_len,
         pair_struct,
-        self_expr,
+        inline_binds,
     })
-}
-
-/// Emits a line-preserving inline `unsafe extern "C"` body when `forbid(unsafe_code)` is absent.
-#[must_use]
-pub fn emit_inline_unsafe_body(spec: &BridgeFnSpec, orig_newlines: usize) -> String {
-    let pair = spec.pair_struct.unwrap_or("");
-    let self_bind = if spec.bridge_params.starts_with("__zero_self:") {
-        format!(
-            "let __zero_self = {}; ",
-            spec.self_expr.as_deref().unwrap_or("self")
-        )
-    } else {
-        String::new()
-    };
-    let pad = "\n".repeat(orig_newlines);
-    format!(
-        "{{ {pair} {self_bind}unsafe extern \"C\" {{ {decl} }} {expr}{pad} }}",
-        decl = spec.extern_decl,
-        expr = spec.ret_expr
-    )
-}
-
-/// Emits a line-preserving safe bridge call body for `#![forbid(unsafe_code)]` crates.
-#[must_use]
-pub fn emit_safe_bridge_body(
-    bridge_crate: &str,
-    idx: usize,
-    spec: &BridgeFnSpec,
-    orig_newlines: usize,
-) -> String {
-    let pad = "\n".repeat(orig_newlines);
-    format!(
-        "{{ extern crate {bridge_crate} as __zw; __zw::call_{idx}({args}){pad} }}",
-        args = spec.call_args
-    )
-}
-
-/// Compiles `lib__zero_wrap_bridge_<hash16>.rlib` bundling `libzero_wrap_<hash16>.a`.
-pub fn compile_bridge_rlib(
-    rustc_bin: &Path,
-    edition: &str,
-    shadow_dir: &Path,
-    out_dir: &Path,
-    lib_hash16: &str,
-    specs: &[&BridgeFnSpec],
-) -> Result<PathBuf, String> {
-    let crate_name = format!("__zero_wrap_bridge_{lib_hash16}");
-    let rs_path = shadow_dir.join("zero_wrap_bridge.rs");
-    let rlib_path = out_dir.join(format!("lib{crate_name}.rlib"));
-
-    let mut src = String::from("#![no_std]\n");
-    let mut seen_pair = [false; 2];
-    let mut ext = String::new();
-    let mut fns = String::new();
-    for (idx, s) in specs.iter().enumerate() {
-        if let Some(ps) = s.pair_struct {
-            let slot = usize::from(ps.contains("F32"));
-            if !seen_pair[slot] {
-                seen_pair[slot] = true;
-                src.push_str(ps);
-                src.push('\n');
-            }
-        }
-        let _ = writeln!(ext, "    {}", s.extern_decl);
-        let ret = if s.rust_ret_ty == "()" {
-            String::new()
-        } else {
-            format!(" -> {}", s.rust_ret_ty)
-        };
-        let _ = writeln!(
-            fns,
-            "#[inline]\npub fn call_{idx}({params}){ret} {{\n    {expr}\n}}",
-            params = s.bridge_params,
-            expr = s.ret_expr
-        );
-    }
-    let _ = writeln!(src, "unsafe extern \"C\" {{\n{ext}}}\n{fns}");
-    fs::write(&rs_path, src).map_err(|e| format!("write bridge rs: {e}"))?;
-
-    let out = Command::new(rustc_bin)
-        .args([
-            "--crate-type",
-            "rlib",
-            "--edition",
-            edition,
-            "--crate-name",
-            &crate_name,
-            "-C",
-            "opt-level=3",
-            "-A",
-            "warnings",
-            "-L",
-            &format!("native={}", shadow_dir.display()),
-            "-l",
-            &format!("static:+bundle=zero_wrap_{lib_hash16}"),
-            "-o",
-        ])
-        .arg(&rlib_path)
-        .arg(&rs_path)
-        .output()
-        .map_err(|e| format!("spawn rustc for bridge rlib: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "bridge rlib compile failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(rlib_path)
 }

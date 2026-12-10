@@ -79,32 +79,68 @@ fn scan_file_aliases(src: &str, toks: &[Tok], raw: &mut TypeAliasMap) {
             && txt(src, t) == "type"
             && let Some(name_tok) = toks.get(i + 1)
             && name_tok.kind == TokKind::Ident
-            && toks
-                .get(i + 2)
-                .is_some_and(|x| x.kind == TokKind::Punct(b'='))
         {
-            let alias = txt(src, name_tok).to_owned();
-            let mut j = i + 3;
-            let mut valid = true;
-            let mut last_ident = None::<String>;
-            while j < toks.len()
-                && !matches!(toks[j].kind, TokKind::Punct(b';') | TokKind::Punct(b'{'))
+            let mut eq_idx = i + 2;
+            let mut gen_ok = true;
+            if toks
+                .get(eq_idx)
+                .is_some_and(|x| x.kind == TokKind::Punct(b'<'))
             {
-                match toks[j].kind {
-                    TokKind::Ident => last_ident = Some(txt(src, &toks[j]).to_owned()),
-                    TokKind::Punct(b':') => {}
-                    _ => valid = false,
+                let gt = super::impl_scan::find_angle_end(toks, eq_idx);
+                gen_ok = gt > eq_idx
+                    && super::impl_scan::is_lifetime_only_list(src, &toks[eq_idx + 1..gt]);
+                eq_idx = gt + 1;
+            }
+            if gen_ok
+                && toks
+                    .get(eq_idx)
+                    .is_some_and(|x| x.kind == TokKind::Punct(b'='))
+            {
+                let alias = txt(src, name_tok).to_owned();
+                let mut j = eq_idx + 1;
+                let mut has_amp = false;
+                if toks.get(j).is_some_and(|x| x.kind == TokKind::Punct(b'&')) {
+                    has_amp = true;
+                    j += 1;
+                    if toks
+                        .get(j)
+                        .is_some_and(|x| super::impl_scan::is_lifetime_tok(src, x))
+                    {
+                        j += 1;
+                    }
                 }
-                j += 1;
+                let mut valid = true;
+                let mut last_ident = None::<String>;
+                while j < toks.len()
+                    && !matches!(toks[j].kind, TokKind::Punct(b';') | TokKind::Punct(b'{'))
+                {
+                    match toks[j].kind {
+                        TokKind::Ident => {
+                            let w = txt(src, &toks[j]);
+                            if w == "mut" {
+                                valid = false;
+                            }
+                            last_ident = Some(w.to_owned());
+                        }
+                        TokKind::Punct(b':') => {}
+                        _ => valid = false,
+                    }
+                    j += 1;
+                }
+                if valid
+                    && toks.get(j).is_some_and(|x| x.kind == TokKind::Punct(b';'))
+                    && let Some(target) = last_ident
+                {
+                    let val = if has_amp {
+                        format!("&{target}")
+                    } else {
+                        target
+                    };
+                    raw.entry(alias).or_default().insert(val);
+                }
+                i = (j + 1).min(toks.len());
+                continue;
             }
-            if valid
-                && toks.get(j).is_some_and(|x| x.kind == TokKind::Punct(b';'))
-                && let Some(target) = last_ident
-            {
-                raw.entry(alias).or_default().insert(target);
-            }
-            i = (j + 1).min(toks.len());
-            continue;
         }
         i += 1;
     }
@@ -124,8 +160,14 @@ pub fn collect_crate_type_aliases(tree: &CrateTree) -> TypeAliasMap {
         for targets in raw.values_mut() {
             let mut expanded = BTreeSet::new();
             for t in targets.iter() {
-                if is_prim(t) {
+                if is_prim(t) || t == "str" || t == "&str" {
                     expanded.insert(t.clone());
+                } else if let Some(inner) = t.strip_prefix('&') {
+                    if let Some(next) = snap.get(inner)
+                        && next.contains("str")
+                    {
+                        expanded.insert("&str".to_owned());
+                    }
                 } else if let Some(next) = snap.get(t) {
                     expanded.extend(next.iter().cloned());
                 }
@@ -135,7 +177,10 @@ pub fn collect_crate_type_aliases(tree: &CrateTree) -> TypeAliasMap {
     }
     let mut out = TypeAliasMap::new();
     for (k, vs) in raw {
-        let prims: BTreeSet<String> = vs.into_iter().filter(|v| is_prim(v)).collect();
+        let prims: BTreeSet<String> = vs
+            .into_iter()
+            .filter(|v| is_prim(v) || v == "str" || v == "&str")
+            .collect();
         if !prims.is_empty() {
             out.insert(k, prims);
         }
@@ -192,10 +237,51 @@ pub(crate) fn resolve_prim_name(aliases: &TypeAliasMap, rust_ty: &str) -> Option
     let tail = clean.rsplit("::").next().unwrap_or(&clean);
     let cands = aliases.get(tail)?;
     if cands.len() == 1 {
-        cands.iter().next().cloned()
+        let v = cands.iter().next()?;
+        is_prim(v).then(|| v.clone())
     } else {
         None
     }
+}
+
+/// Returns `true` when `rust_ty` resolves to an immutable `&str` / `&'a str`, rejecting `&mut str`.
+#[must_use]
+pub(crate) fn is_imm_str_ref(aliases: &TypeAliasMap, rust_ty: &str) -> bool {
+    if let Some((is_mut, target)) = super::bridge::strip_ref_ty(rust_ty) {
+        if is_mut {
+            return false;
+        }
+        let clean = strip_ws(target);
+        if matches!(
+            clean.as_str(),
+            "str"
+                | "core::primitive::str"
+                | "::core::primitive::str"
+                | "std::primitive::str"
+                | "::std::primitive::str"
+        ) {
+            return true;
+        }
+        let tail = clean.rsplit("::").next().unwrap_or(&clean);
+        return aliases
+            .get(tail)
+            .is_some_and(|c| c.len() == 1 && c.iter().next().map(String::as_str) == Some("str"));
+    }
+    let clean = strip_ws(rust_ty);
+    let base = if let Some((b, rest)) = clean.split_once('<')
+        && let Some(inner) = rest.strip_suffix('>')
+        && inner.split(',').all(|p| {
+            let t = p.trim();
+            t.is_empty() || (t.starts_with('\'') && !t.ends_with('\'') && t.len() >= 2)
+        }) {
+        b
+    } else {
+        &clean
+    };
+    let tail = base.rsplit("::").next().unwrap_or(base);
+    aliases
+        .get(tail)
+        .is_some_and(|c| c.len() == 1 && c.iter().next().map(String::as_str) == Some("&str"))
 }
 
 pub(crate) fn parse_slice_or_array_ref(rust_ty: &str, want_mut: bool) -> Option<(&str, bool)> {

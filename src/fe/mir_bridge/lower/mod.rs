@@ -3,37 +3,40 @@
 mod adt;
 mod bit_bytes;
 mod builtins;
+mod char_closed;
 pub(super) mod const_table;
 mod eval;
 mod iter;
 mod iter_comb;
+mod iter_fold;
 mod loops;
 mod overflow;
 mod place;
 mod place_call;
 mod place_host;
 mod shape;
+mod slice_ops;
+mod str_iter;
 pub(super) mod struct_scalar;
+mod switch_cfg;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::host_effect::MIR_OPAQUE_MISSING_RET;
-use crate::ir::{CmpKind, ElemTy, Function, NodeId, ObligationKind, Op, RegionId, ValueDomain};
+use crate::ir::{ElemTy, Function, NodeId, Op, RegionId, ValueDomain};
 
-use super::cfg::{NaturalLoop, analyze_cfg, collect_read_locals_in_subcfg, find_switch_merge};
+use super::cfg::{NaturalLoop, analyze_cfg};
 use super::{MirFn, MirPlace, MirTerm, MirTy};
 use crate::fe::FrontendError;
-use eval::{apply_stmt, emit_mir_assert, eval_operand_node};
-use loops::{bool_switch_arms, is_pure_conjunction_block, lower_natural_loop};
+use eval::{apply_stmt, emit_mir_assert};
+use loops::lower_natural_loop;
 use place_call::lower_call;
 use place_host::{
     emit_host_effect_call, emit_host_effect_drop, emit_host_val_and_barrier_raw,
     is_elidable_non_drop,
 };
-use shape::{collect_switch_live_locals, unify_state_outputs};
-
-const MAX_MIR_SWITCH_ARMS: usize = 64;
-const MAX_MIR_SWITCH_DEPTH: u16 = 64;
+use switch_cfg::ensure_bool_node;
+use switch_cfg::{SwitchLowerArgs, SwitchOutcome, lower_switch_and_merge};
 
 #[derive(Clone, Debug)]
 pub(super) enum MirVal {
@@ -61,6 +64,7 @@ pub(super) enum MirVal {
     EnumerateIter(NodeId, NodeId, Box<MirVal>),
     CopiedIter(Box<MirVal>),
     ZipIter(Box<MirVal>, Box<MirVal>),
+    FilterIter(Box<MirVal>, String, Box<MirVal>, bool),
     Buf(u8),
     PtrBox(Box<MirVal>),
     ConstTable(ElemTy, usize, Vec<u8>),
@@ -83,9 +87,35 @@ pub(super) struct LowerState {
     pub(super) nonzero_guards: BTreeMap<NodeId, NodeId>,
 }
 
+pub(super) struct MirFnIndex<'a> {
+    pub(super) by_name: BTreeMap<&'a str, usize>,
+    pub(super) methods: BTreeSet<&'a str>,
+    pub(super) by_suffix: BTreeMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> MirFnIndex<'a> {
+    pub(super) fn new(mir_fns: &'a [MirFn]) -> Self {
+        let mut by_name = BTreeMap::new();
+        let mut methods = BTreeSet::new();
+        let mut by_suffix: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+        for (i, f) in mir_fns.iter().enumerate() {
+            let name = f.name.as_str();
+            by_name.insert(name, i);
+            methods.insert(iter::mir_callee_method(name));
+            let suffix = name.rsplit("::").next().unwrap_or(name);
+            by_suffix.entry(suffix).or_default().push(i);
+        }
+        Self {
+            by_name,
+            methods,
+            by_suffix,
+        }
+    }
+}
+
 pub(super) struct MirCtx<'a> {
     pub(super) mir_fns: &'a [MirFn],
-    pub(super) fn_index: &'a BTreeMap<String, usize>,
+    pub(super) fn_index: &'a MirFnIndex<'a>,
     pub(super) func: &'a mut Function,
     pub(super) loops: BTreeMap<usize, NaturalLoop>,
     pub(super) ipdom: Vec<Option<usize>>,
@@ -96,6 +126,8 @@ pub(super) struct MirCtx<'a> {
     pub(super) cfg_steps: usize,
     pub(super) in_loop_body: bool,
     pub(super) active_fns: BTreeSet<String>,
+    pub(super) tracked_merges: Vec<usize>,
+    pub(super) pending_region_inputs: BTreeMap<RegionId, Vec<NodeId>>,
 }
 
 pub(super) use crate::fe::builder::RvsdgEmit as FnEmit;
@@ -111,10 +143,10 @@ impl RvsdgEmit for MirCtx<'_> {
     }
 }
 
-pub(super) fn lower_mir_function(
-    mir_fn: &MirFn,
-    mir_fns: &[MirFn],
-    fn_index: &BTreeMap<String, usize>,
+pub(super) fn lower_mir_function<'a>(
+    mir_fn: &'a MirFn,
+    mir_fns: &'a [MirFn],
+    fn_index: &'a MirFnIndex<'a>,
     domains: Option<&BTreeMap<String, ValueDomain>>,
     permissive: bool,
 ) -> Result<Function, FrontendError> {
@@ -176,30 +208,60 @@ pub(super) fn lower_mir_function(
         cfg_steps: 0,
         in_loop_body: false,
         active_fns,
+        tracked_merges: Vec::new(),
+        pending_region_inputs: BTreeMap::new(),
     };
     let stop_bbs = BTreeSet::new();
     lower_cfg_segment(&mut ctx, mir_fn, root, 0, &stop_bbs, None, &mut state)?;
 
     let mut root_results = Vec::new();
     if !mir_fn.blocks.is_empty() && !func.return_tys.is_empty() {
-        if let Some(Some(ret_val)) = state.locals.first() {
-            let mut nodes = Vec::new();
-            ret_val.collect_nodes(&mut nodes);
+        if let Some(ret_val) = state.locals.first().and_then(|v| v.clone()) {
+            let mut handled_concrete = false;
             if matches!(
                 mir_fn.locals[0].ty,
-                MirTy::Either(_, _) | MirTy::OptionTy(_) | MirTy::Tuple(_) | MirTy::PtrTo(_, _)
-            ) && matches!(
-                ret_val,
-                MirVal::Either(_, _, _)
-                    | MirVal::Option(_, _)
-                    | MirVal::Tuple(..)
-                    | MirVal::PtrBox(..)
-            ) {
-                func.return_tys = nodes.iter().map(|(_, t)| *t).collect();
+                MirTy::Opaque | MirTy::Ref(_, _, Some(_), false)
+            ) && mir_fn.locals[0].raw_ty.trim() != "f64"
+            {
+                let mut concrete_nodes = Vec::new();
+                let mut saw_buf = false;
+                if collect_concrete_ret_nodes(
+                    &mut func,
+                    root,
+                    &ret_val,
+                    &state,
+                    &mut concrete_nodes,
+                    &mut saw_buf,
+                ) && saw_buf
+                    && !concrete_nodes.is_empty()
+                    && concrete_nodes
+                        .iter()
+                        .all(|(_, t)| *t != ElemTy::Ptr && !t.is_mem_token())
+                {
+                    func.return_tys = concrete_nodes.iter().map(|(_, t)| *t).collect();
+                    root_results = concrete_nodes.into_iter().map(|(nid, _)| nid).collect();
+                    handled_concrete = true;
+                }
             }
-            for (nid, _) in nodes {
-                if root_results.len() < func.return_tys.len() {
-                    root_results.push(nid);
+            if !handled_concrete {
+                let mut nodes = Vec::new();
+                ret_val.collect_nodes(&mut nodes);
+                if matches!(
+                    mir_fn.locals[0].ty,
+                    MirTy::Either(_, _) | MirTy::OptionTy(_) | MirTy::Tuple(_) | MirTy::PtrTo(_, _)
+                ) && matches!(
+                    ret_val,
+                    MirVal::Either(_, _, _)
+                        | MirVal::Option(_, _)
+                        | MirVal::Tuple(..)
+                        | MirVal::PtrBox(..)
+                ) {
+                    func.return_tys = nodes.iter().map(|(_, t)| *t).collect();
+                }
+                for (nid, _) in nodes {
+                    if root_results.len() < func.return_tys.len() {
+                        root_results.push(nid);
+                    }
                 }
             }
         }
@@ -395,7 +457,10 @@ fn lower_param_val(
                 local_bufs,
             )
         }
-        MirTy::PtrTo(_, inner) if matches!(**inner, MirTy::Tuple(_)) => {
+        MirTy::PtrTo(mutable, inner)
+            if matches!(**inner, MirTy::Tuple(_))
+                || (!*mutable && is_ptr_to_scalar_or_tuple(inner)) =>
+        {
             let inner_val = lower_param_val(
                 func,
                 pname,
@@ -412,6 +477,103 @@ fn lower_param_val(
             let pnode = func.add_param(pname.to_owned(), ElemTy::I64, dom);
             MirVal::Scalar(pnode, ElemTy::I64)
         }
+    }
+}
+
+fn is_ptr_to_scalar_or_tuple(ty: &MirTy) -> bool {
+    match ty {
+        MirTy::Scalar(_) | MirTy::Tuple(_) => true,
+        MirTy::PtrTo(false, inner) => is_ptr_to_scalar_or_tuple(inner),
+        _ => false,
+    }
+}
+
+fn resolve_ret_buf_id(val: &MirVal, state: &LowerState) -> Option<u8> {
+    match val {
+        MirVal::Buf(b) => Some(*b),
+        MirVal::Ref(target) => state.local_bufs.get(target).copied().or_else(|| {
+            state
+                .locals
+                .get(*target)
+                .and_then(|v| v.as_ref())
+                .and_then(|inner| match inner {
+                    MirVal::Buf(b) => Some(*b),
+                    _ => None,
+                })
+        }),
+        _ => None,
+    }
+}
+
+fn collect_concrete_ret_nodes(
+    func: &mut Function,
+    region: RegionId,
+    val: &MirVal,
+    state: &LowerState,
+    out: &mut Vec<(NodeId, ElemTy)>,
+    saw_buf: &mut bool,
+) -> bool {
+    if let Some(b) = resolve_ret_buf_id(val, state) {
+        *saw_buf = true;
+        let Some(decl) = func.bufs.get(usize::from(b)) else {
+            return false;
+        };
+        let Some(len) = decl.static_len else {
+            return false;
+        };
+        let elem = decl.elem_ty;
+        if len == 0
+            || len > 32
+            || elem.is_float()
+            || elem == ElemTy::Ptr
+            || elem.is_mem_token()
+            || out.len() + len > 32
+        {
+            return false;
+        }
+        let len_node = crate::fe::buf_len_node(func, region, b);
+        for i in 0..len {
+            let idx_c = func.ci(region, ElemTy::U64, i as i64);
+            let chk = func.op(
+                region,
+                ElemTy::U64,
+                Op::BoundsCheck {
+                    idx: idx_c,
+                    len: len_node,
+                },
+            );
+            let ld = func.op(
+                region,
+                elem,
+                Op::Load {
+                    mem: state.mem,
+                    buf: b,
+                    idx: chk,
+                },
+            );
+            func.bind_proof_guard(region, ld, chk);
+            out.push((ld, elem));
+        }
+        return true;
+    }
+    match val {
+        MirVal::Scalar(nid, ty) => {
+            if *ty == ElemTy::Ptr || ty.is_mem_token() || out.len() >= 32 {
+                return false;
+            }
+            out.push((*nid, *ty));
+            true
+        }
+        MirVal::Tuple(items) => {
+            !items.is_empty()
+                && items
+                    .iter()
+                    .all(|it| collect_concrete_ret_nodes(func, region, it, state, out, saw_buf))
+        }
+        MirVal::PtrBox(inner) => {
+            collect_concrete_ret_nodes(func, region, inner, state, out, saw_buf)
+        }
+        _ => false,
     }
 }
 
@@ -442,10 +604,21 @@ fn collect_mir_return_tys(ty: &MirTy, out: &mut Vec<ElemTy>) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const MAX_MIR_RVSDG_NODES: usize = 16_384;
+const MAX_MIR_RVSDG_REGIONS: usize = 512;
+
+pub(super) fn check_ir_budget(func: &Function) -> Result<(), FrontendError> {
+    if func.nodes.len() > MAX_MIR_RVSDG_NODES || func.regions.len() > MAX_MIR_RVSDG_REGIONS {
+        return Err(FrontendError::new("MIR lowering exceeded RVSDG IR budget"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum SegmentExit {
     StopReached(usize),
     LoopBranch { stayed: NodeId },
+    MultiExit { flags: Vec<(usize, NodeId)> },
     Returned,
 }
 
@@ -459,10 +632,10 @@ pub(super) fn lower_cfg_segment(
     state: &mut LowerState,
 ) -> Result<SegmentExit, FrontendError> {
     ctx.cfg_depth += 1;
-    if ctx.cfg_depth > 24 {
+    if ctx.cfg_depth > 64 {
         ctx.cfg_depth -= 1;
         return Err(FrontendError::new(
-            "MIR CFG lowering exceeded max recursion depth (24)",
+            "MIR CFG lowering exceeded max recursion depth (64)",
         ));
     }
     let res = lower_cfg_segment_inner(ctx, mir_fn, region, bb, stop_bbs, active_loop, state);
@@ -481,11 +654,12 @@ fn lower_cfg_segment_inner(
 ) -> Result<SegmentExit, FrontendError> {
     loop {
         ctx.cfg_steps += 1;
-        if ctx.cfg_steps > 2048 {
+        if ctx.cfg_steps > 8192 {
             return Err(FrontendError::new(
-                "MIR CFG lowering exceeded max step budget (2048)",
+                "MIR CFG lowering exceeded max step budget (8192)",
             ));
         }
+        check_ir_budget(ctx.func)?;
         if stop_bbs.contains(&bb) {
             return Ok(SegmentExit::StopReached(bb));
         }
@@ -552,504 +726,27 @@ fn lower_cfg_segment_inner(
                 bb = *target;
             }
             MirTerm::SwitchInt(disc, targets, otherwise) => {
-                let disc_val = eval_operand_node(ctx, mir_fn, region, disc, state)?;
-                if let Some((surviving_bb, keep_true)) =
-                    detect_assert_panic_switch(mir_fn, targets, *otherwise)
-                {
-                    let dty = ctx.func.nodes[disc_val].ty;
-                    let assert_cond = ctx.ensure_bool(region, disc_val, dty, !keep_true);
-                    let sa = ctx.sassert(
-                        region,
-                        &mut state.mem,
-                        assert_cond,
-                        ObligationKind::ExplicitAssert,
-                    );
-                    state.branch_guard = Some(sa);
-                    bb = surviving_bb;
-                    continue;
-                }
-                let is_live_bb = |t: usize| {
-                    mir_fn
-                        .blocks
-                        .get(t)
-                        .is_some_and(|b| !b.is_cleanup && !matches!(b.term, MirTerm::Unreachable))
-                };
-                let live_arms: Vec<(i64, usize)> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&(_, tgt)| is_live_bb(tgt))
-                    .collect();
-                let otherwise_live = is_live_bb(*otherwise);
-                if live_arms.len() == 1 && !otherwise_live {
-                    bb = live_arms[0].1;
-                    continue;
-                }
-                if live_arms.is_empty() {
-                    bb = *otherwise;
-                    continue;
-                }
-                if live_arms.len() > MAX_MIR_SWITCH_ARMS {
-                    return Err(FrontendError::new(format!(
-                        "mir_switch_arms_exceeded: {} arms exceeds limit {MAX_MIR_SWITCH_ARMS}",
-                        live_arms.len()
-                    )));
-                }
-
-                let merge_bb = find_switch_merge(mir_fn, ctx, bb, stop_bbs);
-                let live_locals = collect_switch_live_locals(
+                match lower_switch_and_merge(
                     ctx,
-                    mir_fn,
-                    region,
-                    bb,
-                    merge_bb,
-                    stop_bbs,
-                    active_loop,
+                    SwitchLowerArgs {
+                        mir_fn,
+                        region,
+                        bb,
+                        disc,
+                        targets,
+                        otherwise: *otherwise,
+                        stop_bbs,
+                        active_loop,
+                    },
                     state,
-                )?;
-
-                let mut branch_stop = stop_bbs.clone();
-                if let Some(m) = merge_bb {
-                    branch_stop.insert(m);
-                }
-
-                let sg = SwitchGammaCtx {
-                    mir_fn,
-                    region,
-                    branch_stop: &branch_stop,
-                    active_loop,
-                    live_locals: &live_locals,
-                };
-                let exit = if let Some((mut pred_node, false_bb, mut true_bb)) =
-                    bool_switch_arms(mir_fn, disc_val, targets, *otherwise)
-                {
-                    if ctx.func.nodes[pred_node].ty == ElemTy::Bool {
-                        let false_reads =
-                            collect_read_locals_in_subcfg(mir_fn, false_bb, &branch_stop);
-                        while true_bb != bb
-                            && !branch_stop.contains(&true_bb)
-                            && !ctx.loops.contains_key(&true_bb)
-                            && ctx.preds_count.get(true_bb).copied().unwrap_or(0) == 1
-                            && is_pure_conjunction_block(&mir_fn.blocks[true_bb], &false_reads)
-                        {
-                            let MirTerm::SwitchInt(next_disc, next_targets, next_otherwise) =
-                                &mir_fn.blocks[true_bb].term
-                            else {
-                                break;
-                            };
-                            let Some((_, nf, nt)) =
-                                bool_switch_arms(mir_fn, 0, next_targets, *next_otherwise)
-                            else {
-                                break;
-                            };
-                            if nf != false_bb || nt == true_bb {
-                                break;
-                            }
-                            let next_stmts = mir_fn.blocks[true_bb].stmts.clone();
-                            for stmt in &next_stmts {
-                                apply_stmt(ctx, mir_fn, region, stmt, state)?;
-                            }
-                            let next_pred =
-                                eval_operand_node(ctx, mir_fn, region, next_disc, state)?;
-                            pred_node = and_bool_pred(ctx.func, region, pred_node, next_pred);
-                            true_bb = nt;
-                        }
-                    }
-                    lower_binary_gamma(ctx, &sg, pred_node, false_bb, true_bb, state)?
-                } else {
-                    let (arms, default_bb) = if otherwise_live {
-                        (live_arms.as_slice(), *otherwise)
-                    } else {
-                        let last = live_arms[live_arms.len() - 1].1;
-                        (&live_arms[..live_arms.len() - 1], last)
-                    };
-                    lower_switch_cascade(ctx, &sg, disc_val, arms, default_bb, state, 0)?
-                };
-
-                if let Some(m) = merge_bb {
-                    if !stop_bbs.contains(&m) {
-                        bb = m;
+                )? {
+                    SwitchOutcome::ContinueAt(next_bb) => {
+                        bb = next_bb;
                         continue;
                     }
-                    return Ok(SegmentExit::StopReached(m));
+                    SwitchOutcome::Exit(exit) => return Ok(exit),
                 }
-                return Ok(exit);
             }
         }
     }
-}
-
-fn is_panic_diverge_bb(mir_fn: &MirFn, mut bb: usize) -> bool {
-    for _ in 0..4 {
-        let Some(blk) = mir_fn.blocks.get(bb) else {
-            return false;
-        };
-        if blk.is_cleanup {
-            return false;
-        }
-        match &blk.term {
-            MirTerm::Goto(next) => bb = *next,
-            MirTerm::Unreachable => return true,
-            MirTerm::CallDiverge(func, _, _) => {
-                return func.contains("panic") || func.contains("unreachable");
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-fn detect_assert_panic_switch(
-    mir_fn: &MirFn,
-    targets: &[(i64, usize)],
-    otherwise: usize,
-) -> Option<(usize, bool)> {
-    if targets.len() != 1 {
-        return None;
-    }
-    let (val, tgt) = targets[0];
-    let tgt_panics = is_panic_diverge_bb(mir_fn, tgt);
-    let oth_panics = is_panic_diverge_bb(mir_fn, otherwise);
-    if tgt_panics && !oth_panics && val == 0 {
-        Some((otherwise, true))
-    } else if tgt_panics && !oth_panics && val == 1 {
-        Some((otherwise, false))
-    } else if oth_panics && !tgt_panics && val == 1 {
-        Some((tgt, true))
-    } else if oth_panics && !tgt_panics && val == 0 {
-        Some((tgt, false))
-    } else {
-        None
-    }
-}
-
-pub(super) fn ensure_bool_node(func: &mut Function, region: RegionId, id: NodeId) -> NodeId {
-    if func.nodes[id].ty == ElemTy::Bool {
-        id
-    } else {
-        let z = func.ci(region, func.nodes[id].ty, 0);
-        func.cmp(region, CmpKind::Ne, id, z)
-    }
-}
-
-fn and_bool_pred(func: &mut Function, region: RegionId, a: NodeId, b: NodeId) -> NodeId {
-    let b_bool = ensure_bool_node(func, region, b);
-    func.op(region, ElemTy::Bool, Op::BitAnd(a, b_bool))
-}
-
-struct SwitchGammaCtx<'a> {
-    mir_fn: &'a MirFn,
-    region: RegionId,
-    branch_stop: &'a BTreeSet<usize>,
-    active_loop: Option<usize>,
-    live_locals: &'a [usize],
-}
-
-struct GammaFinalizeArgs<'a> {
-    region: RegionId,
-    pred_node: NodeId,
-    inputs: Vec<NodeId>,
-    br0: RegionId,
-    br1: RegionId,
-    extra_out_tys: &'a [ElemTy],
-    state_out_len: usize,
-    shape: &'a [(usize, MirVal)],
-    active_loop: Option<usize>,
-    exit_tag_needed: bool,
-    res0: Option<SegmentExit>,
-    res1: Option<SegmentExit>,
-}
-
-enum SwitchBranchTarget<'a> {
-    Block(usize),
-    Cascade {
-        disc_val: NodeId,
-        arms: &'a [(i64, usize)],
-        default_bb: usize,
-    },
-}
-
-fn lower_switch_cascade(
-    ctx: &mut MirCtx<'_>,
-    sg: &SwitchGammaCtx<'_>,
-    disc_val: NodeId,
-    arms: &[(i64, usize)],
-    default_bb: usize,
-    state: &mut LowerState,
-    depth: u16,
-) -> Result<SegmentExit, FrontendError> {
-    if arms.is_empty() {
-        return lower_cfg_segment(
-            ctx,
-            sg.mir_fn,
-            sg.region,
-            default_bb,
-            sg.branch_stop,
-            sg.active_loop,
-            state,
-        );
-    }
-    if arms.len() > MAX_MIR_SWITCH_ARMS {
-        return Err(FrontendError::new(format!(
-            "mir_switch_arms_exceeded: {} arms exceeds limit {MAX_MIR_SWITCH_ARMS}",
-            arms.len()
-        )));
-    }
-    if depth >= MAX_MIR_SWITCH_DEPTH {
-        return Err(FrontendError::new(format!(
-            "MIR switch cascade exceeded max depth ({MAX_MIR_SWITCH_DEPTH})"
-        )));
-    }
-    let (val, arm_bb) = arms[0];
-    let disc_ty = ctx.func.nodes[disc_val].ty;
-    let arm_val = disc_ty.cast_i64(val);
-    let c = ctx
-        .func
-        .push_node(sg.region, disc_ty, Op::ConstInt(arm_val));
-    let pred_node = ctx
-        .func
-        .push_node(sg.region, ElemTy::Bool, Op::Cmp(CmpKind::Eq, disc_val, c));
-    lower_switch_gamma_pair(
-        ctx,
-        sg,
-        pred_node,
-        SwitchBranchTarget::Cascade {
-            disc_val,
-            arms: &arms[1..],
-            default_bb,
-        },
-        SwitchBranchTarget::Block(arm_bb),
-        state,
-        depth,
-    )
-}
-
-fn lower_binary_gamma(
-    ctx: &mut MirCtx<'_>,
-    sg: &SwitchGammaCtx<'_>,
-    pred_node: NodeId,
-    false_bb: usize,
-    true_bb: usize,
-    state: &mut LowerState,
-) -> Result<SegmentExit, FrontendError> {
-    lower_switch_gamma_pair(
-        ctx,
-        sg,
-        pred_node,
-        SwitchBranchTarget::Block(false_bb),
-        SwitchBranchTarget::Block(true_bb),
-        state,
-        0,
-    )
-}
-
-fn lower_switch_gamma_pair(
-    ctx: &mut MirCtx<'_>,
-    sg: &SwitchGammaCtx<'_>,
-    pred_node: NodeId,
-    br0_target: SwitchBranchTarget<'_>,
-    br1_target: SwitchBranchTarget<'_>,
-    state: &mut LowerState,
-    depth: u16,
-) -> Result<SegmentExit, FrontendError> {
-    let (in_nodes_tys, shape) = state.snapshot_slots(sg.live_locals);
-    let inputs: Vec<NodeId> = in_nodes_tys.iter().map(|&(id, _)| id).collect();
-    let output_tys: Vec<ElemTy> = in_nodes_tys.iter().map(|&(_, ty)| ty).collect();
-    let exit_tag_needed = sg.active_loop.is_some();
-    let extra_out_tys = if exit_tag_needed {
-        let mut v = output_tys.clone();
-        v.push(ElemTy::Bool);
-        v
-    } else {
-        output_tys.clone()
-    };
-
-    let br0 = ctx.func.new_region(
-        sg.region,
-        crate::ir::RegionKind::GammaBranch {
-            gamma_node: 0,
-            branch_idx: 0,
-        },
-    );
-    let br1 = ctx.func.new_region(
-        sg.region,
-        crate::ir::RegionKind::GammaBranch {
-            gamma_node: 0,
-            branch_idx: 1,
-        },
-    );
-
-    let mut res0 = None;
-    let mut res1 = None;
-    for (br_reg, tgt, is_true_br, slot) in [
-        (br0, br0_target, false, &mut res0),
-        (br1, br1_target, true, &mut res1),
-    ] {
-        let mut br_args = Vec::with_capacity(in_nodes_tys.len());
-        for &(_, ty) in &in_nodes_tys {
-            br_args.push(ctx.func.add_region_arg(br_reg, ty, None));
-        }
-        let mut br_state = state.clone();
-        br_state.apply_region_args(&shape, &br_args);
-        if is_true_br && crate::fe::is_guard_candidate(ctx.func, pred_node) {
-            br_state.branch_guard = Some(pred_node);
-        }
-        let exit = match tgt {
-            SwitchBranchTarget::Block(bb) => lower_cfg_segment(
-                ctx,
-                sg.mir_fn,
-                br_reg,
-                bb,
-                sg.branch_stop,
-                sg.active_loop,
-                &mut br_state,
-            )?,
-            SwitchBranchTarget::Cascade {
-                disc_val,
-                arms,
-                default_bb,
-            } => {
-                let nested_sg = SwitchGammaCtx {
-                    region: br_reg,
-                    ..*sg
-                };
-                lower_switch_cascade(
-                    ctx,
-                    &nested_sg,
-                    disc_val,
-                    arms,
-                    default_bb,
-                    &mut br_state,
-                    depth + 1,
-                )?
-            }
-        };
-        finish_gamma_branch(
-            ctx,
-            sg.mir_fn,
-            br_reg,
-            sg.active_loop,
-            exit_tag_needed,
-            &shape,
-            &mut br_state,
-            exit,
-        )?;
-        *slot = Some(exit);
-    }
-
-    finalize_gamma_node(
-        ctx.func,
-        GammaFinalizeArgs {
-            region: sg.region,
-            pred_node,
-            inputs,
-            br0,
-            br1,
-            extra_out_tys: &extra_out_tys,
-            state_out_len: in_nodes_tys.len(),
-            shape: &shape,
-            active_loop: sg.active_loop,
-            exit_tag_needed,
-            res0,
-            res1,
-        },
-        state,
-    )
-}
-
-fn finish_gamma_branch(
-    ctx: &mut MirCtx<'_>,
-    mir_fn: &MirFn,
-    br_reg: RegionId,
-    active_loop: Option<usize>,
-    exit_tag_needed: bool,
-    shape: &[(usize, MirVal)],
-    br_state: &mut LowerState,
-    exit: SegmentExit,
-) -> Result<(), FrontendError> {
-    if matches!(exit, SegmentExit::StopReached(s) if Some(s) == active_loop)
-        || matches!(exit, SegmentExit::LoopBranch { .. })
-    {
-        br_state.commit_pending_iter_steps();
-    }
-    unify_state_outputs(ctx, mir_fn, br_reg, shape, br_state)?;
-    let mut outs = br_state.collect_outputs(shape);
-    if exit_tag_needed {
-        let cnode = match exit {
-            SegmentExit::StopReached(s) if Some(s) == active_loop => {
-                ctx.ci(br_reg, ElemTy::Bool, 1)
-            }
-            SegmentExit::LoopBranch { stayed } => stayed,
-            _ => ctx.ci(br_reg, ElemTy::Bool, 0),
-        };
-        outs.push(cnode);
-    }
-    ctx.func.set_results(br_reg, outs);
-    Ok(())
-}
-
-fn finalize_gamma_node(
-    func: &mut Function,
-    args: GammaFinalizeArgs<'_>,
-    state: &mut LowerState,
-) -> Result<SegmentExit, FrontendError> {
-    let GammaFinalizeArgs {
-        region,
-        pred_node,
-        inputs,
-        br0,
-        br1,
-        extra_out_tys,
-        state_out_len,
-        shape,
-        active_loop,
-        exit_tag_needed,
-        res0,
-        res1,
-    } = args;
-    let gamma = func.op(
-        region,
-        extra_out_tys.first().copied().unwrap_or(ElemTy::MemToken),
-        Op::Gamma {
-            pred: pred_node,
-            inputs,
-            branches: vec![br0, br1],
-            output_tys: extra_out_tys.to_vec(),
-        },
-    );
-    let mut proj_nodes = Vec::with_capacity(extra_out_tys.len());
-    for (i, &ty) in extra_out_tys.iter().enumerate() {
-        proj_nodes.push(func.op(
-            region,
-            ty,
-            Op::Project {
-                owner: gamma,
-                index: i,
-            },
-        ));
-    }
-    state.apply_region_args(shape, &proj_nodes[..state_out_len]);
-
-    let stays_loop = |res: Option<SegmentExit>| {
-        matches!(res, Some(SegmentExit::StopReached(s)) if Some(s) == active_loop)
-            || matches!(res, Some(SegmentExit::LoopBranch { .. }))
-    };
-    if exit_tag_needed && (stays_loop(res0) || stays_loop(res1)) {
-        let both_direct = matches!(
-            (res0, res1),
-            (
-                Some(SegmentExit::StopReached(s0)),
-                Some(SegmentExit::StopReached(s1)),
-            ) if s0 == s1 && Some(s0) == active_loop
-        );
-        if both_direct {
-            return Ok(SegmentExit::StopReached(active_loop.unwrap_or(0)));
-        }
-        return Ok(SegmentExit::LoopBranch {
-            stayed: proj_nodes[state_out_len],
-        });
-    }
-    if let (Some(SegmentExit::StopReached(s0)), Some(SegmentExit::StopReached(_))) = (res0, res1) {
-        return Ok(SegmentExit::StopReached(s0));
-    }
-    Ok(SegmentExit::Returned)
 }

@@ -391,7 +391,13 @@ fn infer_operand_mir_ty(op: &MirOperand, mir_fn: &MirFn) -> MirTy {
         MirOperand::ConstNone => MirTy::OptionTy(Box::new(MirTy::Opaque)),
         MirOperand::ConstRange(_, _, ty) => MirTy::Range(*ty),
         MirOperand::ConstAlloc(_, ty) => ty.clone(),
-        MirOperand::ConstTable(elem, len, _) => MirTy::Ref(false, *elem, Some(*len), false),
+        MirOperand::ConstTable(elem, len, _) => {
+            if *len == super::const_table::RANGE_INCLUSIVE_SENTINEL_LEN {
+                MirTy::Opaque
+            } else {
+                MirTy::Ref(false, *elem, Some(*len), false)
+            }
+        }
         MirOperand::Copy(p) | MirOperand::Move(p) if p.projs.is_empty() => mir_fn
             .locals
             .get(p.local)
@@ -418,6 +424,7 @@ fn collect_excluded_locals(mir_fn: &MirFn) -> BTreeSet<usize> {
                     | MirRvalue::UnaryNeg(op)
                     | MirRvalue::UnaryNot(op)
                     | MirRvalue::Cast(op, _)
+                    | MirRvalue::Transmute(op, _)
                     | MirRvalue::PtrMetadata(op)
                     | MirRvalue::RepeatAgg(op, _) => {
                         mark_operand_downcast(op, &mut excluded);

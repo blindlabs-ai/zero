@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::lower::const_table::{elem_byte_size, encode_le_scalar};
 use super::parse::{parse_one_mir_fn_with_consts, record_file_alloc, skip_braced_block};
-use super::parse_place::{parse_mir_const_with_consts, parse_mir_ty, parse_trailing_allocs};
+use super::parse_place::{
+    parse_mir_const_with_consts, parse_mir_ty, parse_str_ptr_allocs, parse_trailing_allocs,
+};
 use super::{MirBinOp, MirFn, MirOperand, MirPlace, MirProj, MirRvalue, MirStmt, MirTerm, MirTy};
 use crate::ir::ElemTy;
 
@@ -16,12 +18,14 @@ const MAX_CONST_EVAL_DEPTH: usize = 16;
 enum ConstKind {
     Scalar(ElemTy),
     Table(ElemTy, Option<usize>),
+    RangeInclusive(ElemTy),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ConstResolved {
     Scalar(i64, ElemTy),
     Table(ElemTy, usize, Vec<u8>),
+    RangeInclusive(i128, i128, ElemTy),
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +50,9 @@ pub(super) struct MirConstEnv<'a> {
     leaf_counts: BTreeMap<String, usize>,
     static_allocs: BTreeMap<String, Option<usize>>,
     allocs: BTreeMap<usize, Option<Vec<u8>>>,
+    str_ptr_allocs: BTreeMap<usize, Option<(usize, usize)>>,
+    fn_names: BTreeSet<String>,
+    fn_suffixes: BTreeSet<String>,
     memo: RefCell<BTreeMap<String, Option<ConstResolved>>>,
     visiting: RefCell<BTreeSet<String>>,
 }
@@ -59,10 +66,32 @@ impl<'a> MirConstEnv<'a> {
             (BTreeMap::<String, Vec<String>>::new(), BTreeMap::new());
         let (mut static_allocs, mut allocs) =
             (BTreeMap::<String, Option<usize>>::new(), BTreeMap::new());
-        let mut i = 0usize;
+        let mut str_ptr_allocs = BTreeMap::<usize, Option<(usize, usize)>>::new();
+        let (mut fn_names, mut fn_suffixes) = (BTreeSet::new(), BTreeSet::new());
+        let (mut i, mut skip_ctfe) = (0usize, false);
         while i < lines.len() {
             let line = lines[i];
+            let trimmed = line.trim();
+            if trimmed == "// MIR FOR CTFE" {
+                skip_ctfe = true;
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("fn ") {
+                if !skip_ctfe && let Some(open) = rest.find('(') {
+                    let fname = rest[..open].trim();
+                    if !fname.is_empty() {
+                        fn_names.insert(fname.to_owned());
+                        let suf = fname.rsplit("::").next().unwrap_or(fname);
+                        fn_suffixes.insert(suf.to_owned());
+                    }
+                }
+                skip_ctfe = false;
+                i += 1;
+                continue;
+            }
             if line.trim_start().starts_with("alloc") {
+                skip_ctfe = false;
                 let mut tmp = BTreeMap::new();
                 let end = parse_trailing_allocs(&lines, i, &mut tmp).max(i + 1);
                 for hdr in &lines[i..end] {
@@ -91,6 +120,7 @@ impl<'a> MirConstEnv<'a> {
                 for (k, bytes) in tmp {
                     record_file_alloc(&mut allocs, k, &bytes);
                 }
+                parse_str_ptr_allocs(&lines[i..end], &mut str_ptr_allocs);
                 i = end;
                 continue;
             }
@@ -98,9 +128,13 @@ impl<'a> MirConstEnv<'a> {
                 .strip_prefix("const ")
                 .and_then(|r| r.split_once(" = "))
             else {
+                if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                    skip_ctfe = false;
+                }
                 i += 1;
                 continue;
             };
+            skip_ctfe = false;
             let rhs = rhs_raw.trim();
             let is_block = rhs == "{";
             let next_i = if is_block {
@@ -141,13 +175,73 @@ impl<'a> MirConstEnv<'a> {
             leaf_counts,
             static_allocs,
             allocs,
+            str_ptr_allocs,
+            fn_names,
+            fn_suffixes,
             memo: RefCell::new(BTreeMap::new()),
             visiting: RefCell::new(BTreeSet::new()),
         }
     }
 
+    pub(super) fn is_known_fn_item(&self, raw: &str) -> bool {
+        let s = raw.trim();
+        let base = s
+            .split_once("::<")
+            .filter(|(_, tail)| tail.ends_with('>'))
+            .map_or(s, |(head, _)| head);
+        if !is_clean_const_path(base) {
+            return false;
+        }
+        if self.fn_names.contains(base)
+            || base
+                .rsplit("::")
+                .next()
+                .is_some_and(|suf| self.fn_suffixes.contains(suf))
+        {
+            return true;
+        }
+        let method = base.rsplit("::").next().unwrap_or(base);
+        (base.contains("u8>::") || base.contains("char>::"))
+            && (method.starts_with("is_ascii")
+                || matches!(
+                    method,
+                    "to_ascii_lowercase" | "to_ascii_uppercase" | "eq_ignore_ascii_case"
+                ))
+    }
+
     pub(super) fn static_alloc_id(&self, name: &str) -> Option<usize> {
         self.static_allocs.get(name).copied().flatten()
+    }
+
+    pub(super) fn resolve_ascii_str_alloc(
+        &self,
+        alloc_id: usize,
+        is_double_ref: bool,
+    ) -> Option<Vec<u8>> {
+        let bytes = if is_double_ref {
+            if self.allocs.contains_key(&alloc_id) {
+                return None;
+            }
+            let (target_id, len) = self.str_ptr_allocs.get(&alloc_id)?.as_ref().copied()?;
+            if len > 64 {
+                return None;
+            }
+            let b = self.allocs.get(&target_id)?.as_ref()?;
+            if b.len() != len {
+                return None;
+            }
+            b
+        } else {
+            if self.str_ptr_allocs.contains_key(&alloc_id) {
+                return None;
+            }
+            let b = self.allocs.get(&alloc_id)?.as_ref()?;
+            if b.len() > 64 {
+                return None;
+            }
+            b
+        };
+        bytes.iter().all(|&b| b <= 0x7F).then(|| bytes.clone())
     }
 
     pub(super) fn resolve(&self, query: &str) -> Option<ConstResolved> {
@@ -196,6 +290,34 @@ impl<'a> MirConstEnv<'a> {
         }
         if let Some(cand) = matched {
             return self.eval_exact(cand);
+        }
+        if leaf.starts_with("promoted[")
+            && let Some(q_segs) = split_const_path_segments(query)
+            && q_segs.len() >= 2
+        {
+            let mut pmatched: Option<&String> = None;
+            for cand in cands {
+                let Some(c_segs) = split_const_path_segments(cand) else {
+                    continue;
+                };
+                let Some(impl_idx) = c_segs.iter().position(|s| s.starts_with("<impl at ")) else {
+                    continue;
+                };
+                let tail = &c_segs[impl_idx + 1..];
+                if tail.len() >= 2 && q_segs.len() > tail.len() {
+                    let q_tail_start = q_segs.len() - tail.len();
+                    let q_prefix = &q_segs[..q_tail_start - 1];
+                    if &q_segs[q_tail_start..] == tail
+                        && c_segs[..impl_idx].ends_with(q_prefix)
+                        && pmatched.replace(cand).is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            if let Some(cand) = pmatched {
+                return self.eval_exact(cand);
+            }
         }
         if cands.iter().all(|c| !c.contains("::")) {
             let sum: usize = cands
@@ -250,6 +372,18 @@ impl<'a> MirConstEnv<'a> {
                     {
                         Some(ConstResolved::Table(elem, ol, bytes))
                     }
+                    (ConstKind::RangeInclusive(ty), MirOperand::ConstTable(oe, ol, bytes))
+                        if oe == ty
+                            && ol == super::lower::const_table::RANGE_INCLUSIVE_SENTINEL_LEN =>
+                    {
+                        let lo = super::lower::const_table::decode_le_scalar(&bytes, 0, ty)?;
+                        let hi = super::lower::const_table::decode_le_scalar(&bytes, 1, ty)?;
+                        Some(ConstResolved::RangeInclusive(
+                            ty.cast_i128(i128::from(lo)),
+                            ty.cast_i128(i128::from(hi)),
+                            ty,
+                        ))
+                    }
                     (ConstKind::Table(elem, len), MirOperand::ConstAlloc(alloc_id, _)) => {
                         let bytes = self.allocs.get(&alloc_id)?.as_ref()?;
                         let sz = elem_byte_size(elem)?;
@@ -263,7 +397,7 @@ impl<'a> MirConstEnv<'a> {
             ConstDef::Block(kind, s, e) if *e > *s + 1 && *e <= self.lines.len() => {
                 let ret_s = match kind {
                     ConstKind::Scalar(ty) => elem_ty_rust_name(*ty),
-                    ConstKind::Table(..) => "()",
+                    ConstKind::Table(..) | ConstKind::RangeInclusive(..) => "()",
                 };
                 let hdr = format!("fn __const_eval() -> {ret_s} {{");
                 let mut synth = vec![hdr.as_str()];
@@ -279,14 +413,43 @@ impl<'a> MirConstEnv<'a> {
     }
 }
 
+fn parse_range_inclusive_elem_ty(ty_s: &str) -> Option<ElemTy> {
+    let tgt = match super::consts_prim::strip_ref_or_raw_ptr(ty_s) {
+        Some((false, inner)) => inner,
+        Some((true, _)) => return None,
+        None => ty_s.trim(),
+    };
+    let inner = tgt
+        .strip_prefix("std::ops::RangeInclusive<")
+        .or_else(|| tgt.strip_prefix("core::ops::RangeInclusive<"))
+        .and_then(|r| r.strip_suffix('>'))?
+        .trim();
+    if inner == "char" {
+        return Some(ElemTy::U32);
+    }
+    ElemTy::from_rust_name(inner).filter(|e| e.is_int() && *e != ElemTy::Bool)
+}
+
 fn parse_const_kind(ty_s: &str) -> Option<ConstKind> {
+    let ty_s = ty_s.trim();
+    if ty_s == "char" {
+        return Some(ConstKind::Scalar(ElemTy::U32));
+    }
     if let Some(ty) = ElemTy::from_rust_name(ty_s).filter(|&t| is_scalar_const_ty(t)) {
         return Some(ConstKind::Scalar(ty));
+    }
+    if let Some(ty) = parse_range_inclusive_elem_ty(ty_s) {
+        return Some(ConstKind::RangeInclusive(ty));
     }
     match parse_mir_ty(ty_s) {
         MirTy::Ref(_, elem, len, _) if elem != ElemTy::F32 && elem_byte_size(elem).is_some() => {
             Some(ConstKind::Table(elem, len))
         }
+        MirTy::PtrTo(false, inner) => match inner.as_ref() {
+            MirTy::Scalar(e) if is_scalar_const_ty(*e) => Some(ConstKind::Scalar(*e)),
+            MirTy::Ref(false, ElemTy::U8, len, true) => Some(ConstKind::Table(ElemTy::U8, *len)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -450,6 +613,25 @@ fn eval_const_mir_fn(
                         }
                         Some(ConstResolved::Table(elem, items.len(), bytes))
                     }
+                    (ConstKind::RangeInclusive(ty), ConstVal::Tuple(items)) if items.len() == 2 => {
+                        let (ConstVal::Scalar(lo, lt), ConstVal::Scalar(hi, ht)) =
+                            (&items[0], &items[1])
+                        else {
+                            return None;
+                        };
+                        let dom = ty.natural_domain();
+                        (*lt == ty
+                            && *ht == ty
+                            && *lo >= dom.lo
+                            && *lo <= dom.hi
+                            && *hi >= dom.lo
+                            && *hi <= dom.hi)
+                            .then_some(ConstResolved::RangeInclusive(
+                                ty.cast_i128(*lo),
+                                ty.cast_i128(*hi),
+                                ty,
+                            ))
+                    }
                     _ => None,
                 };
             }
@@ -470,6 +652,18 @@ fn eval_const_mir_fn(
                     .iter()
                     .find(|&&(arm, _)| ty.cast_i128(i128::from(arm)) == v)
                     .map_or(*otherwise, |&(_, bb)| bb);
+            }
+            MirTerm::Call(callee, args, dest, target)
+                if (callee.contains("RangeInclusive<") || callee.contains("RangeInclusive::"))
+                    && callee.rsplit("::").next() == Some("new")
+                    && args.len() == 2
+                    && dest.projs.is_empty()
+                    && dest.local < locals.len() =>
+            {
+                let lo = eval_const_operand(&args[0], &locals, allocs)?;
+                let hi = eval_const_operand(&args[1], &locals, allocs)?;
+                locals[dest.local] = Some(ConstVal::Tuple(vec![lo, hi]));
+                bb_idx = *target;
             }
             MirTerm::Unreachable
             | MirTerm::Call(_, _, _, _)
@@ -517,6 +711,17 @@ fn eval_const_rvalue(
             (is_scalar_const_ty(ft) && is_scalar_const_ty(*to))
                 .then(|| ConstVal::Scalar(to.cast_i128(v), *to))
         }
+        MirRvalue::Transmute(op, to) => {
+            let ConstVal::Scalar(v, ft) = eval_const_operand(op, locals, allocs)? else {
+                return None;
+            };
+            (is_scalar_const_ty(ft)
+                && ft != ElemTy::Bool
+                && is_scalar_const_ty(*to)
+                && *to != ElemTy::Bool
+                && ft.bits() == to.bits())
+            .then(|| ConstVal::Scalar(to.cast_i128(v), *to))
+        }
         MirRvalue::TupleAgg(ops) => ops
             .iter()
             .map(|o| eval_const_operand(o, locals, allocs))
@@ -544,6 +749,16 @@ fn eval_const_operand(
             Some(ConstVal::Scalar(ty.cast_i128(i128::from(*v)), *ty))
         }
         MirOperand::ConstUnit => Some(ConstVal::Unit),
+        MirOperand::ConstTable(elem, len, bytes)
+            if *len == super::lower::const_table::RANGE_INCLUSIVE_SENTINEL_LEN =>
+        {
+            let lo = super::lower::const_table::decode_le_scalar(bytes, 0, *elem)?;
+            let hi = super::lower::const_table::decode_le_scalar(bytes, 1, *elem)?;
+            Some(ConstVal::Tuple(vec![
+                ConstVal::Scalar(elem.cast_i128(i128::from(lo)), *elem),
+                ConstVal::Scalar(elem.cast_i128(i128::from(hi)), *elem),
+            ]))
+        }
         MirOperand::ConstTable(elem, len, bytes) => {
             Some(ConstVal::Table(*elem, *len, bytes.clone()))
         }

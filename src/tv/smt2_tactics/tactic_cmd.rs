@@ -35,16 +35,28 @@ pub(crate) fn check_sat_tactic_cmd(body: &str, timeout_ms: Option<u32>, simd_bv:
             && body.contains("bvor")
             && body.contains("bvxor")
             && body.contains("bvadd")
-            && (body.contains("bvshl") || body.contains("concat"));
+            && body.contains("bvshl");
         let is_arx = has_arx_ops
-            && ((ms <= 450 && body.len() > 8_192) || (ms <= 1_500 && body.len() > 24_000));
+            && ((ms <= 1_250 && body.len() > 8_192) || (ms <= 1_500 && body.len() > 24_000));
         if is_arx {
             return "(check-sat-using (try-for (then simplify ctx-simplify propagate-values solve-eqs ackermannize_bv smt) 40))\n".to_owned();
         }
         if ms >= 200 {
+            let t1_ack =
+                "(then simplify ctx-simplify propagate-values solve-eqs ackermannize_bv smt)";
+            let t2_som = "(then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr smt)";
+            let t3_bb = "(then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr ackermannize_bv aig bit-blast (if is-propositional sat smt))";
             let t1 = (ms / 6).min(500).max(50);
+            if body.len() > 24_000 {
+                if ms <= 900 {
+                    return format!("(check-sat-using (or-else (try-for {t1_ack} 25) default))\n");
+                }
+                return format!(
+                    "(check-sat-using (or-else (try-for {t1_ack} 30) (try-for default 900) (try-for {t2_som} {t1}) (try-for {t3_bb} {t1}) (try-for {t1_ack} {t1}) default))\n"
+                );
+            }
             return format!(
-                "(check-sat-using (or-else (try-for (then simplify ctx-simplify propagate-values solve-eqs ackermannize_bv smt) {t1}) (try-for (then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr smt) {t1}) (try-for (then simplify solve-eqs (using-params simplify :som true :flat true :bv_sort_ac true) propagate-values elim-uncnstr ackermannize_bv aig bit-blast (if is-propositional sat smt)) {t1}) default))\n"
+                "(check-sat-using (or-else (try-for {t1_ack} {t1}) (try-for {t2_som} {t1}) (try-for {t3_bb} {t1}) default))\n"
             );
         }
     }

@@ -103,7 +103,169 @@ impl SmtNormalizer {
         if !self.seen_assertions.insert(norm.clone()) {
             return None;
         }
+        if let Some(ast) = parse_single_sexpr(&norm) {
+            self.record_unsigned_bound_fact(&ast);
+        }
         Some(norm)
+    }
+
+    fn match_add_const_atom<'a>(&'a self, node: &'a SExpr<'a>) -> Option<(&'a str, u128, u16)> {
+        if let Some(sym) = node.as_atom()
+            && parse_bv_lit(sym).is_none()
+            && let Some((base, s, w)) = self.lanes.lookup_add_const(sym)
+        {
+            return Some((base, s, w));
+        }
+        let SExpr::List(items) = node else {
+            return None;
+        };
+        if items.len() != 3 || !items[0].is_atom("bvadd") {
+            return None;
+        }
+        for (lit_slot, other_slot) in [(1usize, 2usize), (2, 1)] {
+            if let Some((s, w)) = parse_sexpr_bv_lit(&items[lit_slot])
+                && let Some(base) = items[other_slot].as_atom()
+                && parse_bv_lit(base).is_none()
+            {
+                return Some((base, s, w));
+            }
+        }
+        None
+    }
+
+    fn record_unsigned_bound_fact(&mut self, ast: &SExpr<'_>) {
+        let SExpr::List(items) = ast else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        if items[0].is_atom("and") {
+            for arg in &items[1..] {
+                self.record_unsigned_bound_fact(arg);
+            }
+            return;
+        }
+        if items.len() != 3 {
+            return;
+        }
+        if items[0].is_atom("bvult") {
+            if let Some(base) = items[1].as_atom()
+                && parse_bv_lit(base).is_none()
+                && let Some((rhs_base, s, w)) = self.match_add_const_atom(&items[2])
+                && rhs_base == base
+                && s > 0
+                && (1..=128).contains(&w)
+                && self.widths.get(base).is_none_or(|&bw| bw == w)
+            {
+                let base_owned = base.to_owned();
+                self.nowrap_strides
+                    .entry((base_owned, w))
+                    .and_modify(|cur| *cur = (*cur).max(s))
+                    .or_insert(s);
+            }
+        } else if items[0].is_atom("bvule")
+            && let Some((base, s, w)) = self.match_add_const_atom(&items[1])
+            && s > 0
+            && (1..=128).contains(&w)
+            && self.widths.get(base).is_none_or(|&bw| bw == w)
+        {
+            let base_owned = base.to_owned();
+            let mut leaves = Vec::new();
+            collect_unsigned_min_leaves(&items[2], &mut leaves);
+            let entries: Vec<(String, u16, u128, String)> = leaves
+                .into_iter()
+                .filter(|lim| {
+                    if let Some((_, lw)) = parse_bv_lit(lim) {
+                        lw == w
+                    } else {
+                        self.widths.get(*lim).is_none_or(|&lw| lw == w)
+                    }
+                })
+                .map(|lim| (base_owned.clone(), w, s, lim.to_owned()))
+                .collect();
+            for entry in entries {
+                if !self.unsigned_upper_bounds.contains(&entry) {
+                    self.unsigned_upper_bounds.push(entry);
+                }
+            }
+        }
+    }
+
+    fn resolve_bv_add_const<'a>(&'a self, node: &'a SExpr<'a>) -> Option<(&'a str, u128, u16)> {
+        if let Some(sym) = node.as_atom() {
+            if parse_bv_lit(sym).is_some() {
+                return None;
+            }
+            if let Some((base, k, w)) = self.lanes.lookup_add_const(sym) {
+                return Some((base, k, w));
+            }
+            if let Some(&w) = self.widths.get(sym) {
+                return Some((sym, 0, w));
+            }
+            return None;
+        }
+        let SExpr::List(items) = node else {
+            return None;
+        };
+        if items.len() != 3 || !items[0].is_atom("bvadd") {
+            return None;
+        }
+        for (lit_slot, other_slot) in [(1usize, 2usize), (2, 1)] {
+            if let Some((k, w)) = parse_sexpr_bv_lit(&items[lit_slot])
+                && let Some(sym) = items[other_slot].as_atom()
+                && parse_bv_lit(sym).is_none()
+            {
+                if let Some((base, prev_k, prev_w)) = self.lanes.lookup_add_const(sym)
+                    && prev_w == w
+                {
+                    return Some((base, k.wrapping_add(prev_k) & bv_mask(w), w));
+                }
+                if self.widths.get(sym).is_none_or(|&bw| bw == w) {
+                    return Some((sym, k, w));
+                }
+            }
+        }
+        None
+    }
+
+    fn simplify_bvult<'a>(&'a self, lhs: SExpr<'a>, rhs: SExpr<'a>) -> SExpr<'a> {
+        if let (Some((va, wa)), Some((vb, wb))) =
+            (parse_sexpr_bv_lit(&lhs), parse_sexpr_bv_lit(&rhs))
+            && wa == wb
+            && (1..=128).contains(&wa)
+        {
+            let m = bv_mask(wa);
+            return SExpr::lit(if (va & m) < (vb & m) { "true" } else { "false" });
+        }
+        if let Some(lim) = rhs.as_atom()
+            && !self.unsigned_upper_bounds.is_empty()
+            && let Some((base, k, w)) = self.resolve_bv_add_const(&lhs)
+            && (1..=128).contains(&w)
+            && let Some(&nw_s) = self.nowrap_strides.get(&(base.to_owned(), w))
+            && nw_s > 0
+            && self.unsigned_upper_bounds.iter().any(|(b, bw, s, l)| {
+                b == base && *bw == w && *s > 0 && *s <= nw_s && k < *s && l == lim
+            })
+        {
+            return SExpr::lit("true");
+        }
+        SExpr::List(vec![SExpr::lit("bvult"), lhs, rhs])
+    }
+
+    fn simplify_bvsle<'a>(&self, lhs: SExpr<'a>, rhs: SExpr<'a>) -> SExpr<'a> {
+        if let (Some((va, wa)), Some((vb, wb))) =
+            (parse_sexpr_bv_lit(&lhs), parse_sexpr_bv_lit(&rhs))
+            && wa == wb
+            && (1..=128).contains(&wa)
+        {
+            let m = bv_mask(wa);
+            let sign = 1u128 << u32::from(wa - 1);
+            let sa = (va & m) ^ sign;
+            let sb = (vb & m) ^ sign;
+            return SExpr::lit(if sa <= sb { "true" } else { "false" });
+        }
+        SExpr::List(vec![SExpr::lit("bvsle"), lhs, rhs])
     }
 
     pub(super) fn resolve_aliases<'a>(&'a self, node: SExpr<'a>) -> SExpr<'a> {
@@ -225,6 +387,16 @@ impl SmtNormalizer {
                 let arg = children.pop().unwrap();
                 self.simplify_unary_bv(&op, arg)
             }
+            "bvult" if children.len() == 3 => {
+                let rhs = children.pop().unwrap();
+                let lhs = children.pop().unwrap();
+                self.simplify_bvult(lhs, rhs)
+            }
+            "bvsle" if children.len() == 3 => {
+                let rhs = children.pop().unwrap();
+                let lhs = children.pop().unwrap();
+                self.simplify_bvsle(lhs, rhs)
+            }
             "ite" if children.len() == 4 => {
                 let f_e = children.pop().unwrap();
                 let t_e = children.pop().unwrap();
@@ -341,6 +513,24 @@ pub(super) fn match_sign_mask_sexpr(
         return Some((x.to_owned(), wt));
     }
     None
+}
+
+fn collect_unsigned_min_leaves<'a>(node: &'a SExpr<'a>, out: &mut Vec<&'a str>) {
+    match node {
+        SExpr::Atom(s) => out.push(s.as_ref()),
+        SExpr::List(items) if items.len() == 4 && items[0].is_atom("ite") => {
+            if let SExpr::List(ref cond) = items[1]
+                && cond.len() == 3
+                && (cond[0].is_atom("bvule") || cond[0].is_atom("bvult"))
+                && cond[1] == items[2]
+                && cond[2] == items[3]
+            {
+                collect_unsigned_min_leaves(&items[2], out);
+                collect_unsigned_min_leaves(&items[3], out);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn simplify_ite<'a>(c: SExpr<'a>, t_e: SExpr<'a>, f_e: SExpr<'a>) -> SExpr<'a> {

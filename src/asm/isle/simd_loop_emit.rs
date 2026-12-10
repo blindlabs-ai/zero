@@ -18,9 +18,9 @@ use super::patterns::{
 };
 use super::simd_loop::{
     ChunkAlloc, CountedLoopChain, InvariantRef, LoopEmitCtx, LoopKind, LowerPlan, REDUCE_TMP0,
-    REDUCE_TMP1, StoreSpec, VecChunkState, alloc_free_gpr, build_lower_plan, byte_shift_mask,
-    emit_pack_lane, emit_shuf_tag, emit_unrolled_loop_body, match_f32_minmax_select,
-    resolve_vec_operand,
+    REDUCE_TMP1, ReductionOp, StoreSpec, VecChunkState, alloc_free_gpr, build_lower_plan,
+    byte_shift_mask, emit_bitop_hreduce, emit_bitop_scalar_epilogue, emit_pack_lane, emit_shuf_tag,
+    emit_unrolled_loop_body, match_f32_minmax_select, resolve_vec_operand,
 };
 use super::simd_loop_scalar::{
     emit_cyclic_runtime_small_loop, emit_scalar_epilogue, emit_static_small8_loop,
@@ -475,7 +475,14 @@ fn emit_single_loop_blocks(
     } else {
         plan.i_init
     };
-    let cyclic_fast = match_cyclic_fast_info(env, normalize_idx);
+    let cyclic_fast = if matches!(
+        plan.kind,
+        LoopKind::Reduction { op, .. } if op != ReductionOp::Add
+    ) {
+        None
+    } else {
+        match_cyclic_fast_info(env, normalize_idx)
+    };
     if let Some(cf) = &cyclic_fast
         && cf.static_small8
     {
@@ -620,16 +627,18 @@ fn emit_single_loop_blocks(
     blocks[b_vec_hdr].jmp(b_vec_post);
 
     if let LoopKind::Reduction {
+        op,
         hoisted_add,
         hoisted_mul,
         ..
     } = &plan.kind
     {
         let r_acc = plan.r_acc?;
+        let fold_ak = op.alu_kind();
         if plan.unroll_factor == 4 {
             blocks[b_vec_post].valu_r(
                 plan.class,
-                AluKind::Add,
+                fold_ak,
                 plan.v_accs[0],
                 plan.v_accs[0],
                 plan.v_accs[2],
@@ -637,7 +646,7 @@ fn emit_single_loop_blocks(
             );
             blocks[b_vec_post].valu_r(
                 plan.class,
-                AluKind::Add,
+                fold_ak,
                 plan.v_accs[1],
                 plan.v_accs[1],
                 plan.v_accs[3],
@@ -647,7 +656,7 @@ fn emit_single_loop_blocks(
         if plan.unroll_factor >= 2 {
             blocks[b_vec_post].valu_r(
                 plan.class,
-                AluKind::Add,
+                fold_ak,
                 plan.v_accs[0],
                 plan.v_accs[0],
                 plan.v_accs[1],
@@ -655,18 +664,34 @@ fn emit_single_loop_blocks(
             );
         }
         let hreduce_dst = plan.first_tmp_gpr()?;
-        need_peak_vec = need_peak_vec.max(REDUCE_TMP1 + 1);
-        blocks[b_vec_post].emit(
-            LoweredOp::SimdHReduceSum {
-                dst: hreduce_dst,
-                src: plan.v_accs[0],
-                tmp: PhysReg::vec(REDUCE_TMP0),
-                tmp2: PhysReg::vec(REDUCE_TMP1),
-                elem_ty: plan.elem_ty,
-            },
-            plan.class,
-            None,
-        );
+        if *op == ReductionOp::Add {
+            need_peak_vec = need_peak_vec.max(REDUCE_TMP1 + 1);
+            blocks[b_vec_post].emit(
+                LoweredOp::SimdHReduceSum {
+                    dst: hreduce_dst,
+                    src: plan.v_accs[0],
+                    tmp: PhysReg::vec(REDUCE_TMP0),
+                    tmp2: PhysReg::vec(REDUCE_TMP1),
+                    elem_ty: plan.elem_ty,
+                },
+                plan.class,
+                None,
+            );
+        } else {
+            need_peak_vec = need_peak_vec.max(REDUCE_TMP0 + 1);
+            let tmp_gpr = (0..super::simd_loop::MAX_SAFE_GPR)
+                .find(|&g| (plan.tmp_reserved_mask & (1u16 << g)) == 0 && g != hreduce_dst.index)
+                .map(PhysReg::gpr);
+            emit_bitop_hreduce(
+                &mut blocks[b_vec_post],
+                plan.class,
+                plan.elem_ty,
+                *op,
+                plan.v_accs[0],
+                hreduce_dst,
+                tmp_gpr,
+            )?;
+        }
         let sc_cls = class_for_elem(plan.elem_ty);
         if *hoisted_mul != 1 {
             blocks[b_vec_post].push_alu(
@@ -679,13 +704,22 @@ fn emit_single_loop_blocks(
                 64,
             );
         }
+        let (acc_fold_cls, acc_fold_ty) = if *op != ReductionOp::Add
+            && matches!(
+                plan.elem_ty,
+                ElemTy::U8 | ElemTy::U16 | ElemTy::U32 | ElemTy::U64
+            ) {
+            (SelectedClass::Scalar64, ElemTy::U64)
+        } else {
+            (sc_cls, plan.elem_ty)
+        };
         blocks[b_vec_post].push_alu(
-            sc_cls,
-            AluKind::Add,
+            acc_fold_cls,
+            fold_ak,
             r_acc,
             r_acc,
             MachineOperand::Reg(hreduce_dst),
-            plan.elem_ty,
+            acc_fold_ty,
             64,
         );
         if *hoisted_add != 0 {
@@ -742,7 +776,13 @@ fn emit_single_loop_blocks(
     }
     blocks[b_epi_guard].jmp(b_epi_hdr);
 
-    emit_scalar_epilogue(func, spec, plan, &mut blocks[b_epi_hdr])?;
+    if let LoopKind::Reduction { op, .. } = &plan.kind
+        && *op != ReductionOp::Add
+    {
+        emit_bitop_scalar_epilogue(func, spec, plan, &mut blocks[b_epi_hdr], *op)?;
+    } else {
+        emit_scalar_epilogue(func, spec, plan, &mut blocks[b_epi_hdr])?;
+    }
     if let Some(r_idx4) = plan.r_idx4 {
         blocks[b_epi_hdr].alu_i(AluKind::Add, r_idx4, r_idx4, 4, ElemTy::U64);
     }

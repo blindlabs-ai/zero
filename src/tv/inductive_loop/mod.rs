@@ -149,6 +149,7 @@ pub(super) fn check_loop_o0_and_o2(
     assert_slot_domains(&mut step_b, slices, &sym_ir_slots);
     let (sym_x86, ptr_invs) =
         alloc_symbolic_exec_state(&mut step_b, ir, pro_x86_state, sym_mems.clone(), "cut_x");
+    let fused_multi_exit = loop_seg.exit_pcs.len() > 1;
 
     let mut frame = if let Some(mut f) = preset_frame {
         if !f.x86_pins.is_empty() {
@@ -172,19 +173,28 @@ pub(super) fn check_loop_o0_and_o2(
             }
             let (_cont_p, next_x_p) =
                 merge_arms(&mut x_step_probe, "o2_back", &x_out.backedge_arms)?;
-            let all_exit_arms_p: Vec<(String, ExecState)> = x_out
-                .stop_exits
-                .values()
-                .flat_map(|v| v.iter().cloned())
-                .collect();
-            if all_exit_arms_p.is_empty() {
-                return Err(TvError::LoweringStructure(
-                    "x86 loop body has no exit arm".to_owned(),
-                ));
-            }
-            let (_exit_p, exit_x_p) = merge_arms(&mut x_step_probe, "o2_exit", &all_exit_arms_p)?;
+            let exit_x_p_opt = if fused_multi_exit {
+                if x_out.stop_exits.is_empty() && x_out.ret_arms.is_empty() {
+                    return Err(TvError::LoweringStructure(
+                        "x86 loop body has no exit arm".to_owned(),
+                    ));
+                }
+                None
+            } else {
+                let all_exit_arms_p: Vec<(String, ExecState)> = x_out
+                    .stop_exits
+                    .values()
+                    .flat_map(|v| v.iter().cloned())
+                    .collect();
+                if all_exit_arms_p.is_empty() {
+                    return Err(TvError::LoweringStructure(
+                        "x86 loop body has no exit arm".to_owned(),
+                    ));
+                }
+                Some(merge_arms(&mut x_step_probe, "o2_exit", &all_exit_arms_p)?.1)
+            };
             f.x86_pins.retain(|(loc, _)| {
-                is_x86_loc_unmodified(loc, &sym_x86, &next_x_p, Some(&exit_x_p))
+                is_x86_loc_unmodified(loc, &sym_x86, &next_x_p, exit_x_p_opt.as_ref())
             });
         }
         f
@@ -223,17 +233,26 @@ pub(super) fn check_loop_o0_and_o2(
             ));
         }
         let (_cont_x86, next_x86) = merge_arms(&mut x_step_probe, "o2_back", &x_out.backedge_arms)?;
-        let all_exit_arms_p: Vec<(String, ExecState)> = x_out
-            .stop_exits
-            .values()
-            .flat_map(|v| v.iter().cloned())
-            .collect();
-        if all_exit_arms_p.is_empty() {
-            return Err(TvError::LoweringStructure(
-                "x86 loop body has no exit arm".to_owned(),
-            ));
-        }
-        let (_exit_p, exit_x_p) = merge_arms(&mut x_step_probe, "o2_exit", &all_exit_arms_p)?;
+        let exit_x_p_opt = if fused_multi_exit {
+            if x_out.stop_exits.is_empty() && x_out.ret_arms.is_empty() {
+                return Err(TvError::LoweringStructure(
+                    "x86 loop body has no exit arm".to_owned(),
+                ));
+            }
+            None
+        } else {
+            let all_exit_arms_p: Vec<(String, ExecState)> = x_out
+                .stop_exits
+                .values()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            if all_exit_arms_p.is_empty() {
+                return Err(TvError::LoweringStructure(
+                    "x86 loop body has no exit arm".to_owned(),
+                ));
+            }
+            Some(merge_arms(&mut x_step_probe, "o2_exit", &all_exit_arms_p)?.1)
+        };
         let x86_step_script = x_step_probe.render_body(pool.timeout_ms());
 
         let mut fm = synthesize_frame_map(
@@ -259,7 +278,7 @@ pub(super) fn check_loop_o0_and_o2(
         if fm.limit_slot_pos.is_none() {
             fm.limit_expr = enter_limit.map(str::to_owned);
         }
-        fm.x86_pins = collect_x86_pins(pro_x86_state, &sym_x86, &next_x86, Some(&exit_x_p));
+        fm.x86_pins = collect_x86_pins(pro_x86_state, &sym_x86, &next_x86, exit_x_p_opt.as_ref());
         fm
     };
 
@@ -288,26 +307,89 @@ pub(super) fn check_loop_o0_and_o2(
         "st_x",
     )?;
     let (cont_x86, next_x86) = merge_arms(&mut step_b, "o2_back", &x_seg.backedge_arms)?;
-    let all_exit_arms: Vec<(String, ExecState)> = x_seg
-        .stop_exits
-        .values()
-        .flat_map(|v| v.iter().cloned())
-        .collect();
-    if all_exit_arms.is_empty() {
+    if next_x86.rsp_off != pro_x86_state.rsp_off {
         return Err(TvError::LoweringStructure(
-            "x86 loop body has no exit arm".to_owned(),
+            "x86 loop modifies rsp_off across iteration".to_owned(),
         ));
     }
-    let (exit_x86_cond, exit_x86_state) = merge_arms(&mut step_b, "o2_exit", &all_exit_arms)?;
-    if next_x86.rsp_off != pro_x86_state.rsp_off || exit_x86_state.rsp_off != pro_x86_state.rsp_off
-    {
-        return Err(TvError::LoweringStructure(
-            "x86 loop modifies rsp_off across iteration/exit".to_owned(),
-        ));
+    enum ExitCheck {
+        Cutpoint {
+            exit_x86_cond: String,
+            exit_x86_state: ExecState,
+        },
+        FusedRet {
+            has_exit_ret: String,
+            exit_ret_x86: Vec<String>,
+            exit_mem_x86: Vec<String>,
+        },
     }
-    frame.x86_pins.retain(|(loc, _)| {
-        is_x86_loc_unmodified(loc, &sym_x86_step, &next_x86, Some(&exit_x86_state))
-    });
+    let mut step_insns = x_seg.decoded_insns;
+    let mut step_traps = x_seg.trap_conds.clone();
+    let exit_check = if fused_multi_exit {
+        let mut exit_ret_arms = x_seg.ret_arms.clone();
+        let empty_stops = BTreeSet::new();
+        for (&exit_pc, arms) in &x_seg.stop_exits {
+            let epi = step_x86_segment(
+                &mut step_b,
+                ir,
+                code_bytes,
+                code_len,
+                base_inputs,
+                arms.clone(),
+                exit_pc,
+                None,
+                &empty_stops,
+                &format!("epi_{exit_pc}"),
+            )?;
+            step_insns += epi.decoded_insns;
+            step_traps.extend(epi.trap_conds);
+            if !epi.stop_exits.is_empty() || !epi.backedge_arms.is_empty() {
+                return Err(TvError::LoweringStructure(format!(
+                    "multi-exit epilogue from {exit_pc:#x} did not reach ret"
+                )));
+            }
+            exit_ret_arms.extend(epi.ret_arms);
+        }
+        if exit_ret_arms.is_empty() {
+            return Err(TvError::LoweringStructure(
+                "x86 multi-exit loop has no ret arm".to_owned(),
+            ));
+        }
+        frame
+            .x86_pins
+            .retain(|(loc, _)| is_x86_loc_unmodified(loc, &sym_x86_step, &next_x86, None));
+        let (has_exit_ret, exit_ret_x86, exit_mem_x86) =
+            merge_ret_arms(&mut step_b, ir, "o2_ex_ret", &exit_ret_arms);
+        ExitCheck::FusedRet {
+            has_exit_ret,
+            exit_ret_x86,
+            exit_mem_x86,
+        }
+    } else {
+        let all_exit_arms: Vec<(String, ExecState)> = x_seg
+            .stop_exits
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        if all_exit_arms.is_empty() {
+            return Err(TvError::LoweringStructure(
+                "x86 loop body has no exit arm".to_owned(),
+            ));
+        }
+        let (exit_x86_cond, exit_x86_state) = merge_arms(&mut step_b, "o2_exit", &all_exit_arms)?;
+        if exit_x86_state.rsp_off != pro_x86_state.rsp_off {
+            return Err(TvError::LoweringStructure(
+                "x86 loop modifies rsp_off across iteration/exit".to_owned(),
+            ));
+        }
+        frame.x86_pins.retain(|(loc, _)| {
+            is_x86_loc_unmodified(loc, &sym_x86_step, &next_x86, Some(&exit_x86_state))
+        });
+        ExitCheck::Cutpoint {
+            exit_x86_cond,
+            exit_x86_state,
+        }
+    };
 
     let inv_cur_o0 = build_frame_eqs(&mut o0_b, slices, &frame, &sym_ir_slots, &sym_x86, "inv_c");
     let inv_cur = build_frame_eqs(
@@ -355,25 +437,24 @@ pub(super) fn check_loop_o0_and_o2(
                 TvVerdict::Unknown("vacuous_invariant".to_owned()),
                 frame,
                 o0_nodes,
-                x_seg.decoded_insns,
+                step_insns,
             ));
         }
         TvVerdict::Unknown(u) => {
-            return Ok((TvVerdict::Unknown(u), frame, o0_nodes, x_seg.decoded_insns));
+            return Ok((TvVerdict::Unknown(u), frame, o0_nodes, step_insns));
         }
     }
 
     // (O2 Step): per-branch & per-slot / per-mem slices!
     let cont_ir = conjoin_k_conts(&k_out.step_conts);
-    let traps_step = if x_seg.trap_conds.is_empty() {
+    let traps_step = if step_traps.is_empty() {
         "false".to_owned()
     } else {
-        smt_or(&x_seg.trap_conds)
+        smt_or(&step_traps)
     };
     let mut o2_slices = Vec::new();
     o2_slices.push(traps_step);
     o2_slices.push(bvne(&cont_ir, &cont_x86));
-    o2_slices.push(bvne(&smt_not(&cont_ir), &exit_x86_cond));
 
     let p_inv_next = build_p_inv(
         slices,
@@ -395,13 +476,6 @@ pub(super) fn check_loop_o0_and_o2(
     if !pin_back_fails.is_empty() {
         o2_slices.push(smt_or(&pin_back_fails));
     }
-    let pin_exit_fails: Vec<String> = build_x86_pin_eqs(&frame.x86_pins, &exit_x86_state)
-        .into_iter()
-        .map(|eq| smt_and(&[smt_not(&cont_ir), smt_not(&eq)]))
-        .collect();
-    if !pin_exit_fails.is_empty() {
-        o2_slices.push(smt_or(&pin_exit_fails));
-    }
 
     let inv_next_cont = build_frame_eqs(
         &mut step_b,
@@ -411,31 +485,16 @@ pub(super) fn check_loop_o0_and_o2(
         &next_x86,
         "inv_nc",
     );
-    let inv_next_exit = build_frame_eqs(
-        &mut step_b,
-        slices,
-        &frame,
-        &k_out.next_slots,
-        &exit_x86_state,
-        "inv_ne",
-    );
     let branch_splits = first_body_gamma_split(slices, &step_b, "st_ir");
     let branches: Vec<String> = match branch_splits {
         Some([b1, b0]) => vec![b1, b0],
         None => vec!["true".to_owned()],
     };
-    let not_cont_ir = smt_not(&cont_ir);
-
     for b_pred in &branches {
         let gc = if b_pred == "true" {
             cont_ir.clone()
         } else {
             smt_and(&[cont_ir.clone(), b_pred.clone()])
-        };
-        let ge = if b_pred == "true" {
-            not_cont_ir.clone()
-        } else {
-            smt_and(&[not_cont_ir.clone(), b_pred.clone()])
         };
         for eq in &inv_next_cont {
             o2_slices.push(smt_and(&[gc.clone(), smt_not(eq)]));
@@ -445,12 +504,94 @@ pub(super) fn check_loop_o0_and_o2(
                 o2_slices.push(smt_and(&[gc.clone(), bvne(im, xm)]));
             }
         }
-        for eq in &inv_next_exit {
-            o2_slices.push(smt_and(&[ge.clone(), smt_not(eq)]));
+    }
+
+    let not_cont_ir = smt_not(&cont_ir);
+    match &exit_check {
+        ExitCheck::Cutpoint {
+            exit_x86_cond,
+            exit_x86_state,
+        } => {
+            o2_slices.push(bvne(&not_cont_ir, exit_x86_cond));
+            let pin_exit_fails: Vec<String> = build_x86_pin_eqs(&frame.x86_pins, exit_x86_state)
+                .into_iter()
+                .map(|eq| smt_and(&[not_cont_ir.clone(), smt_not(&eq)]))
+                .collect();
+            if !pin_exit_fails.is_empty() {
+                o2_slices.push(smt_or(&pin_exit_fails));
+            }
+            let inv_next_exit = build_frame_eqs(
+                &mut step_b,
+                slices,
+                &frame,
+                &k_out.next_slots,
+                exit_x86_state,
+                "inv_ne",
+            );
+            for b_pred in &branches {
+                let ge = if b_pred == "true" {
+                    not_cont_ir.clone()
+                } else {
+                    smt_and(&[not_cont_ir.clone(), b_pred.clone()])
+                };
+                for eq in &inv_next_exit {
+                    o2_slices.push(smt_and(&[ge.clone(), smt_not(eq)]));
+                }
+                for (im, xm) in k_out.next_mems.iter().zip(exit_x86_state.mems.iter()) {
+                    if im != xm {
+                        o2_slices.push(smt_and(&[ge.clone(), bvne(im, xm)]));
+                    }
+                }
+            }
         }
-        for (im, xm) in k_out.next_mems.iter().zip(exit_x86_state.mems.iter()) {
-            if im != xm {
-                o2_slices.push(smt_and(&[ge.clone(), bvne(im, xm)]));
+        ExitCheck::FusedRet {
+            has_exit_ret,
+            exit_ret_x86,
+            exit_mem_x86,
+        } => {
+            o2_slices.push(bvne(&not_cont_ir, has_exit_ret));
+            let ir_epi = encode_ir_epilogue(
+                &mut step_b,
+                slices,
+                base_inputs,
+                &k_out.next_slots,
+                &k_out.next_mems,
+                "ex_epi",
+            )?;
+            let ret_tys: Vec<ElemTy> = ir
+                .return_tys
+                .iter()
+                .copied()
+                .filter(|t| !t.is_mem_token())
+                .collect();
+            for ((ir_r, x_r), &ty) in ir_epi
+                .returns
+                .iter()
+                .zip(exit_ret_x86.iter())
+                .zip(ret_tys.iter())
+            {
+                let neq = smt_not(&return_values_equal(ir_r, x_r, ty));
+                for b_pred in &branches {
+                    let ge = if b_pred == "true" {
+                        has_exit_ret.clone()
+                    } else {
+                        smt_and(&[has_exit_ret.clone(), b_pred.clone()])
+                    };
+                    o2_slices.push(smt_and(&[ge, neq.clone()]));
+                }
+            }
+            for (im, xm) in ir_epi.final_mems.iter().zip(exit_mem_x86.iter()) {
+                if im != xm {
+                    let neq = bvne(im, xm);
+                    for b_pred in &branches {
+                        let ge = if b_pred == "true" {
+                            has_exit_ret.clone()
+                        } else {
+                            smt_and(&[has_exit_ret.clone(), b_pred.clone()])
+                        };
+                        o2_slices.push(smt_and(&[ge, neq.clone()]));
+                    }
+                }
             }
         }
     }
@@ -458,7 +599,7 @@ pub(super) fn check_loop_o0_and_o2(
     let _ = equiv;
     let o2_nodes = count_smt_nodes(&step_b);
     let verdict = main_tail::run_o2_slices(pool, &step_b, o2_slices, simd_bv)?;
-    Ok((verdict, frame, o2_nodes, x_seg.decoded_insns))
+    Ok((verdict, frame, o2_nodes, step_insns))
 }
 
 pub(super) fn check_o3_exit(
@@ -737,6 +878,15 @@ pub fn verify_theta_inductive_o1(
         X86LoopsPlan::Single(seg) => seg,
         X86LoopsPlan::MainAndTail { tail, .. } => tail,
     };
+    if exit_seg.exit_pcs.len() > 1 {
+        return Ok(InductiveTvReport {
+            verdict: o2_verdict,
+            proof_scope: Z3ProofScope::UniversalQFBV,
+            smt_node_count: o1_nodes + o2_nodes,
+            decoded_insns: pro_x86_out.decoded_insns + step_insns,
+            z3_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
     let exit_pc = *exit_seg
         .exit_pcs
         .iter()

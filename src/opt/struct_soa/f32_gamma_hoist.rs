@@ -974,7 +974,7 @@ fn try_hoist_theta_bounds(func: &mut Function, theta_nid: NodeId) -> bool {
 /// Collapses pure `f32` / scalar min-max `Op::Gamma` diamonds and hoists
 /// monotone `off == S - 1` bounds-check `Op::Gamma` chains out of `Op::Theta`.
 pub fn collapse_pure_gammas_and_hoist_bounds(func: &mut Function) -> bool {
-    let mut any_changed = false;
+    let mut any_changed = super::len_guard_flatten::collapse_two_level_len_guards(func);
     for _ in 0..6 {
         let mut round_changed = collapse_pure_gammas_in_region(func, func.root_region);
         let thetas: Vec<NodeId> = func

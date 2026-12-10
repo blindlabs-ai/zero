@@ -249,8 +249,14 @@ pub(super) fn parse_one_mir_fn_with_consts(
             continue;
         }
         collect_line_field_hints(line, &mut field_hints);
-        if let Err(e) = parse_bb_line(line, &mut cur_stmts, &mut cur_term, permissive, consts)
-            && (!permissive || e.to_string().contains("unsupported MIR cast"))
+        if let Err(e) = parse_bb_line(
+            line,
+            &locals,
+            &mut cur_stmts,
+            &mut cur_term,
+            permissive,
+            consts,
+        ) && (!permissive || e.to_string().contains("unsupported MIR cast"))
         {
             return Err(e);
         }
@@ -283,6 +289,7 @@ pub(super) fn parse_one_mir_fn_with_consts(
 
 fn parse_bb_line(
     line: &str,
+    locals: &[MirLocalDecl],
     stmts: &mut Vec<MirStmt>,
     term: &mut Option<MirTerm>,
     permissive: bool,
@@ -385,7 +392,7 @@ fn parse_bb_line(
         }
         stmts.push(MirStmt::Assign(
             dest,
-            parse_rvalue(rhs.trim(), permissive, consts)?,
+            parse_rvalue(rhs.trim(), locals, permissive, consts)?,
         ));
         return Ok(());
     }
@@ -478,8 +485,34 @@ fn parse_call_expr(
     Ok((s[..open].trim().to_owned(), args))
 }
 
+fn is_deref_copy_place_allowed(
+    inner: &str,
+    locals: &[MirLocalDecl],
+    permissive: bool,
+) -> Option<MirPlace> {
+    let place = parse_place(inner).ok()?;
+    if place.projs.is_empty()
+        || !place
+            .projs
+            .iter()
+            .all(|p| matches!(p, super::MirProj::Deref))
+    {
+        return None;
+    }
+    let mut ty_s = locals.get(place.local)?.raw_ty.as_str();
+    for _ in 0..place.projs.len() {
+        let (is_mut, tgt) = super::consts_prim::strip_ref_or_raw_ptr(ty_s)?;
+        if is_mut && !permissive {
+            return None;
+        }
+        ty_s = tgt;
+    }
+    super::consts_prim::is_deref_copy_allowed_ty(ty_s, permissive).then_some(place)
+}
+
 fn parse_rvalue(
     s: &str,
+    locals: &[MirLocalDecl],
     permissive: bool,
     consts: &MirConstEnv<'_>,
 ) -> Result<MirRvalue, FrontendError> {
@@ -511,6 +544,11 @@ fn parse_rvalue(
         return match split_top_level_colon(tc) {
             Some((_, ts)) if super::consts_prim::is_deref_copy_allowed_ty(ts, permissive) => {
                 Ok(MirRvalue::Use(MirOperand::Copy(parse_place(inner)?)))
+            }
+            None if is_deref_copy_place_allowed(tc, locals, permissive).is_some() => {
+                let place = is_deref_copy_place_allowed(tc, locals, permissive)
+                    .ok_or_else(|| FrontendError::new(format!("bad deref_copy: {s}")))?;
+                Ok(MirRvalue::Use(MirOperand::Copy(place)))
             }
             _ if permissive => Ok(MirRvalue::Use(MirOperand::ConstOpaque)),
             Some(_) => Err(FrontendError::new(format!(
@@ -614,6 +652,17 @@ fn parse_rvalue(
         if is_slice_ref_unsize(rhs) {
             return Ok(MirRvalue::Use(op));
         }
+        if let Some(t_s) = rhs.trim().strip_suffix("(Transmute)").map(str::trim) {
+            let to = match t_s {
+                "char" => Some(ElemTy::U32),
+                _ => ElemTy::from_rust_name(t_s)
+                    .filter(|e| *e == ElemTy::F32 || (e.is_int() && *e != ElemTy::Bool)),
+            };
+            if let Some(to) = to {
+                return Ok(MirRvalue::Transmute(op, to));
+            }
+            return Err(FrontendError::new(format!("unsupported MIR cast `{rhs}`")));
+        }
         let ty_tok = rhs
             .trim()
             .strip_suffix("(IntToInt)")
@@ -691,8 +740,9 @@ fn try_parse_adt_aggregate(
     consts: &MirConstEnv<'_>,
     permissive: bool,
 ) -> Result<Option<MirRvalue>, FrontendError> {
-    if s.ends_with('}') && (permissive || !s.starts_with("{closure@")) {
-        let open_opt = if s.starts_with("{closure@") {
+    let is_closure = s.starts_with("{closure@");
+    if s.ends_with('}') {
+        let open_opt = if is_closure {
             s.find('}')
                 .and_then(|c| s[c + 1..].find('{').map(|r| c + 1 + r))
         } else {
@@ -704,7 +754,9 @@ fn try_parse_adt_aggregate(
         let head = s[..open].trim();
         if head.is_empty()
             || head == "const"
-            || (!permissive && !super::lower::struct_scalar::is_braced_struct_variant(head))
+            || (!permissive
+                && !is_closure
+                && !super::lower::struct_scalar::is_braced_struct_variant(head))
         {
             return Ok(None);
         }

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op};
 
+use super::byte_class::extract_byte_class_pred_from_expr;
 use super::classify::{
     active_non_iv_mut_slots, extract_iv_and_bounds, locate_theta_site, scan_theta_body,
 };
@@ -190,6 +191,7 @@ fn build_byte_pred_scan_plan(
     iv: &IvSpec,
     acc: BytePredAcc,
     match_cond: (NodeId, bool),
+    allow_byte_class: bool,
 ) -> Option<CanonMonoidPlan> {
     if iv.iv_stride != 1 || inv.loads.len() != 1 || !inv.stores.is_empty() {
         return None;
@@ -207,7 +209,15 @@ fn build_byte_pred_scan_plan(
         return None;
     }
 
-    let eq_target = extract_eq_target(func, loc, match_cond.0, match_cond.1, &acc)?;
+    let eq_target = extract_eq_target(func, loc, match_cond.0, match_cond.1, &acc);
+    let target_node = match eq_target {
+        Some(t) => Some(t),
+        None if allow_byte_class => {
+            extract_byte_class_pred_from_expr(func, loc.theta_body, match_cond.0, iv.tb_i)?;
+            None
+        }
+        None => return None,
+    };
     let slice_args = build_slice_args(func, &inv.loads, &inv.stores)?;
     if !certify_bounds_with_dbm(func, oracle, iv.tb_i, &iv.bound_nodes, &[buf], 1) {
         return None;
@@ -230,7 +240,7 @@ fn build_byte_pred_scan_plan(
         acc_slot: acc.slot,
         init_acc: acc.init,
         init_acc_const: acc.init_const,
-        target_node: Some(eq_target),
+        target_node,
         mask_node: None,
         early_flag: iv.early_flag,
         epilogue_op: MonoidEpilogueOp::FirstMatchIndexOrBound,
@@ -303,6 +313,7 @@ pub fn classify_byte_pred_scan(
             tb_acc: Some(tb_acc),
         },
         (match_cond, update_on_true),
+        false,
     )
 }
 
@@ -314,14 +325,26 @@ pub fn classify_early_exit_byte_pred_scan(
     inv: &BodyInventory,
     iv: &IvSpec,
 ) -> Option<CanonMonoidPlan> {
+    classify_early_exit_byte_pred_scan_ext(func, oracle, loc, inv, iv, false)
+}
+
+/// Extended early-exit `BytePredScan` classifier; when `allow_byte_class` is `true`,
+/// accepts compound `ConstSet` (`1..=4`) and contiguous `Range` (`0 <= hi - lo <= 254`)
+/// predicates with `target_node = None`.
+pub fn classify_early_exit_byte_pred_scan_ext(
+    func: &Function,
+    oracle: Option<&dyn BoundsOracle>,
+    loc: &ThetaLoc,
+    inv: &BodyInventory,
+    iv: &IvSpec,
+    allow_byte_class: bool,
+) -> Option<CanonMonoidPlan> {
     let ef = iv.early_flag?;
     let (match_cond, update_on_true) = if let Some(cmp_node) = ef.direct_cmp {
-        let Op::Cmp(ck, _, _) = func.nodes.get(cmp_node)?.op else {
-            return None;
-        };
-        match ck {
-            CmpKind::Eq => (cmp_node, true),
-            CmpKind::Ne => (cmp_node, false),
+        match func.nodes.get(cmp_node)?.op {
+            Op::Cmp(CmpKind::Eq, _, _) => (cmp_node, true),
+            Op::Cmp(CmpKind::Ne, _, _) => (cmp_node, false),
+            _ if allow_byte_class => (cmp_node, false),
             _ => return None,
         }
     } else {
@@ -344,6 +367,7 @@ pub fn classify_early_exit_byte_pred_scan(
             tb_acc: None,
         },
         (match_cond, update_on_true),
+        allow_byte_class,
     )
 }
 

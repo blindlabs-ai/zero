@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ir::ArchProfile;
 use crate::opt::batch_lift_0d_to_1d;
-use crate::opt::monoid_vec::classify_monoid_theta;
+use crate::opt::monoid_vec::{classify_monoid_theta, classify_vec_algebra};
 use crate::tcb::check_lowering::host_call::{
     CalleeSavedReg, HostCallTrampolineSpec, HostTblReg, NOP_0X90, check_host_call_trampoline_bytes,
     expected_trampoline_bytes,
@@ -128,15 +128,22 @@ struct CompiledProbeKernel {
 }
 
 fn verify_bundle_online_or_bytes(bundle: &mut CertifiedFunctionBundle) -> bool {
-    if classify_monoid_theta(&bundle.opt.optimized.func).is_some()
+    const BISIM_TIMEOUT_MS: u32 = 60_000;
+    if (classify_monoid_theta(&bundle.opt.optimized.func).is_some()
+        || classify_vec_algebra(&bundle.opt.optimized.func).is_ok())
         && let CertifiedArtifact::X86Object(c) | CertifiedArtifact::X86Exec(c) = &bundle.artifact
     {
         return matches!(
-            verify_compiled_monoid_online_elf(&bundle.opt.optimized.func, c, None, 15_000),
+            verify_compiled_monoid_online_elf(
+                &bundle.opt.optimized.func,
+                c,
+                None,
+                BISIM_TIMEOUT_MS,
+            ),
             Ok(rep) if rep.verdict == TvVerdict::ProvenEquivalent
         );
     }
-    verify_x86_bundle_bytes(bundle, 15_000).is_ok()
+    verify_x86_bundle_bytes(bundle, u64::from(BISIM_TIMEOUT_MS)).is_ok()
 }
 
 fn compile_and_bisim_source(

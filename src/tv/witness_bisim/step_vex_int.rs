@@ -6,6 +6,10 @@ use crate::tv::smt2::{
     bvxor, concat, extract, smt_ite, zero_extend,
 };
 use crate::tv::x86_decode::mem::{concat_le_lanes, extract_w, zext_to_64};
+use crate::tv::x86_decode::vex::{
+    encode_vex_perm2i128, encode_vex_pmovmskb, encode_vex_pshufb, encode_vex_shift_imm,
+    encode_vex_unpack,
+};
 use crate::tv::x86_decode::{VecAluKind, X86Op};
 
 use super::step_mem::{LocalState, LocalVal, read_scalar_rm, write_scalar_rm};
@@ -132,6 +136,75 @@ pub(super) fn step_vex_int(
                     joined
                 },
             );
+        }
+        X86Op::VexVecShiftImm {
+            op,
+            dst,
+            src,
+            lane_bits,
+            imm,
+            l,
+        } => {
+            let src_bv = st.ymms[usize::from(src)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_shift_imm(b, op, &src_bv, lane_bits, imm, l, tag);
+        }
+        X86Op::VexPshufb { dst, lhs, rm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rhs_bv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] = encode_vex_pshufb(b, &lhs_bv, &rhs_bv, l, tag);
+        }
+        X86Op::VexPmovmskb { dst, src, l } => {
+            let src_bv = st.ymms[usize::from(src)].clone();
+            let mask64 = encode_vex_pmovmskb(b, &src_bv, l, tag);
+            st.regs[usize::from(dst)] = LocalVal::sym(mask64);
+        }
+        X86Op::VexUnpack {
+            dst,
+            lhs,
+            rm,
+            lane_bits,
+            high,
+            l,
+        } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rhs_bv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_unpack(b, &lhs_bv, &rhs_bv, lane_bits, high, l, tag);
+        }
+        X86Op::VexInsertI128 { dst, lhs, rm, imm } => {
+            let Some(rm128) = read_vec_rm(b, st, ir, text, code_len, rm, 16, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = &st.ymms[usize::from(lhs)];
+            let res = if (imm & 1) == 0 {
+                concat(&extract(255, 128, lhs_bv), &rm128)
+            } else {
+                concat(&rm128, &extract(127, 0, lhs_bv))
+            };
+            st.ymms[usize::from(dst)] = b.define_bv(&format!("{tag}_vins"), 256, &res);
+        }
+        X86Op::VexExtractI128 { src, rm, imm } => {
+            let src_bv = &st.ymms[usize::from(src)];
+            let half = if (imm & 1) == 0 {
+                extract(127, 0, src_bv)
+            } else {
+                extract(255, 128, src_bv)
+            };
+            return write_vec_rm(b, st, ir, rm, &half, 16, tag);
+        }
+        X86Op::VexPerm2I128 { dst, lhs, rm, imm } => {
+            let Some(rhs_bv) = read_vec_rm(b, st, ir, text, code_len, rm, 32, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] = encode_vex_perm2i128(b, &lhs_bv, &rhs_bv, imm, tag);
         }
         other => {
             return Err(TvError::UnsupportedIr(format!(

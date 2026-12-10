@@ -334,7 +334,7 @@ pub(super) fn collect_theta_body_dag_ext(
             d.order.push(nid);
             return true;
         }
-        Op::Cast { val, to, .. } => {
+        Op::Cast { val, to, signed } => {
             if let Op::Load { buf, idx, .. } = d.func.nodes[*val].op
                 && load_idx_ok(d, &mut shift, *val, buf, idx)
                 && let Some(bdecl) = d.func.bufs.get(usize::from(buf))
@@ -358,7 +358,7 @@ pub(super) fn collect_theta_body_dag_ext(
                 d.order.push(nid);
                 return true;
             }
-            return false;
+            return super::reduce_op::collect_widened_bitwise_cast(d, nid, *val, *to, *signed);
         }
         Op::Min(..) | Op::Max(..)
             if if d.u8_load_and_minmax {

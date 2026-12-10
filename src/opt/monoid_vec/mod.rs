@@ -17,6 +17,7 @@ pub use ops::normalize::normalize_monoid_theta_ir;
 pub use ops::strip_mine::{
     strip_mine_monoid_function, strip_mine_monoid_theta, verify_strip_mine_safety_dbm,
 };
+pub(crate) use ops::twobuf_compound::flatten_scan_theta_inner_gammas;
 pub use ops::twobuf_scan::{
     classify_twobuf_byte_scan, classify_twobuf_byte_scan_raw,
     classify_twobuf_byte_scan_with_fixpoint,
@@ -24,6 +25,6 @@ pub use ops::twobuf_scan::{
 pub use ops::write_once_latch::classify_write_once_latch_raw;
 pub use types::{
     AlgebraFoldOp, BytePredKind, MonoidEpilogueOp, MonoidFoldOp, MonoidLoopPlan, MonoidPlanSig,
-    MonoidSliceArg, MonoidVecKind, StripMineMonoidResult, TwoBufByteScanPlan, VecAlgebraKind,
-    VecAlgebraPlan, WhyNotMonoid, WriteOnceLatchPlan,
+    MonoidSliceArg, MonoidVecKind, StripMineMonoidResult, TwoBufByteScanPlan, TwoBufByteTransform,
+    VecAlgebraKind, VecAlgebraPlan, WhyNotMonoid, WriteOnceLatchPlan,
 };

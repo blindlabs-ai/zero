@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    AluKind, BufAccess, EffectAccess, ElemTy, Function, MachineOperand, MemSliceToken, NodeId, Op,
-    PhysReg, RegClass, RegMap, SafetyWitness, effects_commute, node_slice_token,
+    BufAccess, EffectAccess, ElemTy, Function, MachineOperand, MemSliceToken, NodeId, Op, PhysReg,
+    RegClass, RegMap, SafetyWitness, effects_commute, node_slice_token,
 };
 
 use super::super::patterns::{LoweredBlock, LoweredOp, op_to_alu};
@@ -157,7 +157,13 @@ pub(in crate::asm::isle) fn resolve_vec_operand(
 
 fn load_source_node(func: &Function, elem_ty: ElemTy, nid: NodeId) -> Option<(NodeId, u8, bool)> {
     match func.nodes[nid].op {
-        Op::Load { buf, .. } => Some((nid, buf, false)),
+        Op::Load { buf, .. } => {
+            let widen = func
+                .bufs
+                .get(usize::from(buf))
+                .is_some_and(|b| b.elem_ty.bytes() < elem_ty.bytes());
+            Some((nid, buf, widen))
+        }
         Op::Cast { val, .. } => {
             if let Op::Load { buf, .. } = func.nodes[val].op
                 && let Some(bty) = func.bufs.get(usize::from(buf)).map(|b| b.elem_ty)
@@ -280,11 +286,13 @@ fn emit_chunk_stores_or_reduce(
 ) -> Option<()> {
     let (spec, plan) = (env.spec, env.plan);
     match &plan.kind {
-        LoopKind::Reduction { vec_elem_root, .. } => {
+        LoopKind::Reduction {
+            op, vec_elem_root, ..
+        } => {
             let acc = acc_dst?;
             blk.valu_r(
                 plan.class,
-                AluKind::Add,
+                op.alu_kind(),
                 acc,
                 acc,
                 resolve_vec_operand(spec, plan, *vec_elem_root, regs)?,

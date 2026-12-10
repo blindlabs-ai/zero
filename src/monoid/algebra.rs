@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op};
 
-use super::classes::{classify_byte_pred_scan, classify_early_exit_byte_pred_scan};
+use super::classes::{classify_byte_pred_scan, classify_early_exit_byte_pred_scan_ext};
 use super::classify::{
-    active_non_iv_mut_slots, extract_iv_and_bounds, locate_theta_site, scan_theta_body,
+    active_non_iv_mut_slots_with_select, extract_iv_and_bounds, locate_theta_site, scan_theta_body,
 };
 use super::const_eval::{
     const_eval_i64, is_post_exit_cold_gamma, resolve_to_root, unwrap_cast_only,
@@ -111,11 +111,13 @@ pub fn classify_vec_algebra_raw(
     }
 
     if iv.early_flag.is_some() {
-        let active_muts = active_non_iv_mut_slots(func, &loc, &inv, &iv);
+        let active_muts = active_non_iv_mut_slots_with_select(func, &loc, &inv, &iv);
         if !inv.stores.is_empty() || !active_muts.is_empty() {
             return Err(WhyNotMonoid::UnsupportedControlFlow);
         }
-        if let Some(mono) = classify_early_exit_byte_pred_scan(func, oracle, &loc, &inv, &iv) {
+        if let Some(mono) =
+            classify_early_exit_byte_pred_scan_ext(func, oracle, &loc, &inv, &iv, true)
+        {
             let slice_args = mono.slice_args.clone();
             return Ok(CanonVecAlgebraPlan {
                 kind: CanonVecAlgebraKind::BytePredScan(mono),

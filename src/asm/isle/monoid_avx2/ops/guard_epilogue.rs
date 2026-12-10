@@ -16,6 +16,9 @@ use super::cold_host::{
     emit_cold_region_results, has_cold_ops_after, has_cold_ops_in_range, pos_after_node,
     region_has_host_effect,
 };
+use super::epilogue_const::{
+    bind_owner_const_bools, build_fail_use_tracker, propagate_const_bools_in_region,
+};
 use super::expr::{ExprUseTracker, canon_expr_node, const_bool_val};
 use super::prefix_gamma::{emit_prefix_region, eval_guard_pred_tracked};
 use crate::asm::isle::{LoweredFunction, SelectedClass};
@@ -432,6 +435,7 @@ impl OuterGuardState {
                 (fail_blk, init_tuple)
             };
 
+            bind_owner_const_bools(func, gamma_id, &early_reg.results, 0, &mut ev);
             let (end_blk, ret_regs) = propagate_gamma_chain_to_root(
                 ctx,
                 &mut ev,
@@ -440,7 +444,6 @@ impl OuterGuardState {
                 &init_tuple,
                 post_fail_blk,
             )?;
-            ctx.vzeroupper(end_blk);
             ctx.ret(end_blk, ret_regs);
             for r in ev.allocs {
                 ctx.free_gpr(r);
@@ -450,7 +453,11 @@ impl OuterGuardState {
     }
 }
 
-fn for_each_owner_project(func: &Function, owner_id: NodeId, mut f: impl FnMut(NodeId, usize)) {
+pub(super) fn for_each_owner_project(
+    func: &Function,
+    owner_id: NodeId,
+    mut f: impl FnMut(NodeId, usize),
+) {
     let reg = &func.regions[func.nodes[owner_id].region];
     for &nid in &reg.nodes {
         if let Op::Project { owner, index } = func.nodes[nid].op
@@ -542,41 +549,6 @@ pub(super) fn visit_fail_uses(
     }
 }
 
-fn build_fail_use_tracker(
-    func: &Function,
-    loc: &ThetaLoc,
-    start_depth: usize,
-    initial_owner: NodeId,
-    early_reg_id: crate::ir::RegionId,
-    aliases: &BTreeMap<NodeId, NodeId>,
-) -> Option<ExprUseTracker> {
-    let mut project_map = BTreeMap::new();
-    let mut record = |owner: NodeId, results: &[NodeId]| {
-        for_each_owner_project(func, owner, |nid, idx| {
-            if let Some(&res_id) = results.get(idx)
-                && !func.nodes[res_id].ty.is_mem_token()
-            {
-                project_map.insert(nid, res_id);
-            }
-        });
-    };
-    record(initial_owner, &func.regions[early_reg_id].results);
-    for &(gamma_id, cont_br) in loc.outer_gamma_chain[..start_depth].iter().rev() {
-        let Op::Gamma { branches, .. } = &func.nodes[gamma_id].op else {
-            return None;
-        };
-        let cont_reg = &func.regions[*branches.get(cont_br)?];
-        record(gamma_id, &cont_reg.results);
-    }
-    let mut uses = BTreeMap::new();
-    for &res_id in &func.regions[func.root_region].results {
-        if !func.nodes[res_id].ty.is_mem_token() {
-            visit_fail_uses(func, res_id, aliases, &project_map, &mut uses);
-        }
-    }
-    Some(ExprUseTracker { project_map, uses })
-}
-
 pub(super) fn bind_owner_projects(
     func: &Function,
     owner_id: NodeId,
@@ -586,22 +558,6 @@ pub(super) fn bind_owner_projects(
     for_each_owner_project(func, owner_id, |nid, index| {
         if let Some(Some(r)) = tuple.get(index) {
             cache.insert(nid, *r);
-        }
-    });
-}
-
-pub(super) fn bind_owner_const_bools(
-    func: &Function,
-    owner_id: NodeId,
-    results: &[NodeId],
-    slot_offset: usize,
-    ev: &mut EvalEnv<'_>,
-) {
-    for_each_owner_project(func, owner_id, |nid, index| {
-        if let Some(&res_id) = results.get(index + slot_offset)
-            && let Some(b) = const_bool_val(func, res_id, &ev.const_bools, &ev.aliases)
-        {
-            ev.const_bools.insert(nid, b);
         }
     });
 }
@@ -672,6 +628,13 @@ fn propagate_gamma_chain_to_root(
 
     let root_id = ev.func.root_region;
     let start_pos = pos_after_node(ev.func, root_id, prev_owner);
+    propagate_const_bools_in_region(
+        ev.func,
+        root_id,
+        start_pos,
+        &mut ev.const_bools,
+        &ev.aliases,
+    );
     if has_cold_ops_after(ev.func, root_id, start_pos) {
         let (end_blk, root_tuple) = emit_cold_region_results(ctx, ev, root_id, start_pos, cur_blk)?;
         let ret_regs = root_tuple.into_iter().flatten().collect();
@@ -808,6 +771,15 @@ pub(super) fn eval_early_exit_and_root_results(
     let breg = &func.regions[loc.theta_body];
     let used_slots = collect_used_theta_slots(func, loc);
     let need_iv = early_exit_needs_iv_with_slots(func, loc, iv_slot, tb_i, ef, &used_slots);
+    let unwrap_theta_res =
+        |mut res_id: NodeId, cb: &BTreeMap<NodeId, bool>, al: &BTreeMap<NodeId, NodeId>| {
+            while let crate::ir::Op::Select { cond, t_val, f_val } = func.nodes[res_id].op
+                && let Some(b) = const_bool_val(func, cond, cb, al)
+            {
+                res_id = if b { t_val } else { f_val };
+            }
+            res_id
+        };
 
     for (slot, &arg_id) in breg.arguments.iter().enumerate() {
         if slot != iv_slot && !func.nodes[arg_id].ty.is_mem_token() {
@@ -817,24 +789,133 @@ pub(super) fn eval_early_exit_and_root_results(
 
     let next_i_node = breg.results[iv_slot + 1];
     if let Some(cmp_node) = ef.direct_cmp {
-        ev.const_bools.insert(cmp_node, chosen_br != ef.early_br);
+        let cont_bool = chosen_br != ef.early_br;
+        ev.const_bools.insert(cmp_node, cont_bool);
+        if let Op::Cmp(ck @ (CmpKind::Eq | CmpKind::Ne), la, lb) = func.nodes[cmp_node].op {
+            let opp_ck = if ck == CmpKind::Eq {
+                CmpKind::Ne
+            } else {
+                CmpKind::Eq
+            };
+            for &nid in &breg.nodes {
+                if let Op::Cmp(nck, ra, rb) = func.nodes[nid].op
+                    && nck == opp_ck
+                    && ((ra == la && rb == lb) || (ra == lb && rb == la))
+                {
+                    ev.const_bools.insert(nid, !cont_bool);
+                }
+            }
+        }
         if need_iv {
+            let slot_uses = |target: NodeId| {
+                used_slots.iter().any(|&slot| {
+                    breg.results.get(slot + 1).is_some_and(|&r| {
+                        let u = unwrap_theta_res(r, &ev.const_bools, &ev.aliases);
+                        const_bool_val(func, u, &ev.const_bools, &ev.aliases).is_none()
+                            && dag_refs(func, u, target)
+                    })
+                })
+            };
             if chosen_br == ef.early_br {
                 ev.cache.insert(tb_i, r_i);
-                let r_next_i = ctx.alloc_gpr()?;
-                ev.allocs.push(r_next_i);
-                ctx.alu(
-                    blk,
-                    SelectedClass::Scalar64,
-                    AluKind::Add,
-                    r_next_i,
-                    r_i,
-                    MachineOperand::Imm(1),
-                    ElemTy::U64,
-                );
-                ev.cache.insert(next_i_node, r_next_i);
+                if slot_uses(next_i_node) {
+                    let r_next_i = ctx.alloc_gpr()?;
+                    ev.allocs.push(r_next_i);
+                    ctx.alu(
+                        blk,
+                        SelectedClass::Scalar64,
+                        AluKind::Add,
+                        r_next_i,
+                        r_i,
+                        MachineOperand::Imm(1),
+                        ElemTy::U64,
+                    );
+                    ev.cache.insert(next_i_node, r_next_i);
+                }
             } else {
                 ev.cache.insert(next_i_node, r_lim);
+                if slot_uses(tb_i) {
+                    let (r_cond, r_sub, r_last_i) =
+                        (ctx.alloc_gpr()?, ctx.alloc_gpr()?, ctx.alloc_gpr()?);
+                    ctx.cmp(
+                        blk,
+                        SelectedClass::Scalar64,
+                        CmpKind::Ugt,
+                        r_cond,
+                        r_lim,
+                        MachineOperand::Imm(0),
+                        ElemTy::U64,
+                        false,
+                    );
+                    ctx.alu(
+                        blk,
+                        SelectedClass::Scalar64,
+                        AluKind::Sub,
+                        r_sub,
+                        r_lim,
+                        MachineOperand::Imm(1),
+                        ElemTy::U64,
+                    );
+                    ctx.select(blk, r_last_i, r_cond, r_sub, r_lim, ElemTy::U64);
+                    ctx.free_gpr(r_cond);
+                    ctx.free_gpr(r_sub);
+                    ev.allocs.push(r_last_i);
+                    ev.cache.insert(tb_i, r_last_i);
+                }
+            }
+        }
+    } else {
+        let Op::Gamma {
+            inputs: g_in,
+            branches: g_brs,
+            ..
+        } = &func.nodes[ef.gamma_node].op
+        else {
+            return None;
+        };
+        let chosen_reg_id = *g_brs.get(chosen_br)?;
+        let chosen_reg = &func.regions[chosen_reg_id];
+        for (i, &inp) in g_in.iter().enumerate() {
+            if !func.nodes[inp].ty.is_mem_token() {
+                ev.aliases.insert(chosen_reg.arguments[i], inp);
+            }
+        }
+
+        bind_owner_const_bools(func, ef.gamma_node, &chosen_reg.results, 0, &mut ev);
+        let mut needed_gamma_idx = vec![false; chosen_reg.results.len()];
+        let mut need_tb_i = false;
+        for &slot in &used_slots {
+            let res_id =
+                unwrap_theta_res(*breg.results.get(slot + 1)?, &ev.const_bools, &ev.aliases);
+            if const_bool_val(func, res_id, &ev.const_bools, &ev.aliases).is_some() {
+                continue;
+            }
+            if dag_refs(func, res_id, tb_i) {
+                need_tb_i = true;
+            }
+            for_each_owner_project(func, ef.gamma_node, |proj_id, idx| {
+                if idx < needed_gamma_idx.len() && dag_refs(func, res_id, proj_id) {
+                    needed_gamma_idx[idx] = true;
+                }
+            });
+        }
+        for (idx, &res_id) in chosen_reg.results.iter().enumerate() {
+            if needed_gamma_idx[idx] && dag_refs(func, res_id, tb_i) {
+                need_tb_i = true;
+            }
+        }
+
+        if chosen_br == ef.early_br {
+            ev.cache.insert(tb_i, r_i);
+        } else {
+            if let Op::Project { owner, index } = func.nodes[next_i_node].op
+                && owner == ef.gamma_node
+                && let Some(&iv_res) = chosen_reg.results.get(index)
+            {
+                ev.cache.insert(iv_res, r_lim);
+            }
+            ev.cache.insert(next_i_node, r_lim);
+            if need_iv && need_tb_i {
                 let (r_cond, r_sub, r_last_i) =
                     (ctx.alloc_gpr()?, ctx.alloc_gpr()?, ctx.alloc_gpr()?);
                 ctx.cmp(
@@ -863,63 +944,10 @@ pub(super) fn eval_early_exit_and_root_results(
                 ev.cache.insert(tb_i, r_last_i);
             }
         }
-    } else {
-        let Op::Gamma {
-            inputs: g_in,
-            branches: g_brs,
-            ..
-        } = &func.nodes[ef.gamma_node].op
-        else {
-            return None;
-        };
-        let chosen_reg_id = *g_brs.get(chosen_br)?;
-        let chosen_reg = &func.regions[chosen_reg_id];
-        for (i, &inp) in g_in.iter().enumerate() {
-            if !func.nodes[inp].ty.is_mem_token() {
-                ev.aliases.insert(chosen_reg.arguments[i], inp);
-            }
-        }
-
-        if chosen_br == ef.early_br {
-            ev.cache.insert(tb_i, r_i);
-        } else {
-            if let Op::Project { owner, index } = func.nodes[next_i_node].op
-                && owner == ef.gamma_node
-                && let Some(&iv_res) = chosen_reg.results.get(index)
-            {
-                ev.cache.insert(iv_res, r_lim);
-            }
-            ev.cache.insert(next_i_node, r_lim);
-            let (r_cond, r_sub, r_last_i) = (ctx.alloc_gpr()?, ctx.alloc_gpr()?, ctx.alloc_gpr()?);
-            ctx.cmp(
-                blk,
-                SelectedClass::Scalar64,
-                CmpKind::Ugt,
-                r_cond,
-                r_lim,
-                MachineOperand::Imm(0),
-                ElemTy::U64,
-                false,
-            );
-            ctx.alu(
-                blk,
-                SelectedClass::Scalar64,
-                AluKind::Sub,
-                r_sub,
-                r_lim,
-                MachineOperand::Imm(1),
-                ElemTy::U64,
-            );
-            ctx.select(blk, r_last_i, r_cond, r_sub, r_lim, ElemTy::U64);
-            ctx.free_gpr(r_cond);
-            ctx.free_gpr(r_sub);
-            ev.allocs.push(r_last_i);
-            ev.cache.insert(tb_i, r_last_i);
-        }
 
         let mut gamma_tuple = Vec::with_capacity(chosen_reg.results.len());
-        for &res_id in &chosen_reg.results {
-            if func.nodes[res_id].ty.is_mem_token() {
+        for (idx, &res_id) in chosen_reg.results.iter().enumerate() {
+            if func.nodes[res_id].ty.is_mem_token() || !needed_gamma_idx[idx] {
                 gamma_tuple.push(None);
             } else {
                 let r = ctx.eval_expr_tracked(
@@ -937,12 +965,11 @@ pub(super) fn eval_early_exit_and_root_results(
             }
         }
         bind_owner_projects(func, ef.gamma_node, &gamma_tuple, &mut ev.cache);
-        bind_owner_const_bools(func, ef.gamma_node, &chosen_reg.results, 0, &mut ev);
     }
 
     let mut theta_tuple = vec![None; loc.theta_inputs.len()];
     for slot in used_slots {
-        let res_id = *breg.results.get(slot + 1)?;
+        let res_id = unwrap_theta_res(*breg.results.get(slot + 1)?, &ev.const_bools, &ev.aliases);
         if const_bool_val(func, res_id, &ev.const_bools, &ev.aliases).is_some() {
             continue;
         }
@@ -1091,7 +1118,7 @@ pub(super) fn exit_scalar_param_gprs(
     collect_param_gprs(func, loc, map, false)
 }
 
-pub(super) fn finalize_with_guards(
+pub(super) fn finalize_with_guards_opt(
     mut ctx: LowerCtx,
     func: &Function,
     loc: &ThetaLoc,
@@ -1101,8 +1128,11 @@ pub(super) fn finalize_with_guards(
     exit_blk: usize,
     ret_regs: Vec<PhysReg>,
     guard_state: Option<&OuterGuardState>,
+    emit_vzeroupper: bool,
 ) -> Option<LoweredFunction> {
-    ctx.vzeroupper(exit_blk);
+    if emit_vzeroupper {
+        ctx.vzeroupper(exit_blk);
+    }
     ctx.ret(exit_blk, ret_regs);
     if let Some(gs) = guard_state {
         gs.emit_fail_blocks(&mut ctx, func, loc, map)?;
@@ -1110,4 +1140,29 @@ pub(super) fn finalize_with_guards(
     Some(super::tail::build_synced_function_pub(
         ctx, func, map, profile, class, true,
     ))
+}
+
+pub(super) fn finalize_with_guards(
+    ctx: LowerCtx,
+    func: &Function,
+    loc: &ThetaLoc,
+    map: &RegMap,
+    profile: ArchProfile,
+    class: SelectedClass,
+    exit_blk: usize,
+    ret_regs: Vec<PhysReg>,
+    guard_state: Option<&OuterGuardState>,
+) -> Option<LoweredFunction> {
+    finalize_with_guards_opt(
+        ctx,
+        func,
+        loc,
+        map,
+        profile,
+        class,
+        exit_blk,
+        ret_regs,
+        guard_state,
+        true,
+    )
 }

@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RegionId, RegionKind};
 
-use super::super::cfg::analyze_cfg;
 use super::super::{MirFn, MirOperand, MirPlace};
+use super::char_closed::is_ascii_closed_char_pred;
 use super::eval::eval_operand_val;
 use super::iter::{eval_deref_arg_opt, mir_callee_method, resolve_iter_target, step_iterator};
+use super::iter_fold::widen_char_byte_item;
 use super::place::write_place;
-use super::{LowerState, MirCtx, MirVal, ensure_bool_node, lower_cfg_segment};
+use super::str_iter::{PredTarget, inline_pred_step, resolve_pred_target};
+use super::{LowerState, MirCtx, MirVal, ensure_bool_node};
 use crate::fe::FrontendError;
 
 pub(super) fn try_lower_iter_combinator(
@@ -29,23 +31,22 @@ pub(super) fn try_lower_iter_combinator(
     {
         return Ok(false);
     }
-    let Some(tag) = extract_closure_tag(mir_fn, callee, &args[1]) else {
+    let Some(pred_target) = resolve_pred_target(ctx, mir_fn, callee, &args[1], 1) else {
         return Ok(false);
     };
-    let Some(closure_idx) = ctx
-        .mir_fns
-        .iter()
-        .position(|f| f.locals.get(1).is_some_and(|d| d.raw_ty.contains(&tag)))
-    else {
-        return Ok(false);
-    };
-    let closure_fn = &ctx.mir_fns[closure_idx];
-    if ctx.call_depth >= 4 || ctx.active_fns.contains(&closure_fn.name) {
-        return Ok(false);
-    }
     let iter_target = resolve_iter_target(args, state);
-    let Some(init_iter) = eval_deref_arg_opt(ctx, mir_fn, region, &args[0], state) else {
+    let Some(raw_iter) = eval_deref_arg_opt(ctx, mir_fn, region, &args[0], state) else {
         return Ok(false);
+    };
+    let is_position = method == "position";
+    let (init_iter, char_byte_mode) = match raw_iter {
+        MirVal::CharsIter(inner) => {
+            if is_position || !is_ascii_closed_char_pred(ctx, pred_target) {
+                return Ok(false);
+            }
+            (*inner, true)
+        }
+        other => (other, false),
     };
     if !super::place_call::is_iter_val(&init_iter) {
         return Ok(false);
@@ -57,8 +58,6 @@ pub(super) fn try_lower_iter_combinator(
     let raw_closure =
         eval_operand_val(ctx, mir_fn, region, &args[1], state).unwrap_or(MirVal::Unit);
     let init_closure = resolve_capture_val(raw_closure, state, 0);
-
-    let is_position = method == "position";
     let mut iter_nt = Vec::new();
     init_iter.collect_nodes(&mut iter_nt);
     let mut closure_nt = Vec::new();
@@ -120,10 +119,11 @@ pub(super) fn try_lower_iter_combinator(
     ctx.func.set_results(br_skip, skip_res);
 
     let plan = CombThetaPlan {
-        closure_fn,
+        pred_target,
         br_run,
         method,
         is_position,
+        char_byte_mode,
         init_iter: &init_iter,
         init_closure: &init_closure,
         base_tys: &base_tys,
@@ -182,10 +182,11 @@ pub(super) fn try_lower_iter_combinator(
 }
 
 struct CombThetaPlan<'a> {
-    closure_fn: &'a MirFn,
+    pred_target: PredTarget<'a>,
     br_run: RegionId,
     method: &'a str,
     is_position: bool,
+    char_byte_mode: bool,
     init_iter: &'a MirVal,
     init_closure: &'a MirVal,
     base_tys: &'a [ElemTy],
@@ -201,10 +202,11 @@ fn emit_combinator_theta(
     plan: &CombThetaPlan<'_>,
 ) -> Result<Vec<NodeId>, FrontendError> {
     let CombThetaPlan {
-        closure_fn,
+        pred_target,
         br_run,
         method,
         is_position,
+        char_byte_mode,
         init_iter,
         init_closure,
         base_tys,
@@ -262,19 +264,24 @@ fn emit_combinator_theta(
         branch_guard: None,
         nonzero_guards: BTreeMap::new(),
     };
-    let (mut next_iter, _has_this, item) =
+    let (mut next_iter, _has_this, raw_item) =
         step_iterator(ctx, theta_body, cur_iter, method, &mut body_state)?;
     commit_iter_steps(&mut next_iter);
+    let item = widen_char_byte_item(ctx, theta_body, raw_item, char_byte_mode)?;
 
-    let (pred_raw, next_closure, next_mem) = inline_closure_step(
+    let (pred_val, next_closure, next_mem) = inline_pred_step(
         ctx,
-        closure_fn,
+        pred_target,
         theta_body,
         cur_closure,
-        item,
+        &[item],
         body_state.mem,
         &caller_state.local_bufs,
     )?;
+    let pred_raw = match pred_val {
+        MirVal::Scalar(n, _) => n,
+        _ => ctx.ci(theta_body, ElemTy::Bool, 0),
+    };
     let pred_bool = ensure_bool_node(ctx.func, theta_body, pred_raw);
     let has_more = iter_has_items_node(ctx.func, theta_body, &next_iter)
         .ok_or_else(|| FrontendError::new("combinator iterator lacks remaining check"))?;
@@ -343,77 +350,11 @@ fn emit_combinator_theta(
     Ok(run_outs)
 }
 
-fn inline_closure_step(
-    ctx: &mut MirCtx<'_>,
-    closure_fn: &MirFn,
-    region: RegionId,
-    closure_val: MirVal,
-    item: MirVal,
-    mem: NodeId,
-    local_bufs: &BTreeMap<usize, u8>,
-) -> Result<(NodeId, MirVal, NodeId), FrontendError> {
-    let mut callee_locals = vec![None; closure_fn.locals.len()];
-    if callee_locals.len() > 1 {
-        callee_locals[1] = Some(MirVal::PtrBox(Box::new(closure_val.clone())));
-    }
-    if callee_locals.len() > 2 {
-        callee_locals[2] = Some(item);
-    }
-    let mut callee_state = LowerState {
-        locals: callee_locals,
-        mem,
-        local_bufs: local_bufs.clone(),
-        storage_live: BTreeSet::new(),
-        div_assert: None,
-        shift_assert: None,
-        branch_guard: None,
-        nonzero_guards: BTreeMap::new(),
-    };
-    let (loops, ipdom, preds_count) = analyze_cfg(&closure_fn.blocks);
-    let mut next_active = ctx.active_fns.clone();
-    next_active.insert(closure_fn.name.clone());
-    let mut sub_ctx = MirCtx {
-        mir_fns: ctx.mir_fns,
-        fn_index: ctx.fn_index,
-        func: ctx.func,
-        loops,
-        ipdom,
-        preds_count,
-        permissive: ctx.permissive,
-        call_depth: ctx.call_depth + 1,
-        cfg_depth: ctx.cfg_depth,
-        cfg_steps: ctx.cfg_steps,
-        in_loop_body: true,
-        active_fns: next_active,
-    };
-    lower_cfg_segment(
-        &mut sub_ctx,
-        closure_fn,
-        region,
-        0,
-        &BTreeSet::new(),
-        None,
-        &mut callee_state,
-    )?;
-    ctx.cfg_steps = sub_ctx.cfg_steps;
-    let pred_node = match callee_state.locals.first().and_then(|v| v.as_ref()) {
-        Some(MirVal::Scalar(n, _)) => *n,
-        _ => ctx.ci(region, ElemTy::Bool, 0),
-    };
-    let next_closure = match callee_state.locals.get(1).and_then(|v| v.as_ref()) {
-        Some(MirVal::PtrBox(inner)) => (**inner).clone(),
-        Some(other) => other.clone(),
-        None => closure_val,
-    };
-    Ok((pred_node, next_closure, callee_state.mem))
-}
-
-fn extract_closure_tag(mir_fn: &MirFn, callee: &str, clos_arg: &MirOperand) -> Option<String> {
-    if let Some(start) = callee.find("{closure@")
-        && let Some(rel_end) = callee[start..].find('}')
-    {
-        return Some(callee[start..=start + rel_end].to_owned());
-    }
+pub(super) fn extract_closure_tag(
+    mir_fn: &MirFn,
+    callee: &str,
+    clos_arg: &MirOperand,
+) -> Option<String> {
     if let MirOperand::Copy(p) | MirOperand::Move(p) = clos_arg
         && let Some(decl) = mir_fn.locals.get(p.local)
         && let Some(start) = decl.raw_ty.find("{closure@")
@@ -421,10 +362,15 @@ fn extract_closure_tag(mir_fn: &MirFn, callee: &str, clos_arg: &MirOperand) -> O
     {
         return Some(decl.raw_ty[start..=start + rel_end].to_owned());
     }
+    if let Some(start) = callee.rfind("{closure@")
+        && let Some(rel_end) = callee[start..].find('}')
+    {
+        return Some(callee[start..=start + rel_end].to_owned());
+    }
     None
 }
 
-fn resolve_capture_val(val: MirVal, state: &LowerState, depth: usize) -> MirVal {
+pub(super) fn resolve_capture_val(val: MirVal, state: &LowerState, depth: usize) -> MirVal {
     if depth >= 8 {
         return val;
     }
@@ -460,7 +406,11 @@ fn resolve_capture_val(val: MirVal, state: &LowerState, depth: usize) -> MirVal 
     }
 }
 
-fn iter_has_items_node(func: &mut Function, region: RegionId, iter: &MirVal) -> Option<NodeId> {
+pub(super) fn iter_has_items_node(
+    func: &mut Function,
+    region: RegionId,
+    iter: &MirVal,
+) -> Option<NodeId> {
     match iter {
         MirVal::Range(cur, end, ty, _) => {
             let cmp = if ty.is_unsigned() {
@@ -479,7 +429,8 @@ fn iter_has_items_node(func: &mut Function, region: RegionId, iter: &MirVal) -> 
         }
         MirVal::CharsIter(inner)
         | MirVal::EnumerateIter(_, _, inner)
-        | MirVal::CopiedIter(inner) => iter_has_items_node(func, region, inner),
+        | MirVal::CopiedIter(inner)
+        | MirVal::FilterIter(inner, _, _, _) => iter_has_items_node(func, region, inner),
         MirVal::ZipIter(a, b) => {
             let ha = iter_has_items_node(func, region, a)?;
             let hb = iter_has_items_node(func, region, b)?;
@@ -489,7 +440,7 @@ fn iter_has_items_node(func: &mut Function, region: RegionId, iter: &MirVal) -> 
     }
 }
 
-fn commit_iter_steps(val: &mut MirVal) {
+pub(super) fn commit_iter_steps(val: &mut MirVal) {
     let mut dummy = LowerState {
         locals: vec![Some(std::mem::replace(val, MirVal::Unit))],
         mem: 0,

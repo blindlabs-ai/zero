@@ -1,5 +1,6 @@
 use crate::ir::closed_loop::function_structural_hash;
 use crate::ir::{AxiomId, DangerSignal, Function, NodeId, RewriteStep, SideCondition};
+use crate::opt::ir_util::resolve_subst_slice;
 
 use super::super::types::{InlineWitness, InlineWitnessStep, SplicedSiteRecord};
 use super::splice::CallerRewriteResult;
@@ -64,23 +65,15 @@ pub(crate) fn record_caller_rewrites(
     let mut new_nested = Vec::new();
     let mut max_callee_depth = 0usize;
 
-    for (orig_nid, cur_nid) in tracks[caller_fid].orig_to_cur.iter_mut().enumerate() {
-        if let Some(Some(repl)) = rew.caller_subst.get(orig_nid) {
-            *cur_nid = *repl;
-        }
+    for cur_nid in &mut tracks[caller_fid].orig_to_cur {
+        *cur_nid = resolve_subst_slice(&rew.caller_subst, *cur_nid);
     }
     for old_rec in &mut tracks[caller_fid].nested_records {
         for (_, an) in &mut old_rec.node_map {
-            if let Some(Some(repl)) = rew.caller_subst.get(*an) {
-                *an = *repl;
-            }
+            *an = resolve_subst_slice(&rew.caller_subst, *an);
         }
-        if let Some(Some(repl)) = rew.caller_subst.get(old_rec.mem_in) {
-            old_rec.mem_in = *repl;
-        }
-        if let Some(Some(repl)) = rew.caller_subst.get(old_rec.mem_out) {
-            old_rec.mem_out = *repl;
-        }
+        old_rec.mem_in = resolve_subst_slice(&rew.caller_subst, old_rec.mem_in);
+        old_rec.mem_out = resolve_subst_slice(&rew.caller_subst, old_rec.mem_out);
     }
 
     for (site, out) in rew.sited_outcomes {

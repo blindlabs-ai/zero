@@ -14,6 +14,7 @@ mod empty_guard;
 mod lcs_emit;
 mod offset_plan;
 mod plan;
+mod reduce_op;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +44,9 @@ pub(in crate::asm::isle) use plan::{
     build_lower_plan, collect_theta_body_dag, map_load_access_ok, resolve_invariant,
 };
 pub(super) use plan::{byte_shift_mask, match_f32_minmax_select, needs_multistep_widen};
+pub(in crate::asm::isle) use reduce_op::{
+    ReductionOp, emit_bitop_hreduce, emit_bitop_scalar_epilogue,
+};
 
 pub(super) const MAX_SAFE_GPR: u8 = 13;
 pub(super) const MAX_SAFE_VEC: u8 = 13;
@@ -65,6 +69,7 @@ pub(super) struct StoreSpec {
 #[derive(Clone, Debug)]
 pub(super) enum LoopKind {
     Reduction {
+        op: ReductionOp,
         acc_init: InvariantRef,
         elem_root: NodeId,
         vec_elem_root: NodeId,

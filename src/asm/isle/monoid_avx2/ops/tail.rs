@@ -11,7 +11,8 @@ use crate::opt::monoid_vec::WriteOnceLatchPlan;
 use super::super::types::{LowerCtx, MonoidEpilogueOp, MonoidLoopPlan, ThetaLoc};
 use super::ctx::CtxStep::{Alu, CmpBr, Jmp, Unary};
 use super::guard_epilogue::{
-    OuterGuardState, eval_outer_and_root_results, finalize_with_guards, live_scalar_param_gprs,
+    OuterGuardState, eval_outer_and_root_results, finalize_with_guards, finalize_with_guards_opt,
+    live_scalar_param_gprs,
 };
 use crate::asm::isle::batch_0d1d_scalar::build_synced_function_with_peaks;
 use crate::asm::isle::{LoweredFunction, SelectedClass, UnaryKind};
@@ -101,6 +102,8 @@ pub(super) fn materialize_bound_nodes(
             } else {
                 ctx.alu(pre_blk, S::Scalar64, A::Min, prev, prev, Reg(r_b), E::U64);
             }
+        } else if bound_nodes.len() == 1 && !signed_cmp && ctx.is_reg_pinned_or_param(r_b) {
+            r_lim = Some(r_b);
         } else {
             let acc = ctx.alloc_gpr()?;
             if let Some(rz) = r_zero {
@@ -434,13 +437,20 @@ pub(super) fn build_synced_function_pub(
     class: SelectedClass,
     is_counted_loop: bool,
 ) -> LoweredFunction {
+    let packed_info = super::packed_info::infer_monoid_packed_info(
+        &ctx.blocks,
+        func,
+        class,
+        ctx.peak_v,
+        is_counted_loop,
+    );
     build_synced_function_with_peaks(
         func,
         map,
         profile,
         class,
         ctx.blocks,
-        None,
+        packed_info,
         is_counted_loop,
         ctx.peak_g,
         ctx.peak_v,
@@ -479,6 +489,7 @@ pub(super) struct EarlyScanPre {
     pub(super) gs: OuterGuardState,
     pub(super) pre_blk: usize,
     pub(super) vec_blk: usize,
+    pub(super) vec_post: usize,
     pub(super) tail_hdr: usize,
     pub(super) tail_blk: usize,
     pub(super) clean_exit: usize,
@@ -501,6 +512,7 @@ impl EarlyScanPre {
         let mut gs = OuterGuardState::emit_entry_guards(&mut ctx, func, loc, map)?;
         let pre_blk = gs.loop_pre_blk;
         let vec_blk = ctx.new_block(body, true, true);
+        let vec_post = ctx.new_block(root, false, false);
         let tail_hdr = ctx.new_block(root, false, false);
         let tail_blk = ctx.new_block(body, true, true);
         let clean_exit = ctx.new_block(root, false, false);
@@ -522,6 +534,7 @@ impl EarlyScanPre {
             gs,
             pre_blk,
             vec_blk,
+            vec_post,
             tail_hdr,
             tail_blk,
             clean_exit,
@@ -547,7 +560,7 @@ impl EarlyScanPre {
             }
         }
         self.ctx.release_scalar_params_except(&param_keep);
-        let (r_i, r_vend, r_mask, r_b) = (
+        let (r_b, r_i, r_vend, r_mask) = (
             self.ctx.alloc_gpr()?,
             self.ctx.alloc_gpr()?,
             self.ctx.alloc_gpr()?,
@@ -559,8 +572,10 @@ impl EarlyScanPre {
             gs: self.gs,
             pre_blk: self.pre_blk,
             vec_blk: self.vec_blk,
+            vec_post: self.vec_post,
             tail_hdr: self.tail_hdr,
             tail_blk: self.tail_blk,
+            tail_step: self.tail_blk,
             clean_exit: self.clean_exit,
             found_vec: self.found_vec,
             hit_exit: self.hit_exit,
@@ -579,8 +594,10 @@ pub(super) struct EarlyScanScaffold {
     pub(super) gs: OuterGuardState,
     pub(super) pre_blk: usize,
     pub(super) vec_blk: usize,
+    pub(super) vec_post: usize,
     pub(super) tail_hdr: usize,
     pub(super) tail_blk: usize,
+    pub(super) tail_step: usize,
     pub(super) clean_exit: usize,
     pub(super) found_vec: usize,
     pub(super) hit_exit: usize,
@@ -592,6 +609,48 @@ pub(super) struct EarlyScanScaffold {
 }
 
 impl EarlyScanScaffold {
+    fn set_blk(&mut self, idx: usize, reg: crate::ir::RegionId, align16: bool, header: bool) {
+        let blk = &mut self.ctx.blocks[idx];
+        debug_assert!(blk.instrs.is_empty());
+        blk.region = reg;
+        blk.align16 = align16;
+        blk.is_loop_header = header;
+    }
+
+    pub(super) fn insert_vec_entry_block(
+        &mut self,
+        root: crate::ir::RegionId,
+        theta_body: crate::ir::RegionId,
+    ) -> usize {
+        let vec_entry = self.vec_blk;
+        self.ctx.new_block(root, false, false);
+        for f in [
+            &mut self.vec_blk,
+            &mut self.vec_post,
+            &mut self.tail_hdr,
+            &mut self.tail_blk,
+            &mut self.tail_step,
+            &mut self.clean_exit,
+            &mut self.found_vec,
+            &mut self.hit_exit,
+        ] {
+            *f += 1;
+        }
+        for (idx, reg, a16, hdr) in [
+            (vec_entry, root, false, false),
+            (self.vec_blk, theta_body, true, true),
+            (self.vec_post, root, false, false),
+            (self.tail_hdr, root, false, false),
+            (self.tail_blk, theta_body, true, true),
+            (self.clean_exit, root, false, false),
+            (self.found_vec, root, false, false),
+            (self.hit_exit, root, false, false),
+        ] {
+            self.set_blk(idx, reg, a16, hdr);
+        }
+        vec_entry
+    }
+
     pub(super) fn emit_scan_cfg_edges(&mut self, init_iv: i64, extra_step_regs: &[PhysReg]) {
         emit_vec_precheck(
             &mut self.ctx,
@@ -605,23 +664,13 @@ impl EarlyScanScaffold {
         );
         self.ctx
             .cbr_i(self.vec_blk, CmpKind::Ne, self.r_mask, 0, self.found_vec);
-        self.ctx.alu_i(
-            self.vec_blk,
-            S::Scalar64,
-            A::Add,
-            [self.r_i, self.r_i],
-            32,
-            E::U64,
-        );
-        for &r_extra in extra_step_regs {
-            self.ctx.alu_i(
-                self.vec_blk,
-                S::Scalar64,
-                A::Add,
-                [r_extra, r_extra],
-                32,
-                E::U64,
-            );
+        for (blk, step) in [(self.vec_blk, 32i64), (self.tail_step, 1i64)] {
+            self.ctx
+                .alu_i(blk, S::Scalar64, A::Add, [self.r_i, self.r_i], step, E::U64);
+            for &r_extra in extra_step_regs {
+                self.ctx
+                    .alu_i(blk, S::Scalar64, A::Add, [r_extra, r_extra], step, E::U64);
+            }
         }
         self.ctx.cbr_r(
             self.vec_blk,
@@ -630,7 +679,7 @@ impl EarlyScanScaffold {
             self.r_vend,
             self.vec_blk,
         );
-
+        self.ctx.vzeroupper(self.vec_post);
         self.ctx.cbr_r(
             self.tail_hdr,
             CmpKind::Uge,
@@ -638,33 +687,14 @@ impl EarlyScanScaffold {
             self.r_lim,
             self.clean_exit,
         );
-
-        self.ctx.alu_i(
-            self.tail_blk,
-            S::Scalar64,
-            A::Add,
-            [self.r_i, self.r_i],
-            1,
-            E::U64,
-        );
-        for &r_extra in extra_step_regs {
-            self.ctx.alu_i(
-                self.tail_blk,
-                S::Scalar64,
-                A::Add,
-                [r_extra, r_extra],
-                1,
-                E::U64,
-            );
-        }
         self.ctx.cbr_r(
-            self.tail_blk,
+            self.tail_step,
             CmpKind::Ult,
             self.r_i,
             self.r_lim,
             self.tail_blk,
         );
-
+        self.ctx.vzeroupper(self.found_vec);
         self.ctx.emit_steps(
             self.found_vec,
             &[Unary(UnaryKind::Tzcnt, self.r_b, self.r_mask, E::U32)],
@@ -692,9 +722,8 @@ impl EarlyScanScaffold {
         hit_end: usize,
         hit_rets: Vec<PhysReg>,
     ) -> Option<LoweredFunction> {
-        self.ctx.vzeroupper(clean_end);
         self.ctx.ret(clean_end, clean_rets);
-        finalize_with_guards(
+        finalize_with_guards_opt(
             self.ctx,
             func,
             loc,
@@ -704,6 +733,7 @@ impl EarlyScanScaffold {
             hit_end,
             hit_rets,
             Some(&self.gs),
+            false,
         )
     }
 }
