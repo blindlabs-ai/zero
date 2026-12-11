@@ -1693,7 +1693,7 @@ fn law5_microarch_objdump_and_mir_slice_roundtrip() {
         assert_eq!(low.reg_map.spills, 0, "{}: spills != 0", f.name);
         let obj = compile_x86_64_object(&low).expect("obj");
         check_isa_signature(&f.name, &obj, op);
-        check_obj_hygiene(&f.name, &obj, true);
+        check_obj_hygiene(&f.name, &obj, false);
     }
 
     for (f, op, epi) in [

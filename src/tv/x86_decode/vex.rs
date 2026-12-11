@@ -417,6 +417,14 @@ pub(crate) fn encode_vex_unpack(
     builder.define_bv(&format!("{tag}_vunpck"), 256, &ymm_expr)
 }
 
+fn is_popcnt_nibble_lut_half(builder: &SmtBuilder, lhs_bv: &str, base: u16) -> bool {
+    (0u16..16).all(|i| {
+        let norm =
+            builder.normalize_term(&extract(base + i * 8 + 7, base + i * 8, lhs_bv), Some(8));
+        crate::tv::sexpr::parse_bv_lit(&norm) == Some((u128::from(i.count_ones()), 8))
+    })
+}
+
 pub(crate) fn encode_vex_pshufb(
     builder: &mut SmtBuilder,
     lhs_bv: &str,
@@ -428,20 +436,40 @@ pub(crate) fn encode_vex_pshufb(
     let mut half_bvs = Vec::with_capacity(usize::from(halves));
     for half in 0..halves {
         let base = half * 128;
-        let src_bytes: Vec<String> = (0u16..16)
-            .map(|i| extract(base + i * 8 + 7, base + i * 8, lhs_bv))
-            .collect();
         let mut out_bytes = Vec::with_capacity(16);
-        for k in 0u16..16 {
-            let lo = base + k * 8;
-            let ctrl = extract(lo + 7, lo, rhs_bv);
-            let idx = extract(3, 0, &ctrl);
-            let mut sel = src_bytes[15].clone();
-            for i in (0usize..15).rev() {
-                sel = smt_ite(&bveq(&idx, &bv_u64(i as u64, 4)), &src_bytes[i], &sel);
+        if is_popcnt_nibble_lut_half(builder, lhs_bv, base) {
+            for k in 0u16..16 {
+                let lo = base + k * 8;
+                let ctrl = extract(lo + 7, lo, rhs_bv);
+                let b0 = zero_extend(7, &extract(0, 0, &ctrl));
+                let b1 = zero_extend(7, &extract(1, 1, &ctrl));
+                let b2 = zero_extend(7, &extract(2, 2, &ctrl));
+                let b3 = zero_extend(7, &extract(3, 3, &ctrl));
+                let sum4 = bvadd(&bvadd(&b0, &b1), &bvadd(&b2, &b3));
+                let bit7 = extract(7, 7, &ctrl);
+                let bit7_norm = builder.normalize_term(&bit7, Some(1));
+                let res = match crate::tv::sexpr::parse_bv_lit(&bit7_norm) {
+                    Some((1, 1)) => bv_u64(0, 8),
+                    Some((0, 1)) => sum4,
+                    _ => smt_ite(&bveq(&bit7, "#b1"), &bv_u64(0, 8), &sum4),
+                };
+                out_bytes.push(res);
             }
-            let zero_flag = bveq(&extract(7, 7, &ctrl), "#b1");
-            out_bytes.push(smt_ite(&zero_flag, &bv_u64(0, 8), &sel));
+        } else {
+            let src_bytes: Vec<String> = (0u16..16)
+                .map(|i| extract(base + i * 8 + 7, base + i * 8, lhs_bv))
+                .collect();
+            for k in 0u16..16 {
+                let lo = base + k * 8;
+                let ctrl = extract(lo + 7, lo, rhs_bv);
+                let idx = extract(3, 0, &ctrl);
+                let mut sel = src_bytes[15].clone();
+                for i in (0usize..15).rev() {
+                    sel = smt_ite(&bveq(&idx, &bv_u64(i as u64, 4)), &src_bytes[i], &sel);
+                }
+                let zero_flag = bveq(&extract(7, 7, &ctrl), "#b1");
+                out_bytes.push(smt_ite(&zero_flag, &bv_u64(0, 8), &sel));
+            }
         }
         half_bvs.push(concat_le_lanes(&out_bytes));
     }

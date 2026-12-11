@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use crate::tv::sexpr::{SExpr, parse_all_sexprs};
 use crate::tv::smt2::{TvError, Z3Session, smt_and, smt_or};
 
-use super::eval::{EvalVal, Expr, ScriptData, collect_expr_refs, eval_expr, expr_has_any_op};
+use super::eval::{EvalVal, Expr, ScriptData, collect_expr_refs, eval_expr};
 use super::eval_parse::is_ir_sym;
 use super::primary_session;
+use super::render_script::pow2_mul_as_shl;
 
 const MAX_CELL_BOOL_PROBES: usize = 256;
 
@@ -25,13 +26,29 @@ struct BoolCand {
 }
 
 fn expr_has_mul_div(e: &Expr) -> bool {
-    expr_has_any_op(
-        e,
-        &[
-            "bvmul", "bvurem", "bvudiv", "bvsrem", "bvsdiv", "fp.mul", "fp.div", "fp.fma",
-            "fp.sqrt",
-        ],
-    )
+    let Expr::List(items) = e else {
+        return false;
+    };
+    if let Some(op) = items.first().and_then(Expr::as_atom) {
+        if let Some((arg, _, _)) = pow2_mul_as_shl(items) {
+            return expr_has_mul_div(arg);
+        }
+        if matches!(
+            op,
+            "bvmul"
+                | "bvurem"
+                | "bvudiv"
+                | "bvsrem"
+                | "bvsdiv"
+                | "fp.mul"
+                | "fp.div"
+                | "fp.fma"
+                | "fp.sqrt"
+        ) {
+            return true;
+        }
+    }
+    items.iter().any(expr_has_mul_div)
 }
 
 fn expr_pure_ctrl(e: &Expr, script: &ScriptData, pure_ctrl: &[bool]) -> bool {

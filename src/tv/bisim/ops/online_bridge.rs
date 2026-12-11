@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::tv::smt2::{
-    SmtBuilder, TvError, TvVerdict, bv_popcnt64_parts, bv_u64, bvadd, bvand, bveq, bvlshr, bvne,
-    bvsub, bvule, bvxor, extract, smt_and, smt_ite, smt_not, smt_or, zero_extend,
+    SmtBuilder, TvError, TvVerdict, bv_popcnt64_parts, bv_u64, bvadd, bvand, bvlshr, bvne, bvsub,
+    bvule, bvxor, extract, smt_and, smt_not, smt_or, zero_extend,
 };
 
 use super::verify::encode_popcnt8;
@@ -38,20 +38,16 @@ fn run_two_query_bridge(
 }
 
 fn nibble_lut_popcnt8(b: &mut SmtBuilder, byte_bv: &str, tag: &str) -> String {
-    const LUT: [u64; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
-    let nib_pop = |builder: &mut SmtBuilder, nib: &str, suffix: &str| {
-        let mut expr = bv_u64(LUT[15], 8);
-        for idx in (0..15).rev() {
-            expr = smt_ite(
-                &bveq(nib, &bv_u64(idx as u64, 4)),
-                &bv_u64(LUT[idx], 8),
-                &expr,
-            );
-        }
+    let sum4 = |builder: &mut SmtBuilder, base: u16, suffix: &str| {
+        let b0 = zero_extend(7, &extract(base, base, byte_bv));
+        let b1 = zero_extend(7, &extract(base + 1, base + 1, byte_bv));
+        let b2 = zero_extend(7, &extract(base + 2, base + 2, byte_bv));
+        let b3 = zero_extend(7, &extract(base + 3, base + 3, byte_bv));
+        let expr = bvadd(&bvadd(&b0, &b1), &bvadd(&b2, &b3));
         builder.define_bv(&format!("{tag}_{suffix}"), 8, &expr)
     };
-    let lo = nib_pop(b, &extract(3, 0, byte_bv), "lo");
-    let hi = nib_pop(b, &extract(7, 4, byte_bv), "hi");
+    let lo = sum4(b, 0, "lo");
+    let hi = sum4(b, 4, "hi");
     b.define_bv(&format!("{tag}_p8"), 8, &bvadd(&lo, &hi))
 }
 

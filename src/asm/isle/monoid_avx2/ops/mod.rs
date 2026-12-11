@@ -24,8 +24,22 @@ mod twobuf_scan;
 mod u8_lane_sum;
 mod write_once_latch;
 mod write_once_latch_expr;
+mod xor_popcnt;
 
-pub(super) use twobuf_reduce::lower_twobuf_reduce;
+pub(super) fn lower_twobuf_reduce(
+    func: &Function,
+    map: &RegMap,
+    profile: ArchProfile,
+    spec: &crate::monoid::TwoBufReduceSpec,
+) -> Option<LoweredFunction> {
+    match spec.op {
+        crate::monoid::TwoBufReduceOp::XorPopcntU8
+        | crate::monoid::TwoBufReduceOp::XorPopcntU64 => {
+            xor_popcnt::lower_xor_popcnt(func, map, profile, spec)
+        }
+        _ => twobuf_reduce::lower_twobuf_reduce(func, map, profile, spec),
+    }
+}
 
 use crate::ir::{ArchProfile, Function, RegMap};
 
@@ -136,7 +150,7 @@ pub(super) fn lower_vec_algebra_avx2(
     if let Some(spec) = crate::monoid::classify_twobuf_reduce_raw(func)
         && spec.is_directly_lowerable()
     {
-        return twobuf_reduce::lower_twobuf_reduce(func, map, profile, &spec);
+        return lower_twobuf_reduce(func, map, profile, &spec);
     }
     let plan = algebra_classify::classify_vec_algebra_avx2(func)?;
     match plan.kind {

@@ -555,14 +555,14 @@ pub fn compile_x86_64_exec_with_hosts_and_layout(
     );
     for idx in 0..lf.buf_count {
         let eb = usize::from(lf.buf_elems[idx].bytes()).max(1);
-        let raw = spec.buf_inputs.get(idx).map(Vec::as_slice).unwrap_or(&[]);
-        let len_elems = if !raw.is_empty() {
-            raw.len() / eb
-        } else {
-            usize::from(lf.buf_lanes[idx]).max(1)
+        let is_dyn = lf.buf_dyn_len.get(idx).copied().unwrap_or(false);
+        let opt_raw = spec.buf_inputs.get(idx).map(Vec::as_slice);
+        let raw = opt_raw.unwrap_or(&[]);
+        let len_elems = match opt_raw {
+            Some(r) if is_dyn || !r.is_empty() => r.len() / eb,
+            _ => usize::from(lf.buf_lanes[idx]).max(1),
         };
         let min_bytes = len_elems * eb;
-        let is_dyn = lf.buf_dyn_len.get(idx).copied().unwrap_or(false);
         let legacy_minus8 = is_dyn && !lf.reg_map.buf_len_regs.contains_key(&(idx as u8));
         let block_stride = if is_dyn && batch_blocks > 1 {
             (min_bytes + if legacy_minus8 { 8 } else { 0 }).div_ceil(32) * 32

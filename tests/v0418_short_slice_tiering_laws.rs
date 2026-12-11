@@ -394,9 +394,9 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
 
     let xu8 = prep_for_offload(&rmod, find_id("xor_popcnt_u8"));
     let (xu8_b, _, _) = compile_and_classify_native_elf(&xu8).expect("xu8");
-    assert_eq!(xu8_b.lowered.emitted_unroll_geometry(&xu8), (4, 8));
+    assert_eq!(xu8_b.lowered.emitted_unroll_geometry(&xu8), (1, 32));
     assert_eq!(xu8_b.lowered.vec_unroll_elems(&xu8), 32);
-    assert_eq!(compute_hybrid_cutoff_elems(&xu8, &xu8_b.lowered, false), 32);
+    assert_eq!(compute_hybrid_cutoff_elems(&xu8, &xu8_b.lowered, false), 16);
 
     let xu64 = prep_for_offload(&rmod, find_id("xor_popcnt_u64"));
     let (xu64_b, _, _) = compile_and_classify_native_elf(&xu64).expect("xu64");
@@ -411,13 +411,15 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     let (scan_b, _, _) = compile_and_classify_native_elf(&scan).expect("scan");
     assert_eq!(scan_b.lowered.emitted_unroll_geometry(&scan), (1, 32));
     assert_eq!(scan_b.lowered.vec_unroll_elems(&scan), 32);
-    assert!(
-        (1..=4).contains(&compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, false)),
-        "high-c_scalar nibble_b64_scan decoupled cutoff must be 1..=4"
+    assert_eq!(
+        compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, false),
+        16,
+        "high-c_scalar nibble_b64_scan must enforce 16B XMM floor cutoff == 16"
     );
-    assert!(
-        (1..=4).contains(&compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, true)),
-        "high-c_scalar nibble_b64_scan decoupled cutoff (epilogue=true) must be 1..=4"
+    assert_eq!(
+        compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, true),
+        16,
+        "high-c_scalar nibble_b64_scan (epilogue=true) must enforce 16B XMM floor cutoff == 16"
     );
 }
 

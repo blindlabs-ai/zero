@@ -8,6 +8,7 @@ pub mod bench_h2h;
 mod bench_h2h_driver;
 pub mod bench_kernels;
 pub mod bench_multiblock;
+pub mod bench_stability;
 mod bin_main;
 pub mod cargo_wrap;
 pub mod closed_loop;

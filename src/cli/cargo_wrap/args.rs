@@ -137,7 +137,7 @@ impl RustcInvocation {
         }
         self.crate_types
             .iter()
-            .all(|t| matches!(t.as_str(), "bin" | "lib" | "rlib"))
+            .all(|t| matches!(t.as_str(), "bin" | "lib" | "rlib" | "cdylib" | "dylib"))
     }
 
     /// Returns `true` when static archives must be bundled into an `.rlib` (`-l static:+bundle=`).
@@ -381,7 +381,43 @@ pub fn build_mir_emit_args(inv: &RustcInvocation, mir_out: &Path) -> Vec<String>
     if let Some(ref inp) = inv.input_rs {
         out.push(inp.to_string_lossy().into_owned());
     }
+    if !has_c_flag(&inv.raw_args, |v| v.starts_with("relro-level=")) {
+        out.extend(["-C".to_owned(), "relro-level=partial".to_owned()]);
+    }
+    if !inv.is_rlib_bundle() {
+        for (flag, needle) in [
+            ("-Wl,-z,relro", "-z,relro"),
+            ("-Wl,-z,now", "-z,now"),
+            ("-Wl,--relax", "--relax"),
+            ("-Wl,-Bsymbolic-functions", "-Bsymbolic-functions"),
+        ] {
+            if !has_c_flag(&inv.raw_args, |v| {
+                v.strip_prefix("link-arg=")
+                    .is_some_and(|la| la.contains(needle))
+            }) {
+                out.extend(["-C".to_owned(), format!("link-arg={flag}")]);
+            }
+        }
+    }
     out
+}
+
+fn has_c_flag(raw_args: &[String], pred: impl Fn(&str) -> bool) -> bool {
+    let mut i = 0;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if a == "-C" {
+            if raw_args.get(i + 1).is_some_and(|v| pred(v)) {
+                return true;
+            }
+            i += 2;
+        } else if a.strip_prefix("-C").is_some_and(&pred) {
+            return true;
+        } else {
+            i += 1 + usize::from(needs_next_val(a));
+        }
+    }
+    false
 }
 
 /// Builds final shadowed `rustc` arguments replacing input `.rs` and attaching native/bridge links.
@@ -443,6 +479,24 @@ pub fn build_shadow_rustc_args(
             out.push(format!("static:+bundle=zero_wrap_{lib_hash16}"));
         } else {
             out.push(format!("static=zero_wrap_{lib_hash16}"));
+        }
+    }
+    if !has_c_flag(&inv.raw_args, |v| v.starts_with("relro-level=")) {
+        out.extend(["-C".to_owned(), "relro-level=partial".to_owned()]);
+    }
+    if !inv.is_rlib_bundle() {
+        for (flag, needle) in [
+            ("-Wl,-z,relro", "-z,relro"),
+            ("-Wl,-z,now", "-z,now"),
+            ("-Wl,--relax", "--relax"),
+            ("-Wl,-Bsymbolic-functions", "-Bsymbolic-functions"),
+        ] {
+            if !has_c_flag(&inv.raw_args, |v| {
+                v.strip_prefix("link-arg=")
+                    .is_some_and(|la| la.contains(needle))
+            }) {
+                out.extend(["-C".to_owned(), format!("link-arg={flag}")]);
+            }
         }
     }
     out

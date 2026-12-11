@@ -823,8 +823,8 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         false,
     );
     assert!(
-        matches!(nib_guard, Some((ref lhs, c)) if lhs == "s.len()" && (1..=4).contains(&c)),
-        "high-c_scalar nibble scan must use decoupled short cutoff in 1..=4, got {nib_guard:?}"
+        matches!(nib_guard, Some((ref lhs, c)) if lhs == "s.len()" && c == 16),
+        "high-c_scalar nibble scan must use 16B XMM floor cutoff == 16, got {nib_guard:?}"
     );
     assert!(nib_bound);
 

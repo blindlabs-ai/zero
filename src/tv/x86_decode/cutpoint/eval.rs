@@ -36,7 +36,7 @@ pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 use crate::tv::fuzz_rvsdg::SplitMix64;
 use crate::tv::sexpr::{SExpr, bv_mask, parse_all_sexprs};
 
-pub(super) use super::eval_parse::{collect_expr_refs, expr_has_any_op};
+pub(super) use super::eval_parse::collect_expr_refs;
 pub(crate) use super::eval_parse::{parse_script_data, parse_script_data_with_tail};
 pub(crate) use super::eval_wide::EvalVal;
 use super::eval_wide::{eval_from_limbs, eval_to_limbs, parse_wide_bv_lit, wide_shl_or, wide_shr};

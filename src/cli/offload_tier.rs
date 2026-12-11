@@ -395,6 +395,7 @@ pub fn compute_hybrid_cutoff_elems(
     let mut has_widen_load_extend = false;
     let mut has_vpmaddwd = false;
     let mut has_nibble_lut = false;
+    let mut has_tree_hreduce = false;
     let mut hreduce_count = 0u64;
     for blk in &lf.blocks {
         for instr in &blk.instrs {
@@ -407,6 +408,7 @@ pub fn compute_hybrid_cutoff_elems(
                     ..
                 } if instr.class == SelectedClass::VecI16x16 => has_vpmaddwd = true,
                 LoweredOp::Shuffle { mask, .. } if mask[1] == 0xB0 => has_nibble_lut = true,
+                LoweredOp::Shuffle { mask, .. } if mask[1] == 0xF0 => has_tree_hreduce = true,
                 LoweredOp::SimdHReduceSum { .. } => hreduce_count += 1,
                 _ => {}
             }
@@ -416,8 +418,6 @@ pub fn compute_hybrid_cutoff_elems(
     let high_c_scalar_nibble = has_nibble_lut && vc.c0d_scalar >= 350;
     let min_vec_elems = if let Some(fma_min) = min_fma_loop_elems(lf) {
         fma_min
-    } else if high_c_scalar_nibble {
-        1
     } else if has_16b_xmm {
         16
     } else {
@@ -430,14 +430,23 @@ pub fn compute_hybrid_cutoff_elems(
     } else {
         0
     };
-    let hreduce_cost = hreduce_count.saturating_mul(400);
+    let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    let tree_hreduce_accs = if has_tree_hreduce {
+        u64::try_from(non_mem_rets).unwrap_or(1).max(1)
+    } else {
+        0
+    };
+    let eff_hreduce = hreduce_count.max(tree_hreduce_accs);
+    let hreduce_cost = eff_hreduce.saturating_mul(400);
+    let multi_ret_cost = if non_mem_rets >= 2 { 600 } else { 0 };
+    let callee_saved_cost = (lf.reg_map.callee_saved.len() as u64).saturating_mul(300);
     let post_cost = if has_post_epilogue {
-        if has_widen_load_extend && hreduce_count > 0 {
-            14_500u64.saturating_add(hreduce_count.saturating_mul(3_500))
-        } else if hreduce_count > 0 {
-            3_500u64.saturating_add(hreduce_count.saturating_mul(1_000))
+        if has_widen_load_extend && eff_hreduce > 0 {
+            14_500u64.saturating_add(eff_hreduce.saturating_mul(3_500))
+        } else if eff_hreduce > 0 {
+            3_500u64.saturating_add(eff_hreduce.saturating_mul(1_000))
         } else {
-            600
+            1_600
         }
     } else {
         0
@@ -445,6 +454,8 @@ pub fn compute_hybrid_cutoff_elems(
     let c_call = base_call
         .saturating_add(vzero_cost)
         .saturating_add(hreduce_cost)
+        .saturating_add(multi_ret_cost)
+        .saturating_add(callee_saved_cost)
         .saturating_add(post_cost);
     let c_vec_step = if has_vpmaddwd {
         (vc.c_vec_step / 4).max(1)

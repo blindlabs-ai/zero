@@ -6,9 +6,7 @@ use std::collections::{HashMap, HashSet};
 use crate::tv::sexpr::{
     SExpr, bv_mask, format_sexpr, parse_bv_lit, parse_sexpr_bv_lit, parse_single_sexpr,
 };
-use crate::tv::smt2::{
-    SmtBuilder, bv_u64, bv_u128, bvadd, bvand, bvlshr, bvsub, bvxor, concat, extract, zero_extend,
-};
+use crate::tv::smt2::{SmtBuilder, bv_u64, bv_u128, bvadd, bvxor, concat, extract, zero_extend};
 
 use super::smt2_tactics::{parse_extend_op, simplify_not};
 
@@ -23,9 +21,13 @@ pub(crate) struct BvLaneNorm {
     bv_add_const: HashMap<String, (String, u128, u16)>,
     lo32_ext: HashMap<String, String>,
     fp_sub_args: HashMap<String, (String, String)>,
+    bv_ands: HashMap<String, (String, String)>,
 }
 
 impl BvLaneNorm {
+    pub(crate) fn lookup_bv_and(&self, sym: &str) -> Option<(&str, &str)> {
+        self.bv_ands.get(sym).map(|(a, b)| (a.as_str(), b.as_str()))
+    }
     pub(crate) fn lookup_fp_ieee(&self, sym: &str) -> Option<&str> {
         self.fp_ieee_bvs.get(sym).map(String::as_str)
     }
@@ -145,6 +147,15 @@ impl BvLaneNorm {
             let inner32 = format_sexpr(&items[1]);
             if inner32.len() <= 256 {
                 self.lo32_ext.insert(name.to_owned(), inner32);
+            }
+        }
+        if let SExpr::List(ref items) = ast
+            && items.len() == 3
+            && items[0].is_atom("bvand")
+        {
+            let (a_s, b_s) = (format_sexpr(&items[1]), format_sexpr(&items[2]));
+            if a_s.len() + b_s.len() <= 4_096 {
+                self.bv_ands.insert(name.to_owned(), (a_s, b_s));
             }
         }
         if bits >= 128 {
@@ -634,13 +645,16 @@ pub fn bv_popcnt64(b: &mut SmtBuilder, x: &str) -> String {
             continue;
         }
         let s = b.define_bv("pop_b", 8, &bj);
-        let s1 = b.define_bv("p8_1", 8, &bvsub(&s, &bvand(&bvlshr(&s, "#x01"), "#x55")));
-        let s2 = b.define_bv(
-            "p8_2",
-            8,
-            &bvadd(&bvand(&s1, "#x33"), &bvand(&bvlshr(&s1, "#x02"), "#x33")),
-        );
-        let p8 = b.define_bv("p8_3", 8, &bvand(&bvadd(&s2, &bvlshr(&s2, "#x04")), "#x0f"));
+        let sum4 = |b: &mut SmtBuilder, base: u16, tag: &str| {
+            let b0 = zero_extend(7, &extract(base, base, &s));
+            let b1 = zero_extend(7, &extract(base + 1, base + 1, &s));
+            let b2 = zero_extend(7, &extract(base + 2, base + 2, &s));
+            let b3 = zero_extend(7, &extract(base + 3, base + 3, &s));
+            b.define_bv(tag, 8, &bvadd(&bvadd(&b0, &b1), &bvadd(&b2, &b3)))
+        };
+        let lo = sum4(b, 0, "p8_lo");
+        let hi = sum4(b, 4, "p8_hi");
+        let p8 = b.define_bv("p8_3", 8, &bvadd(&lo, &hi));
         let p64 = zero_extend(56, &p8);
         acc = Some(acc.map_or(p64.clone(), |a| bvadd(&a, &p64)));
         if b.simd_bv_tactic {

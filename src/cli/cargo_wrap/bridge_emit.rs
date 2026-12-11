@@ -149,8 +149,6 @@ pub fn fn_has_inline_attr(src: &str, body_start: usize, fn_name: &str) -> bool {
     false
 }
 
-/// Returns `true` when `func`/`opt_func` is a single-buffer read-only byte scan
-/// whose epilogue returns `FirstMatchIndexOrBound` (`usize` bounded by slice length).
 fn is_first_match_byte_scan(func: &Function, opt_func: &Function) -> bool {
     if func.bufs.len() != 1
         || !matches!(func.bufs[0].elem_ty, ElemTy::U8 | ElemTy::I8)
@@ -182,8 +180,7 @@ fn is_first_match_byte_scan(func: &Function, opt_func: &Function) -> bool {
     false
 }
 
-/// Computes `(hybrid_guard, bound_ret_by_guard_len)` across ALL packed dynamic-slice
-/// functions (single-slice `&[u8]` / `&str` / `&mut [u8]` / typed slices AND 2-slice `TwoBufScan`).
+/// Computes `(hybrid_guard, bound_ret_by_guard_len)` for packed dynamic-slice kernels.
 #[must_use]
 pub fn build_hybrid_guards(
     func: &Function,
@@ -220,8 +217,6 @@ pub fn build_hybrid_guards(
     (Some((guard_lhs, cutoff)), bound_ret)
 }
 
-/// Returns `true` when `inner` begins with a Rust `#![...]` inner attribute
-/// (after optional whitespace or comments).
 fn starts_with_inner_attr(mut s: &str) -> bool {
     loop {
         s = s.trim_start();
@@ -291,9 +286,8 @@ fn orig_body_refs_file_static(file_src: &str, orig_body: &str) -> bool {
         .any(|t| t.kind == TokKind::Ident && statics.contains(&txt(orig_body, t)))
 }
 
-/// Returns `true` when splicing `#[inline]` onto a short-path hybrid wrapper is ABI-safe
-/// and restricted to `pub` single-slice non-reduction leaf predicates (`<= 256` B)
-/// that do not reference file-declared `static` items.
+/// Returns `true` for `pub` single-slice non-reduction leaf predicates (`<= 256` B)
+/// without file `static` refs.
 #[must_use]
 pub fn should_inject_inline(
     df: &DiscoveredFn,
@@ -311,9 +305,7 @@ pub fn should_inject_inline(
         && !orig_body_refs_file_static(file_src, orig_body)
 }
 
-/// Returns `true` when `df`/`func` passes the 0D vacuum admissibility gate, rejecting
-/// private `#[inline(never)]` helpers and private non-`#[inline]` 2-register `ZeroRetPair`
-/// helpers with 1-2 dynamic slice arguments.
+/// Returns `true` when `df`/`func` passes the 0D vacuum admissibility gate.
 #[must_use]
 pub fn is_fn_0d_vacuum_admissible(
     df: &DiscoveredFn,
@@ -359,8 +351,7 @@ fn zero_d0_ret_expr(spec: &BridgeFnSpec) -> Option<&'static str> {
     }
 }
 
-/// Emits a line-preserving minimal hybrid `>= vec_width` body with direct guarded FFI/bridge
-/// dispatch so short inputs inline the original body directly without a double-call thunk.
+/// Emits a minimal hybrid `>= vec_width` body with direct guarded FFI/bridge dispatch.
 #[must_use]
 pub fn emit_hybrid_body(
     bridge_crate: Option<&str>,
@@ -411,8 +402,29 @@ pub fn emit_hybrid_body(
     } else {
         format!("{cond_lhs} >= {vec_width}")
     };
+    let has_slow_loop = orig_inner.contains(".contains(")
+        || orig_inner.contains("for ")
+        || orig_inner.contains("while ");
+    let slow_expr = if !mask_cutoff
+        && has_slow_loop
+        && spec.inline_binds.is_empty()
+        && !spec.bridge_params.is_empty()
+        && !spec.bridge_params.contains("__zero_self")
+        && !spec.bridge_params.contains("__zw_")
+        && !spec.hybrid_call_args.contains(['&', '.'])
+        && !orig_inner.contains("self")
+        && !orig_inner.contains("Self")
+    {
+        format!(
+            "#[inline(never)] fn __zw_slow({params}){ret} {{ {orig_inner} }} __zw_slow({args})",
+            params = spec.bridge_params,
+            args = spec.hybrid_call_args,
+        )
+    } else {
+        orig_inner.to_owned()
+    };
     Some(format!(
-        "{{ if {cond} {{ return {{ {fast_expr} }}; }} {orig_inner} }}"
+        "{{ if {cond} {{ return {{ {fast_expr} }}; }} {slow_expr} }}"
     ))
 }
 
@@ -475,16 +487,14 @@ pub fn compile_bridge_rlib(
 
     let out = Command::new(rustc_bin)
         .args([
-            "--crate-type",
-            "rlib",
+            "--crate-type=rlib",
             "--edition",
             edition,
             "--crate-name",
             &crate_name,
-            "-C",
-            "opt-level=3",
-            "-A",
-            "warnings",
+            "-Copt-level=3",
+            "-Crelro-level=partial",
+            "-Awarnings",
             "-L",
             &format!("native={}", shadow_dir.display()),
             "-l",

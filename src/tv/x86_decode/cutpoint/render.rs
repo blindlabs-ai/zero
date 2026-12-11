@@ -518,16 +518,23 @@ pub(super) fn cell_check_cmd(prepared: &str, ms: u32) -> String {
     if prepared.contains("(set-logic ALL)") {
         return "(check-sat)\n".to_owned();
     }
+    if prepared.contains("(set-logic QF_ABV)") {
+        let (t_ack, t_som) = if ms < 350 {
+            ((ms / 4).max(5), ((ms * 2) / 5).max(5))
+        } else {
+            ((ms / 3).min(2_000).max(40), (ms / 4).min(250).max(40))
+        };
+        return format!(
+            "(check-sat-using (or-else (try-for (then simplify propagate-values solve-eqs ackermannize_bv smt) {t_ack}) (try-for (then simplify propagate-values solve-eqs ackermannize_bv (using-params simplify :som true :flat true :bv_sort_ac true) bit-blast (if is-propositional sat smt)) {t_som}) default))\n"
+        );
+    }
     let t1 = if ms < 350 {
         (ms / 2).max(5)
     } else {
         (ms / 4).min(250).max(40)
     };
-    let tactic = if prepared.contains("(set-logic QF_ABV)") {
-        "(then simplify propagate-values solve-eqs ackermannize_bv smt)"
-    } else {
-        "(then simplify propagate-values solve-eqs bit-blast (if is-propositional sat smt))"
-    };
+    let tactic =
+        "(then simplify propagate-values solve-eqs bit-blast (if is-propositional sat smt))";
     format!("(check-sat-using (or-else (try-for {tactic} {t1}) default))\n")
 }
 

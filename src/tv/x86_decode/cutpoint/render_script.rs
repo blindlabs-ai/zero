@@ -90,7 +90,7 @@ fn eval_known_bool(
     }
 }
 
-fn pow2_mul_as_shl<'a>(items: &'a [Expr]) -> Option<(&'a Expr, u16, u16)> {
+pub(super) fn pow2_mul_as_shl<'a>(items: &'a [Expr]) -> Option<(&'a Expr, u16, u16)> {
     if items.len() != 3 || !items[0].is_atom("bvmul") {
         return None;
     }

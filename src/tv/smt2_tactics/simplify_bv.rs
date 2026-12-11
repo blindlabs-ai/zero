@@ -112,6 +112,29 @@ impl SmtNormalizer {
         {
             return resolved;
         }
+        if out_w <= 128 {
+            let bvand_pair = match &arg {
+                SExpr::Atom(sym) => self
+                    .lanes
+                    .lookup_bv_and(sym.as_ref())
+                    .and_then(|(a, b)| Some((parse_single_sexpr(a)?, parse_single_sexpr(b)?))),
+                SExpr::List(inner) if inner.len() == 3 && inner[0].is_atom("bvand") => {
+                    Some((inner[1].clone(), inner[2].clone()))
+                }
+                _ => None,
+            };
+            if let Some((a, b)) = bvand_pair {
+                let is_zero = |e: &SExpr<'_>| {
+                    parse_sexpr_bv_lit(e).is_some_and(|(v, _)| v == 0)
+                        || self.lanes.parse_zero_bv_width(e).is_some()
+                };
+                if is_zero(&self.simplify_extract(hi, lo, a))
+                    || is_zero(&self.simplify_extract(hi, lo, b))
+                {
+                    return SExpr::owned(bv_u128(0, out_w));
+                }
+            }
+        }
         if let SExpr::List(ref inner) = arg {
             if let Some(SExpr::List(op_parts)) = inner.first() {
                 if let Some((hi2, lo2)) = parse_extract_op(op_parts)
