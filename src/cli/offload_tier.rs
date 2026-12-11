@@ -416,8 +416,20 @@ pub fn compute_hybrid_cutoff_elems(
     }
     let has_16b_xmm = !has_widen_load_extend && lf.blocks.iter().any(block_is_xmm16_only);
     let high_c_scalar_nibble = has_nibble_lut && vc.c0d_scalar >= 350;
+    let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    let is_byte_hw_popcnt_tail8 =
+        has_16b_xmm && has_theta_hw_popcnt(lf) && func.bufs.iter().any(|b| b.elem_ty == ElemTy::U8);
+    let is_heavy_nibble_bool_scan = has_16b_xmm
+        && has_nibble_lut
+        && vc.c0d_scalar >= 450
+        && non_mem_rets == 1
+        && func.return_tys.contains(&ElemTy::Bool);
     let min_vec_elems = if let Some(fma_min) = min_fma_loop_elems(lf) {
         fma_min
+    } else if is_heavy_nibble_bool_scan {
+        4
+    } else if is_byte_hw_popcnt_tail8 {
+        8
     } else if has_16b_xmm {
         16
     } else {
@@ -430,7 +442,6 @@ pub fn compute_hybrid_cutoff_elems(
     } else {
         0
     };
-    let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
     let tree_hreduce_accs = if has_tree_hreduce {
         u64::try_from(non_mem_rets).unwrap_or(1).max(1)
     } else {
@@ -442,7 +453,11 @@ pub fn compute_hybrid_cutoff_elems(
     let callee_saved_cost = (lf.reg_map.callee_saved.len() as u64).saturating_mul(300);
     let post_cost = if has_post_epilogue {
         if has_widen_load_extend && eff_hreduce > 0 {
-            14_500u64.saturating_add(eff_hreduce.saturating_mul(3_500))
+            if non_mem_rets == 1 && !has_tree_hreduce {
+                400
+            } else {
+                14_500u64.saturating_add(eff_hreduce.saturating_mul(3_500))
+            }
         } else if eff_hreduce > 0 {
             3_500u64.saturating_add(eff_hreduce.saturating_mul(1_000))
         } else {

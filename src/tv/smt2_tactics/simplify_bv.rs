@@ -7,6 +7,52 @@ use crate::tv::sexpr::{SExpr, bv_mask, format_sexpr, parse_sexpr_bv_lit, parse_s
 use crate::tv::smt2::bv_u128;
 use crate::tv::smt2_bv_norm::{bv_const_add_fold, cse_bv_atom};
 
+fn extract_wide_bv_lit(arg: &SExpr<'_>, hi: u16, lo: u16) -> Option<u128> {
+    let out_w = hi.checked_sub(lo)? + 1;
+    if out_w > 128 {
+        return None;
+    }
+    let s = arg.as_atom()?;
+    if let Some(hex) = s.strip_prefix("#x") {
+        let total_bits = hex.len().checked_mul(4)?;
+        if usize::from(hi) >= total_bits {
+            return None;
+        }
+        let hb = hex.as_bytes();
+        let mut acc = 0u128;
+        for bit in lo..=hi {
+            let b_idx = usize::from(bit);
+            let ch = hb[hb.len() - 1 - (b_idx / 4)];
+            let nib = match ch {
+                b'0'..=b'9' => ch - b'0',
+                b'a'..=b'f' => ch - b'a' + 10,
+                b'A'..=b'F' => ch - b'A' + 10,
+                _ => return None,
+            };
+            acc |= u128::from((nib >> (b_idx % 4)) & 1) << u32::from(bit - lo);
+        }
+        return Some(acc);
+    }
+    if let Some(bin) = s.strip_prefix("#b") {
+        if usize::from(hi) >= bin.len() {
+            return None;
+        }
+        let bb = bin.as_bytes();
+        let mut acc = 0u128;
+        for bit in lo..=hi {
+            let b_idx = usize::from(bit);
+            let bit_val = match bb[bb.len() - 1 - b_idx] {
+                b'0' => 0u128,
+                b'1' => 1u128,
+                _ => return None,
+            };
+            acc |= bit_val << u32::from(bit - lo);
+        }
+        return Some(acc);
+    }
+    None
+}
+
 impl SmtNormalizer {
     /// Strictly sound concrete-index store-to-load forwarding:
     /// - Forward `(select (store m a1 v) a2)` ONLY when `a1 == a2` syntactically.
@@ -83,6 +129,9 @@ impl SmtNormalizer {
             let shifted = val >> u32::from(lo);
             return SExpr::owned(bv_u128(shifted & bv_mask(out_w), out_w));
         }
+        if let Some(val) = extract_wide_bv_lit(&arg, hi, lo) {
+            return SExpr::owned(bv_u128(val, out_w));
+        }
         if out_w <= 128
             && let Some(zw) = self.lanes.parse_zero_bv_width(&arg)
             && hi < zw
@@ -128,10 +177,20 @@ impl SmtNormalizer {
                     parse_sexpr_bv_lit(e).is_some_and(|(v, _)| v == 0)
                         || self.lanes.parse_zero_bv_width(e).is_some()
                 };
-                if is_zero(&self.simplify_extract(hi, lo, a))
-                    || is_zero(&self.simplify_extract(hi, lo, b))
-                {
+                let all_ones = bv_mask(out_w);
+                let is_ones = |e: &SExpr<'_>| {
+                    parse_sexpr_bv_lit(e).is_some_and(|(v, w)| w == out_w && v == all_ones)
+                };
+                let ea = self.simplify_extract(hi, lo, a);
+                let eb = self.simplify_extract(hi, lo, b);
+                if is_zero(&ea) || is_zero(&eb) {
                     return SExpr::owned(bv_u128(0, out_w));
+                }
+                if is_ones(&ea) {
+                    return eb;
+                }
+                if is_ones(&eb) {
+                    return ea;
                 }
             }
         }
@@ -149,6 +208,22 @@ impl SmtNormalizer {
                     && hi < xw
                 {
                     return self.simplify_extract(hi, lo, inner[1].clone());
+                }
+            }
+            if inner.len() == 3
+                && inner[0].is_atom("bvlshr")
+                && let Some((k, w)) = parse_sexpr_bv_lit(&inner[2])
+                && w <= 128
+                && hi < w
+                && self.infer_width(&inner[1]) == Some(w)
+            {
+                if u128::from(lo) + k >= u128::from(w) {
+                    return SExpr::owned(bv_u128(0, out_w));
+                }
+                if let Ok(sh) = u16::try_from(k)
+                    && u32::from(hi) + u32::from(sh) < u32::from(w)
+                {
+                    return self.simplify_extract(hi + sh, lo + sh, inner[1].clone());
                 }
             }
             if inner.len() == 3 && inner[0].is_atom("concat") {
@@ -197,7 +272,7 @@ impl SmtNormalizer {
     }
 
     pub(super) fn simplify_extend<'a>(
-        &self,
+        &'a self,
         is_sign: bool,
         extra: u16,
         arg: SExpr<'a>,
@@ -218,6 +293,24 @@ impl SmtNormalizer {
             && inner_sign == is_sign
         {
             return make_extend(is_sign, extra + inner_extra, inner[1].clone());
+        }
+        if !is_sign
+            && let SExpr::List(ref inner) = arg
+            && inner.len() == 3
+            && inner[0].is_atom("bvadd")
+            && self.infer_width(&arg) == Some(8)
+        {
+            let iw = |n: &SExpr<'_>| self.infer_width(n);
+            let ua = self.lanes.expr_ub_u8(&inner[1], &iw);
+            let ub = self.lanes.expr_ub_u8(&inner[2], &iw);
+            let is_bvadd = |n: &SExpr<'_>| matches!(n, SExpr::List(xs) if xs.len() >= 3 && xs[0].is_atom("bvadd"));
+            if u32::from(ua) + u32::from(ub) <= 255
+                && (ua > 4 || ub > 4 || is_bvadd(&inner[1]) || is_bvadd(&inner[2]))
+            {
+                let ea = self.simplify_extend(false, extra, inner[1].clone());
+                let eb = self.simplify_extend(false, extra, inner[2].clone());
+                return self.simplify_comm_bin("bvadd", ea, eb, Some(8 + extra));
+            }
         }
         make_extend(is_sign, extra, arg)
     }

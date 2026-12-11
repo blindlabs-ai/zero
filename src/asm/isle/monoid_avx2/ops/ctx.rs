@@ -156,6 +156,31 @@ impl LowerCtx {
         self.param_gprs = retained;
     }
 
+    /// Unpins and releases `buf_len_regs` no longer referenced outside the
+    /// lowered loop bounds (e.g. `SliceLen` only kept alive by `BoundsCheck`
+    /// inside `theta_body`).
+    pub(super) fn release_dead_buf_len_gprs(
+        &mut self,
+        func: &Function,
+        map: &RegMap,
+        keep: &[PhysReg],
+    ) {
+        let rbp_needed = crate::asm::isle::regalloc::needs_frame_rbp(func, map.profile);
+        for &r in map.buf_len_regs.values() {
+            if r.class == RegClass::Gpr
+                && !keep.contains(&r)
+                && !map.buf_regs.values().any(|&br| br == r)
+                && !(rbp_needed && r == PhysReg::gpr(9))
+            {
+                let i = usize::from(r.index);
+                if i < self.pinned_gprs.len() {
+                    self.pinned_gprs[i] = false;
+                }
+                self.free_gpr(r);
+            }
+        }
+    }
+
     /// Pins `r` into `fail_param_gprs` so disjoint guard-fail blocks preserve it.
     pub(super) fn pin_fail_gpr(&mut self, r: PhysReg) {
         if r.class == RegClass::Gpr && !self.fail_param_gprs.contains(&r) {
@@ -356,14 +381,25 @@ impl LowerCtx {
         idx
     }
 
-    pub(super) fn patch_branch_target(&mut self, blk: usize, idx: usize, new_tgt: usize) {
-        let ins = &mut self.blocks[blk].instrs[idx];
-        if let LoweredOp::BranchIf { target_block, .. } = &mut ins.op {
-            *target_block = new_tgt;
-        }
-        if let MachineOp::BranchIf { target_block, .. } = &mut ins.witness_op {
-            *target_block = new_tgt;
-        }
+    pub(super) fn patch_branch_target(&mut self, blk: usize, idx: usize, new_tgt: usize) -> bool {
+        let Some(ins) = self.blocks.get_mut(blk).and_then(|b| b.instrs.get_mut(idx)) else {
+            return false;
+        };
+        let op_tgt = match &mut ins.op {
+            LoweredOp::BranchIf { target_block, .. }
+            | LoweredOp::CmpBranch { target_block, .. }
+            | LoweredOp::Jump { target_block } => target_block,
+            _ => return false,
+        };
+        let wop_tgt = match &mut ins.witness_op {
+            MachineOp::BranchIf { target_block, .. }
+            | MachineOp::CmpBranch { target_block, .. }
+            | MachineOp::Jump { target_block } => target_block,
+            _ => return false,
+        };
+        *op_tgt = new_tgt;
+        *wop_tgt = new_tgt;
+        true
     }
 
     pub(super) fn jmp(&mut self, b: usize, t: usize) {
@@ -506,5 +542,101 @@ impl LowerCtx {
                 CtxStep::Jmp(t) => self.blocks[blk].push_jmp(t),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{ElemTy, Function, Op};
+
+    fn dummy_ctx() -> LowerCtx {
+        let mut func = Function::new("patch_branch_target_test");
+        let root = func.root_region;
+        let ret_val = func.push_node(root, ElemTy::I32, Op::ConstInt(0));
+        func.regions[root].results = vec![ret_val];
+        func.return_tys = vec![ElemTy::I32];
+        let map = RegMap::default();
+        let mut ctx = LowerCtx::new(&func, &map);
+        let b0 = ctx.new_block(root, false, false);
+        let b1 = ctx.new_block(root, false, false);
+        let b2 = ctx.new_block(root, false, false);
+        assert_eq!((b0, b1, b2), (0, 1, 2));
+        ctx
+    }
+
+    #[test]
+    fn patch_branch_target_positive_and_fail_closed_negative() {
+        let mut ctx = dummy_ctx();
+        let r0 = PhysReg::gpr(0);
+        let br_idx = ctx.branch_if(0, r0, false, 1);
+        ctx.cbr_i(0, CmpKind::Ult, r0, 16, 1);
+        let cbr_idx = ctx.blocks[0].instrs.len() - 1;
+        ctx.jmp(0, 1);
+        let jmp_idx = ctx.blocks[0].instrs.len() - 1;
+        ctx.mov_imm(0, r0, 42);
+        let mov_idx = ctx.blocks[0].instrs.len() - 1;
+
+        assert!(ctx.patch_branch_target(0, br_idx, 2));
+        assert!(matches!(
+            ctx.blocks[0].instrs[br_idx].op,
+            LoweredOp::BranchIf {
+                target_block: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ctx.blocks[0].instrs[br_idx].witness_op,
+            MachineOp::BranchIf {
+                target_block: 2,
+                ..
+            }
+        ));
+
+        assert!(ctx.patch_branch_target(0, cbr_idx, 2));
+        assert!(matches!(
+            ctx.blocks[0].instrs[cbr_idx].op,
+            LoweredOp::CmpBranch {
+                target_block: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ctx.blocks[0].instrs[cbr_idx].witness_op,
+            MachineOp::CmpBranch {
+                target_block: 2,
+                ..
+            }
+        ));
+
+        assert!(ctx.patch_branch_target(0, jmp_idx, 2));
+        assert!(matches!(
+            ctx.blocks[0].instrs[jmp_idx].op,
+            LoweredOp::Jump { target_block: 2 }
+        ));
+        assert!(matches!(
+            ctx.blocks[0].instrs[jmp_idx].witness_op,
+            MachineOp::Jump { target_block: 2 }
+        ));
+
+        // Negative fail-closed knockouts: non-branch op, desynced witness_op, OOB blk/idx.
+        let mov_before = ctx.blocks[0].instrs[mov_idx].clone();
+        assert!(!ctx.patch_branch_target(0, mov_idx, 2));
+        assert_eq!(ctx.blocks[0].instrs[mov_idx], mov_before);
+        assert!(!ctx.patch_branch_target(0, 99, 2));
+        assert!(!ctx.patch_branch_target(99, 0, 2));
+
+        ctx.push(
+            0,
+            LoweredOp::Jump { target_block: 1 },
+            SelectedClass::Scalar64,
+            MachineOp::NopMarker,
+        );
+        let desync_idx = ctx.blocks[0].instrs.len() - 1;
+        assert!(!ctx.patch_branch_target(0, desync_idx, 2));
+        assert!(matches!(
+            ctx.blocks[0].instrs[desync_idx].op,
+            LoweredOp::Jump { target_block: 1 }
+        ));
     }
 }

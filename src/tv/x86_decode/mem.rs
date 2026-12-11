@@ -510,7 +510,8 @@ pub(super) fn read_vec_rm_bits(
         RmOperand::RipConst { target_pc } => {
             let (code_bytes, code_len) = rip_pool.ok_or_else(|| {
                 TvError::UnsupportedIr(
-                    "RIP-relative constant load only allowed on vpbroadcastd/vpand/vpor".to_owned(),
+                    "RIP-relative constant load only allowed on vpbroadcastd/vpand/vpor/vmovdqu"
+                        .to_owned(),
                 )
             })?;
             let bv =

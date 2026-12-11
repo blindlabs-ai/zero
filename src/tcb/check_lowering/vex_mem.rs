@@ -56,13 +56,13 @@ pub(super) fn check_vex_alu_mem_header(
     v: VexInsn,
     slice: &[u8],
 ) -> Result<(u64, VexMemOp), String> {
-    if v.kind == VexKind::Evex || v.map != 1 || v.pp != 1 || v.w != 0 || v.md == 3 {
+    if v.kind == VexKind::Evex || v.map != 1 || v.w != 0 || v.md == 3 {
         return Err(format!(
             "disallowed VEX memory ALU/CMP header (kind={:?}, map={}, pp={}, w={}, md={})",
             v.kind, v.map, v.pp, v.w, v.md
         ));
     }
-    let (expected_opc, dst, lhs) = match op {
+    let (expected_pp, expected_opc, dst, lhs) = match op {
         MachineOp::Alu {
             kind,
             dst,
@@ -70,32 +70,33 @@ pub(super) fn check_vex_alu_mem_header(
             rhs: MachineOperand::Mem { elem_bytes, .. },
             ..
         } => {
-            let opc = match (kind, elem_bytes) {
-                (AluKind::Or, _) => 0xEB,
-                (AluKind::Xor, _) => 0xEF,
-                (AluKind::And, _) => 0xDB,
-                (AluKind::Add, 8) => 0xD4,
-                (AluKind::Add, 4) => 0xFE,
-                (AluKind::Sub, 8) => 0xFB,
-                (AluKind::Sub, 4) => 0xFA,
+            let (pp, opc) = match (kind, elem_bytes) {
+                (AluKind::Or, _) => (1, 0xEB),
+                (AluKind::Xor, _) => (1, 0xEF),
+                (AluKind::And, _) => (1, 0xDB),
+                (AluKind::Add, 8) => (1, 0xD4),
+                (AluKind::Add, 4) => (1, 0xFE),
+                (AluKind::Sub, 8) => (1, 0xFB),
+                (AluKind::Sub, 4) => (1, 0xFA),
+                (AluKind::FSub, 4) if v.l == 1 => (0, 0x5C),
                 _ => {
                     return Err(format!("Alu::{kind:?} disallowed with VEX memory operand"));
                 }
             };
-            (opc, *dst, *lhs)
+            (pp, opc, *dst, *lhs)
         }
         MachineOp::Cmp {
             kind: CmpKind::Eq,
             dst,
             lhs,
             rhs: MachineOperand::Mem { .. },
-        } => (0x74, *dst, *lhs),
+        } => (1, 0x74, *dst, *lhs),
         _ => return Err("disallowed MachineOp for VEX memory ALU/CMP".to_owned()),
     };
-    if v.opc != expected_opc {
+    if v.pp != expected_pp || v.opc != expected_opc {
         return Err(format!(
-            "VEX memory ALU/CMP opcode {:#04x} != expected {expected_opc:#04x}",
-            v.opc
+            "VEX memory ALU/CMP pp/opcode ({}, {:#04x}) != expected ({expected_pp}, {expected_opc:#04x})",
+            v.pp, v.opc
         ));
     }
     let vd = check_vec_reg_op(dst, "VEX memory op dst")?;
@@ -545,6 +546,11 @@ fn splat_imm_bytes(imm: i64, width_bits: u8, total_bytes: usize) -> Vec<u8> {
     out
 }
 
+fn is_popcnt_lut_mask(bytes: &[u8]) -> bool {
+    const LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+    matches!(bytes.len(), 16 | 32) && bytes.chunks_exact(16).all(|c| c == LUT)
+}
+
 fn const_mask_bytes_grounded(
     func: &Function,
     kind: AluKind,
@@ -561,6 +567,12 @@ fn const_mask_bytes_grounded(
     }
     if !mask[..w].iter().any(|&b| b != neutral) {
         return Err("SimdConstMask requires at least one non-neutral byte".to_owned());
+    }
+    if kind == AluKind::Or
+        && is_popcnt_lut_mask(&mask[..w])
+        && func.nodes.iter().any(|n| matches!(n.op, Op::Popcnt(_)))
+    {
+        return Ok(());
     }
     let mut grounded = [false; 256];
     let mut rec = |nid: usize| {
@@ -599,9 +611,17 @@ pub(super) fn check_vex_const_mask_group(
     decoded: &[VexInsn],
 ) -> Result<(), String> {
     let vd = check_vec_reg_op(dst, "SimdConstMask dst")?;
-    let opc = if kind == AluKind::And { 0xDB } else { 0xEB };
-    if !decoded.iter().any(|v| v.opc == opc && v.reg == vd) {
-        return Err("x86_64 SimdConstMask group missing vpand/vpor".to_owned());
+    let ok = if kind == AluKind::And {
+        decoded.iter().any(|v| v.opc == 0xDB && v.reg == vd)
+    } else {
+        decoded.iter().any(|v| {
+            v.reg == vd
+                && (v.opc == 0xEB
+                    || (v.map == 1 && v.pp == 2 && v.w == 0 && v.opc == 0x6F && v.vvvv == 0))
+        })
+    };
+    if !ok {
+        return Err("x86_64 SimdConstMask group missing vpand/vpor/vmovdqu".to_owned());
     }
     Ok(())
 }
@@ -621,19 +641,29 @@ pub(super) fn check_vex_const_pool_insn(
         && v.vvvv == 0;
     let is_vpand = v.kind != VexKind::Evex && v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xDB;
     let is_vpor = v.kind != VexKind::Evex && v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xEB;
+    let is_vmovdqu = v.kind != VexKind::Evex
+        && v.map == 1
+        && v.pp == 2
+        && v.w == 0
+        && v.opc == 0x6F
+        && v.vvvv == 0;
     match op {
         MachineOp::SimdConstMask {
             kind,
             dst,
             lhs,
+            mask,
             lanes,
-            ..
         } => {
             let vd = check_vec_reg_op(*dst, "SimdConstMask dst")?;
             let vl = check_vec_reg_op(*lhs, "SimdConstMask lhs")?;
             let w = if v.l == 0 { 16u8 } else { 32u8 };
-            let ok_op = (*kind == AluKind::And && is_vpand) || (*kind == AluKind::Or && is_vpor);
-            if !ok_op || *lanes != w || v.reg != vd || v.vvvv != vl {
+            let allow_vmovdqu =
+                *kind == AluKind::Or && vd != vl && is_popcnt_lut_mask(&mask[..usize::from(w)]);
+            let ok_op = (*kind == AluKind::And && is_vpand && v.vvvv == vl)
+                || (*kind == AluKind::Or
+                    && ((is_vpor && v.vvvv == vl) || (is_vmovdqu && allow_vmovdqu)));
+            if !ok_op || *lanes != w || v.reg != vd {
                 return Err(format!(
                     "SimdConstMask VEX mismatch (kind={kind:?}, lanes={lanes}, l={}, opc={:#04x})",
                     v.l, v.opc

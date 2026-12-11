@@ -155,7 +155,7 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
         hybrid_call_args: "s".to_owned(),
         hybrid_guard: Some(("s.len()".to_owned(), 32)),
         bound_ret_by_guard_len: false,
-        has_post_epilogue: true,
+        has_post_epilogue: false,
         pair_struct: Some("#[repr(C)] struct Pair(u64, u64);"),
         inline_binds: Vec::new(),
     };
@@ -201,6 +201,40 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
             && hybrid_unsafe.contains("__zw_fast(s) }"),
         "missing cold out-of-line >= 32 __zw_fast guard in:\n{hybrid_unsafe}"
     );
+    let mut epi_spec = dummy_spec.clone();
+    epi_spec.has_post_epilogue = true;
+    let epi_hybrid = emit_hybrid_body(
+        Some("__zw_bridge"),
+        0,
+        &epi_spec,
+        "{\n    let mut i = 0usize;\n    None\n}",
+        false,
+    )
+    .expect("epilogue safe hybrid");
+    assert!(
+        epi_hybrid.contains(
+            "if s.len() >= 32 { return { extern crate __zw_bridge as __zw; __zw::call_0(s) }; }"
+        ) && !epi_hybrid.contains("__zw_cold")
+            && !epi_hybrid.contains("__zw_fast"),
+        "epilogue hybrid must inline __zw::call_0 without cold hop:\n{epi_hybrid}"
+    );
+    let epi_unsafe = emit_hybrid_body(
+        None,
+        0,
+        &epi_spec,
+        "{\n    let mut i = 0usize;\n    None\n}",
+        false,
+    )
+    .expect("epilogue unsafe hybrid");
+    assert!(
+        epi_unsafe.contains(
+            "if s.len() >= 32 { return { #[repr(C)] struct Pair(u64, u64);unsafe extern \"C\""
+        ) && !epi_unsafe.contains("__zw_fast")
+            && !epi_unsafe.contains("__zw_cold"),
+        "epilogue unsafe hybrid must inline extern call without __zw_fast:\n{epi_unsafe}"
+    );
+    assert_ne!(hybrid, epi_hybrid);
+    assert_ne!(hybrid_unsafe, epi_unsafe);
     assert_eq!(
         emit_hybrid_body(
             Some("__zw_bridge"),

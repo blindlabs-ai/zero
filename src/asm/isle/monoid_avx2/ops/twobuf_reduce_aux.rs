@@ -28,18 +28,47 @@ fn emit_f32_chunk(
 ) {
     ctx.emit_steps(
         blk,
-        &[
-            Load(S::VecF32x8, v_a, spec.buf_a, Some(r_i), disp, E::F32, 8),
-            Load(S::VecF32x8, v_b, spec.buf_b, Some(r_i), disp, E::F32, 8),
-        ],
+        &[Load(
+            S::VecF32x8,
+            v_a,
+            spec.buf_a,
+            Some(r_i),
+            disp,
+            E::F32,
+            8,
+        )],
     );
     let rhs = if spec.op == TwoBufReduceOp::F32L2Sq {
         ctx.emit_steps(
             blk,
-            &[Alu(S::VecF32x8, A::FSub, v_a, v_a, Reg(v_b), E::F32)],
+            &[Alu(
+                S::VecF32x8,
+                A::FSub,
+                v_a,
+                v_a,
+                MachineOperand::Mem {
+                    buf: spec.buf_b,
+                    index: Some(r_i),
+                    disp,
+                    elem_bytes: 4,
+                },
+                E::F32,
+            )],
         );
         v_a
     } else {
+        ctx.emit_steps(
+            blk,
+            &[Load(
+                S::VecF32x8,
+                v_b,
+                spec.buf_b,
+                Some(r_i),
+                disp,
+                E::F32,
+                8,
+            )],
+        );
         v_b
     };
     ctx.emit(
@@ -52,6 +81,73 @@ fn emit_f32_chunk(
         },
         S::VecF32x8,
     );
+}
+
+fn emit_f32_unrolled_chunks(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    spec: &TwoBufReduceSpec,
+    r_i: PhysReg,
+    v_accs: &[PhysReg],
+    v_scratch: &[PhysReg; 4],
+) {
+    for (k, &v_acc) in v_accs.iter().enumerate() {
+        let (v_a, v_b) = if spec.op == TwoBufReduceOp::F32L2Sq {
+            let vs = v_scratch[k % 4];
+            (vs, vs)
+        } else {
+            let pair = (k % 2) * 2;
+            (v_scratch[pair], v_scratch[pair + 1])
+        };
+        emit_f32_chunk(ctx, blk, spec, r_i, (k as i32) * 32, v_acc, v_a, v_b);
+    }
+}
+
+fn move_tail_blocks_before(ctx: &mut LowerCtx, insert_at: usize, tail_count: usize) {
+    let n = ctx.blocks.len();
+    if tail_count == 0 || insert_at + tail_count >= n {
+        return;
+    }
+    let tail_start = n - tail_count;
+    let mut remap = vec![0usize; n];
+    for (old, slot) in remap.iter_mut().enumerate() {
+        *slot = if old < insert_at {
+            old
+        } else if old >= tail_start {
+            insert_at + (old - tail_start)
+        } else {
+            old + tail_count
+        };
+    }
+    let mut moved = ctx.blocks.split_off(tail_start);
+    let mut rest = ctx.blocks.split_off(insert_at);
+    ctx.blocks.append(&mut moved);
+    ctx.blocks.append(&mut rest);
+    for (idx, blk) in ctx.blocks.iter_mut().enumerate() {
+        blk.id = idx;
+        for ins in &mut blk.instrs {
+            match &mut ins.op {
+                LoweredOp::Jump { target_block }
+                | LoweredOp::BranchIf { target_block, .. }
+                | LoweredOp::CmpBranch { target_block, .. } => {
+                    if *target_block < n {
+                        *target_block = remap[*target_block];
+                    }
+                }
+                _ => {}
+            }
+            match &mut ins.witness_op {
+                crate::ir::MachineOp::Jump { target_block }
+                | crate::ir::MachineOp::BranchIf { target_block, .. }
+                | crate::ir::MachineOp::CmpBranch { target_block, .. } => {
+                    if *target_block < n {
+                        *target_block = remap[*target_block];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn emit_f32_hreduce(
@@ -126,7 +222,25 @@ pub(super) fn lower_f32_reduce(
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
     );
-    let (v_a, v_b) = (sc.ctx.alloc_vec()?, sc.ctx.alloc_vec()?);
+    let (v_acc4, v_acc5, v_acc6, v_acc7) = (
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    );
+    let v_scratch = [
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    ];
+    let (v_a0, v_a1) = (v_scratch[0], v_scratch[1]);
+    let (root_id, body_id) = (func.root_region, spec.loc.theta_body);
+    let vec8_tail4_blk = sc.ctx.new_block(root_id, false, false);
+    let vec8_pre_blk = sc.ctx.new_block(root_id, false, false);
+    let vec8_main_blk = sc.ctx.new_block(body_id, true, true);
+    let vec8_post_blk = sc.ctx.new_block(root_id, false, false);
+
     sc.ctx
         .bcast_seq(sc.vec_pre_blk, S::VecF32x8, E::F32, 8, &[(v_acc0, Imm(0))]);
     let vec_main_post = sc.vec_main_post;
@@ -136,7 +250,6 @@ pub(super) fn lower_f32_reduce(
         &[
             Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
             CmpBr(CmpKind::Ult, r_vec_end, Imm(32), sc.v1_hdr),
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
         ],
     );
     sc.ctx.bcast_seq(
@@ -146,24 +259,27 @@ pub(super) fn lower_f32_reduce(
         8,
         &[(v_acc1, Imm(0)), (v_acc2, Imm(0)), (v_acc3, Imm(0))],
     );
-    for (k, v_acc) in [v_acc0, v_acc1, v_acc2, v_acc3].into_iter().enumerate() {
-        emit_f32_chunk(
-            &mut sc.ctx,
-            sc.vec_main_blk,
-            spec,
-            r_i,
-            (k as i32) * 32,
-            v_acc,
-            v_a,
-            v_b,
-        );
-    }
+    sc.ctx.emit_steps(
+        sc.vec_pre_blk,
+        &[
+            CmpBr(CmpKind::Uge, r_vec_end, Imm(256), vec8_pre_blk),
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
+        ],
+    );
+    let v_accs4 = [v_acc0, v_acc1, v_acc2, v_acc3];
+    emit_f32_unrolled_chunks(
+        &mut sc.ctx,
+        sc.vec_main_blk,
+        spec,
+        r_i,
+        &v_accs4,
+        &v_scratch,
+    );
     sc.ctx.emit_steps(
         sc.vec_main_blk,
         &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(32), E::U64),
             CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), sc.vec_main_blk),
-            super::ctx::CtxStep::Jmp(vec_main_post),
         ],
     );
     sc.ctx.emit_steps(
@@ -176,6 +292,73 @@ pub(super) fn lower_f32_reduce(
         ],
     );
     sc.ctx.emit_steps(
+        vec8_tail4_blk,
+        &[
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
+            super::ctx::CtxStep::Jmp(sc.vec_main_blk),
+        ],
+    );
+    sc.ctx.emit_steps(
+        vec8_pre_blk,
+        &[Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(64), E::U64)],
+    );
+    sc.ctx.bcast_seq(
+        vec8_pre_blk,
+        S::VecF32x8,
+        E::F32,
+        8,
+        &[
+            (v_acc4, Imm(0)),
+            (v_acc5, Imm(0)),
+            (v_acc6, Imm(0)),
+            (v_acc7, Imm(0)),
+        ],
+    );
+    let v_accs8 = [
+        v_acc0, v_acc1, v_acc2, v_acc3, v_acc4, v_acc5, v_acc6, v_acc7,
+    ];
+    emit_f32_unrolled_chunks(
+        &mut sc.ctx,
+        vec8_main_blk,
+        spec,
+        r_i,
+        &v_accs8[..4],
+        &v_scratch,
+    );
+    sc.ctx.emit_steps(
+        vec8_main_blk,
+        &[Alu(S::Scalar64, A::Add, r_i, r_i, Imm(32), E::U64)],
+    );
+    emit_f32_unrolled_chunks(
+        &mut sc.ctx,
+        vec8_main_blk,
+        spec,
+        r_i,
+        &v_accs8[4..],
+        &v_scratch,
+    );
+    sc.ctx.emit_steps(
+        vec8_main_blk,
+        &[
+            Alu(S::Scalar64, A::Add, r_i, r_i, Imm(32), E::U64),
+            CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), vec8_main_blk),
+        ],
+    );
+    sc.ctx.emit_steps(
+        vec8_post_blk,
+        &[
+            Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc4), E::F32),
+            Alu(S::VecF32x8, A::FAdd, v_acc1, v_acc1, Reg(v_acc5), E::F32),
+            Alu(S::VecF32x8, A::FAdd, v_acc2, v_acc2, Reg(v_acc6), E::F32),
+            Alu(S::VecF32x8, A::FAdd, v_acc3, v_acc3, Reg(v_acc7), E::F32),
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
+            CmpBr(CmpKind::Uge, r_vec_end, Imm(32), vec8_tail4_blk),
+            Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc1), E::F32),
+            Alu(S::VecF32x8, A::FAdd, v_acc2, v_acc2, Reg(v_acc3), E::F32),
+            Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc2), E::F32),
+        ],
+    );
+    sc.ctx.emit_steps(
         sc.v1_hdr,
         &[
             Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
@@ -183,7 +366,7 @@ pub(super) fn lower_f32_reduce(
             Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(8), E::U64),
         ],
     );
-    emit_f32_chunk(&mut sc.ctx, sc.v1_blk, spec, r_i, 0, v_acc0, v_a, v_b);
+    emit_f32_chunk(&mut sc.ctx, sc.v1_blk, spec, r_i, 0, v_acc0, v_a0, v_a1);
     sc.ctx.emit_steps(
         sc.v1_blk,
         &[
@@ -202,8 +385,8 @@ pub(super) fn lower_f32_reduce(
         sc.hred_blk,
         x_acc,
         v_acc0,
-        v_a,
-        v_b,
+        v_a0,
+        v_a1,
         init_bits != 0,
     );
     sc.ctx.vzeroupper(sc.hred_blk);
@@ -212,24 +395,24 @@ pub(super) fn lower_f32_reduce(
     sc.ctx.emit_steps(
         tail_blk,
         &[
-            Load(S::Scalar32, v_a, spec.buf_a, Some(r_i), 0, E::F32, 1),
-            Load(S::Scalar32, v_b, spec.buf_b, Some(r_i), 0, E::F32, 1),
+            Load(S::Scalar32, v_a0, spec.buf_a, Some(r_i), 0, E::F32, 1),
+            Load(S::Scalar32, v_a1, spec.buf_b, Some(r_i), 0, E::F32, 1),
         ],
     );
     let rhs = if spec.op == TwoBufReduceOp::F32L2Sq {
         sc.ctx.emit_steps(
             tail_blk,
-            &[Alu(S::Scalar32, A::FSub, v_a, v_a, Reg(v_b), E::F32)],
+            &[Alu(S::Scalar32, A::FSub, v_a0, v_a0, Reg(v_a1), E::F32)],
         );
-        v_a
+        v_a0
     } else {
-        v_b
+        v_a1
     };
     sc.ctx.emit(
         tail_blk,
         LoweredOp::Fma {
             dst: x_acc,
-            a: v_a,
+            a: v_a0,
             b: rhs,
             c: x_acc,
         },
@@ -250,6 +433,13 @@ pub(super) fn lower_f32_reduce(
             .emit_steps(exit_blk, &[Unary(UnaryKind::Neg, x_acc, x_acc, E::F32)]);
     }
 
+    let final_exit_blk = if sc.v1_hdr <= exit_blk {
+        exit_blk + 4
+    } else {
+        exit_blk
+    };
+    move_tail_blocks_before(&mut sc.ctx, sc.v1_hdr, 4);
+
     finalize_with_guards_opt(
         sc.ctx,
         func,
@@ -257,7 +447,7 @@ pub(super) fn lower_f32_reduce(
         map,
         profile,
         S::VecF32x8,
-        exit_blk,
+        final_exit_blk,
         vec![x_acc],
         Some(&sc.guard_state),
         false,

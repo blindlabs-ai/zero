@@ -136,6 +136,7 @@ impl X86Builder {
         &mut self,
         lf: &LoweredFunction,
         l: u8,
+        pp: u8,
         opc: u8,
         vd: u8,
         vl: u8,
@@ -172,10 +173,14 @@ impl X86Builder {
         if l == 1 {
             self.used_ymm = true;
         }
-        let mut bytes = Vec::with_capacity(10);
         let ix = index.map(|ir| (map_gpr(ir), sc));
-        emit_vex_alu_mem_scaled(&mut bytes, opc, vd, vl, br, ix, disp, l != 0);
-        self.emit_raw_insn(&bytes, wop, sn);
+        if pp == 1 {
+            let mut bytes = Vec::with_capacity(10);
+            emit_vex_alu_mem_scaled(&mut bytes, opc, vd, vl, br, ix, disp, l != 0);
+            self.emit_raw_insn(&bytes, wop, sn);
+        } else {
+            self.emit_vex_mem_rri([1, pp, l, 0], opc, vd, vl, (br, ix, disp), None, wop, sn);
+        }
         Ok(())
     }
 
@@ -200,21 +205,22 @@ impl X86Builder {
             return Ok(());
         }
         if matches!(rhs, MachineOperand::Mem { .. }) {
-            let opc = match (kind, class) {
-                (AluKind::Or, _) => 0xEB,
-                (AluKind::Xor, _) => 0xEF,
-                (AluKind::And, _) => 0xDB,
-                (AluKind::Add, SelectedClass::VecI32x8) => 0xFE,
-                (AluKind::Sub, SelectedClass::VecI32x8) => 0xFA,
-                (AluKind::Add, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xD4,
-                (AluKind::Sub, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => 0xFB,
+            let (pp, opc) = match (kind, class) {
+                (AluKind::Or, _) => (1, 0xEB),
+                (AluKind::Xor, _) => (1, 0xEF),
+                (AluKind::And, _) => (1, 0xDB),
+                (AluKind::Add, SelectedClass::VecI32x8) => (1, 0xFE),
+                (AluKind::Sub, SelectedClass::VecI32x8) => (1, 0xFA),
+                (AluKind::Add, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => (1, 0xD4),
+                (AluKind::Sub, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => (1, 0xFB),
+                (AluKind::FSub, SelectedClass::VecF32x8) if l == 1 => (0, 0x5C),
                 _ => {
                     return Err(mal_bin(format!(
                         "unsupported fused VEX Mem ALU ({kind:?}, {class:?})"
                     )));
                 }
             };
-            return self.emit_vex_alu_mem_op(lf, l, opc, vd, vl, rhs, wop, sn);
+            return self.emit_vex_alu_mem_op(lf, l, pp, opc, vd, vl, rhs, wop, sn);
         }
         if matches!(kind, AluKind::Shl | AluKind::Shr | AluKind::Ushr)
             && let MachineOperand::Imm(sh) = rhs
@@ -529,7 +535,7 @@ impl X86Builder {
         );
         if matches!(rhs, MachineOperand::Mem { .. }) {
             if kind == CmpKind::Eq && class == SelectedClass::VecU8x32 {
-                return self.emit_vex_alu_mem_op(lf, l, 0x74, vd, vl, rhs, wop, sn);
+                return self.emit_vex_alu_mem_op(lf, l, 1, 0x74, vd, vl, rhs, wop, sn);
             }
             return Err(mal_bin(format!(
                 "unsupported fused VEX Mem Cmp ({kind:?}, {class:?})"
@@ -696,6 +702,32 @@ impl X86Builder {
         self.v66(l, 0xD4, vd, vd, sc, &wop, sn);
     }
 
+    /// Emits RIP-relative `vmovdqu ymm/xmm, [rip+disp32]` (`map=1, pp=2, w=0, opc=0x6F`).
+    pub(crate) fn emit_vec_const_load(
+        &mut self,
+        dst: PhysReg,
+        bytes: &[u8],
+        wop: MachineOp,
+        sn: Option<NodeId>,
+    ) -> Result<(), DangerSignal> {
+        if !matches!(bytes.len(), 16 | 32) {
+            return Err(mal_bin("emit_vec_const_load requires 16 or 32 bytes"));
+        }
+        let l = u8::from(bytes.len() == 32);
+        let vd = map_vec(dst, self.max_vecs);
+        self.emit_vex_rip_mem(
+            [1, 2, l, 0],
+            0x6F,
+            vd,
+            0,
+            bytes.len(),
+            bytes.to_vec(),
+            wop,
+            sn,
+        );
+        Ok(())
+    }
+
     pub(super) fn emit_vec_const_mask(
         &mut self,
         kind: AluKind,
@@ -709,11 +741,18 @@ impl X86Builder {
         if !matches!(kind, AluKind::And | AluKind::Or) || !matches!(lanes, 16 | 32) {
             return Err(mal_bin("SimdConstMask requires And/Or and lanes 16|32"));
         }
+        let total = usize::from(lanes);
+        const POPCNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+        if kind == AluKind::Or
+            && lhs != dst
+            && mask[..total].chunks_exact(16).all(|c| c == POPCNT_LUT)
+        {
+            return self.emit_vec_const_load(dst, &mask[..total], wop, sn);
+        }
         let l = if lanes == 16 { 0 } else { 1 };
         let opc = if kind == AluKind::And { 0xDB } else { 0xEB };
         let vd = map_vec(dst, self.max_vecs);
         let vl = map_vec(lhs, self.max_vecs);
-        let total = usize::from(lanes);
         self.emit_vex_rip_mem(
             [1, 1, l, 0],
             opc,
@@ -731,6 +770,9 @@ impl X86Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asm::compile_x86_64_object;
+    use crate::asm::isle::{LoweredBlock, LoweredFunction, LoweredInstr, LoweredOp};
+    use crate::ir::{ArchProfile, BufAccess, BufDecl, ElemTy, Function, Op, RegMap, ValueDomain};
 
     #[test]
     fn vec_i64x4_mem_fold_emits_exact_0xd4_0xfb_vex_bytes() {
@@ -741,5 +783,122 @@ mod tests {
         let mut sub_bytes = Vec::new();
         emit_vex_alu_mem_scaled(&mut sub_bytes, 0xFB, 3, 2, 6, None, 0, true);
         assert_eq!(sub_bytes, vec![0xC5, 0xED, 0xFB, 0x1E]);
+    }
+
+    #[test]
+    fn vec_const_load_vmovdqu_emits_l0_and_l1_and_passes_tcb() {
+        const LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+        for lanes in [16u8, 32u8] {
+            let mut f = Function::new("popcnt_lut_const_load");
+            let r = f.root_region;
+            f.add_buf(BufDecl {
+                id: 0,
+                name: "a".to_owned(),
+                access: BufAccess::ReadOnly,
+                elem_ty: ElemTy::U8,
+                lanes: 0,
+                static_len: None,
+                domain: ValueDomain::top(),
+                pre_init: true,
+                alias_group: 0,
+            });
+            let p_ptr = f.add_param("a", ElemTy::Ptr, ValueDomain::top());
+            f.params[p_ptr].buf = Some(0);
+            let p_mem = f.add_param("mem", ElemTy::MemToken, ValueDomain::top());
+            let idx = f.push_node(r, ElemTy::U64, Op::ConstInt(0));
+            let b0 = f.push_node(
+                r,
+                ElemTy::U8,
+                Op::Load {
+                    buf: 0,
+                    idx,
+                    mem: p_mem,
+                },
+            );
+            let _pop = f.push_node(r, ElemTy::U8, Op::Popcnt(b0));
+            f.set_results(r, vec![]);
+            f.return_tys = Vec::new();
+
+            let mut rm = RegMap {
+                profile: ArchProfile::X86_64Avx2,
+                ..RegMap::default()
+            };
+            rm.buf_regs.insert(0, PhysReg::gpr(7));
+            let (vz, vlut) = (PhysReg::vec(0), PhysReg::vec(1));
+            let mut mask = [0u8; 32];
+            mask[..16].copy_from_slice(&LUT);
+            if lanes == 32 {
+                mask[16..].copy_from_slice(&LUT);
+            }
+            let low = LoweredFunction {
+                name: f.name.clone(),
+                profile: ArchProfile::X86_64Avx2,
+                primary_class: SelectedClass::VecU8x32,
+                reg_map: rm,
+                blocks: vec![LoweredBlock {
+                    id: 0,
+                    region: r,
+                    instrs: vec![
+                        LoweredInstr::from_op(
+                            LoweredOp::Broadcast {
+                                dst: vz,
+                                src: MachineOperand::Imm(0),
+                                elem_ty: ElemTy::U8,
+                                lanes,
+                            },
+                            SelectedClass::VecU8x32,
+                            None,
+                        ),
+                        LoweredInstr::from_op(
+                            LoweredOp::SimdConstMask {
+                                kind: AluKind::Or,
+                                dst: vlut,
+                                lhs: vz,
+                                mask,
+                                lanes,
+                            },
+                            SelectedClass::VecU8x32,
+                            None,
+                        ),
+                        LoweredInstr::from_op(LoweredOp::VZeroUpper, SelectedClass::VecU8x32, None),
+                        LoweredInstr::from_op(
+                            LoweredOp::Ret { vals: vec![] },
+                            SelectedClass::VecU8x32,
+                            None,
+                        ),
+                    ],
+                    align16: false,
+                    is_loop_header: false,
+                }],
+                scalar_param_regs: Vec::new(),
+                scalar_param_tys: Vec::new(),
+                buf_count: 1,
+                buf_elems: vec![ElemTy::U8],
+                buf_lanes: vec![0],
+                buf_block_bytes: vec![1],
+                buf_readonly: vec![true],
+                buf_dyn_len: vec![false],
+                return_tys: Vec::new(),
+                packed_info: None,
+                has_theta: false,
+            };
+            let obj = compile_x86_64_object(&low).expect("compile_x86_64_object");
+            let w = &obj.witness;
+            crate::tcb::check_lowering(&crate::ir::RvsdgModule::single(f), w)
+                .expect("check_lowering must accept vmovdqu [rip+disp32]");
+            let mut off = w.blocks[0].byte_offset;
+            for ins in &w.blocks[0].instrs {
+                if matches!(ins.op, MachineOp::SimdConstMask { .. }) {
+                    break;
+                }
+                off += usize::from(ins.byte_len);
+            }
+            let insn = &w.bytes[w.layout.code_offset + off..w.layout.code_offset + off + 9];
+            assert_eq!(insn[0], 0xC4);
+            assert_eq!(insn[2] & 0x7B, 0x7A);
+            assert_eq!((insn[2] & 0x04) != 0, lanes == 32);
+            assert_eq!(insn[3], 0x6F);
+            assert_eq!(insn[4], 0x0D);
+        }
     }
 }

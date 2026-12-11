@@ -188,6 +188,7 @@ pub fn verify_x86_bundle_bytes(
         .witness
         .layout
         .code_len
+        .saturating_add(compiled.witness.layout.const_pool_len)
         .min(compiled.code_bytes.len());
     let kernel_bytes = &compiled.code_bytes[..kernel_len];
     let report = verify_emitted_kernel_bytes(

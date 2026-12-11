@@ -5,9 +5,7 @@
 use crate::ir::{AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOperand, PhysReg, RegMap};
 use crate::monoid::{TwoBufPostEpilogue, TwoBufReduceOp, TwoBufReduceSpec};
 
-use super::super::consts::{
-    MASK_0F_I64, OPC_VPSADBW, OPC_VPUNPCKHWD, OPC_VPUNPCKLQDQ, POPCNT_LUT_HI, POPCNT_LUT_LO,
-};
+use super::super::consts::{MASK_0F_I64, OPC_VPSADBW, OPC_VPUNPCKHWD};
 use super::super::types::LowerCtx;
 use super::ctx::CtxStep::{Alu, CmpBr, HReduce, Load, Pack, Pshufb, Unary};
 use super::guard_epilogue::{
@@ -22,8 +20,17 @@ use ElemTy as E;
 use MachineOperand::{Imm, Reg};
 use SelectedClass as S;
 
+fn buf_mem_fits_static(func: &Function, buf: u8, disp: i32, width: u64) -> bool {
+    func.bufs.get(usize::from(buf)).is_none_or(|d| {
+        d.static_len.is_none_or(|sl| {
+            (sl as u64).saturating_mul(u64::from(d.elem_ty.bytes())) >= (disp as u64) + width
+        })
+    })
+}
+
 fn emit_xor_load_pair(
     ctx: &mut LowerCtx,
+    func: &Function,
     blk: usize,
     spec: &TwoBufReduceSpec,
     r_i: PhysReg,
@@ -32,18 +39,73 @@ fn emit_xor_load_pair(
     dst: PhysReg,
     tmp: PhysReg,
 ) {
-    let (cls, ety, lanes) = if is_u8 {
-        (S::VecU8x32, E::U8, 32)
+    let (cls, ety, lanes, elem_bytes) = if is_u8 {
+        (S::VecU8x32, E::U8, 32, 1u8)
     } else {
-        (S::VecI64x4, E::U64, 4)
+        (S::VecI64x4, E::U64, 4, 8u8)
     };
-    ctx.emit_steps(
+    let width = u64::from(lanes) * u64::from(elem_bytes);
+    if buf_mem_fits_static(func, spec.buf_b, disp, width) {
+        let mem_b = MachineOperand::Mem {
+            buf: spec.buf_b,
+            index: Some(r_i),
+            disp,
+            elem_bytes,
+        };
+        ctx.emit_steps(
+            blk,
+            &[
+                Load(cls, dst, spec.buf_a, Some(r_i), disp, ety, lanes),
+                Alu(S::VecU8x32, A::Xor, dst, dst, mem_b, E::U8),
+            ],
+        );
+    } else {
+        ctx.emit_steps(
+            blk,
+            &[
+                Load(cls, dst, spec.buf_a, Some(r_i), disp, ety, lanes),
+                Load(cls, tmp, spec.buf_b, Some(r_i), disp, ety, lanes),
+                Alu(S::VecU8x32, A::Xor, dst, dst, Reg(tmp), E::U8),
+            ],
+        );
+    }
+}
+
+const POPCNT_LUT_16: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+/// Loads the 16-byte nibble popcount LUT into `vlut` (replicated to 32B when `lanes == 4`)
+/// via RIP-relative `vmovdqu`, `0x0F` nibble mask into `v0f`, and zeroes `vz`.
+fn emit_popcnt_lut_setup(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    v0f: PhysReg,
+    vlut: PhysReg,
+    vz: PhysReg,
+    lanes: u8,
+) {
+    ctx.bcast_seq(
         blk,
-        &[
-            Load(cls, dst, spec.buf_a, Some(r_i), disp, ety, lanes),
-            Load(cls, tmp, spec.buf_b, Some(r_i), disp, ety, lanes),
-            Alu(S::VecU8x32, A::Xor, dst, dst, Reg(tmp), E::U8),
-        ],
+        S::VecI64x4,
+        E::I64,
+        lanes,
+        &[(v0f, Imm(MASK_0F_I64)), (vz, Imm(0))],
+    );
+    let mask_lanes = lanes * 8;
+    let mut mask = [0u8; 32];
+    mask[..16].copy_from_slice(&POPCNT_LUT_16);
+    if mask_lanes == 32 {
+        mask[16..].copy_from_slice(&POPCNT_LUT_16);
+    }
+    ctx.emit(
+        blk,
+        LoweredOp::SimdConstMask {
+            kind: A::Or,
+            dst: vlut,
+            lhs: vz,
+            mask,
+            lanes: mask_lanes,
+        },
+        S::VecU8x32,
     );
 }
 
@@ -174,42 +236,15 @@ pub(super) fn lower_xor_popcnt(
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
     );
-    let (vx0, vx1, vtmp, vt1, vt2) = (
-        ctx.alloc_vec()?,
+    let (vx0, vtmp, vt1, vt2) = (
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
     );
+    let vacc_b = ctx.alloc_vec()?;
 
-    let lut_setup = |ctx: &mut LowerCtx, blk: usize, lanes: u8, l: u8| {
-        ctx.bcast_seq(
-            blk,
-            S::VecI64x4,
-            E::I64,
-            lanes,
-            &[
-                (v0f, Imm(MASK_0F_I64)),
-                (vz, Imm(0)),
-                (vlut, Imm(POPCNT_LUT_LO)),
-                (vtmp, Imm(POPCNT_LUT_HI)),
-            ],
-        );
-        ctx.emit_steps(
-            blk,
-            &[Pack(
-                S::VecI64x4,
-                OPC_VPUNPCKLQDQ,
-                l,
-                vlut,
-                vlut,
-                vtmp,
-                E::U64,
-                E::U64,
-            )],
-        );
-    };
-    let nibble_lut = |ctx: &mut LowerCtx, blk: usize, l: u8, vx: PhysReg| {
+    let nibble_lut = |ctx: &mut LowerCtx, blk: usize, l: u8, vx: PhysReg, dst: PhysReg| {
         ctx.emit_steps(
             blk,
             &[
@@ -218,13 +253,12 @@ pub(super) fn lower_xor_popcnt(
                 Alu(S::VecU8x32, A::And, vt2, vt2, Reg(v0f), E::U8),
                 Pshufb(S::VecU8x32, l, vt1, vlut, vt1),
                 Pshufb(S::VecU8x32, l, vt2, vlut, vt2),
-                Alu(S::VecU8x32, A::Add, vt1, vt1, Reg(vt2), E::U8),
+                Alu(S::VecU8x32, A::Add, dst, vt1, Reg(vt2), E::U8),
             ],
         );
     };
 
-    lut_setup(&mut ctx, vec_pre_blk, 4, 1);
-    ctx.alu(vec_pre_blk, S::VecU8x32, A::Xor, vz, vz, Reg(vz), E::U8);
+    emit_popcnt_lut_setup(&mut ctx, vec_pre_blk, v0f, vlut, vz, 4);
     ctx.bcast(vec_pre_blk, S::VecI64x4, vacc, Imm(0), E::I64, 4);
     if is_u8 {
         ctx.emit_steps(
@@ -238,19 +272,32 @@ pub(super) fn lower_xor_popcnt(
     }
 
     for k in 0..4i32 {
-        emit_xor_load_pair(&mut ctx, vec_main_blk, spec, r_i, k * 32, is_u8, vx0, vtmp);
-        nibble_lut(&mut ctx, vec_main_blk, 1, vx0);
-        ctx.emit_steps(
+        emit_xor_load_pair(
+            &mut ctx,
+            func,
             vec_main_blk,
-            &[
-                Pack(S::VecI64x4, OPC_VPSADBW, 1, vt1, vt1, vz, E::U8, E::U64),
-                Alu(S::VecI64x4, A::Add, vacc, vacc, Reg(vt1), E::U64),
-            ],
+            spec,
+            r_i,
+            k * 32,
+            is_u8,
+            vx0,
+            vtmp,
         );
+        if k == 0 {
+            nibble_lut(&mut ctx, vec_main_blk, 1, vx0, vacc_b);
+        } else {
+            nibble_lut(&mut ctx, vec_main_blk, 1, vx0, vt1);
+            ctx.emit_steps(
+                vec_main_blk,
+                &[Alu(S::VecU8x32, A::Add, vacc_b, vacc_b, Reg(vt1), E::U8)],
+            );
+        }
     }
     ctx.emit_steps(
         vec_main_blk,
         &[
+            Pack(S::VecI64x4, OPC_VPSADBW, 1, vt1, vacc_b, vz, E::U8, E::U64),
+            Alu(S::VecI64x4, A::Add, vacc, vacc, Reg(vt1), E::U64),
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(big_step), E::U64),
             CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), vec_main_blk),
         ],
@@ -272,8 +319,8 @@ pub(super) fn lower_xor_popcnt(
                 ),
             ],
         );
-        emit_xor_load_pair(&mut ctx, v1_blk, spec, r_i, 0, is_u8, vx0, vtmp);
-        nibble_lut(&mut ctx, v1_blk, 1, vx0);
+        emit_xor_load_pair(&mut ctx, func, v1_blk, spec, r_i, 0, is_u8, vx0, vtmp);
+        nibble_lut(&mut ctx, v1_blk, 1, vx0, vt1);
         ctx.emit_steps(
             v1_blk,
             &[
@@ -311,16 +358,32 @@ pub(super) fn lower_xor_popcnt(
                 CmpBr(CmpKind::Ult, r_t0, Imm(16), xmm_next),
             ],
         );
-        lut_setup(&mut ctx, xmm16_blk, 2, 0);
-        ctx.emit_steps(
-            xmm16_blk,
-            &[
-                Load(S::VecU8x32, vx0, spec.buf_a, Some(r_i), 0, E::U8, 16),
-                Load(S::VecU8x32, vx1, spec.buf_b, Some(r_i), 0, E::U8, 16),
-                Alu(S::VecU8x32, A::Xor, vx0, vx0, Reg(vx1), E::U8),
-            ],
-        );
-        nibble_lut(&mut ctx, xmm16_blk, 0, vx0);
+        emit_popcnt_lut_setup(&mut ctx, xmm16_blk, v0f, vlut, vz, 2);
+        if buf_mem_fits_static(func, spec.buf_b, 0, 16) {
+            let mem_b = MachineOperand::Mem {
+                buf: spec.buf_b,
+                index: Some(r_i),
+                disp: 0,
+                elem_bytes: 1,
+            };
+            ctx.emit_steps(
+                xmm16_blk,
+                &[
+                    Load(S::VecU8x32, vx0, spec.buf_a, Some(r_i), 0, E::U8, 16),
+                    Alu(S::VecU8x32, A::Xor, vx0, vx0, mem_b, E::U8),
+                ],
+            );
+        } else {
+            ctx.emit_steps(
+                xmm16_blk,
+                &[
+                    Load(S::VecU8x32, vx0, spec.buf_a, Some(r_i), 0, E::U8, 16),
+                    Load(S::VecU8x32, vtmp, spec.buf_b, Some(r_i), 0, E::U8, 16),
+                    Alu(S::VecU8x32, A::Xor, vx0, vx0, Reg(vtmp), E::U8),
+                ],
+            );
+        }
+        nibble_lut(&mut ctx, xmm16_blk, 0, vx0, vt1);
         ctx.emit_steps(
             xmm16_blk,
             &[

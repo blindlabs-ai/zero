@@ -779,6 +779,17 @@ pub fn dot_u8_k(a: &[u8], b: &[u8]) -> i32 {
     for i in 0..n { acc = acc.wrapping_add((a[i] as i32) * (b[i] as i32)); }
     acc
 }
+pub fn cos_u8_k(a: &[u8], b: &[u8]) -> (i32, i32, i32) {
+    let n = a.len().min(b.len());
+    let (mut d, mut n1, mut n2) = (0i32, 0i32, 0i32);
+    for i in 0..n {
+        let (x, y) = (a[i] as i32, b[i] as i32);
+        d = d.wrapping_add(x * y);
+        n1 = n1.wrapping_add(x * x);
+        n2 = n2.wrapping_add(y * y);
+    }
+    (d, n1, n2)
+}
 "#,
     );
     let dot_u8_idx = rmod_u8
@@ -786,92 +797,122 @@ pub fn dot_u8_k(a: &[u8], b: &[u8]) -> i32 {
         .iter()
         .position(|f| f.name.ends_with("dot_u8_k"))
         .expect("dot_u8_k");
+    let cos_u8_idx = rmod_u8
+        .functions
+        .iter()
+        .position(|f| f.name.ends_with("cos_u8_k"))
+        .expect("cos_u8_k");
     let dot_u8_f = prep_for_offload(&rmod_u8, dot_u8_idx);
-    let mk_widen_lf = |use_vpmaddwd: bool| LoweredFunction {
-        name: "dot_u8_k".to_owned(),
-        profile: ArchProfile::X86_64Avx2,
-        primary_class: SelectedClass::VecI32x8,
-        reg_map: RegMap::default(),
-        blocks: vec![
-            LoweredBlock {
-                id: 0,
-                region: 0,
-                instrs: vec![
-                    mk_instr(
-                        LoweredOp::LoadExtend {
-                            dst: PhysReg::vec(0),
-                            buf: 0,
-                            idx: None,
-                            disp: 0,
-                            src_ty: ElemTy::U8,
-                            dst_ty: ElemTy::U16,
-                            lanes: 16,
-                        },
-                        SelectedClass::VecI16x16,
-                    ),
-                    mk_instr(
-                        LoweredOp::Alu {
-                            kind: AluKind::Mul,
-                            dst: PhysReg::vec(2),
-                            lhs: PhysReg::vec(0),
-                            rhs: MachineOperand::Reg(PhysReg::vec(1)),
-                            elem_ty: ElemTy::I32,
-                        },
-                        if use_vpmaddwd {
-                            SelectedClass::VecI16x16
-                        } else {
-                            SelectedClass::VecI32x8
-                        },
-                    ),
-                ],
-                align16: false,
-                is_loop_header: false,
+    let cos_u8_f = prep_for_offload(&rmod_u8, cos_u8_idx);
+    let mk_widen_lf = |use_vpmaddwd: bool, tree_hreduce: bool| {
+        let mut epi_instrs = vec![mk_instr(
+            LoweredOp::SimdHReduceSum {
+                dst: PhysReg::gpr(0),
+                src: PhysReg::vec(2),
+                tmp: PhysReg::vec(3),
+                tmp2: PhysReg::vec(4),
+                elem_ty: ElemTy::I32,
             },
-            LoweredBlock {
-                id: 1,
-                region: 0,
-                instrs: vec![
-                    mk_instr(
-                        LoweredOp::SimdHReduceSum {
-                            dst: PhysReg::gpr(0),
-                            src: PhysReg::vec(2),
-                            tmp: PhysReg::vec(3),
-                            tmp2: PhysReg::vec(4),
-                            elem_ty: ElemTy::I32,
-                        },
-                        SelectedClass::VecI32x8,
-                    ),
-                    mk_instr(LoweredOp::VZeroUpper, SelectedClass::Scalar64),
-                ],
-                align16: false,
-                is_loop_header: false,
+            SelectedClass::VecI32x8,
+        )];
+        if tree_hreduce {
+            let mut mask = [0u8; 32];
+            mask[1] = 0xF0;
+            epi_instrs.push(mk_instr(
+                LoweredOp::Shuffle {
+                    dst: PhysReg::vec(2),
+                    lhs: PhysReg::vec(2),
+                    rhs: PhysReg::vec(2),
+                    mask,
+                    lanes: 8,
+                },
+                SelectedClass::VecI32x8,
+            ));
+        }
+        epi_instrs.push(mk_instr(LoweredOp::VZeroUpper, SelectedClass::Scalar64));
+        LoweredFunction {
+            name: "dot_u8_k".to_owned(),
+            profile: ArchProfile::X86_64Avx2,
+            primary_class: SelectedClass::VecI32x8,
+            reg_map: RegMap::default(),
+            blocks: vec![
+                LoweredBlock {
+                    id: 0,
+                    region: 0,
+                    instrs: vec![
+                        mk_instr(
+                            LoweredOp::LoadExtend {
+                                dst: PhysReg::vec(0),
+                                buf: 0,
+                                idx: None,
+                                disp: 0,
+                                src_ty: ElemTy::U8,
+                                dst_ty: ElemTy::U16,
+                                lanes: 16,
+                            },
+                            SelectedClass::VecI16x16,
+                        ),
+                        mk_instr(
+                            LoweredOp::Alu {
+                                kind: AluKind::Mul,
+                                dst: PhysReg::vec(2),
+                                lhs: PhysReg::vec(0),
+                                rhs: MachineOperand::Reg(PhysReg::vec(1)),
+                                elem_ty: ElemTy::I32,
+                            },
+                            if use_vpmaddwd {
+                                SelectedClass::VecI16x16
+                            } else {
+                                SelectedClass::VecI32x8
+                            },
+                        ),
+                    ],
+                    align16: false,
+                    is_loop_header: false,
+                },
+                LoweredBlock {
+                    id: 1,
+                    region: 0,
+                    instrs: epi_instrs,
+                    align16: false,
+                    is_loop_header: false,
+                },
+            ],
+            scalar_param_regs: Vec::new(),
+            scalar_param_tys: Vec::new(),
+            buf_count: 2,
+            buf_elems: vec![ElemTy::U8, ElemTy::U8],
+            buf_lanes: vec![16, 16],
+            buf_block_bytes: vec![16, 16],
+            buf_readonly: vec![true, true],
+            buf_dyn_len: vec![true, true],
+            return_tys: if tree_hreduce {
+                vec![ElemTy::I32; 3]
+            } else {
+                vec![ElemTy::I32]
             },
-        ],
-        scalar_param_regs: Vec::new(),
-        scalar_param_tys: Vec::new(),
-        buf_count: 2,
-        buf_elems: vec![ElemTy::U8, ElemTy::U8],
-        buf_lanes: vec![16, 16],
-        buf_block_bytes: vec![16, 16],
-        buf_readonly: vec![true, true],
-        buf_dyn_len: vec![true, true],
-        return_tys: vec![ElemTy::I32],
-        packed_info: Some(PackedSimdInfo {
-            class: SelectedClass::VecI32x8,
-            lanes: 16,
-            block_bytes: 16,
-            is_counted_loop: false,
-        }),
-        has_theta: true,
+            packed_info: Some(PackedSimdInfo {
+                class: SelectedClass::VecI32x8,
+                lanes: 16,
+                block_bytes: 16,
+                is_counted_loop: false,
+            }),
+            has_theta: true,
+        }
     };
-    let c_vpmulld = compute_hybrid_cutoff_elems(&dot_u8_f, &mk_widen_lf(false), true);
-    let c_vpmaddwd = compute_hybrid_cutoff_elems(&dot_u8_f, &mk_widen_lf(true), true);
+    let c_vpmulld = compute_hybrid_cutoff_elems(&cos_u8_f, &mk_widen_lf(false, true), true);
+    let c_vpmaddwd = compute_hybrid_cutoff_elems(&cos_u8_f, &mk_widen_lf(true, true), true);
     assert!(
         c_vpmaddwd < c_vpmulld && (33..=64).contains(&c_vpmaddwd),
-        "vpmaddwd (0.5 cyc/op) must give strictly lower cutoff than vpmulld (2.0 cyc/op): vpmaddwd={c_vpmaddwd} vs vpmulld={c_vpmulld}"
+        "vpmaddwd (0.5 cyc/op) must give strictly lower cutoff than vpmulld (2.0 cyc/op) on multi-ret tree-hreduce cosine shape: vpmaddwd={c_vpmaddwd} vs vpmulld={c_vpmulld}"
     );
     assert_eq!(
-        compute_hybrid_cutoff_elems(&dot_u8_f, &mk_widen_lf(true), false),
+        compute_hybrid_cutoff_elems(&dot_u8_f, &mk_widen_lf(true, false), true),
+        16,
+        "single-ret non-tree widen SQ epilogue drops to floor 1*16"
+    );
+    assert_eq!(
+        compute_hybrid_cutoff_elems(&dot_u8_f, &mk_widen_lf(true, false), false),
         16,
         "vpmaddwd without post-epilogue hits floor 1*16"
     );

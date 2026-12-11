@@ -174,6 +174,38 @@ fn is_pure_zero_trip_guard(
     pred_bounds == spec_bounds
 }
 
+fn unwrap_non_narrowing_int_casts(func: &Function, nid: NodeId) -> NodeId {
+    let target_ty = func.nodes[nid].ty;
+    if !target_ty.is_int() {
+        return nid;
+    }
+    let min_bits = target_ty.bits();
+    let mut cur = nid;
+    for _ in 0..16 {
+        match func.nodes[cur].op {
+            Op::Cast { val, to, .. }
+                if to.is_int()
+                    && to.bits() >= min_bits
+                    && func.nodes[val].ty.is_int()
+                    && func.nodes[val].ty.bits() >= min_bits =>
+            {
+                cur = val;
+            }
+            Op::Broadcast { val, lanes: 1 }
+                if func.nodes[val].ty.is_int() && func.nodes[val].ty.bits() >= min_bits =>
+            {
+                cur = val;
+            }
+            _ => break,
+        }
+    }
+    if func.nodes[cur].ty == target_ty {
+        cur
+    } else {
+        nid
+    }
+}
+
 fn region_has_effect(
     func: &Function,
     reg_id: crate::ir::RegionId,
@@ -202,12 +234,26 @@ pub(super) fn emit_twobuf_entry_guards(
     ) && spec.epilogue == TwoBufPostEpilogue::IdentityI32
         && spec.out_buf.is_none()
         && spec.acc_slots.len() == 1;
+    let is_xor_popcnt_id = matches!(
+        spec.op,
+        TwoBufReduceOp::XorPopcntU8 | TwoBufReduceOp::XorPopcntU64
+    ) && spec.epilogue == TwoBufPostEpilogue::IdentityU64
+        && spec.out_buf.is_none()
+        && spec.acc_slots.len() == 1;
+    let post_gammas_ok = spec.loc.post_exit_gammas.is_empty()
+        || (is_cos3
+            && spec
+                .loc
+                .post_exit_gammas
+                .iter()
+                .all(|&g| crate::monoid::is_safe_gamma(func, g, false)));
     let elide_eligible = (spec.op.is_fp_assoc()
         || spec.epilogue == TwoBufPostEpilogue::NegI32
         || is_cos3
-        || is_direct_i32_id)
+        || is_direct_i32_id
+        || is_xor_popcnt_id)
         && spec.loc.outer_gamma_chain.len() == 1
-        && spec.loc.post_exit_gammas.is_empty()
+        && post_gammas_ok
         && (spec.out_buf.is_none() || is_cos3)
         && !spec.acc_slots.is_empty();
     if elide_eligible
@@ -231,7 +277,7 @@ pub(super) fn emit_twobuf_entry_guards(
         let all_slots_match = spec.acc_slots.iter().all(|&acc_slot| {
             let Some(out_idx) = func.regions[cont_reg_id].results.iter().position(|&r| {
                 matches!(
-                    func.nodes[r].op,
+                    func.nodes[unwrap_non_narrowing_int_casts(func, r)].op,
                     Op::Project { owner, index }
                         if owner == spec.loc.theta_node && index == acc_slot
                 )
@@ -271,11 +317,13 @@ pub(super) fn emit_twobuf_entry_guards(
             root_non_mem.len() == 1
                 && func.return_tys.contains(&E::I32)
                 && matches!(
-                    func.nodes[root_non_mem[0]].op,
-                    Op::Project { owner, index } if owner == gamma_id && matches!(
-                        func.regions[cont_reg_id].results.get(index).map(|&n| &func.nodes[n].op),
-                        Some(Op::Project { owner: th, index: s }) if *th == spec.loc.theta_node && *s == slot0
-                    )
+                    func.nodes[unwrap_non_narrowing_int_casts(func, root_non_mem[0])].op,
+                    Op::Project { owner, index } if owner == gamma_id && func.regions[cont_reg_id].results.get(index).is_some_and(|&r| {
+                        matches!(
+                            func.nodes[unwrap_non_narrowing_int_casts(func, r)].op,
+                            Op::Project { owner: th, index: s } if th == spec.loc.theta_node && s == slot0
+                        )
+                    })
                 )
         } else {
             true
@@ -377,7 +425,12 @@ pub(super) fn init_twobuf_vec_scaffold_ex(
         r_accs.push(acc);
     }
     guard_state.release_pre_cache(&mut ctx, &keep);
-    ctx.release_scalar_params_except(&live_scalar_param_gprs(func, &spec.loc, map));
+    let live_params = live_scalar_param_gprs(func, &spec.loc, map);
+    ctx.release_scalar_params_except(&live_params);
+    let mut buf_len_keep = keep;
+    buf_len_keep.extend_from_slice(&live_params);
+    buf_len_keep.extend_from_slice(&guard_state.fail_cache_gprs);
+    ctx.release_dead_buf_len_gprs(func, map, &buf_len_keep);
 
     let (r_i, r_vec_end) = (ctx.alloc_gpr()?, ctx.alloc_gpr()?);
     if spec.iv.signed_cmp {
@@ -766,13 +819,10 @@ fn emit_cosine3_u8_hreduce(
     blk: usize,
     accs: [PhysReg; 3],
     v_tmp: [PhysReg; 3],
-    r_accs: [PhysReg; 3],
-    r_tmps: [PhysReg; 2],
-) {
+    r_dot: PhysReg,
+) -> (PhysReg, PhysReg) {
     let [v_dot, v_n1, v_n2] = accs;
     let [t0, t1, t2] = v_tmp;
-    let [r_dot, r_n1, r_n2] = r_accs;
-    let [r_t0, r_t1] = r_tmps;
 
     emit_vec_shuf(ctx, blk, S::VecI32x8, 0xF0, 1, t0, v_dot);
     emit_vec_shuf(ctx, blk, S::VecI32x8, 0xF0, 1, t1, v_n1);
@@ -812,42 +862,19 @@ fn emit_cosine3_u8_hreduce(
     );
     emit_vec_shuf(ctx, blk, S::VecI32x8, 0xE0, 0xAA, t2, v_dot);
     emit_vec_shuf(ctx, blk, S::VecI32x8, 0xF0, 1, t1, v_dot);
-    for (dst_gpr, src_vec) in [(r_t0, v_dot), (r_t1, t1)] {
-        ctx.emit(
-            blk,
-            LoweredOp::Cast {
-                dst: dst_gpr,
-                src: src_vec,
-                from: E::I32,
-                to: E::I32,
-                signed: false,
-            },
-            S::Scalar32,
-        );
-    }
-    ctx.emit_steps(
-        blk,
-        &[
-            Alu(S::Scalar32, A::Add, r_dot, r_dot, Reg(r_t0), E::I32),
-            Alu(S::Scalar32, A::Add, r_n1, r_n1, Reg(r_t1), E::I32),
-        ],
-    );
     ctx.emit(
         blk,
         LoweredOp::Cast {
-            dst: r_t0,
-            src: t2,
+            dst: r_dot,
+            src: v_dot,
             from: E::I32,
             to: E::I32,
             signed: false,
         },
         S::Scalar32,
     );
-    ctx.emit_steps(
-        blk,
-        &[Alu(S::Scalar32, A::Add, r_n2, r_n2, Reg(r_t0), E::I32)],
-    );
     ctx.vzeroupper(blk);
+    (t1, t2)
 }
 
 fn lower_cosine3_u8_i32(
@@ -860,12 +887,13 @@ fn lower_cosine3_u8_i32(
         return None;
     }
     let (s_dot, s_n1, s_n2) = (spec.acc_slots[0], spec.acc_slots[1], spec.acc_slots[2]);
-    let (mut sc, r_accs) =
-        init_twobuf_vec_scaffold_ex(func, map, spec, 16, &[s_dot, s_n1, s_n2], true)?;
-    let [r_dot, r_n1, r_n2] = r_accs.as_slice() else {
-        return None;
-    };
-    let (r_dot, r_n1, r_n2) = (*r_dot, *r_n1, *r_n2);
+    for slot in [s_dot, s_n1, s_n2] {
+        let init_nid = eval_init_acc_opt(func, spec, slot)?;
+        if const_eval_i64(func, init_nid) != Some(0) {
+            return None;
+        }
+    }
+    let (mut sc, _) = init_twobuf_vec_scaffold_ex(func, map, spec, 16, &[], true)?;
 
     let (v_dot0, v_dot1, v_n1_0, v_n1_1, v_n2_0, v_n2_1) = (
         sc.ctx.alloc_vec()?,
@@ -920,15 +948,44 @@ fn lower_cosine3_u8_i32(
     );
 
     let (r_i, r_lim, tail_blk, exit_blk) = (sc.r_i, sc.r_lim, sc.tail_blk, sc.exit_blk);
-    let (r_t0, r_t1) = (sc.ctx.alloc_gpr()?, sc.ctx.alloc_gpr()?);
-    emit_cosine3_u8_hreduce(
+    let r_dot = sc.ctx.alloc_gpr()?;
+    let (v_n1_s, v_n2_s) = emit_cosine3_u8_hreduce(
         &mut sc.ctx,
         sc.hred_blk,
         [v_dot0, v_n1_0, v_n2_0],
         v_tmp,
-        [r_dot, r_n1, r_n2],
-        [r_t0, r_t1],
+        r_dot,
     );
+
+    for &(old_tgt, required) in &[(sc.tail_hdr_blk, true), (exit_blk, false)] {
+        if !required && !spec.iv.signed_cmp {
+            continue;
+        }
+        let idxs: Vec<usize> = sc.ctx.blocks[sc.pre_blk]
+            .instrs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ins)| match ins.op {
+                LoweredOp::CmpBranch { target_block, .. } if target_block == old_tgt => Some(idx),
+                _ => None,
+            })
+            .collect();
+        if idxs.is_empty() {
+            if required {
+                return None;
+            }
+            continue;
+        }
+        let zero_blk = sc.ctx.new_block(func.root_region, false, false);
+        for idx in idxs {
+            if !sc.ctx.patch_branch_target(sc.pre_blk, idx, zero_blk) {
+                return None;
+            }
+        }
+        emit_zero_cos3_accs(&mut sc.ctx, zero_blk, r_dot, v_n1_s, v_n2_s, old_tgt);
+    }
+
+    let (r_t0, r_t1) = (sc.ctx.alloc_gpr()?, sc.ctx.alloc_gpr()?);
     sc.ctx.emit_steps(
         tail_blk,
         &[
@@ -937,10 +994,30 @@ fn lower_cosine3_u8_i32(
             Alu(S::Scalar32, A::Mul, r_t0, r_t0, Reg(r_t1), E::I32),
             Alu(S::Scalar32, A::Add, r_dot, r_dot, Reg(r_t0), E::I32),
             Alu(S::Scalar32, A::Mul, r_t1, r_t1, Reg(r_t1), E::I32),
-            Alu(S::Scalar32, A::Add, r_n2, r_n2, Reg(r_t1), E::I32),
+        ],
+    );
+    sc.ctx.mov_op(tail_blk, S::Scalar32, r_t0, Reg(v_n2_s));
+    sc.ctx.emit_steps(
+        tail_blk,
+        &[Alu(S::Scalar32, A::Add, r_t0, r_t0, Reg(r_t1), E::I32)],
+    );
+    sc.ctx.mov_op(tail_blk, S::Scalar32, v_n2_s, Reg(r_t0));
+    sc.ctx.emit_steps(
+        tail_blk,
+        &[
             Load(S::Scalar64, r_t0, spec.buf_a, Some(r_i), 0, E::U8, 1),
             Alu(S::Scalar32, A::Mul, r_t0, r_t0, Reg(r_t0), E::I32),
-            Alu(S::Scalar32, A::Add, r_n1, r_n1, Reg(r_t0), E::I32),
+        ],
+    );
+    sc.ctx.mov_op(tail_blk, S::Scalar32, r_t1, Reg(v_n1_s));
+    sc.ctx.emit_steps(
+        tail_blk,
+        &[Alu(S::Scalar32, A::Add, r_t1, r_t1, Reg(r_t0), E::I32)],
+    );
+    sc.ctx.mov_op(tail_blk, S::Scalar32, v_n1_s, Reg(r_t1));
+    sc.ctx.emit_steps(
+        tail_blk,
+        &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(1), E::U64),
             CmpBr(CmpKind::Ult, r_i, Reg(r_lim), tail_blk),
         ],
@@ -949,6 +1026,21 @@ fn lower_cosine3_u8_i32(
     sc.ctx.free_gpr(r_t1);
     sc.ctx.free_gpr(r_i);
     sc.ctx.free_gpr(r_lim);
+
+    let (r_n1, r_n2) = (sc.ctx.alloc_gpr()?, sc.ctx.alloc_gpr()?);
+    for (dst_gpr, src_vec) in [(r_n1, v_n1_s), (r_n2, v_n2_s)] {
+        sc.ctx.emit(
+            exit_blk,
+            LoweredOp::Cast {
+                dst: dst_gpr,
+                src: src_vec,
+                from: E::I32,
+                to: E::I32,
+                signed: false,
+            },
+            S::Scalar32,
+        );
+    }
 
     let rets = if let Some(ob) = spec.out_buf {
         sc.ctx.emit_steps(
@@ -961,6 +1053,9 @@ fn lower_cosine3_u8_i32(
         );
         Vec::new()
     } else {
+        // Keep explicit 32->64 zero-extend cut-points on `r_dot` and `r_n1`:
+        // Z3 TV uses their `((_ zero_extend 32) ((_ extract 31 0) r))` barriers
+        // before `shl 32` / `or` to close `cos_pack` well under timeout.
         let zx_dot = LoweredOp::Cast {
             dst: r_dot,
             src: r_dot,
@@ -1007,4 +1102,18 @@ fn lower_cosine3_u8_i32(
         Some(&sc.guard_state),
         false,
     )
+}
+
+fn emit_zero_cos3_accs(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    r_dot: PhysReg,
+    v_n1_s: PhysReg,
+    v_n2_s: PhysReg,
+    next_blk: usize,
+) {
+    ctx.mov_imm(blk, r_dot, 0);
+    ctx.mov_op(blk, S::Scalar32, v_n1_s, Imm(0));
+    ctx.mov_op(blk, S::Scalar32, v_n2_s, Imm(0));
+    ctx.jmp(blk, next_blk);
 }

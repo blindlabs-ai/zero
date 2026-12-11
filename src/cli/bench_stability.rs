@@ -1,22 +1,15 @@
-//! Benchmark isolation, interleaved paired A/B scheduling, and Allan Variance stability helpers.
-//!
-//! Grounds timing hygiene in exact signal-processing stability (`allan_variance_f64`) and
-//! topology-aware non-Core-0 physical core selection (`pick_isolated_bench_core`) with zero
-//! changes to the TCB (`+0` TCB LOC).
-
+//! Benchmark isolation, interleaved paired A/B scheduling, and Allan/Hadamard stability helpers.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
+use std::process::Command;
+use std::{fmt, fs};
+type Se = StabilityError;
 
-/// Default relative Allan deviation ceiling (`2.5%`) for a `Stable` epoch series.
 pub const DEFAULT_ALLAN_REL_MAX: f64 = 0.025;
-
-/// Default relative IQR ceiling (`5.0%`) for a `Stable` epoch series.
 pub const DEFAULT_IQR_REL_MAX: f64 = 0.05;
 
-/// Selected isolated physical CPU core and its idle SMT sibling (if present).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IsolatedCoreChoice {
     pub core: usize,
@@ -24,7 +17,6 @@ pub struct IsolatedCoreChoice {
     pub physical_core_count: usize,
 }
 
-/// Fail-closed stability classification of an epoch timing series.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EpochStability {
     Stable,
@@ -33,7 +25,6 @@ pub enum EpochStability {
 }
 
 impl EpochStability {
-    /// Stable lowercase tag for JSON and Markdown reports.
     #[must_use]
     pub const fn as_tag(self) -> &'static str {
         match self {
@@ -44,7 +35,6 @@ impl EpochStability {
     }
 }
 
-/// Full stability summary over a sequence of epoch means.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EpochStabilityReport {
     pub sample_count: usize,
@@ -56,43 +46,75 @@ pub struct EpochStabilityReport {
     pub stability: EpochStability,
 }
 
-/// Balanced paired-comparison slot in an interleaved A/B round.
+/// Fail-closed error for paired stability and static uOps checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StabilityError {
+    EmptyInput,
+    InsufficientSamples(usize),
+    LengthMismatch(usize, usize),
+    InvalidSample(usize),
+    InvalidThreshold,
+    EmptyDisassembly,
+    SymbolNotFound(String),
+    DisasmExec(String),
+}
+impl fmt::Display for StabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for StabilityError {}
+
+/// Dual-ruler paired stability summary keeping raw Allan alongside ratio metrics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairedStabilityReport {
+    pub sample_count: usize,
+    pub allan_rel_dev: f64,
+    pub raw_stability: EpochStability,
+    pub ratio_median: f64,
+    pub ratio_iqr_rel: f64,
+    pub ratio_allan_rel_dev: f64,
+    pub ratio_robust_rel_dev: f64,
+    pub stability: EpochStability,
+}
+
+/// Deterministic 0.0000-variance static x86-64 disassembly summary for one symbol.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticUopsSummary {
+    pub symbol: String,
+    pub insn_count: usize,
+    pub push_count: usize,
+    pub pop_count: usize,
+    pub vzeroupper_count: usize,
+    pub got_indirect_count: usize,
+    pub byte_len: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerSlot {
     A,
     B,
 }
 
-/// Parses a Linux sysfs CPU list (`"11,23"`, `"0-3,8"`, `"16"`) into sorted unique CPU IDs.
 fn parse_cpu_list(text: &str) -> Result<Vec<usize>, String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("empty cpu sibling list".to_string());
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("empty cpu list".into());
     }
+    let p = |s: &str| s.trim().parse::<usize>().map_err(|_| "bad cpu".to_string());
     let mut cpus = Vec::new();
-    for part in trimmed.split(',') {
-        let tok = part.trim();
+    for tok in t.split(',').map(str::trim) {
         if tok.is_empty() {
-            return Err(format!("malformed cpu list token in '{trimmed}'"));
+            return Err("empty cpu token".into());
         }
-        if let Some((lo_s, hi_s)) = tok.split_once('-') {
-            let lo: usize = lo_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid cpu range start '{lo_s}'"))?;
-            let hi: usize = hi_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid cpu range end '{hi_s}'"))?;
+        if let Some((a, b)) = tok.split_once('-') {
+            let (lo, hi) = (p(a)?, p(b)?);
             if lo > hi {
-                return Err(format!("inverted cpu range '{tok}'"));
+                return Err("inverted cpu range".into());
             }
-            for cpu in lo..=hi {
-                cpus.push(cpu);
-            }
+            cpus.extend(lo..=hi);
         } else {
-            let cpu: usize = tok.parse().map_err(|_| format!("invalid cpu id '{tok}'"))?;
-            cpus.push(cpu);
+            cpus.push(p(tok)?);
         }
     }
     cpus.sort_unstable();
@@ -101,85 +123,62 @@ fn parse_cpu_list(text: &str) -> Result<Vec<usize>, String> {
 }
 
 /// Selects the highest-numbered physical core `!= 0` from sysfs `thread_siblings_list` lines.
-///
-/// Each entry describes one logical CPU's sibling group (e.g. `"0,12"`, `"11,23"`).
-/// Returns the primary (lowest-ID) thread of the highest non-Core-0 physical group together
-/// with its first SMT sibling so callers can pin benchmarks to `core` while keeping
-/// `smt_sibling` idle.
-pub fn parse_highest_physical_core(
-    siblings_entries: &[&str],
-) -> Result<IsolatedCoreChoice, String> {
+pub fn parse_highest_physical_core(siblings: &[&str]) -> Result<IsolatedCoreChoice, String> {
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for entry in siblings_entries {
-        if entry.trim().is_empty() {
-            continue;
-        }
+    for entry in siblings.iter().filter(|e| !e.trim().is_empty()) {
         let cpus = parse_cpu_list(entry)?;
-        let primary = cpus[0];
-        groups.entry(primary).or_insert(cpus);
+        groups.entry(cpus[0]).or_insert(cpus);
     }
-    if groups.is_empty() {
-        return Err("no cpu topology entries found".to_string());
-    }
-    let physical_core_count = groups.len();
     let (&core, threads) = groups
         .iter()
-        .rfind(|&(&primary, _)| primary != 0)
-        .ok_or_else(|| "no non-Core-0 physical core available in topology".to_string())?;
-    let smt_sibling = threads.iter().copied().find(|&id| id != core);
+        .rfind(|&(&p, _)| p != 0)
+        .ok_or_else(|| "no non-Core-0 physical core".to_string())?;
     Ok(IsolatedCoreChoice {
         core,
-        smt_sibling,
-        physical_core_count,
+        smt_sibling: threads.iter().copied().find(|&id| id != core),
+        physical_core_count: groups.len(),
     })
 }
 
-/// Reads Linux `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list` and selects
-/// the highest-numbered online non-Core-0 physical core.
+/// Reads Linux sysfs and selects the highest-numbered online non-Core-0 physical core.
 pub fn pick_isolated_bench_core() -> Result<IsolatedCoreChoice, String> {
     pick_isolated_bench_core_from_sysfs(Path::new("/sys/devices/system/cpu"))
 }
 
 /// Sysfs-parameterized helper for `pick_isolated_bench_core`.
 pub fn pick_isolated_bench_core_from_sysfs(cpu_root: &Path) -> Result<IsolatedCoreChoice, String> {
-    let dir = fs::read_dir(cpu_root)
-        .map_err(|e| format!("failed to read {}: {e}", cpu_root.display()))?;
     let mut entries = Vec::new();
-    for item in dir {
-        let Ok(entry) = item else { continue };
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+    for e in fs::read_dir(cpu_root)
+        .map_err(|err| err.to_string())?
+        .flatten()
+    {
+        let n = e.file_name();
+        let Some(suf) = n.to_str().and_then(|s| s.strip_prefix("cpu")) else {
             continue;
         };
-        let Some(suffix) = name_str.strip_prefix("cpu") else {
-            continue;
-        };
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        if suf.is_empty() || !suf.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let cpu_dir = entry.path();
-        let online_path = cpu_dir.join("online");
-        if online_path.exists()
-            && let Ok(online_txt) = fs::read_to_string(&online_path)
-            && online_txt.trim() == "0"
-        {
+        let d = e.path();
+        if fs::read_to_string(d.join("online")).is_ok_and(|s| s.trim() == "0") {
             continue;
         }
-        let sib_path = cpu_dir.join("topology").join("thread_siblings_list");
-        if let Ok(sib_txt) = fs::read_to_string(&sib_path) {
-            entries.push(sib_txt);
+        if let Ok(sib) = fs::read_to_string(d.join("topology/thread_siblings_list")) {
+            entries.push(sib);
         }
     }
     let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
     parse_highest_physical_core(&refs)
 }
 
-fn validate_positive_samples(epoch_means: &[f64]) -> Result<(), String> {
-    for (idx, &val) in epoch_means.iter().enumerate() {
-        if !val.is_finite() || val <= 0.0 {
-            return Err(format!(
-                "invalid epoch mean at index {idx}: {val} (must be finite and > 0)"
-            ));
+fn bad_thr(t: f64) -> bool {
+    !t.is_finite() || t <= 0.0
+}
+
+fn validate_samples(xs: &[f64]) -> Result<(), StabilityError> {
+    for (i, &v) in xs.iter().enumerate() {
+        if bad_thr(v) {
+            return Err(Se::InvalidSample(i));
         }
     }
     Ok(())
@@ -192,140 +191,315 @@ fn linear_quantile(sorted: &[f64], q: f64) -> f64 {
     }
     let pos = q * ((n - 1) as f64);
     let lo = pos.floor() as usize;
-    let hi = if lo + 1 < n { lo + 1 } else { n - 1 };
-    let frac = pos - (lo as f64);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    let hi = (lo + 1).min(n - 1);
+    sorted[lo] + (pos - (lo as f64)) * (sorted[hi] - sorted[lo])
 }
 
-/// Computes median and interquartile range `(median, iqr)` over finite positive `epoch_means`.
-pub fn median_and_iqr_f64(epoch_means: &[f64]) -> Result<(f64, f64), String> {
-    if epoch_means.is_empty() {
-        return Err("empty epoch_means slice".to_string());
+fn median_sorted(xs: &mut [f64]) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    linear_quantile(xs, 0.5)
+}
+
+/// Computes `(median, iqr)` over finite positive `epoch_means`.
+pub fn median_and_iqr_f64(xs: &[f64]) -> Result<(f64, f64), String> {
+    if xs.is_empty() {
+        return Err("empty slice".into());
     }
-    validate_positive_samples(epoch_means)?;
-    let mut sorted = epoch_means.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let med = linear_quantile(&sorted, 0.5);
-    let q1 = linear_quantile(&sorted, 0.25);
-    let q3 = linear_quantile(&sorted, 0.75);
-    Ok((med, q3 - q1))
+    validate_samples(xs).map_err(|e| e.to_string())?;
+    let mut s = xs.to_vec();
+    s.sort_by(f64::total_cmp);
+    let q = |p| linear_quantile(&s, p);
+    Ok((q(0.5), q(0.75) - q(0.25)))
 }
 
-/// Computes exact overlapping-step Allan variance over epoch means:
-/// `sigma_A^2 = (1 / (2 * (M - 1))) * sum_{k=0}^{M-2} (y_{k+1} - y_k)^2`.
-///
-/// Rejects fewer than 2 samples and any NaN, Inf, or non-positive (`<= 0.0`) entry.
-pub fn allan_variance_f64(epoch_means: &[f64]) -> Result<f64, String> {
-    validate_positive_samples(epoch_means)?;
-    let m = epoch_means.len();
+/// Computes exact overlapping-step Allan variance over epoch means.
+pub fn allan_variance_f64(xs: &[f64]) -> Result<f64, String> {
+    validate_samples(xs).map_err(|e| e.to_string())?;
+    let m = xs.len();
     if m < 2 {
-        return Err(format!("insufficient samples for Allan variance: {m} < 2"));
+        return Err("samples < 2".into());
     }
-    let mut sum_sq = 0.0_f64;
-    for k in 0..(m - 1) {
-        let diff = epoch_means[k + 1] - epoch_means[k];
-        sum_sq += diff * diff;
-    }
-    Ok(sum_sq / (2.0 * ((m - 1) as f64)))
+    let ss: f64 = xs.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+    Ok(ss / (2.0 * ((m - 1) as f64)))
 }
 
 /// Computes relative Allan deviation `sqrt(allan_variance_f64) / median(epoch_means)`.
-pub fn allan_deviation_rel(epoch_means: &[f64]) -> Result<f64, String> {
-    let var = allan_variance_f64(epoch_means)?;
-    let (med, _) = median_and_iqr_f64(epoch_means)?;
-    Ok(var.sqrt() / med)
+pub fn allan_deviation_rel(xs: &[f64]) -> Result<f64, String> {
+    Ok(allan_variance_f64(xs)?.sqrt() / median_and_iqr_f64(xs)?.0)
 }
 
-/// Classifies an epoch timing series fail-closed as `Stable`, `NoisyTurboDrift`,
-/// or `InsufficientSamples`.
-///
-/// Explicitly rejects NaN, Inf, non-positive epoch means, and invalid thresholds.
+/// Classifies an epoch timing series fail-closed.
 pub fn classify_epoch_stability(
-    epoch_means: &[f64],
+    xs: &[f64],
     max_allan_rel: f64,
     max_iqr_rel: f64,
 ) -> Result<EpochStabilityReport, String> {
-    if !max_allan_rel.is_finite() || max_allan_rel <= 0.0 {
-        return Err(format!("invalid max_allan_rel threshold: {max_allan_rel}"));
+    use EpochStability::{InsufficientSamples, NoisyTurboDrift, Stable};
+    if bad_thr(max_allan_rel) || bad_thr(max_iqr_rel) {
+        return Err("invalid threshold".into());
     }
-    if !max_iqr_rel.is_finite() || max_iqr_rel <= 0.0 {
-        return Err(format!("invalid max_iqr_rel threshold: {max_iqr_rel}"));
-    }
-    validate_positive_samples(epoch_means)?;
-    let m = epoch_means.len();
+    validate_samples(xs).map_err(|e| e.to_string())?;
+    let m = xs.len();
     if m < 2 {
-        let med = if m == 1 { epoch_means[0] } else { 0.0 };
         return Ok(EpochStabilityReport {
             sample_count: m,
-            median: med,
+            median: if m == 1 { xs[0] } else { 0.0 },
             iqr: 0.0,
             iqr_rel: 0.0,
             allan_variance: 0.0,
             allan_rel_dev: 0.0,
-            stability: EpochStability::InsufficientSamples,
+            stability: InsufficientSamples,
         });
     }
-    let allan_var = allan_variance_f64(epoch_means)?;
-    let (med, iqr) = median_and_iqr_f64(epoch_means)?;
-    let allan_rel_dev = allan_var.sqrt() / med;
-    let iqr_rel = iqr / med;
+    let allan_variance = allan_variance_f64(xs)?;
+    let (median, iqr) = median_and_iqr_f64(xs)?;
+    let (allan_rel_dev, iqr_rel) = (allan_variance.sqrt() / median, iqr / median);
     let stability = if allan_rel_dev <= max_allan_rel && iqr_rel <= max_iqr_rel {
-        EpochStability::Stable
+        Stable
     } else {
-        EpochStability::NoisyTurboDrift
+        NoisyTurboDrift
     };
     Ok(EpochStabilityReport {
         sample_count: m,
-        median: med,
+        median,
         iqr,
         iqr_rel,
-        allan_variance: allan_var,
+        allan_variance,
         allan_rel_dev,
         stability,
     })
 }
 
 /// Generates an alternating ABBA / BAAB balanced paired-trial schedule across `rounds`.
-///
-/// Guarantees exact positional balance (`sum_pos(A) == sum_pos(B)`) and exact precedence
-/// balance (`count(A before B) == count(B before A)`), canceling linear thermal/turbo drift.
 #[must_use]
 pub fn interleaved_ab_order(rounds: usize) -> Vec<PeerSlot> {
-    let mut out = Vec::with_capacity(rounds * 4);
+    (0..rounds)
+        .flat_map(|r| {
+            if r % 2 == 0 {
+                [PeerSlot::A, PeerSlot::B, PeerSlot::B, PeerSlot::A]
+            } else {
+                [PeerSlot::B, PeerSlot::A, PeerSlot::A, PeerSlot::B]
+            }
+        })
+        .collect()
+}
+
+/// Generates a mirror-balanced K-peer interleaved schedule across `rounds`.
+#[must_use]
+pub fn interleaved_k_way_order(peers: usize, rounds: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(rounds.saturating_mul(peers).saturating_mul(2));
     for r in 0..rounds {
         if r % 2 == 0 {
-            out.extend_from_slice(&[PeerSlot::A, PeerSlot::B, PeerSlot::B, PeerSlot::A]);
+            out.extend((0..peers).chain((0..peers).rev()));
         } else {
-            out.extend_from_slice(&[PeerSlot::B, PeerSlot::A, PeerSlot::A, PeerSlot::B]);
+            out.extend((0..peers).rev().chain(0..peers));
         }
     }
     out
 }
 
-/// Generates a mirror-balanced K-peer interleaved schedule (`0..K-1, K-1..0` alternating
-/// with `K-1..0, 0..K-1` on odd rounds) so linear thermal drift cancels across all K peers.
-#[must_use]
-pub fn interleaved_k_way_order(peers: usize, rounds: usize) -> Vec<usize> {
-    if peers == 0 || rounds == 0 {
-        return Vec::new();
+/// Computes element-wise paired speedup ratios `r_k = base_k / candidate_k`.
+pub fn paired_ratios_f64(base: &[f64], candidate: &[f64]) -> Result<Vec<f64>, StabilityError> {
+    use StabilityError::{EmptyInput, InvalidSample, LengthMismatch};
+    if base.len() != candidate.len() {
+        return Err(LengthMismatch(base.len(), candidate.len()));
     }
-    let mut out = Vec::with_capacity(rounds * peers * 2);
-    for r in 0..rounds {
-        if r % 2 == 0 {
-            for p in 0..peers {
-                out.push(p);
-            }
-            for p in (0..peers).rev() {
-                out.push(p);
-            }
+    if base.is_empty() {
+        return Err(EmptyInput);
+    }
+    validate_samples(base)?;
+    validate_samples(candidate)?;
+    base.iter()
+        .zip(candidate)
+        .enumerate()
+        .map(|(i, (&b, &c))| {
+            let r = b / c;
+            (r.is_finite() && r > 0.0)
+                .then_some(r)
+                .ok_or(InvalidSample(i))
+        })
+        .collect()
+}
+
+/// Robust Hadamard second-difference estimator `median(|y_{k+2}-2*y_{k+1}+y_k|) / (sqrt(6)*median(y))`.
+pub fn hadamard_median_rel_dev_f64(samples: &[f64]) -> Result<f64, StabilityError> {
+    if samples.is_empty() {
+        return Err(Se::EmptyInput);
+    }
+    validate_samples(samples)?;
+    if samples.len() < 3 {
+        return Err(Se::InsufficientSamples(samples.len()));
+    }
+    let mut diffs: Vec<f64> = samples
+        .windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .collect();
+    let mut vals = samples.to_vec();
+    Ok(median_sorted(&mut diffs) / (6.0_f64.sqrt() * median_sorted(&mut vals)))
+}
+
+/// Classifies paired A/B epoch stability while preserving raw single-stream `allan_rel_dev`.
+pub fn classify_paired_ratio_stability(
+    base: &[f64],
+    cand: &[f64],
+    max_rel: f64,
+) -> Result<PairedStabilityReport, StabilityError> {
+    use EpochStability::{InsufficientSamples, NoisyTurboDrift, Stable};
+    if bad_thr(max_rel) {
+        return Err(Se::InvalidThreshold);
+    }
+    let ratios = paired_ratios_f64(base, cand)?;
+    let max_iqr = max_rel * 2.0;
+    let cls = |xs| classify_epoch_stability(xs, max_rel, max_iqr).map_err(|_| Se::InvalidThreshold);
+    let (raw_b, raw_c, r_rep) = (cls(base)?, cls(cand)?, cls(&ratios)?);
+    let raw_stability = if raw_b.stability == NoisyTurboDrift || raw_c.stability == NoisyTurboDrift
+    {
+        NoisyTurboDrift
+    } else {
+        raw_b.stability
+    };
+    let (ratio_robust_rel_dev, stability) = if ratios.len() < 3 {
+        (0.0, InsufficientSamples)
+    } else {
+        let rob = hadamard_median_rel_dev_f64(&ratios)?;
+        let st = if rob <= max_rel && r_rep.iqr_rel <= max_iqr {
+            Stable
         } else {
-            for p in (0..peers).rev() {
-                out.push(p);
+            NoisyTurboDrift
+        };
+        (rob, st)
+    };
+    Ok(PairedStabilityReport {
+        sample_count: base.len(),
+        allan_rel_dev: raw_b.allan_rel_dev.max(raw_c.allan_rel_dev),
+        raw_stability,
+        ratio_median: r_rep.median,
+        ratio_iqr_rel: r_rep.iqr_rel,
+        ratio_allan_rel_dev: r_rep.allan_rel_dev,
+        ratio_robust_rel_dev,
+        stability,
+    })
+}
+
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_sym_hdr(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let lt = t.strip_suffix(">:")?.rfind('<')?;
+    is_hex(t[..lt].trim()).then_some(&t[lt + 1..t.len() - 2])
+}
+
+fn parse_insn_line(line: &str, cur: &mut StaticUopsSummary) {
+    let Some((addr, after)) = line.trim().split_once(':') else {
+        return;
+    };
+    let a = addr.trim();
+    if !is_hex(a.strip_prefix("0x").unwrap_or(a)) {
+        return;
+    }
+    let (body, cmt) = after.split_once('#').unwrap_or((after, ""));
+    let toks: Vec<&str> = body.split_whitespace().collect();
+    let nh = toks
+        .iter()
+        .take_while(|w| w.len() == 2 && is_hex(w))
+        .count();
+    let (raw, insn) = if nh > 0 && nh < toks.len() {
+        (&toks[..nh], &toks[nh..])
+    } else {
+        (&[][..], &toks[..])
+    };
+    let Some(mnem) = insn.first().map(|m| m.to_ascii_lowercase()) else {
+        return;
+    };
+    if mnem == "int3" {
+        return;
+    }
+    cur.byte_len += raw.len();
+    cur.insn_count += 1;
+    match mnem.as_str() {
+        "push" | "pushq" => cur.push_count += 1,
+        "pop" | "popq" => cur.pop_count += 1,
+        "vzeroupper" => cur.vzeroupper_count += 1,
+        _ => {}
+    }
+    let got_op =
+        raw.len() >= 2 && raw[0].eq_ignore_ascii_case("ff") && matches!(raw[1], "25" | "15");
+    let br = matches!(mnem.as_str(), "jmp" | "jmpq" | "call" | "callq");
+    let rest_l = insn.join(" ").to_ascii_lowercase();
+    let rip = rest_l.contains("qword ptr [rip")
+        || rest_l.contains("*(%rip)")
+        || rest_l.contains("@got")
+        || cmt.to_ascii_lowercase().contains("_global_offset_table_");
+    if got_op || (br && rip) {
+        cur.got_indirect_count += 1;
+    }
+}
+
+fn new_uops(sym: &str) -> StaticUopsSummary {
+    StaticUopsSummary {
+        symbol: sym.into(),
+        ..Default::default()
+    }
+}
+
+/// Parses `objdump -d` output for all symbol headers matching `symbol_substr`.
+pub fn parse_objdump_symbol_uops(
+    disasm: &str,
+    symbol_substr: &str,
+) -> Result<Vec<StaticUopsSummary>, StabilityError> {
+    if disasm.trim().is_empty() {
+        return Err(Se::EmptyDisassembly);
+    }
+    let (mut out, mut cur) = (Vec::new(), None::<StaticUopsSummary>);
+    for line in disasm.lines() {
+        if let Some(sym) = parse_sym_hdr(line) {
+            out.extend(cur.take());
+            if symbol_substr.is_empty() || sym.contains(symbol_substr) {
+                cur = Some(new_uops(sym));
             }
-            for p in 0..peers {
-                out.push(p);
-            }
+        } else if let Some(ref mut c) = cur {
+            parse_insn_line(line, c);
         }
     }
-    out
+    out.extend(cur);
+    if out.is_empty() {
+        Err(Se::SymbolNotFound(symbol_substr.into()))
+    } else {
+        Ok(out)
+    }
+}
+
+/// Summarizes a single `objdump -d` symbol or bare instruction snippet deterministically.
+pub fn summarize_objdump_uops(disasm: &str) -> Result<StaticUopsSummary, StabilityError> {
+    if let Ok(mut syms) = parse_objdump_symbol_uops(disasm, "") {
+        return Ok(syms.swap_remove(0));
+    }
+    if disasm.trim().is_empty() {
+        return Err(Se::EmptyDisassembly);
+    }
+    let mut cur = new_uops("<snippet>");
+    disasm.lines().for_each(|l| parse_insn_line(l, &mut cur));
+    (cur.insn_count > 0)
+        .then_some(cur)
+        .ok_or(Se::EmptyDisassembly)
+}
+
+/// Disassembles `bin_path` with `objdump -d -M intel` and counts static uOps per matching symbol.
+pub fn measure_binary_static_uops(
+    bin_path: &Path,
+    symbol_substr: &str,
+) -> Result<Vec<StaticUopsSummary>, StabilityError> {
+    let out = Command::new("objdump")
+        .args(["-d", "-M", "intel"])
+        .arg(bin_path)
+        .output()
+        .map_err(|e| Se::DisasmExec(e.to_string()))?;
+    if !out.status.success() {
+        return Err(Se::DisasmExec(
+            String::from_utf8_lossy(&out.stderr).trim().into(),
+        ));
+    }
+    parse_objdump_symbol_uops(&String::from_utf8_lossy(&out.stdout), symbol_substr)
 }

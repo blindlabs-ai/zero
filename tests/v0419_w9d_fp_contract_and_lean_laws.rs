@@ -6,7 +6,7 @@
 //! - Law 2: `--fp-contract=tree-fma-bound` & `ZERO_FP_CONTRACT=tree-fma-bound` CLI parsing,
 //!   fail-closed unknown-mode rejection, `tree_fma_depth(d)` bounds (`53` vs `1536`, knockout at `4`),
 //!   and explicit contract receipt emission (`fp_contract=tree_fma_bound`, `tree_depth_fn=ceil(d/32)+5`,
-//!   `nan_inf_d0_preserved=true`, `tcb_loc=9567`).
+//!   `nan_inf_d0_preserved=true`, `tcb_loc=9597`).
 //! - Law 3: Live `ET_EXEC` IEEE-754 counterfactual preservation of `NaN` (at indices `0`, `7`, `31`,
 //!   `32`, `100`), `+Inf`, `-Inf`, `-0.0`, and `d == 0` across `F32FmaDot` & `F32L2Sq` (identity & `NegF32`).
 //! - Law 4: End-to-end `zero cargo --fp-contract=tree-fma-bound` & `ZERO_FP_CONTRACT=tree-fma-bound`
@@ -46,7 +46,7 @@ use zero::tcb::sha256_hex;
 
 const PROF: ArchProfile = ArchProfile::X86_64Avx2;
 const ZERO_QDRANT_FP_SPEC_SHA256: &str =
-    "c1bd4a0f8006dfaba639a1f591c49a63a2b99bcda7e24c6049143c19d91c7232";
+    "7b9e1f855df98ef5fba3de2041aef3f9f2609b855101d1cc8d78361ac9173c99";
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {
@@ -477,7 +477,7 @@ fn law2_fp_contract_cli_parsing_depth_and_receipts() {
     );
 
     let tcb_loc = audit_tcb(&ws_root()).expect("audit_tcb").tcb_loc;
-    assert_eq!(tcb_loc, 9567);
+    assert_eq!(tcb_loc, 9597);
     let r_tree = format_fp_contract_receipt(FpContractMode::TreeFmaBound, tcb_loc);
     let r_strict = format_fp_contract_receipt(FpContractMode::StrictIeee, tcb_loc);
     assert_ne!(r_tree, r_strict, "counterfactual receipts must differ");
@@ -485,7 +485,7 @@ fn law2_fp_contract_cli_parsing_depth_and_receipts() {
         "fp_contract=tree_fma_bound",
         "tree_depth_fn=ceil(d/32)+5",
         "nan_inf_d0_preserved=true",
-        "tcb_loc=9567",
+        "tcb_loc=9597",
     ] {
         assert!(
             r_tree.contains(needle),
@@ -773,7 +773,7 @@ fn main() {
         cli_err.contains("nan_inf_d0_preserved=true"),
         "stderr={cli_err}"
     );
-    assert!(cli_err.contains("tcb_loc=9567"), "stderr={cli_err}");
+    assert!(cli_err.contains("tcb_loc=9597"), "stderr={cli_err}");
     assert!(
         env_err.contains("fp_contract=tree_fma_bound"),
         "stderr={env_err}"

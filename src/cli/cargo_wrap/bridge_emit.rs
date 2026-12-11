@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::asm::{LoweredFunction, LoweredOp};
+use crate::cli::offload_tier as ot;
 use crate::ir::{BufAccess, ElemTy, Function};
 use crate::monoid::{
     CanonVecAlgebraKind, MonoidEpilogueOp, MonoidVecKind, classify_monoid_theta_raw,
@@ -31,14 +32,14 @@ fn format_inline_binds(spec: &BridgeFnSpec) -> String {
 /// Emits a line-preserving inline `unsafe extern "C"` body when `forbid(unsafe_code)` is absent.
 #[must_use]
 pub fn emit_inline_unsafe_body(spec: &BridgeFnSpec, orig_newlines: usize) -> String {
-    let pair = spec.pair_struct.unwrap_or("");
-    let self_bind = format_inline_binds(spec);
+    let (p, b, d, e) = (
+        spec.pair_struct.unwrap_or(""),
+        format_inline_binds(spec),
+        &spec.extern_decl,
+        &spec.ret_expr,
+    );
     let pad = "\n".repeat(orig_newlines);
-    format!(
-        "{{ {pair} {self_bind}unsafe extern \"C\" {{ {decl} }} {expr}{pad} }}",
-        decl = spec.extern_decl,
-        expr = spec.ret_expr
-    )
+    format!("{{ {p} {b}unsafe extern \"C\" {{ {d} }} {e}{pad} }}")
 }
 
 /// Emits a line-preserving safe bridge call body for `#![forbid(unsafe_code)]` crates.
@@ -49,10 +50,10 @@ pub fn emit_safe_bridge_body(
     spec: &BridgeFnSpec,
     orig_newlines: usize,
 ) -> String {
-    let pad = "\n".repeat(orig_newlines);
     format!(
-        "{{ extern crate {bridge_crate} as __zw; __zw::call_{idx}({args}){pad} }}",
-        args = spec.call_args
+        "{{ extern crate {bridge_crate} as __zw; __zw::call_{idx}({}){} }}",
+        spec.call_args,
+        "\n".repeat(orig_newlines),
     )
 }
 
@@ -69,81 +70,54 @@ pub fn build_hybrid_guard(
 /// Returns `true` when the `fn` item ending at `body_start` carries `#[inline]` or `#[inline(always)]`.
 #[must_use]
 pub fn fn_has_inline_attr(src: &str, body_start: usize, fn_name: &str) -> bool {
-    let prefix = src.get(..body_start).unwrap_or("");
-    let toks = tokenize_rust(prefix);
-    let (mut dp, mut db, mut dc) = (0isize, 0isize, 0isize);
-    let mut fn_idx = None;
-    let mut i = toks.len();
+    let p = src.get(..body_start).unwrap_or("");
+    let toks = tokenize_rust(p);
+    let t = |k: usize| txt(p, &toks[k]);
+    let step = |s: &str, d: &mut [isize; 3]| {
+        d[0] += isize::from(s == ")") - isize::from(s == "(");
+        d[1] += isize::from(s == "]") - isize::from(s == "[");
+        d[2] += isize::from(s == "}") - isize::from(s == "{");
+    };
+    let (mut d, mut i, mut fi) = ([0isize; 3], toks.len(), None);
     while i > 0 {
         i -= 1;
-        match toks[i].kind {
-            TokKind::Punct(b')') => dp += 1,
-            TokKind::Punct(b'(') => dp -= 1,
-            TokKind::Punct(b']') => db += 1,
-            TokKind::Punct(b'[') => db -= 1,
-            TokKind::Punct(b'}') => dc += 1,
-            TokKind::Punct(b'{') => dc -= 1,
-            TokKind::Ident
-                if dp == 0
-                    && db == 0
-                    && dc == 0
-                    && txt(prefix, &toks[i]) == "fn"
-                    && toks
-                        .get(i + 1)
-                        .is_some_and(|n| n.kind == TokKind::Ident && txt(prefix, n) == fn_name) =>
-            {
-                fn_idx = Some(i);
-                break;
-            }
-            _ => {}
+        if d == [0; 3] && t(i) == "fn" && i + 1 < toks.len() && t(i + 1) == fn_name {
+            fi = Some(i);
+            break;
         }
-        if dp < 0 || db < 0 || dc < 0 {
+        step(t(i), &mut d);
+        if d.iter().any(|&v| v < 0) {
             return false;
         }
     }
-    let Some(mut j) = fn_idx else {
-        return false;
-    };
+    let Some(mut j) = fi else { return false };
     while j > 0 {
         j -= 1;
-        match toks[j].kind {
-            TokKind::Punct(b')') => dp += 1,
-            TokKind::Punct(b'(') => dp -= 1,
-            TokKind::Punct(b';' | b'{' | b'}') if dp == 0 && db == 0 && dc == 0 => break,
-            TokKind::Punct(b'}') => dc += 1,
-            TokKind::Punct(b'{') => dc -= 1,
-            TokKind::Punct(b']') if dp == 0 && db == 0 && dc == 0 => {
-                let close_idx = j;
-                let mut depth = 1isize;
-                while j > 0 && depth > 0 {
-                    j -= 1;
-                    match toks[j].kind {
-                        TokKind::Punct(b']') => depth += 1,
-                        TokKind::Punct(b'[') => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if depth != 0 {
-                    break;
-                }
-                if j > 0 && toks[j - 1].kind == TokKind::Punct(b'#') {
-                    let inner = &toks[j + 1..close_idx];
-                    let is_inline = inner.len() == 1 && txt(prefix, &inner[0]) == "inline";
-                    let is_always = inner.len() == 4
-                        && txt(prefix, &inner[0]) == "inline"
-                        && inner[1].kind == TokKind::Punct(b'(')
-                        && txt(prefix, &inner[2]) == "always"
-                        && inner[3].kind == TokKind::Punct(b')');
-                    if is_inline || is_always {
-                        return true;
-                    }
-                    j -= 1;
-                }
-            }
-            _ => {}
-        }
-        if dp < 0 || dc < 0 {
+        let s = t(j);
+        if d == [0; 3] && matches!(s, ";" | "{" | "}") {
             break;
+        }
+        if d == [0; 3] && s == "]" {
+            let (close, mut bd) = (j, 1isize);
+            while j > 0 && bd > 0 {
+                j -= 1;
+                bd += isize::from(t(j) == "]") - isize::from(t(j) == "[");
+            }
+            if bd != 0 {
+                break;
+            }
+            if j > 0 && t(j - 1) == "#" {
+                let inner: String = toks[j + 1..close].iter().map(|tk| txt(p, tk)).collect();
+                if matches!(inner.as_str(), "inline" | "inline(always)") {
+                    return true;
+                }
+                j -= 1;
+            }
+        } else {
+            step(s, &mut d);
+            if d[0] < 0 || d[2] < 0 {
+                break;
+            }
         }
     }
     false
@@ -156,23 +130,23 @@ fn is_first_match_byte_scan(func: &Function, opt_func: &Function) -> bool {
     {
         return false;
     }
-    let candidates: [&Function; 2] = if opt_func.bufs.len() == 1 {
+    let cands = if opt_func.bufs.len() == 1 {
         [opt_func, func]
     } else {
         [func, opt_func]
     };
-    for cand in candidates {
+    for cand in cands {
         if cand.bufs.len() != 1 {
             continue;
         }
-        let mut norm_fn = cand.clone();
-        let _ = normalize_monoid_theta_ir(&mut norm_fn);
-        if let Some(m) = classify_monoid_theta_raw(&norm_fn, None) {
+        let mut nf = cand.clone();
+        let _ = normalize_monoid_theta_ir(&mut nf);
+        if let Some(m) = classify_monoid_theta_raw(&nf, None) {
             if matches!(m.kind, MonoidVecKind::BytePredScan { elem_bits: 8 }) {
                 return m.epilogue_op == MonoidEpilogueOp::FirstMatchIndexOrBound;
             }
-        } else if let Ok(plan) = classify_vec_algebra_raw(&norm_fn, None, true)
-            && let CanonVecAlgebraKind::BytePredScan(m) = plan.kind
+        } else if let Ok(p) = classify_vec_algebra_raw(&nf, None, true)
+            && let CanonVecAlgebraKind::BytePredScan(m) = p.kind
         {
             return m.epilogue_op == MonoidEpilogueOp::FirstMatchIndexOrBound;
         }
@@ -190,100 +164,82 @@ pub fn build_hybrid_guards(
     rust_ret_ty: &str,
     has_post_epilogue: bool,
 ) -> (Option<(String, usize)>, bool) {
-    if lf.packed_info.is_none()
-        && !crate::cli::offload_tier::has_theta_hw_popcnt(lf)
-        && !crate::cli::offload_tier::has_theta_avx2_fma(lf)
-    {
+    if lf.packed_info.is_none() && !ot::has_theta_hw_popcnt(lf) && !ot::has_theta_avx2_fma(lf) {
         return (None, false);
     }
-    let dyn_lens: Vec<String> = func
+    let dl: Vec<String> = func
         .bufs
         .iter()
         .enumerate()
         .filter(|(_, b)| b.known_len().is_none())
-        .filter_map(|(bid, _)| buf_outer_expr.get(bid).filter(|s| !s.is_empty()))
+        .filter_map(|(i, _)| buf_outer_expr.get(i).filter(|s| !s.is_empty()))
         .map(|e| format!("{e}.len()"))
         .collect();
-    let guard_lhs = match dyn_lens.as_slice() {
-        [one] => one.clone(),
+    let lhs = match dl.as_slice() {
+        [a] => a.clone(),
         [a, b] => format!("{a}.min({b})"),
         _ => return (None, false),
     };
-    let cutoff = crate::cli::offload_tier::compute_hybrid_cutoff_elems(func, lf, has_post_epilogue);
+    let cutoff = ot::compute_hybrid_cutoff_elems(func, lf, has_post_epilogue);
     if cutoff == 0 {
         return (None, false);
     }
-    let bound_ret = strip_ws(rust_ret_ty) == "usize" && is_first_match_byte_scan(func, opt_func);
-    (Some((guard_lhs, cutoff)), bound_ret)
+    (
+        Some((lhs, cutoff)),
+        strip_ws(rust_ret_ty) == "usize" && is_first_match_byte_scan(func, opt_func),
+    )
 }
 
 fn starts_with_inner_attr(mut s: &str) -> bool {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("//") {
-            s = rest.split_once('\n').map_or("", |(_, tail)| tail);
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        s = if let Some(r) = s.strip_prefix("//") {
+            r.split_once('\n').map_or("", |t| t.1)
+        } else if let Some(r) = s.strip_prefix("/*") {
+            r.split_once("*/").map_or("", |t| t.1)
         } else {
             return s.starts_with("#![");
-        }
+        };
     }
 }
 
 /// Returns `true` when IR is a single-slice non-reduction kernel safe for `#[inline]`.
 #[must_use]
 pub fn ir_allows_inline_wrap(func: &Function, lf: &LoweredFunction) -> bool {
-    if func.bufs.len() != 1
-        || crate::cli::offload_tier::has_theta_hw_popcnt(lf)
-        || crate::cli::offload_tier::has_theta_avx2_fma(lf)
-    {
-        return false;
-    }
-    !lf.blocks.iter().any(|b| {
-        b.instrs
-            .iter()
-            .any(|i| matches!(i.op, LoweredOp::SimdHReduceSum { .. }))
-    })
+    func.bufs.len() == 1
+        && !ot::has_theta_hw_popcnt(lf)
+        && !ot::has_theta_avx2_fma(lf)
+        && !lf.blocks.iter().any(|b| {
+            b.instrs
+                .iter()
+                .any(|i| matches!(i.op, LoweredOp::SimdHReduceSum { .. }))
+        })
 }
 
 /// Returns `true` when IR is a multi-slice hardware `popcnt` kernel over `u8` inputs.
 #[must_use]
 pub fn ir_is_byte_hw_popcnt(func: &Function, lf: &LoweredFunction) -> bool {
-    crate::cli::offload_tier::has_theta_hw_popcnt(lf)
+    ot::has_theta_hw_popcnt(lf)
         && func.bufs.iter().filter(|b| b.known_len().is_none()).count() >= 2
         && (func.bufs.iter().any(|b| b.elem_ty == ElemTy::U8)
             || lf.buf_elems.iter().any(|t| *t == ElemTy::U8))
 }
 
 fn orig_body_refs_file_static(file_src: &str, orig_body: &str) -> bool {
-    let ftoks = tokenize_rust(file_src);
-    let mut statics = Vec::new();
-    for i in 0..ftoks.len() {
-        if ftoks[i].kind != TokKind::Ident || txt(file_src, &ftoks[i]) != "static" {
-            continue;
-        }
-        let mut ni = i + 1;
-        if ftoks
-            .get(ni)
-            .is_some_and(|t| t.kind == TokKind::Ident && txt(file_src, t) == "mut")
-        {
-            ni += 1;
-        }
-        if let Some(nt) = ftoks.get(ni)
-            && nt.kind == TokKind::Ident
-            && ftoks
-                .get(ni + 1)
-                .is_some_and(|t| t.kind == TokKind::Punct(b':'))
-        {
-            statics.push(txt(file_src, nt));
-        }
-    }
-    if statics.is_empty() {
-        return false;
-    }
-    tokenize_rust(orig_body)
-        .iter()
-        .any(|t| t.kind == TokKind::Ident && statics.contains(&txt(orig_body, t)))
+    let ft = tokenize_rust(file_src);
+    let statics: Vec<&str> = (0..ft.len())
+        .filter(|&i| ft[i].kind == TokKind::Ident && txt(file_src, &ft[i]) == "static")
+        .filter_map(|i| {
+            let ni = i + 1 + usize::from(ft.get(i + 1).is_some_and(|t| txt(file_src, t) == "mut"));
+            (ft.get(ni).is_some_and(|t| t.kind == TokKind::Ident)
+                && ft.get(ni + 1).is_some_and(|t| txt(file_src, t) == ":"))
+            .then(|| txt(file_src, &ft[ni]))
+        })
+        .collect();
+    !statics.is_empty()
+        && tokenize_rust(orig_body)
+            .iter()
+            .any(|t| t.kind == TokKind::Ident && statics.contains(&txt(orig_body, t)))
 }
 
 /// Returns `true` for `pub` single-slice non-reduction leaf predicates (`<= 256` B)
@@ -312,43 +268,125 @@ pub fn is_fn_0d_vacuum_admissible(
     func: &Function,
     lowered: &LoweredFunction,
 ) -> bool {
-    let dyn_bufs = func.bufs.iter().filter(|b| b.known_len().is_none()).count();
-    let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
-    if matches!(dyn_bufs, 1 | 2)
+    let dyn_b = func.bufs.iter().filter(|b| b.known_len().is_none()).count();
+    let rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    if matches!(dyn_b, 1 | 2)
         && ((!df.is_pub && df.has_inline_never_attr)
-            || (!df.has_any_pub && !df.has_inline_attr && non_mem_rets >= 2))
+            || (!df.has_any_pub && !df.has_inline_attr && rets >= 2))
     {
         return false;
     }
-    crate::cli::offload_tier::is_0d_vacuum_admissible(func, lowered, df.has_inline_attr)
+    ot::is_0d_vacuum_admissible(func, lowered, df.has_inline_attr)
 }
 
 fn inner_guard_len_expr(spec: &BridgeFnSpec, cond_lhs: &str) -> String {
-    for (bp, outer) in &spec.inline_binds {
-        if let Some(rest) = cond_lhs.strip_prefix(outer.as_str()) {
-            return format!("{bp}{rest}");
-        }
-    }
-    cond_lhs.to_owned()
+    spec.inline_binds
+        .iter()
+        .find_map(|(bp, o)| {
+            cond_lhs
+                .strip_prefix(o.as_str())
+                .map(|r| format!("{bp}{r}"))
+        })
+        .unwrap_or_else(|| cond_lhs.to_owned())
 }
 
 fn wrap_bound_ret_expr(spec: &BridgeFnSpec) -> String {
-    if spec.bound_ret_by_guard_len
-        && let Some((cond_lhs, _)) = &spec.hybrid_guard
-    {
-        let inner_len = inner_guard_len_expr(spec, cond_lhs);
-        return format!("({}).min({inner_len})", spec.ret_expr);
+    match (spec.bound_ret_by_guard_len, &spec.hybrid_guard) {
+        (true, Some((lhs, _))) => format!(
+            "({}).min({})",
+            spec.ret_expr,
+            inner_guard_len_expr(spec, lhs)
+        ),
+        _ => spec.ret_expr.clone(),
     }
-    spec.ret_expr.clone()
 }
 
-fn zero_d0_ret_expr(spec: &BridgeFnSpec) -> Option<&'static str> {
+fn ret_sig(spec: &BridgeFnSpec) -> String {
+    if spec.rust_ret_ty == "()" {
+        String::new()
+    } else {
+        format!(" -> {}", spec.rust_ret_ty)
+    }
+}
+
+fn is_int_ty(t: &str) -> bool {
+    matches!(
+        t.strip_prefix(['i', 'u']),
+        Some("8" | "16" | "32" | "64" | "size")
+    )
+}
+
+fn is_scalar_ty(t: &str) -> bool {
+    t.trim() == "f32" || is_int_ty(t.trim())
+}
+
+fn strip_scalar_cast(e: &str) -> &str {
+    let e = e.trim().strip_prefix('-').map_or(e.trim(), str::trim_start);
+    let e = e
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .map_or(e, str::trim);
+    e.split_once(" as ")
+        .filter(|(_, r)| is_scalar_ty(r))
+        .map_or(e, |(v, _)| v.trim_end())
+}
+
+fn zero_d0_ret_expr(spec: &BridgeFnSpec, src: &str) -> Option<&'static str> {
+    if !spec.has_post_epilogue || spec.bound_ret_by_guard_len {
+        return None;
+    }
     if spec.pair_struct.is_some_and(|p| p.contains("ZeroCos3")) && spec.ret_expr.contains("0.0f32")
     {
-        Some("0.0f32")
-    } else {
-        None
+        return Some("0.0f32");
     }
+    if strip_ws(&spec.rust_ret_ty) != "f32" {
+        return None;
+    }
+    let s = src.trim();
+    let toks = tokenize_rust(s);
+    if let Some(fi) = toks
+        .iter()
+        .position(|t| t.kind == TokKind::Ident && txt(s, t) == "for")
+        && let Some(oi) = (fi + 1..toks.len()).find(|&k| toks[k].kind == TokKind::Punct(b'{'))
+    {
+        let (pre, hdr) = (&s[..toks[fi].start], &s[toks[fi].end..toks[oi].start]);
+        if hdr.contains("..=") || hdr.contains('+') {
+            return None;
+        }
+        let mut var = None;
+        for st in pre.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+            let tl = st.strip_prefix("let ")?;
+            if let Some((l, r)) = tl.strip_prefix("mut ").and_then(|x| x.split_once('='))
+                && r.trim()
+                    .strip_prefix('0')
+                    .is_some_and(|x| x.is_empty() || is_int_ty(x))
+            {
+                var = Some(l.trim());
+            } else if var.is_some_and(|v| tl.contains(v)) {
+                var = None;
+            }
+        }
+        let mut d = 1isize;
+        let ci = (oi + 1..toks.len()).find(|&k| {
+            d += isize::from(toks[k].kind == TokKind::Punct(b'{'))
+                - isize::from(toks[k].kind == TokKind::Punct(b'}'));
+            d == 0
+        })?;
+        return var
+            .is_some_and(|v| strip_scalar_cast(&s[toks[ci].end..]) == v)
+            .then_some("0.0f32");
+    }
+    let (hd, tl) = strip_scalar_cast(s).split_once(".sum")?;
+    let iter_ok = !hd.contains(';')
+        && hd
+            .split_once(".iter(")
+            .is_some_and(|(r, _)| r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let sum_ok = tl == "()"
+        || tl
+            .strip_prefix("::<")
+            .and_then(|x| x.strip_suffix(">()"))
+            .is_some_and(is_scalar_ty);
+    (iter_ok && sum_ok).then_some("0.0f32")
 }
 
 /// Emits a minimal hybrid `>= vec_width` body with direct guarded FFI/bridge dispatch.
@@ -367,31 +405,55 @@ pub fn emit_hybrid_body(
     if starts_with_inner_attr(orig_inner) {
         return None;
     }
-    let ret = if spec.rust_ret_ty == "()" {
-        String::new()
-    } else {
-        format!(" -> {}", spec.rust_ret_ty)
+    let (ret, params, args) = (ret_sig(spec), &spec.bridge_params, &spec.hybrid_call_args);
+    let cold = |nm: &str, body: &str| {
+        format!("#[cold] #[inline(never)] fn {nm}({params}){ret} {{ {body} }} {nm}({args})")
     };
     let fast_expr = if let Some(bc) = bridge_crate {
-        let cold_args = spec.bridge_param_names.join(", ");
-        format!(
-            "#[cold] #[inline(never)] fn __zw_cold({params}){ret} {{ extern crate {bc} as __zw; __zw::call_{idx}({cold_args}) }} __zw_cold({args})",
-            params = spec.bridge_params,
-            args = spec.hybrid_call_args,
-        )
+        if spec.has_post_epilogue {
+            format!("extern crate {bc} as __zw; __zw::call_{idx}({args})")
+        } else {
+            let ca = spec.bridge_param_names.join(", ");
+            cold(
+                "__zw_cold",
+                &format!("extern crate {bc} as __zw; __zw::call_{idx}({ca})"),
+            )
+        }
     } else {
-        let pair = spec.pair_struct.unwrap_or("");
-        let inner_expr = wrap_bound_ret_expr(spec);
-        format!(
-            "#[cold] #[inline(never)] fn __zw_fast({params}){ret} {{ {pair}unsafe extern \"C\" {{ {decl} }} {inner_expr} }} __zw_fast({args})",
-            params = spec.bridge_params,
-            decl = spec.extern_decl,
-            args = spec.hybrid_call_args,
-        )
+        let p = spec.pair_struct.unwrap_or("");
+        let b = if spec.has_post_epilogue {
+            format_inline_binds(spec)
+        } else {
+            String::new()
+        };
+        let raw = format!(
+            "{p}{b}unsafe extern \"C\" {{ {} }} {}",
+            spec.extern_decl,
+            wrap_bound_ret_expr(spec)
+        );
+        if spec.has_post_epilogue {
+            raw
+        } else {
+            cold("__zw_fast", &raw)
+        }
     };
-    if !mask_cutoff && let Some(zret) = zero_d0_ret_expr(spec) {
+    let slow_expr = if !mask_cutoff
+        && orig_inner.contains(".contains(")
+        && spec.inline_binds.is_empty()
+        && !params.is_empty()
+        && !params.contains("__zero_self")
+        && !params.contains("__zw_")
+        && !args.contains(['&', '.'])
+        && !orig_inner.contains("self")
+        && !orig_inner.contains("Self")
+    {
+        format!("#[inline(never)] fn __zw_slow({params}){ret} {{ {orig_inner} }} __zw_slow({args})")
+    } else {
+        orig_inner.to_owned()
+    };
+    if !mask_cutoff && let Some(zret) = zero_d0_ret_expr(spec, orig_inner) {
         return Some(format!(
-            "{{ let __zw_n = {cond_lhs}; if __zw_n == 0 {{ return {zret}; }} if __zw_n >= {vec_width} {{ return {{ {fast_expr} }}; }} {orig_inner} }}"
+            "{{ let __zw_n = {cond_lhs}; if __zw_n == 0 {{ return {zret}; }} if __zw_n >= {vec_width} {{ return {{ {fast_expr} }}; }} {slow_expr} }}"
         ));
     }
     let cond = if mask_cutoff
@@ -401,27 +463,6 @@ pub fn emit_hybrid_body(
         format!("({a} >= {vec_width}) & ({b} >= {vec_width})")
     } else {
         format!("{cond_lhs} >= {vec_width}")
-    };
-    let has_slow_loop = orig_inner.contains(".contains(")
-        || orig_inner.contains("for ")
-        || orig_inner.contains("while ");
-    let slow_expr = if !mask_cutoff
-        && has_slow_loop
-        && spec.inline_binds.is_empty()
-        && !spec.bridge_params.is_empty()
-        && !spec.bridge_params.contains("__zero_self")
-        && !spec.bridge_params.contains("__zw_")
-        && !spec.hybrid_call_args.contains(['&', '.'])
-        && !orig_inner.contains("self")
-        && !orig_inner.contains("Self")
-    {
-        format!(
-            "#[inline(never)] fn __zw_slow({params}){ret} {{ {orig_inner} }} __zw_slow({args})",
-            params = spec.bridge_params,
-            args = spec.hybrid_call_args,
-        )
-    } else {
-        orig_inner.to_owned()
     };
     Some(format!(
         "{{ if {cond} {{ return {{ {fast_expr} }}; }} {slow_expr} }}"
@@ -437,33 +478,23 @@ pub fn bridge_rlib_source(specs: &[&BridgeFnSpec]) -> String {
     let mut fns = String::new();
     for (idx, s) in specs.iter().enumerate() {
         if let Some(ps) = s.pair_struct {
-            let slot = if ps.contains("ZeroCos3") {
-                2
-            } else {
-                usize::from(ps.contains("F32"))
-            };
+            let slot = usize::from(ps.contains("F32")) + 2 * usize::from(ps.contains("ZeroCos3"));
             if !seen_pair[slot] {
                 seen_pair[slot] = true;
-                src.push_str(ps);
-                src.push('\n');
+                let _ = writeln!(src, "{ps}");
             }
         }
         let _ = writeln!(ext, "    {}", s.extern_decl);
-        let ret = if s.rust_ret_ty == "()" {
-            String::new()
+        let (ret, expr) = (ret_sig(s), wrap_bound_ret_expr(s));
+        let attr = if s.hybrid_guard.is_some() {
+            "#[inline(always)]"
         } else {
-            format!(" -> {}", s.rust_ret_ty)
+            "#[inline]"
         };
-        let attrs = if s.hybrid_guard.is_some() {
-            "#[inline(always)]\n"
-        } else {
-            "#[inline]\n"
-        };
-        let expr = wrap_bound_ret_expr(s);
+        let p = &s.bridge_params;
         let _ = writeln!(
             fns,
-            "{attrs}pub fn call_{idx}({params}){ret} {{\n    {expr}\n}}",
-            params = s.bridge_params,
+            "{attr}\npub fn call_{idx}({p}){ret} {{\n    {expr}\n}}"
         );
     }
     let _ = writeln!(src, "unsafe extern \"C\" {{\n{ext}}}\n{fns}");
@@ -479,37 +510,28 @@ pub fn compile_bridge_rlib(
     lib_hash16: &str,
     specs: &[&BridgeFnSpec],
 ) -> Result<PathBuf, String> {
-    let crate_name = format!("__zero_wrap_bridge_{lib_hash16}");
-    let rs_path = shadow_dir.join("zero_wrap_bridge.rs");
-    let rlib_path = out_dir.join(format!("lib{crate_name}.rlib"));
-    let src = bridge_rlib_source(specs);
-    fs::write(&rs_path, src).map_err(|e| format!("write bridge rs: {e}"))?;
-
-    let out = Command::new(rustc_bin)
-        .args([
-            "--crate-type=rlib",
-            "--edition",
-            edition,
-            "--crate-name",
-            &crate_name,
-            "-Copt-level=3",
-            "-Crelro-level=partial",
-            "-Awarnings",
-            "-L",
-            &format!("native={}", shadow_dir.display()),
-            "-l",
-            &format!("static:+bundle=zero_wrap_{lib_hash16}"),
-            "-o",
-        ])
-        .arg(&rlib_path)
-        .arg(&rs_path)
+    let cn = format!("__zero_wrap_bridge_{lib_hash16}");
+    let (rs, rlib) = (
+        shadow_dir.join("zero_wrap_bridge.rs"),
+        out_dir.join(format!("lib{cn}.rlib")),
+    );
+    fs::write(&rs, bridge_rlib_source(specs)).map_err(|e| format!("write bridge rs: {e}"))?;
+    let nat = format!("native={}", shadow_dir.display());
+    let lib = format!("static:+bundle=zero_wrap_{lib_hash16}");
+    let mut cmd = Command::new(rustc_bin);
+    cmd.args(["--crate-type=rlib", "--edition", edition]);
+    cmd.args(["--crate-name", &cn, "-Copt-level=3"]);
+    cmd.args(["-Crelro-level=partial", "-Awarnings"]);
+    cmd.args(["-L", &nat, "-l", &lib, "-o"]);
+    let out = cmd
+        .args([&rlib, &rs])
         .output()
-        .map_err(|e| format!("spawn rustc for bridge rlib: {e}"))?;
+        .map_err(|e| format!("spawn bridge: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "bridge rlib compile failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    Ok(rlib_path)
+    Ok(rlib)
 }

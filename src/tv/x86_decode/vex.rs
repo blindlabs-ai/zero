@@ -667,8 +667,9 @@ pub(super) fn exec_vex_op(
             }
         }
         X86Op::VexLoad { dst, rm, bytes } => {
+            let rip_pool = matches!(bytes, 16 | 32).then_some((ctx.code_bytes, ctx.code_len));
             let (bv, trapped) =
-                read_vec_rm_bits(ctx.builder, &state, ctx.ir, rm, bytes, None, &tag)?;
+                read_vec_rm_bits(ctx.builder, &state, ctx.ir, rm, bytes, rip_pool, &tag)?;
             if trapped {
                 ctx.push_trap();
                 return Ok(());

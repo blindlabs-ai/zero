@@ -8,7 +8,7 @@ use crate::tv::sexpr::{
 };
 use crate::tv::smt2::{SmtBuilder, bv_u64, bv_u128, bvadd, bvxor, concat, extract, zero_extend};
 
-use super::smt2_tactics::{parse_extend_op, simplify_not};
+use super::smt2_tactics::{parse_extend_op, parse_extract_parts, simplify_not};
 
 /// Tracks 128/256-bit `concat`/`zero_extend` lane decompositions, zero BV bindings,
 /// and `(fp.to_ieee_bv fp_sym)` aliases for `SmtNormalizer`.
@@ -22,6 +22,8 @@ pub(crate) struct BvLaneNorm {
     lo32_ext: HashMap<String, String>,
     fp_sub_args: HashMap<String, (String, String)>,
     bv_ands: HashMap<String, (String, String)>,
+    ub_u8: HashMap<String, u16>,
+    vec_ub_u8: HashMap<String, Vec<(u16, u16)>>,
 }
 
 impl BvLaneNorm {
@@ -75,6 +77,74 @@ impl BvLaneNorm {
         self.bv_parts.get(sym).map(Vec::as_slice)
     }
 
+    pub(crate) fn expr_ub_u8(
+        &self,
+        node: &SExpr<'_>,
+        infer_width: &impl Fn(&SExpr<'_>) -> Option<u16>,
+    ) -> u16 {
+        if let Some((v, w)) = parse_sexpr_bv_lit(node) {
+            return if w == 8 {
+                u16::try_from(v).unwrap_or(255)
+            } else {
+                256
+            };
+        }
+        if infer_width(node) != Some(8) {
+            return 256;
+        }
+        match node {
+            SExpr::Atom(s) => self.ub_u8.get(s.as_ref()).copied().unwrap_or(255),
+            SExpr::List(items) => {
+                if items.len() == 2
+                    && let SExpr::List(ref op_parts) = items[0]
+                    && let [p0, p1, p2, p3] = op_parts.as_slice()
+                    && p0.is_atom("_")
+                    && let (Some(op), Some(hi_s), Some(lo_s)) =
+                        (p1.as_atom(), p2.as_atom(), p3.as_atom())
+                    && let Some((hi, lo)) = parse_extract_parts(op, hi_s, lo_s)
+                    && hi - lo + 1 == 8
+                    && let Some(sym) = items[1].as_atom()
+                    && let Some(part_ubs) = self.vec_ub_u8.get(sym)
+                {
+                    let mut cur_lo = 0u16;
+                    for &(pw, ub) in part_ubs {
+                        if cur_lo == lo && pw == 8 {
+                            return ub;
+                        }
+                        cur_lo = cur_lo.saturating_add(pw);
+                        if cur_lo > lo {
+                            break;
+                        }
+                    }
+                }
+                if items.len() == 2
+                    && let SExpr::List(ref op_parts) = items[0]
+                    && let Some((false, extra)) = parse_extend_op(op_parts)
+                    && (1..=7).contains(&extra)
+                {
+                    return (1u16 << (8 - extra)) - 1;
+                }
+                if items.len() == 3 && items[0].is_atom("bvand") {
+                    let ua = self.expr_ub_u8(&items[1], infer_width);
+                    let ub = self.expr_ub_u8(&items[2], infer_width);
+                    return ua.min(ub).min(255);
+                }
+                if items.len() == 4 && items[0].is_atom("ite") {
+                    let ut = self.expr_ub_u8(&items[2], infer_width);
+                    let uf = self.expr_ub_u8(&items[3], infer_width);
+                    return ut.max(uf);
+                }
+                if items.len() >= 3 && items[0].is_atom("bvadd") {
+                    return items[1..].iter().fold(0u16, |acc, arg| {
+                        acc.saturating_add(self.expr_ub_u8(arg, infer_width))
+                            .min(256)
+                    });
+                }
+                255
+            }
+        }
+    }
+
     pub(crate) fn record_bv_metadata(
         &mut self,
         name: &str,
@@ -85,6 +155,10 @@ impl BvLaneNorm {
         let Some(ast) = parse_single_sexpr(canonical) else {
             return;
         };
+        if bits == 8 {
+            let ub = self.expr_ub_u8(&ast, infer_width);
+            self.ub_u8.insert(name.to_owned(), ub);
+        }
         if let Some(zw) = self.parse_zero_bv_width(&ast) {
             self.zero_bvs.insert(name.to_owned(), zw);
         }
@@ -166,10 +240,27 @@ impl BvLaneNorm {
                 && parts.len() >= 2
                 && parts.len() <= 32
                 && parts.iter().map(|(w, _)| u32::from(*w)).sum::<u32>() == u32::from(bits)
-                && parts.iter().all(|(_, s)| s.len() <= 4_096)
-                && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= 16_384
             {
-                self.bv_parts.insert(name.to_owned(), parts);
+                let part_ubs: Vec<(u16, u16)> = parts
+                    .iter()
+                    .map(|(w, s)| {
+                        let ub = if *w == 8 {
+                            parse_single_sexpr(s.as_str())
+                                .map_or(255, |p_ast| self.expr_ub_u8(&p_ast, infer_width))
+                        } else {
+                            256
+                        };
+                        (*w, ub)
+                    })
+                    .collect();
+                if part_ubs.iter().any(|&(w, ub)| w == 8 && ub < 255) {
+                    self.vec_ub_u8.insert(name.to_owned(), part_ubs);
+                }
+                if parts.iter().all(|(_, s)| s.len() <= 4_096)
+                    && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= 16_384
+                {
+                    self.bv_parts.insert(name.to_owned(), parts);
+                }
             }
         }
     }

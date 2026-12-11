@@ -89,6 +89,37 @@ theorem knockout_treeFmaDepth_d4 :
     treeFmaDepth 4 32 = 6 /\ Not (treeFmaDepth 4 32 < 4) := by
   decide
 
+/-- Worst-case Higham rounding-error dependency depth of an 8x-accumulator
+    tree-reduced FMA kernel (`8` `ymm` `f32x8` accumulators -> `w = 64`):
+    `ceil(d / 64)` sequential FMA steps per lane + `1` `8x -> 4x` cross-`ymm`
+    merge + `2` `4x -> 1x` cross-`ymm` tree merges + `3` intra-`ymm` horizontal
+    reduction levels = `ceil(d / 64) + 6`. -/
+def treeFmaDepth8 (d : Nat) : Nat :=
+  ceilDiv d 64 + 6
+
+/-- At Qdrant's flagship `d = 1536`, 8x-accumulator tree-FMA depth is `30`
+    (down from `53` for 4x and `1536` for scalar). -/
+theorem treeFmaDepth8_1536 : treeFmaDepth8 1536 = 30 := by
+  decide
+
+/-- For all dimensions `256 <= d` (matching the empirical `8x` dispatch threshold
+    `T = 256`), 8x-accumulator tree-FMA depth `treeFmaDepth8 d` is strictly
+    tighter than 4x-accumulator `treeFmaDepth d 32`. -/
+theorem treeFmaDepth8_lt_treeFmaDepth32 (d : Nat) (hd : 256 <= d) :
+    treeFmaDepth8 d < treeFmaDepth d 32 := by
+  unfold treeFmaDepth8 treeFmaDepth ceilDiv
+  simp only [show (64 = 0) = False by decide, show (32 = 0) = False by decide, reduceIte]
+  omega
+
+/-- Negative Knockout 1b (`knockout_treeFmaDepth8_d32`): at `d = 32`,
+    8x-accumulator overhead gives `treeFmaDepth8 32 = 7 > 6 = treeFmaDepth 32 32`,
+    justifying dispatching `d < 256` to `4x` / `1x` rather than `8x`. -/
+theorem knockout_treeFmaDepth8_d32 :
+    treeFmaDepth8 32 = 7 /\
+    treeFmaDepth 32 32 = 6 /\
+    treeFmaDepth 32 32 < treeFmaDepth8 32 := by
+  decide
+
 /-- IEEE-754 binary32 special-value predicates and `--fp-contract` policy. -/
 def isF32NaN (bits : BitVec 32) : Bool :=
   let exp := (bits >>> 23) &&& 0xFF#32

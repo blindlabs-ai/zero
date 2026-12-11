@@ -175,7 +175,8 @@ pub(super) fn decode_vex_body(
             && (((v.map, v.pp) == (2, 1) && matches!(opc, 0x18 | 0x58) && v.vvvv == 0)
                 || (v.map, v.pp) == (1, 1) && matches!(opc, 0xDB | 0xEB)
                 || (v.map, v.pp) == (1, 2)
-                    && matches!(opc, 0x10 | 0x51 | 0x58 | 0x59 | 0x5C..=0x5F)
+                    && (matches!(opc, 0x10 | 0x51 | 0x58 | 0x59 | 0x5C..=0x5F)
+                        || (opc == 0x6F && v.vvvv == 0))
                 || (v.map, v.pp) == (1, 0)
                     && matches!(
                         opc,

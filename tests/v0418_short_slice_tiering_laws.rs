@@ -339,8 +339,8 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
         let map = packed_base_reg_map(&f, ArchProfile::X86_64Avx2).expect("reg map");
         let lf = try_lower_twobuf_reduce_spec(&f, &map, ArchProfile::X86_64Avx2, &spec)
             .unwrap_or_else(|| panic!("{name}: try_lower_twobuf_reduce_spec failed"));
-        assert_eq!(lf.emitted_unroll_geometry(&f), (4, 8));
-        assert_eq!(lf.vec_unroll_elems(&f), 32);
+        assert_eq!(lf.emitted_unroll_geometry(&f), (8, 8));
+        assert_eq!(lf.vec_unroll_elems(&f), 64);
         let cutoff = compute_hybrid_cutoff_elems(&f, &lf, false);
         assert_eq!(cutoff, 8, "{name} 1-ymm decoupled cutoff={cutoff}");
     }
@@ -369,11 +369,10 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
         dot_epi_false, 32,
         "dot_epi_false={dot_epi_false}, vc={dot_vc:?}"
     );
-    assert!(
-        (33..=64).contains(&dot_epi_true),
-        "dot_bytes_f32 cutoff={dot_epi_true} must cure d=32 and preserve d>=64 (vc={dot_vc:?})"
+    assert_eq!(
+        dot_epi_true, 32,
+        "dot_bytes_f32 single-ret SQ epilogue cutoff={dot_epi_true} must allow d=32 offload (vc={dot_vc:?})"
     );
-    assert_ne!(dot_epi_false, dot_epi_true);
 
     let cos_raw = prep_for_offload(&rmod, find_id("cosine_bytes_f32"));
     let cos_factored = factor_post_epilogue(&cos_raw).expect("factor cosine_bytes_f32");
@@ -391,12 +390,13 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
         "cosine_bytes_f32 cutoff={cos_epi_true} must cure d=32 and preserve d>=64 (vc={cos_vc:?})"
     );
     assert_ne!(cos_epi_false, cos_epi_true);
+    assert_ne!(dot_epi_true, cos_epi_true);
 
     let xu8 = prep_for_offload(&rmod, find_id("xor_popcnt_u8"));
     let (xu8_b, _, _) = compile_and_classify_native_elf(&xu8).expect("xu8");
     assert_eq!(xu8_b.lowered.emitted_unroll_geometry(&xu8), (1, 32));
     assert_eq!(xu8_b.lowered.vec_unroll_elems(&xu8), 32);
-    assert_eq!(compute_hybrid_cutoff_elems(&xu8, &xu8_b.lowered, false), 16);
+    assert_eq!(compute_hybrid_cutoff_elems(&xu8, &xu8_b.lowered, false), 8);
 
     let xu64 = prep_for_offload(&rmod, find_id("xor_popcnt_u64"));
     let (xu64_b, _, _) = compile_and_classify_native_elf(&xu64).expect("xu64");
