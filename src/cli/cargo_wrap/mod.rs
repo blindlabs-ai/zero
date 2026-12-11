@@ -5,6 +5,8 @@
 pub mod args;
 pub mod bridge;
 pub mod bridge_emit;
+pub mod bridge_epilogue;
+pub mod bridge_tokens;
 pub mod depinfo;
 pub mod discover;
 pub mod epilogue;

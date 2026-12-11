@@ -17,8 +17,11 @@ use crate::monoid::{
 use crate::opt::monoid_vec::normalize_monoid_theta_ir;
 
 use super::bridge::BridgeFnSpec;
+use super::bridge_epilogue::zero_d0_ret_expr;
+pub use super::bridge_epilogue::{PostEpilogueKind, classify_post_epilogue};
+pub use super::bridge_tokens::fn_has_inline_attr;
+use super::bridge_tokens::{orig_body_refs_file_static, starts_with_inner_attr};
 use super::discover::DiscoveredFn;
-use super::lex::{TokKind, tokenize_rust, txt};
 use super::type_alias::strip_ws;
 
 fn format_inline_binds(spec: &BridgeFnSpec) -> String {
@@ -65,62 +68,6 @@ pub fn build_hybrid_guard(
     buf_outer_expr: &[String],
 ) -> Option<(String, usize)> {
     build_hybrid_guards(func, func, lf, buf_outer_expr, "", false).0
-}
-
-/// Returns `true` when the `fn` item ending at `body_start` carries `#[inline]` or `#[inline(always)]`.
-#[must_use]
-pub fn fn_has_inline_attr(src: &str, body_start: usize, fn_name: &str) -> bool {
-    let p = src.get(..body_start).unwrap_or("");
-    let toks = tokenize_rust(p);
-    let t = |k: usize| txt(p, &toks[k]);
-    let step = |s: &str, d: &mut [isize; 3]| {
-        d[0] += isize::from(s == ")") - isize::from(s == "(");
-        d[1] += isize::from(s == "]") - isize::from(s == "[");
-        d[2] += isize::from(s == "}") - isize::from(s == "{");
-    };
-    let (mut d, mut i, mut fi) = ([0isize; 3], toks.len(), None);
-    while i > 0 {
-        i -= 1;
-        if d == [0; 3] && t(i) == "fn" && i + 1 < toks.len() && t(i + 1) == fn_name {
-            fi = Some(i);
-            break;
-        }
-        step(t(i), &mut d);
-        if d.iter().any(|&v| v < 0) {
-            return false;
-        }
-    }
-    let Some(mut j) = fi else { return false };
-    while j > 0 {
-        j -= 1;
-        let s = t(j);
-        if d == [0; 3] && matches!(s, ";" | "{" | "}") {
-            break;
-        }
-        if d == [0; 3] && s == "]" {
-            let (close, mut bd) = (j, 1isize);
-            while j > 0 && bd > 0 {
-                j -= 1;
-                bd += isize::from(t(j) == "]") - isize::from(t(j) == "[");
-            }
-            if bd != 0 {
-                break;
-            }
-            if j > 0 && t(j - 1) == "#" {
-                let inner: String = toks[j + 1..close].iter().map(|tk| txt(p, tk)).collect();
-                if matches!(inner.as_str(), "inline" | "inline(always)") {
-                    return true;
-                }
-                j -= 1;
-            }
-        } else {
-            step(s, &mut d);
-            if d[0] < 0 || d[2] < 0 {
-                break;
-            }
-        }
-    }
-    false
 }
 
 fn is_first_match_byte_scan(func: &Function, opt_func: &Function) -> bool {
@@ -190,19 +137,6 @@ pub fn build_hybrid_guards(
     )
 }
 
-fn starts_with_inner_attr(mut s: &str) -> bool {
-    loop {
-        s = s.trim_start();
-        s = if let Some(r) = s.strip_prefix("//") {
-            r.split_once('\n').map_or("", |t| t.1)
-        } else if let Some(r) = s.strip_prefix("/*") {
-            r.split_once("*/").map_or("", |t| t.1)
-        } else {
-            return s.starts_with("#![");
-        };
-    }
-}
-
 /// Returns `true` when IR is a single-slice non-reduction kernel safe for `#[inline]`.
 #[must_use]
 pub fn ir_allows_inline_wrap(func: &Function, lf: &LoweredFunction) -> bool {
@@ -223,23 +157,6 @@ pub fn ir_is_byte_hw_popcnt(func: &Function, lf: &LoweredFunction) -> bool {
         && func.bufs.iter().filter(|b| b.known_len().is_none()).count() >= 2
         && (func.bufs.iter().any(|b| b.elem_ty == ElemTy::U8)
             || lf.buf_elems.iter().any(|t| *t == ElemTy::U8))
-}
-
-fn orig_body_refs_file_static(file_src: &str, orig_body: &str) -> bool {
-    let ft = tokenize_rust(file_src);
-    let statics: Vec<&str> = (0..ft.len())
-        .filter(|&i| ft[i].kind == TokKind::Ident && txt(file_src, &ft[i]) == "static")
-        .filter_map(|i| {
-            let ni = i + 1 + usize::from(ft.get(i + 1).is_some_and(|t| txt(file_src, t) == "mut"));
-            (ft.get(ni).is_some_and(|t| t.kind == TokKind::Ident)
-                && ft.get(ni + 1).is_some_and(|t| txt(file_src, t) == ":"))
-            .then(|| txt(file_src, &ft[ni]))
-        })
-        .collect();
-    !statics.is_empty()
-        && tokenize_rust(orig_body)
-            .iter()
-            .any(|t| t.kind == TokKind::Ident && statics.contains(&txt(orig_body, t)))
 }
 
 /// Returns `true` for `pub` single-slice non-reduction leaf predicates (`<= 256` B)
@@ -309,86 +226,6 @@ fn ret_sig(spec: &BridgeFnSpec) -> String {
     }
 }
 
-fn is_int_ty(t: &str) -> bool {
-    matches!(
-        t.strip_prefix(['i', 'u']),
-        Some("8" | "16" | "32" | "64" | "size")
-    )
-}
-
-fn is_scalar_ty(t: &str) -> bool {
-    t.trim() == "f32" || is_int_ty(t.trim())
-}
-
-fn strip_scalar_cast(e: &str) -> &str {
-    let e = e.trim().strip_prefix('-').map_or(e.trim(), str::trim_start);
-    let e = e
-        .strip_prefix('(')
-        .and_then(|x| x.strip_suffix(')'))
-        .map_or(e, str::trim);
-    e.split_once(" as ")
-        .filter(|(_, r)| is_scalar_ty(r))
-        .map_or(e, |(v, _)| v.trim_end())
-}
-
-fn zero_d0_ret_expr(spec: &BridgeFnSpec, src: &str) -> Option<&'static str> {
-    if !spec.has_post_epilogue || spec.bound_ret_by_guard_len {
-        return None;
-    }
-    if spec.pair_struct.is_some_and(|p| p.contains("ZeroCos3")) && spec.ret_expr.contains("0.0f32")
-    {
-        return Some("0.0f32");
-    }
-    if strip_ws(&spec.rust_ret_ty) != "f32" {
-        return None;
-    }
-    let s = src.trim();
-    let toks = tokenize_rust(s);
-    if let Some(fi) = toks
-        .iter()
-        .position(|t| t.kind == TokKind::Ident && txt(s, t) == "for")
-        && let Some(oi) = (fi + 1..toks.len()).find(|&k| toks[k].kind == TokKind::Punct(b'{'))
-    {
-        let (pre, hdr) = (&s[..toks[fi].start], &s[toks[fi].end..toks[oi].start]);
-        if hdr.contains("..=") || hdr.contains('+') {
-            return None;
-        }
-        let mut var = None;
-        for st in pre.split(';').map(str::trim).filter(|x| !x.is_empty()) {
-            let tl = st.strip_prefix("let ")?;
-            if let Some((l, r)) = tl.strip_prefix("mut ").and_then(|x| x.split_once('='))
-                && r.trim()
-                    .strip_prefix('0')
-                    .is_some_and(|x| x.is_empty() || is_int_ty(x))
-            {
-                var = Some(l.trim());
-            } else if var.is_some_and(|v| tl.contains(v)) {
-                var = None;
-            }
-        }
-        let mut d = 1isize;
-        let ci = (oi + 1..toks.len()).find(|&k| {
-            d += isize::from(toks[k].kind == TokKind::Punct(b'{'))
-                - isize::from(toks[k].kind == TokKind::Punct(b'}'));
-            d == 0
-        })?;
-        return var
-            .is_some_and(|v| strip_scalar_cast(&s[toks[ci].end..]) == v)
-            .then_some("0.0f32");
-    }
-    let (hd, tl) = strip_scalar_cast(s).split_once(".sum")?;
-    let iter_ok = !hd.contains(';')
-        && hd
-            .split_once(".iter(")
-            .is_some_and(|(r, _)| r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    let sum_ok = tl == "()"
-        || tl
-            .strip_prefix("::<")
-            .and_then(|x| x.strip_suffix(">()"))
-            .is_some_and(is_scalar_ty);
-    (iter_ok && sum_ok).then_some("0.0f32")
-}
-
 /// Emits a minimal hybrid `>= vec_width` body with direct guarded FFI/bridge dispatch.
 #[must_use]
 pub fn emit_hybrid_body(
@@ -405,12 +242,13 @@ pub fn emit_hybrid_body(
     if starts_with_inner_attr(orig_inner) {
         return None;
     }
+    let epilogue_kind = classify_post_epilogue(spec);
     let (ret, params, args) = (ret_sig(spec), &spec.bridge_params, &spec.hybrid_call_args);
     let cold = |nm: &str, body: &str| {
         format!("#[cold] #[inline(never)] fn {nm}({params}){ret} {{ {body} }} {nm}({args})")
     };
     let fast_expr = if let Some(bc) = bridge_crate {
-        if spec.has_post_epilogue {
+        if !epilogue_kind.uses_cold_shrink_wrap() {
             format!("extern crate {bc} as __zw; __zw::call_{idx}({args})")
         } else {
             let ca = spec.bridge_param_names.join(", ");
@@ -421,7 +259,7 @@ pub fn emit_hybrid_body(
         }
     } else {
         let p = spec.pair_struct.unwrap_or("");
-        let b = if spec.has_post_epilogue {
+        let b = if epilogue_kind.needs_inline_binds() {
             format_inline_binds(spec)
         } else {
             String::new()
@@ -431,7 +269,7 @@ pub fn emit_hybrid_body(
             spec.extern_decl,
             wrap_bound_ret_expr(spec)
         );
-        if spec.has_post_epilogue {
+        if !epilogue_kind.uses_cold_shrink_wrap() {
             raw
         } else {
             cold("__zw_fast", &raw)

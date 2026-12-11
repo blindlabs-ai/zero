@@ -396,8 +396,9 @@ pub fn xor_popcnt_u64(v1: &[u64], v2: &[u64]) -> usize {
         compute_hybrid_cutoff_elems(f, &b.lowered, has_epi)
     };
 
-    // SQ single-return post_cost = 400 -> cutoff <= 32, while multi-ret tree cosine
-    // keeps 35 after Lane B's callee-saved `push rbx` elimination (-300 call cost).
+    // SQ single-return post_cost = 400 -> cutoff <= 32, and calibrated vpmaddwd multi-ret
+    // tree cosine post_cost = 12_000 + eff_hreduce * 2_500 also lands at cutoff == 32
+    // so d=32 enters AVX2 while d<=24 stays scalar.
     let dot_i32_c = cutoff_of("dot_bytes_i32", None);
     let dot_f32_c = cutoff_of("dot_bytes", None);
     let euclid_c = cutoff_of("euclid_bytes", None);
@@ -406,10 +407,10 @@ pub fn xor_popcnt_u64(v1: &[u64], v2: &[u64]) -> usize {
     assert!(dot_f32_c <= 32, "dot_bytes cutoff={dot_f32_c}");
     assert!(euclid_c <= 32, "euclid_bytes cutoff={euclid_c}");
     assert_eq!(
-        cosine_c, 35,
+        cosine_c, 32,
         "cosine_bytes multi-ret tree cutoff={cosine_c}"
     );
-    assert!(cosine_c > dot_f32_c);
+    assert!(cosine_c >= dot_f32_c);
 
     // Byte hw popcnt tail8 -> cutoff == 8, matching xor_popcnt_u64 == 8.
     let xp_u8_c = cutoff_of("xor_popcnt_u8", None);

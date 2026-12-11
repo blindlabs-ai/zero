@@ -11,6 +11,7 @@ mod epilogue_const;
 mod expr;
 mod fold;
 mod guard_epilogue;
+mod guard_epilogue_aux;
 mod nibble_lut_scan;
 mod packed_info;
 mod popcnt;

@@ -12,8 +12,9 @@ mod scalar_flags;
 pub(crate) mod state;
 pub(crate) mod vex {
     include!(concat!(env!("OUT_DIR"), "/tv_x86_vex.rs"));
-    use crate::ir as zero_ir;
 }
+mod vex_alu;
+mod vex_permute;
 
 use std::collections::BTreeMap;
 use std::path::Path;

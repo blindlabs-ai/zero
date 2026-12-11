@@ -455,6 +455,8 @@ pub fn compute_hybrid_cutoff_elems(
         if has_widen_load_extend && eff_hreduce > 0 {
             if non_mem_rets == 1 && !has_tree_hreduce {
                 400
+            } else if has_vpmaddwd {
+                12_000u64.saturating_add(eff_hreduce.saturating_mul(2_500))
             } else {
                 14_500u64.saturating_add(eff_hreduce.saturating_mul(3_500))
             }

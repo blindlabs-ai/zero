@@ -1621,13 +1621,47 @@ fn is_branch_insn(s: &[u8]) -> bool {
         || (s.len() >= 2 && s[0] == 0x0F && matches!(s[1], 0x80..=0x8F))
 }
 
+fn decode_branch_target(ins_off: usize, s: &[u8]) -> Option<(usize, bool)> {
+    if s.len() == 2 && s[0] == 0xEB {
+        let rel = s[1] as i8 as isize;
+        let next = (ins_off + s.len()) as isize + rel;
+        return usize::try_from(next).ok().map(|t| (t, true));
+    }
+    if s.len() == 5 && s[0] == 0xE9 {
+        let rel = i32::from_le_bytes([s[1], s[2], s[3], s[4]]) as isize;
+        let next = (ins_off + s.len()) as isize + rel;
+        return usize::try_from(next).ok().map(|t| (t, true));
+    }
+    if s.len() == 2 && matches!(s[0], 0x70..=0x7F) {
+        let rel = s[1] as i8 as isize;
+        let next = (ins_off + s.len()) as isize + rel;
+        return usize::try_from(next).ok().map(|t| (t, false));
+    }
+    if s.len() == 6 && s[0] == 0x0F && matches!(s[1], 0x80..=0x8F) {
+        let rel = i32::from_le_bytes([s[2], s[3], s[4], s[5]]) as isize;
+        let next = (ins_off + s.len()) as isize + rel;
+        return usize::try_from(next).ok().map(|t| (t, false));
+    }
+    None
+}
+
 fn check_obj_hygiene(tag: &str, obj: &CompiledX86, expect_no_ymm: bool) {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
     let start = obj.witness.layout.code_offset;
     let code = &obj.witness.bytes[start..start + obj.witness.layout.code_len];
-    let mut seen_vzeroupper = false;
+    let blocks = &obj.witness.blocks;
+    let mut off_to_blk: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, blk) in blocks.iter().enumerate() {
+        off_to_blk.entry(blk.byte_offset).or_insert(idx);
+    }
+
     let mut seen_short_branch = false;
-    for (blk_idx, blk) in obj.witness.blocks.iter().enumerate() {
+    let mut blk_succs: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    for (blk_idx, blk) in blocks.iter().enumerate() {
         let mut off = blk.byte_offset;
+        let mut succs = BTreeSet::new();
+        let mut ends_uncond = false;
         for ins in &blk.instrs {
             let len = usize::from(ins.byte_len);
             let s = &code[off..off + len];
@@ -1652,17 +1686,73 @@ fn check_obj_hygiene(tag: &str, obj: &CompiledX86, expect_no_ymm: bool) {
                 if is_branch_insn(s) {
                     seen_short_branch = true;
                 }
-                if seen_vzeroupper {
-                    assert!(
-                        !is_vex_ymm(s),
-                        "{tag}: YMM instruction emitted after vzeroupper"
-                    );
-                }
-                if is_vzeroupper(s) {
-                    seen_vzeroupper = true;
+            }
+            if !ends_uncond {
+                if let Some((target_off, is_uncond)) = decode_branch_target(off, s) {
+                    if let Some(&target_blk) = off_to_blk.get(&target_off) {
+                        succs.insert(target_blk);
+                    }
+                    if is_uncond {
+                        ends_uncond = true;
+                    }
+                } else if s == [0xC3] {
+                    ends_uncond = true;
                 }
             }
             off += len;
+        }
+        if !ends_uncond && blk_idx + 1 < blocks.len() {
+            succs.insert(blk_idx + 1);
+        }
+        blk_succs.push(succs.into_iter().collect());
+    }
+
+    if expect_no_ymm || blocks.is_empty() {
+        return;
+    }
+
+    // Verify along all reachable CFG paths from block 0:
+    // (1) no YMM instruction executes after `vzeroupper`, and
+    // (2) every path that executes a YMM instruction executes `vzeroupper` before `ret`.
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert((0usize, false, false));
+    queue.push_back((0usize, false, false));
+    while let Some((blk_idx, mut post_vzu, mut seen_ymm)) = queue.pop_front() {
+        let blk = &blocks[blk_idx];
+        let mut off = blk.byte_offset;
+        for ins in &blk.instrs {
+            let len = usize::from(ins.byte_len);
+            let s = &code[off..off + len];
+            if is_vex_ymm(s) {
+                assert!(
+                    !post_vzu,
+                    "{tag}: YMM instruction reachable after vzeroupper in CFG (blk={blk_idx})"
+                );
+                seen_ymm = true;
+                post_vzu = false;
+            } else if is_vzeroupper(s) {
+                post_vzu = true;
+            }
+            if s == [0xC3] {
+                if seen_ymm {
+                    assert!(
+                        post_vzu,
+                        "{tag}: path with YMM returned without executing vzeroupper (blk={blk_idx})"
+                    );
+                }
+                break;
+            }
+            if matches!(decode_branch_target(off, s), Some((_, true))) {
+                break;
+            }
+            off += len;
+        }
+        for &succ in &blk_succs[blk_idx] {
+            let st = (succ, post_vzu, seen_ymm);
+            if visited.insert(st) {
+                queue.push_back(st);
+            }
         }
     }
 }

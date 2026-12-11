@@ -371,6 +371,7 @@ pub(super) struct TwoBufVecScaffold {
     pub(super) r_lim: PhysReg,
     pub(super) r_i: PhysReg,
     pub(super) r_vec_end: PhysReg,
+    pub(super) init_val: i64,
 }
 
 pub(super) fn init_twobuf_vec_scaffold_ex(
@@ -463,6 +464,7 @@ pub(super) fn init_twobuf_vec_scaffold_ex(
         r_lim,
         r_i,
         r_vec_end,
+        init_val: spec.iv.init_val,
     };
     Some((scaffold, r_accs))
 }
@@ -497,7 +499,7 @@ pub(super) fn emit_twobuf_vec_loops(
     small_step: i64,
     emit_big: impl FnOnce(&mut LowerCtx, usize, PhysReg),
     emit_small: impl FnOnce(&mut LowerCtx, usize, PhysReg),
-) {
+) -> usize {
     emit_twobuf_vec_loops_with_post(
         sc,
         big_step,
@@ -506,7 +508,7 @@ pub(super) fn emit_twobuf_vec_loops(
         emit_big,
         |_, _| {},
         emit_small,
-    );
+    )
 }
 
 fn emit_twobuf_vec_loops_with_post(
@@ -517,16 +519,30 @@ fn emit_twobuf_vec_loops_with_post(
     emit_big: impl FnOnce(&mut LowerCtx, usize, PhysReg),
     emit_main_post: impl FnOnce(&mut LowerCtx, usize),
     emit_small: impl FnOnce(&mut LowerCtx, usize, PhysReg),
-) {
+) -> usize {
+    let v1_pre_blk = sc
+        .ctx
+        .new_block(sc.ctx.blocks[sc.v1_hdr].region, false, false);
     let (r_i, r_lim, r_vec_end) = (sc.r_i, sc.r_lim, sc.r_vec_end);
-    sc.ctx.emit_steps(
-        sc.vec_pre_blk,
-        &[
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
-            CmpBr(CmpKind::Ult, r_vec_end, Imm(big_step), sc.v1_hdr),
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(big_step), E::U64),
-        ],
-    );
+    if sc.init_val == 0 && big_step == 32 && small_step == 16 {
+        // When init_val == 0, pre_blk already verified r_lim >= 16 and set r_vec_end = r_lim - 16.
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[
+                CmpBr(CmpKind::Ult, r_lim, Imm(big_step), sc.v1_blk),
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(big_step), E::U64),
+            ],
+        );
+    } else {
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
+                CmpBr(CmpKind::Ult, r_vec_end, Imm(big_step), sc.v1_hdr),
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(big_step), E::U64),
+            ],
+        );
+    }
     emit_after_big_guard(&mut sc.ctx, sc.vec_pre_blk);
     emit_big(&mut sc.ctx, sc.vec_main_blk, r_i);
     sc.ctx.emit_steps(
@@ -537,24 +553,31 @@ fn emit_twobuf_vec_loops_with_post(
         ],
     );
     if sc.vec_main_post != usize::MAX {
-        sc.ctx.emit_steps(sc.vec_main_blk, &[Jmp(sc.vec_main_post)]);
         emit_main_post(&mut sc.ctx, sc.vec_main_post);
-        sc.ctx.emit_steps(sc.vec_main_post, &[Jmp(sc.v1_hdr)]);
+        sc.ctx.emit_steps(
+            sc.vec_main_post,
+            &[Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64)],
+        );
+    } else {
+        sc.ctx.emit_steps(
+            sc.v1_hdr,
+            &[Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64)],
+        );
     }
     sc.ctx.emit_steps(
         sc.v1_hdr,
-        &[
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
-            CmpBr(CmpKind::Ult, r_vec_end, Imm(small_step), sc.hred_blk),
-            Alu(
-                S::Scalar64,
-                A::Sub,
-                r_vec_end,
-                r_lim,
-                Imm(small_step),
-                E::U64,
-            ),
-        ],
+        &[CmpBr(CmpKind::Uge, r_vec_end, Imm(small_step), v1_pre_blk)],
+    );
+    sc.ctx.emit_steps(
+        v1_pre_blk,
+        &[Alu(
+            S::Scalar64,
+            A::Sub,
+            r_vec_end,
+            r_lim,
+            Imm(small_step),
+            E::U64,
+        )],
     );
     emit_small(&mut sc.ctx, sc.v1_blk, r_i);
     sc.ctx.emit_steps(
@@ -562,13 +585,15 @@ fn emit_twobuf_vec_loops_with_post(
         &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(small_step), E::U64),
             CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), sc.v1_blk),
+            Jmp(sc.hred_blk),
         ],
     );
     sc.ctx.free_gpr(r_vec_end);
     sc.ctx.emit_steps(
         sc.tail_hdr_blk,
-        &[CmpBr(CmpKind::Uge, r_i, Reg(r_lim), sc.exit_blk)],
+        &[CmpBr(CmpKind::Ult, r_i, Reg(r_lim), sc.tail_blk)],
     );
+    v1_pre_blk
 }
 
 fn emit_u8x16_pair_load(
@@ -650,7 +675,7 @@ fn lower_u8_i32_reduce(
         8,
         &[(v_acc0, Imm(0)), (v_acc1, Imm(0))],
     );
-    emit_twobuf_vec_loops(
+    let v1_pre_blk = emit_twobuf_vec_loops(
         &mut sc,
         32,
         16,
@@ -702,6 +727,7 @@ fn lower_u8_i32_reduce(
             Alu(S::Scalar32, A::Add, r_acc, r_acc, Reg(r_t0), E::I32),
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(1), E::U64),
             CmpBr(CmpKind::Ult, r_i, Reg(r_lim), tail_blk),
+            Jmp(exit_blk),
         ],
     );
     sc.ctx.free_gpr(r_t0);
@@ -709,7 +735,29 @@ fn lower_u8_i32_reduce(
     sc.ctx.free_gpr(r_i);
     sc.ctx.free_gpr(r_lim);
 
-    let mut end_blk = exit_blk;
+    let mut order = Vec::with_capacity(sc.ctx.blocks.len());
+    for b in 0..sc.pre_blk {
+        order.push(b);
+    }
+    order.extend_from_slice(&[
+        sc.pre_blk,
+        sc.vec_pre_blk,
+        sc.vec_main_blk,
+        sc.v1_hdr,
+        sc.hred_blk,
+        sc.tail_hdr_blk,
+        exit_blk,
+        v1_pre_blk,
+        sc.v1_blk,
+        tail_blk,
+    ]);
+    let final_exit_blk = order
+        .iter()
+        .position(|&id| id == exit_blk)
+        .unwrap_or(exit_blk);
+    super::twobuf_reduce_aux::reorder_blocks(&mut sc.ctx, &order);
+
+    let mut end_blk = final_exit_blk;
     let mut final_rets = vec![r_acc];
     let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
     let outer_elided =
@@ -728,7 +776,7 @@ fn lower_u8_i32_reduce(
             &mut sc.ctx,
             func,
             &spec.loc,
-            exit_blk,
+            final_exit_blk,
             map,
             &slot_regs,
             &sc.guard_state.aliases,
@@ -746,8 +794,10 @@ fn lower_u8_i32_reduce(
         }
     } else {
         if spec.epilogue == TwoBufPostEpilogue::NegI32 {
-            sc.ctx
-                .emit_steps(exit_blk, &[Unary(UnaryKind::Neg, r_acc, r_acc, E::I32)]);
+            sc.ctx.emit_steps(
+                final_exit_blk,
+                &[Unary(UnaryKind::Neg, r_acc, r_acc, E::I32)],
+            );
         }
         let sx = LoweredOp::Cast {
             dst: r_acc,
@@ -756,7 +806,7 @@ fn lower_u8_i32_reduce(
             to: E::I32,
             signed: true,
         };
-        sc.ctx.emit(exit_blk, sx, S::Scalar64);
+        sc.ctx.emit(final_exit_blk, sx, S::Scalar64);
     }
 
     finalize_with_guards_opt(
@@ -915,7 +965,7 @@ fn lower_cosine3_u8_i32(
         8,
         &[(v_dot0, Imm(0)), (v_n1_0, Imm(0)), (v_n2_0, Imm(0))],
     );
-    emit_twobuf_vec_loops_with_post(
+    let v1_pre_blk = emit_twobuf_vec_loops_with_post(
         &mut sc,
         32,
         16,
@@ -957,6 +1007,7 @@ fn lower_cosine3_u8_i32(
         r_dot,
     );
 
+    let mut extra_zero = Vec::new();
     for &(old_tgt, required) in &[(sc.tail_hdr_blk, true), (exit_blk, false)] {
         if !required && !spec.iv.signed_cmp {
             continue;
@@ -983,6 +1034,7 @@ fn lower_cosine3_u8_i32(
             }
         }
         emit_zero_cos3_accs(&mut sc.ctx, zero_blk, r_dot, v_n1_s, v_n2_s, old_tgt);
+        extra_zero.push(zero_blk);
     }
 
     let (r_t0, r_t1) = (sc.ctx.alloc_gpr()?, sc.ctx.alloc_gpr()?);
@@ -1020,6 +1072,7 @@ fn lower_cosine3_u8_i32(
         &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(1), E::U64),
             CmpBr(CmpKind::Ult, r_i, Reg(r_lim), tail_blk),
+            Jmp(exit_blk),
         ],
     );
     sc.ctx.free_gpr(r_t0);
@@ -1090,6 +1143,30 @@ fn lower_cosine3_u8_i32(
         vec![r_dot, r_n2]
     };
 
+    let mut order = Vec::with_capacity(sc.ctx.blocks.len());
+    for b in 0..sc.pre_blk {
+        order.push(b);
+    }
+    order.extend_from_slice(&[
+        sc.pre_blk,
+        sc.vec_pre_blk,
+        sc.vec_main_blk,
+        sc.vec_main_post,
+        sc.v1_hdr,
+        sc.hred_blk,
+        sc.tail_hdr_blk,
+        exit_blk,
+        v1_pre_blk,
+        sc.v1_blk,
+        tail_blk,
+    ]);
+    order.extend(extra_zero);
+    let final_exit_blk = order
+        .iter()
+        .position(|&id| id == exit_blk)
+        .unwrap_or(exit_blk);
+    super::twobuf_reduce_aux::reorder_blocks(&mut sc.ctx, &order);
+
     finalize_with_guards_opt(
         sc.ctx,
         func,
@@ -1097,7 +1174,7 @@ fn lower_cosine3_u8_i32(
         map,
         profile,
         S::VecI32x8,
-        exit_blk,
+        final_exit_blk,
         rets,
         Some(&sc.guard_state),
         false,

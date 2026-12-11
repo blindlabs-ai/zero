@@ -537,7 +537,7 @@ fn find_vec_pre_and_hred<'a>(
     low: &'a LoweredFunction,
     small_step: i64,
 ) -> (Vec<PhysReg>, Vec<PhysReg>, &'a LoweredBlock) {
-    let (v1_hdr_id, before_bcast, after_bcast) = low
+    let (ult32_tgt, before_bcast, after_bcast) = low
         .blocks
         .iter()
         .find_map(|blk| {
@@ -571,31 +571,69 @@ fn find_vec_pre_and_hred<'a>(
                 .collect();
             Some((target, before_bcast, after_bcast))
         })
-        .unwrap_or_else(|| panic!("{tag}: missing vec_pre_blk Ult 32 -> v1_hdr"));
+        .unwrap_or_else(|| panic!("{tag}: missing vec_pre_blk Ult 32 branch"));
 
-    let v1_hdr = low
+    let v1_hdr_pos = low
         .blocks
         .iter()
-        .find(|b| b.id == v1_hdr_id)
-        .unwrap_or_else(|| panic!("{tag}: missing v1_hdr"));
-    let hred_id = v1_hdr
-        .instrs
-        .iter()
-        .find_map(|ins| match ins.op {
-            LoweredOp::CmpBranch {
-                kind: CmpKind::Ult,
-                rhs: MachineOperand::Imm(v),
-                target_block,
-                ..
-            } if v == small_step => Some(target_block),
-            _ => None,
+        .position(|b| {
+            b.id == ult32_tgt
+                && b.instrs.iter().any(|ins| {
+                    matches!(
+                        ins.op,
+                        LoweredOp::CmpBranch {
+                            kind: CmpKind::Ult | CmpKind::Uge,
+                            rhs: MachineOperand::Imm(v),
+                            ..
+                        } if v == small_step
+                    )
+                })
         })
-        .unwrap_or_else(|| panic!("{tag}: missing v1_hdr Ult {small_step} -> hred_blk"));
-    let hred_blk = low
-        .blocks
-        .iter()
-        .find(|b| b.id == hred_id)
-        .unwrap_or_else(|| panic!("{tag}: missing hred_blk"));
+        .or_else(|| {
+            low.blocks.iter().position(|b| {
+                b.instrs.iter().any(|ins| {
+                    matches!(
+                        ins.op,
+                        LoweredOp::CmpBranch {
+                            kind: CmpKind::Uge,
+                            rhs: MachineOperand::Imm(v),
+                            ..
+                        } if v == small_step
+                    )
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("{tag}: missing v1_hdr"));
+    let v1_hdr = &low.blocks[v1_hdr_pos];
+    let hred_blk = if let Some(hred_id) = v1_hdr.instrs.iter().find_map(|ins| match ins.op {
+        LoweredOp::CmpBranch {
+            kind: CmpKind::Ult,
+            rhs: MachineOperand::Imm(v),
+            target_block,
+            ..
+        } if v == small_step => Some(target_block),
+        _ => None,
+    }) {
+        low.blocks
+            .iter()
+            .find(|b| b.id == hred_id)
+            .unwrap_or_else(|| panic!("{tag}: missing hred_blk"))
+    } else if v1_hdr.instrs.iter().any(|ins| {
+        matches!(
+            ins.op,
+            LoweredOp::CmpBranch {
+                kind: CmpKind::Uge,
+                rhs: MachineOperand::Imm(v),
+                ..
+            } if v == small_step
+        )
+    }) {
+        low.blocks
+            .get(v1_hdr_pos + 1)
+            .unwrap_or_else(|| panic!("{tag}: missing fallthrough hred_blk after v1_hdr"))
+    } else {
+        panic!("{tag}: missing v1_hdr Ult/Uge {small_step} guard");
+    };
     (before_bcast, after_bcast, hred_blk)
 }
 

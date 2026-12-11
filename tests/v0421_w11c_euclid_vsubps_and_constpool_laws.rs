@@ -470,22 +470,23 @@ fn law1_euclid_f32_4reg_vsubps_mem_15insns_and_objdump_hygiene() {
         "expected 4 distinct scratch YMM regs on vsubps [mem], got {dst_regs:?}"
     );
 
-    let v1_hdr = low
+    let v1_hdr_pos = low
         .blocks
         .iter()
-        .find_map(|b| {
-            b.instrs.iter().find_map(|ins| match ins.op {
-                LoweredOp::CmpBranch {
-                    kind: Ult,
-                    rhs: MachineOperand::Imm(32),
-                    target_block,
-                    ..
-                } => Some(target_block),
-                _ => None,
+        .position(|b| {
+            b.instrs.iter().any(|ins| {
+                matches!(
+                    ins.op,
+                    LoweredOp::CmpBranch {
+                        kind: Ult | zero::ir::CmpKind::Uge,
+                        rhs: MachineOperand::Imm(8),
+                        ..
+                    }
+                )
             })
         })
         .expect("v1_hdr");
-    let hred_id = low.blocks[v1_hdr]
+    let hred_id = low.blocks[v1_hdr_pos]
         .instrs
         .iter()
         .find_map(|ins| match ins.op {
@@ -497,7 +498,7 @@ fn law1_euclid_f32_4reg_vsubps_mem_15insns_and_objdump_hygiene() {
             } => Some(target_block),
             _ => None,
         })
-        .expect("hred_id");
+        .unwrap_or_else(|| low.blocks[v1_hdr_pos + 1].id);
     assert!(
         low.blocks[hred_id].instrs.len() <= 7,
         "hred_blk (+0.0 init) must be <= 7 insns, got {}",

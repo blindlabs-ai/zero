@@ -1099,8 +1099,8 @@ fn check_1vec_f32_v1_blk(tag: &str, low: &LoweredFunction, obj: &CompiledX86) {
         }
     }
 
-    // vec_pre_blk must branch on Ult < 32 directly to v1_hdr BEFORE initializing v_acc1..v_acc3.
-    let (v1_hdr_id, init_bcast_vecs) = low
+    // vec_pre_blk must branch on Ult < 32 BEFORE initializing v_acc1..v_acc3.
+    let (ult32_tgt, init_bcast_vecs) = low
         .blocks
         .iter()
         .find_map(|blk| {
@@ -1144,31 +1144,59 @@ fn check_1vec_f32_v1_blk(tag: &str, low: &LoweredFunction, obj: &CompiledX86) {
             );
             Some((target, (before_bcast[0], after_bcast)))
         })
-        .expect("missing vec_pre_blk Ult 32 -> v1_hdr branch");
+        .expect("missing vec_pre_blk Ult 32 branch");
 
     let (v_acc0, v_acc_rest) = init_bcast_vecs;
-    let v1_hdr = low
+    let v1_hdr_pos = low
         .blocks
         .iter()
-        .find(|b| b.id == v1_hdr_id)
-        .expect("v1_hdr");
-    let v1_blk_idx = low
-        .blocks
-        .iter()
-        .position(|b| b.id == v1_hdr_id)
-        .expect("v1_hdr pos")
-        + 1;
-    let v1_blk = &low.blocks[v1_blk_idx];
+        .position(|b| {
+            b.id == ult32_tgt
+                && b.instrs.iter().any(|ins| {
+                    matches!(
+                        ins.op,
+                        LoweredOp::CmpBranch {
+                            kind: CmpKind::Ult | CmpKind::Uge,
+                            rhs: MachineOperand::Imm(8),
+                            ..
+                        }
+                    )
+                })
+        })
+        .or_else(|| {
+            low.blocks.iter().position(|b| {
+                b.instrs.iter().any(|ins| {
+                    matches!(
+                        ins.op,
+                        LoweredOp::CmpBranch {
+                            kind: CmpKind::Uge,
+                            rhs: MachineOperand::Imm(8),
+                            ..
+                        }
+                    )
+                })
+            })
+        })
+        .expect("v1_hdr pos");
+    let v1_hdr = &low.blocks[v1_hdr_pos];
+    let v1_blk = if v1_hdr.id == ult32_tgt {
+        &low.blocks[v1_hdr_pos + 1]
+    } else {
+        low.blocks
+            .iter()
+            .find(|b| b.id == ult32_tgt)
+            .expect("v1_blk")
+    };
     assert!(
         v1_hdr.instrs.iter().any(|ins| matches!(
             ins.op,
             LoweredOp::CmpBranch {
-                kind: CmpKind::Ult,
+                kind: CmpKind::Ult | CmpKind::Uge,
                 rhs: MachineOperand::Imm(8),
                 ..
             }
         )),
-        "{tag}: v1_hdr must guard < 8"
+        "{tag}: v1_hdr must guard < 8 or >= 8"
     );
     let mut fma_dsts = BTreeSet::new();
     let mut used_vecs = BTreeSet::new();

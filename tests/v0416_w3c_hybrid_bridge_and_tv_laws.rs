@@ -201,13 +201,32 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
             && hybrid_unsafe.contains("__zw_fast(s) }"),
         "missing cold out-of-line >= 32 __zw_fast guard in:\n{hybrid_unsafe}"
     );
+    let mut light_epi_spec = dummy_spec.clone();
+    light_epi_spec.has_post_epilogue = true;
+    let light_epi_hybrid = emit_hybrid_body(
+        Some("__zw_bridge"),
+        0,
+        &light_epi_spec,
+        "{\n    let mut i = 0usize;\n    None\n}",
+        false,
+    )
+    .expect("light sentinel epilogue safe hybrid");
+    assert_eq!(
+        light_epi_hybrid, hybrid,
+        "Option<usize> sentinel wrap must preserve __zw_cold ShrinkWrapping"
+    );
+
     let mut epi_spec = dummy_spec.clone();
     epi_spec.has_post_epilogue = true;
+    epi_spec.rust_ret_ty = "f32".to_owned();
+    epi_spec.pair_struct = Some("#[repr(C)] struct ZeroCos3(i32, i32, i32);");
+    epi_spec.extern_decl = "fn __zw_sym(p: *const u8, len: u64) -> ZeroCos3;".to_owned();
+    epi_spec.ret_expr = "let _r = __zw_sym(s.as_ptr(), s.len() as u64); (_r.0 as f32)".to_owned();
     let epi_hybrid = emit_hybrid_body(
         Some("__zw_bridge"),
         0,
         &epi_spec,
-        "{\n    let mut i = 0usize;\n    None\n}",
+        "{\n    let mut i = 0usize;\n    0.0\n}",
         false,
     )
     .expect("epilogue safe hybrid");
@@ -216,22 +235,22 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
             "if s.len() >= 32 { return { extern crate __zw_bridge as __zw; __zw::call_0(s) }; }"
         ) && !epi_hybrid.contains("__zw_cold")
             && !epi_hybrid.contains("__zw_fast"),
-        "epilogue hybrid must inline __zw::call_0 without cold hop:\n{epi_hybrid}"
+        "heavy float epilogue hybrid must inline __zw::call_0 without cold hop:\n{epi_hybrid}"
     );
     let epi_unsafe = emit_hybrid_body(
         None,
         0,
         &epi_spec,
-        "{\n    let mut i = 0usize;\n    None\n}",
+        "{\n    let mut i = 0usize;\n    0.0\n}",
         false,
     )
     .expect("epilogue unsafe hybrid");
     assert!(
         epi_unsafe.contains(
-            "if s.len() >= 32 { return { #[repr(C)] struct Pair(u64, u64);unsafe extern \"C\""
+            "if s.len() >= 32 { return { #[repr(C)] struct ZeroCos3(i32, i32, i32);unsafe extern \"C\""
         ) && !epi_unsafe.contains("__zw_fast")
             && !epi_unsafe.contains("__zw_cold"),
-        "epilogue unsafe hybrid must inline extern call without __zw_fast:\n{epi_unsafe}"
+        "heavy float epilogue unsafe hybrid must inline extern call without __zw_fast:\n{epi_unsafe}"
     );
     assert_ne!(hybrid, epi_hybrid);
     assert_ne!(hybrid_unsafe, epi_unsafe);

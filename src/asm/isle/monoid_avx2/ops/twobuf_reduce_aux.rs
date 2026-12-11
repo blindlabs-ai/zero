@@ -103,26 +103,19 @@ fn emit_f32_unrolled_chunks(
     }
 }
 
-fn move_tail_blocks_before(ctx: &mut LowerCtx, insert_at: usize, tail_count: usize) {
+pub(super) fn reorder_blocks(ctx: &mut LowerCtx, order: &[usize]) {
     let n = ctx.blocks.len();
-    if tail_count == 0 || insert_at + tail_count >= n {
-        return;
-    }
-    let tail_start = n - tail_count;
+    debug_assert_eq!(order.len(), n);
     let mut remap = vec![0usize; n];
-    for (old, slot) in remap.iter_mut().enumerate() {
-        *slot = if old < insert_at {
-            old
-        } else if old >= tail_start {
-            insert_at + (old - tail_start)
-        } else {
-            old + tail_count
-        };
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        remap[old_idx] = new_idx;
     }
-    let mut moved = ctx.blocks.split_off(tail_start);
-    let mut rest = ctx.blocks.split_off(insert_at);
-    ctx.blocks.append(&mut moved);
-    ctx.blocks.append(&mut rest);
+    let mut old_blocks: Vec<Option<_>> = ctx.blocks.drain(..).map(Some).collect();
+    for &old_idx in order {
+        if let Some(blk) = old_blocks[old_idx].take() {
+            ctx.blocks.push(blk);
+        }
+    }
     for (idx, blk) in ctx.blocks.iter_mut().enumerate() {
         blk.id = idx;
         for ins in &mut blk.instrs {
@@ -186,15 +179,17 @@ fn materialize_init_f32(
         },
         None => 0,
     };
-    let br_pos = ctx.blocks[pre_blk]
-        .instrs
-        .iter()
-        .position(|ins| matches!(ins.op, LoweredOp::CmpBranch { .. }));
-    ctx.bcast(pre_blk, S::Scalar32, x_acc, Imm(i64::from(bits)), E::F32, 1);
-    if let Some(pos) = br_pos
-        && let Some(ins) = ctx.blocks[pre_blk].instrs.pop()
-    {
-        ctx.blocks[pre_blk].instrs.insert(pos, ins);
+    if bits != 0 {
+        let br_pos = ctx.blocks[pre_blk]
+            .instrs
+            .iter()
+            .position(|ins| matches!(ins.op, LoweredOp::CmpBranch { .. }));
+        ctx.bcast(pre_blk, S::Scalar32, x_acc, Imm(i64::from(bits)), E::F32, 1);
+        if let Some(pos) = br_pos
+            && let Some(ins) = ctx.blocks[pre_blk].instrs.pop()
+        {
+            ctx.blocks[pre_blk].instrs.insert(pos, ins);
+        }
     }
     Some(bits)
 }
@@ -240,32 +235,71 @@ pub(super) fn lower_f32_reduce(
     let vec8_pre_blk = sc.ctx.new_block(root_id, false, false);
     let vec8_main_blk = sc.ctx.new_block(body_id, true, true);
     let vec8_post_blk = sc.ctx.new_block(root_id, false, false);
+    let v1_pre_blk = sc.ctx.new_block(root_id, false, false);
+
+    let mut extra_tail_zero = Vec::new();
+    if init_bits == 0 {
+        for idx in 0..sc.ctx.blocks[sc.pre_blk].instrs.len() {
+            if let LoweredOp::CmpBranch { target_block, .. } =
+                sc.ctx.blocks[sc.pre_blk].instrs[idx].op
+                && (target_block == sc.tail_hdr_blk || target_block == sc.exit_blk)
+            {
+                let z_blk = sc.ctx.new_block(root_id, false, false);
+                let _ = sc.ctx.patch_branch_target(sc.pre_blk, idx, z_blk);
+                sc.ctx.bcast(z_blk, S::Scalar32, x_acc, Imm(0), E::F32, 1);
+                sc.ctx
+                    .emit_steps(z_blk, &[super::ctx::CtxStep::Jmp(target_block)]);
+                extra_tail_zero.push(z_blk);
+            }
+        }
+    }
 
     sc.ctx
         .bcast_seq(sc.vec_pre_blk, S::VecF32x8, E::F32, 8, &[(v_acc0, Imm(0))]);
     let vec_main_post = sc.vec_main_post;
     let (r_i, r_lim, r_vec_end) = (sc.r_i, sc.r_lim, sc.r_vec_end);
-    sc.ctx.emit_steps(
-        sc.vec_pre_blk,
-        &[
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
-            CmpBr(CmpKind::Ult, r_vec_end, Imm(32), sc.v1_hdr),
-        ],
-    );
-    sc.ctx.bcast_seq(
-        sc.vec_pre_blk,
-        S::VecF32x8,
-        E::F32,
-        8,
-        &[(v_acc1, Imm(0)), (v_acc2, Imm(0)), (v_acc3, Imm(0))],
-    );
-    sc.ctx.emit_steps(
-        sc.vec_pre_blk,
-        &[
-            CmpBr(CmpKind::Uge, r_vec_end, Imm(256), vec8_pre_blk),
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
-        ],
-    );
+    if spec.iv.init_val == 0 {
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[CmpBr(CmpKind::Ult, r_lim, Imm(32), sc.v1_blk)],
+        );
+        sc.ctx.bcast_seq(
+            sc.vec_pre_blk,
+            S::VecF32x8,
+            E::F32,
+            8,
+            &[(v_acc1, Imm(0)), (v_acc2, Imm(0)), (v_acc3, Imm(0))],
+        );
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[
+                CmpBr(CmpKind::Uge, r_lim, Imm(256), vec8_pre_blk),
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
+            ],
+        );
+    } else {
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
+                CmpBr(CmpKind::Ult, r_vec_end, Imm(32), sc.v1_hdr),
+            ],
+        );
+        sc.ctx.bcast_seq(
+            sc.vec_pre_blk,
+            S::VecF32x8,
+            E::F32,
+            8,
+            &[(v_acc1, Imm(0)), (v_acc2, Imm(0)), (v_acc3, Imm(0))],
+        );
+        sc.ctx.emit_steps(
+            sc.vec_pre_blk,
+            &[
+                CmpBr(CmpKind::Uge, r_vec_end, Imm(256), vec8_pre_blk),
+                Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
+            ],
+        );
+    }
     let v_accs4 = [v_acc0, v_acc1, v_acc2, v_acc3];
     emit_f32_unrolled_chunks(
         &mut sc.ctx,
@@ -287,6 +321,7 @@ pub(super) fn lower_f32_reduce(
         &[
             Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc1), E::F32),
             Alu(S::VecF32x8, A::FAdd, v_acc2, v_acc2, Reg(v_acc3), E::F32),
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
             Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc2), E::F32),
             super::ctx::CtxStep::Jmp(sc.v1_hdr),
         ],
@@ -360,11 +395,11 @@ pub(super) fn lower_f32_reduce(
     );
     sc.ctx.emit_steps(
         sc.v1_hdr,
-        &[
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
-            CmpBr(CmpKind::Ult, r_vec_end, Imm(8), sc.hred_blk),
-            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(8), E::U64),
-        ],
+        &[CmpBr(CmpKind::Uge, r_vec_end, Imm(8), v1_pre_blk)],
+    );
+    sc.ctx.emit_steps(
+        v1_pre_blk,
+        &[Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(8), E::U64)],
     );
     emit_f32_chunk(&mut sc.ctx, sc.v1_blk, spec, r_i, 0, v_acc0, v_a0, v_a1);
     sc.ctx.emit_steps(
@@ -372,12 +407,13 @@ pub(super) fn lower_f32_reduce(
         &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(8), E::U64),
             CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), sc.v1_blk),
+            super::ctx::CtxStep::Jmp(sc.hred_blk),
         ],
     );
     sc.ctx.free_gpr(r_vec_end);
     sc.ctx.emit_steps(
         sc.tail_hdr_blk,
-        &[CmpBr(CmpKind::Uge, r_i, Reg(r_lim), sc.exit_blk)],
+        &[CmpBr(CmpKind::Ult, r_i, Reg(r_lim), sc.tail_blk)],
     );
 
     emit_f32_hreduce(
@@ -423,6 +459,7 @@ pub(super) fn lower_f32_reduce(
         &[
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(1), E::U64),
             CmpBr(CmpKind::Ult, r_i, Reg(r_lim), tail_blk),
+            super::ctx::CtxStep::Jmp(exit_blk),
         ],
     );
     sc.ctx.free_gpr(r_i);
@@ -433,12 +470,33 @@ pub(super) fn lower_f32_reduce(
             .emit_steps(exit_blk, &[Unary(UnaryKind::Neg, x_acc, x_acc, E::F32)]);
     }
 
-    let final_exit_blk = if sc.v1_hdr <= exit_blk {
-        exit_blk + 4
-    } else {
-        exit_blk
-    };
-    move_tail_blocks_before(&mut sc.ctx, sc.v1_hdr, 4);
+    let mut order = Vec::with_capacity(sc.ctx.blocks.len());
+    for b in 0..sc.pre_blk {
+        order.push(b);
+    }
+    order.extend_from_slice(&[
+        sc.pre_blk,
+        sc.vec_pre_blk,
+        sc.vec_main_blk,
+        vec_main_post,
+        vec8_tail4_blk,
+        vec8_pre_blk,
+        vec8_main_blk,
+        vec8_post_blk,
+        sc.v1_hdr,
+        sc.hred_blk,
+        sc.tail_hdr_blk,
+        exit_blk,
+        v1_pre_blk,
+        sc.v1_blk,
+        tail_blk,
+    ]);
+    order.extend(extra_tail_zero);
+    let final_exit_blk = order
+        .iter()
+        .position(|&id| id == exit_blk)
+        .unwrap_or(exit_blk);
+    reorder_blocks(&mut sc.ctx, &order);
 
     finalize_with_guards_opt(
         sc.ctx,

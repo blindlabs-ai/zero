@@ -385,12 +385,11 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     let cos_epi_true = compute_hybrid_cutoff_elems(&cos_factored.f_int, &cos_b.lowered, true);
     let cos_vc = compute_0d_vacuum_cost(&cos_factored.f_int, false, true);
     assert_eq!(cos_epi_false, 32, "cos_epi_false={cos_epi_false}");
-    assert!(
-        (33..=64).contains(&cos_epi_true),
-        "cosine_bytes_f32 cutoff={cos_epi_true} must cure d=32 and preserve d>=64 (vc={cos_vc:?})"
+    assert_eq!(
+        cos_epi_true, 32,
+        "cosine_bytes_f32 cutoff={cos_epi_true} must enter AVX2 at d=32 while keeping d<=24 scalar (vc={cos_vc:?})"
     );
-    assert_ne!(cos_epi_false, cos_epi_true);
-    assert_ne!(dot_epi_true, cos_epi_true);
+    assert_eq!(dot_epi_true, 32);
 
     let xu8 = prep_for_offload(&rmod, find_id("xor_popcnt_u8"));
     let (xu8_b, _, _) = compile_and_classify_native_elf(&xu8).expect("xu8");

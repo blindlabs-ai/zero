@@ -201,9 +201,39 @@ fn law2_post_epilogue_inlines_without_cold_hop_and_gates_zero_d0_strictly() {
         "post-epilogue must NOT emit cold thunk double-call hop: {cos_safe}"
     );
 
-    // Non-empty inline_binds on post-epilogue: safe path uses hybrid_call_args (`self, b`),
+    // Non-empty inline_binds on HeavyFloatPost (ZeroCos3): safe path uses hybrid_call_args (`self, b`),
     // unsafe path emits `let __zero_self = self.data.as_slice();` before `unsafe extern "C"`.
-    let method_epi_spec = make_spec(
+    // Meanwhile single-scalar f32 cast (pair_struct = None) stays LightScalarCast with __zw_cold/__zw_fast.
+    let method_heavy_spec = make_spec(
+        "cos_method",
+        "__zero_self: &[u8], b: &[u8]",
+        &["__zero_self", "b"],
+        "self.data.as_slice(), b",
+        ("self.data.as_slice().len().min(b.len())", 35),
+        "f32",
+        true,
+        Some("#[repr(C)] struct ZeroCos3(i32, i32, i32);"),
+        vec![("__zero_self".to_owned(), "self.data.as_slice()".to_owned())],
+    );
+    let method_heavy_safe =
+        emit_hybrid_body(Some("__zw_b"), 2, &method_heavy_spec, cos_body, false).expect("msafe");
+    assert!(
+        method_heavy_safe
+            .contains("extern crate __zw_b as __zw; __zw::call_2(self.data.as_slice(), b)")
+            && !method_heavy_safe.contains("__zw_cold")
+            && !method_heavy_safe.contains("#[cold]"),
+        "inlined HeavyFloatPost bridge call must pass hybrid_call_args: {method_heavy_safe}"
+    );
+    let method_heavy_unsafe =
+        emit_hybrid_body(None, 2, &method_heavy_spec, cos_body, false).expect("munsafe");
+    assert!(
+        method_heavy_unsafe.contains("let __zero_self = self.data.as_slice(); unsafe extern \"C\"")
+            && !method_heavy_unsafe.contains("__zw_fast")
+            && !method_heavy_unsafe.contains("#[cold]"),
+        "inlined unsafe HeavyFloatPost must emit inline_binds without __zw_fast: {method_heavy_unsafe}"
+    );
+
+    let method_scalar_spec = make_spec(
         "dot_method",
         "__zero_self: &[u8], b: &[u8]",
         &["__zero_self", "b"],
@@ -215,21 +245,13 @@ fn law2_post_epilogue_inlines_without_cold_hop_and_gates_zero_d0_strictly() {
         vec![("__zero_self".to_owned(), "self.data.as_slice()".to_owned())],
     );
     let method_body = "{ let mut acc = 0i32; for (x, y) in self.data.as_slice().iter().zip(b) { acc += i32::from(*x) * i32::from(*y); } acc as f32 }";
-    let method_safe =
-        emit_hybrid_body(Some("__zw_b"), 2, &method_epi_spec, method_body, false).expect("msafe");
+    let method_scalar_safe =
+        emit_hybrid_body(Some("__zw_b"), 2, &method_scalar_spec, method_body, false)
+            .expect("ssafe");
     assert!(
-        method_safe.contains("extern crate __zw_b as __zw; __zw::call_2(self.data.as_slice(), b)")
-            && !method_safe.contains("__zw_cold")
-            && !method_safe.contains("#[cold]"),
-        "inlined bridge call must pass hybrid_call_args: {method_safe}"
-    );
-    let method_unsafe =
-        emit_hybrid_body(None, 2, &method_epi_spec, method_body, false).expect("munsafe");
-    assert!(
-        method_unsafe.contains("let __zero_self = self.data.as_slice(); unsafe extern \"C\"")
-            && !method_unsafe.contains("__zw_fast")
-            && !method_unsafe.contains("#[cold]"),
-        "inlined unsafe post-epilogue must emit inline_binds without __zw_fast: {method_unsafe}"
+        method_scalar_safe.contains("#[cold] #[inline(never)] fn __zw_cold")
+            && method_scalar_safe.contains("__zw::call_2(__zero_self, b)"),
+        "single-scalar f32 cast must keep __zw_cold ShrinkWrapping: {method_scalar_safe}"
     );
 
     // Non-epilogue (`has_post_epilogue == false`): NO `if __zw_n == 0` branch on short path,
