@@ -12,10 +12,10 @@ use crate::tv::x86_decode::ExecState;
 use crate::tv::x86_decode::cutpoint::eval::{EvalVal, ScriptData, parse_script_data};
 
 use super::frame_eval::{
-    X86PinLoc, equalize_dyn_buf_lens, eval_all_defs, eval_sym, eval_sym_val, mask_u64_for_ty,
-    seed_init_env,
+    X86PinLoc, equalize_dyn_buf_lens, equalize_same_ty_buf_prefixes, eval_all_defs, eval_sym,
+    eval_sym_val, mask_u64_for_ty, seed_init_env,
 };
-use super::step_ir::IrLoopSlices;
+use super::step_ir::{IrLoopSlices, extract_u64_add_const};
 use super::step_x86::mask_for_elem_ty;
 
 /// Machine storage location mapped to an IR `Theta` scalar slot.
@@ -172,17 +172,35 @@ pub(crate) fn detect_ind_and_limit(slices: &IrLoopSlices) -> (Option<usize>, Opt
     let nodes = &slices.body_step_fn.nodes;
 
     let mut ind_orig_slot: Option<usize> = None;
+    let mut ind_arg_nid = None;
     let mut ind_next_nid = None;
+    let mut ind_step_nid = None;
     for (pos, &orig_slot) in slices.plan.scalar_slots.iter().enumerate() {
         let arg_id = breg.arguments[orig_slot];
         let res_id = breg.results[orig_slot + 1];
-        if let Op::Add(lhs, rhs) = nodes[res_id].op
-            && ((lhs == arg_id && matches!(nodes[rhs].op, Op::ConstInt(1)))
-                || (rhs == arg_id && matches!(nodes[lhs].op, Op::ConstInt(1))))
-        {
+        if extract_u64_add_const(nodes, res_id, arg_id) == Some(1) {
             ind_orig_slot = Some(pos);
+            ind_arg_nid = Some(arg_id);
             ind_next_nid = Some(res_id);
             break;
+        }
+        if let Op::Select { t_val, f_val, .. } = nodes[res_id].op {
+            let step_nid = if t_val == arg_id
+                && extract_u64_add_const(nodes, f_val, arg_id) == Some(1)
+            {
+                Some(f_val)
+            } else if f_val == arg_id && extract_u64_add_const(nodes, t_val, arg_id) == Some(1) {
+                Some(t_val)
+            } else {
+                None
+            };
+            if let Some(step) = step_nid {
+                ind_orig_slot = Some(pos);
+                ind_arg_nid = Some(arg_id);
+                ind_next_nid = Some(res_id);
+                ind_step_nid = Some(step);
+                break;
+            }
         }
     }
 
@@ -192,6 +210,14 @@ pub(crate) fn detect_ind_and_limit(slices: &IrLoopSlices) -> (Option<usize>, Opt
     if let Some(ind_next) = ind_next_nid
         && let Some((kind, lim_nid)) =
             super::step_ir_clone::unwrap_cmp_limit(nodes, cont_nid, ind_next, 0)
+                .or_else(|| {
+                    ind_step_nid
+                        .and_then(|s| super::step_ir_clone::unwrap_cmp_limit(nodes, cont_nid, s, 0))
+                })
+                .or_else(|| {
+                    ind_arg_nid
+                        .and_then(|a| super::step_ir_clone::unwrap_cmp_limit(nodes, cont_nid, a, 0))
+                })
     {
         lim_signed = matches!(kind, CmpKind::Lt | CmpKind::Le);
         for (pos, &orig_slot) in slices.plan.scalar_slots.iter().enumerate() {
@@ -330,174 +356,204 @@ pub(crate) fn synthesize_frame_map(
     }
 
     let n_slots = slices.plan.scalar_slots.len();
-    let mut ir_sigs: Vec<[u64; 6]> = vec![[0; 6]; n_slots];
-    let mut x86_sigs: Vec<[u64; 6]> = vec![[0; 6]; x86_cands.len()];
+    let run_traces = |equalize_prefixes: bool| -> Result<(Vec<[u64; 6]>, Vec<[u64; 6]>), TvError> {
+        let mut ir_sigs: Vec<[u64; 6]> = vec![[0; 6]; n_slots];
+        let mut x86_sigs: Vec<[u64; 6]> = vec![[0; 6]; x86_cands.len()];
 
-    for trace_idx in 0..2usize {
-        let mut rng =
-            SplitMix64::new(0x5EED_0412_0001u64.wrapping_add((trace_idx as u64) * 0x9E37));
-        let mut pro_env_opt = None;
-        for attempt in 0..12 {
-            let mut init = seed_init_env(&pro_sd, ir, &mut rng, trace_idx == 1);
-            if attempt >= 8 {
-                equalize_dyn_buf_lens(
-                    &pro_sd,
-                    ir,
-                    &mut init,
-                    if trace_idx == 1 { 128 } else { 64 },
-                );
-            }
-            let evaluated = eval_all_defs(&pro_sd, &init);
-            if enter_cond == "true" || eval_sym(&pro_sd, &evaluated, enter_cond) != 0 {
-                pro_env_opt = Some(evaluated);
-                break;
-            }
-        }
-        let pro_env = pro_env_opt.ok_or_else(|| {
-            TvError::LoweringStructure("SplitMix64 failed to satisfy enter_cond".to_owned())
-        })?;
-
-        let mut cur_ir_vals: Vec<u64> = pro_ir_slots
-            .iter()
-            .map(|s| eval_sym(&pro_sd, &pro_env, s))
-            .collect();
-        let mut cur_ir_mems: Vec<EvalVal> = pro_mems
-            .iter()
-            .map(|m| eval_sym_val(&pro_sd, &pro_env, m))
-            .collect();
-
-        let mut cur_x86_vals: Vec<u64> = x86_cands
-            .iter()
-            .map(|loc| match loc {
-                SlotLoc::Gpr(r) => eval_sym(&pro_sd, &pro_env, &pro_x86.regs[usize::from(*r)].bv),
-                SlotLoc::XmmLo32(r) => {
-                    match eval_sym_val(&pro_sd, &pro_env, &pro_x86.ymms[usize::from(*r)]) {
-                        EvalVal::Bv(v, _) => (v as u64) & 0xFFFF_FFFF,
-                        EvalVal::BvWide(l, _) => (l[0] as u64) & 0xFFFF_FFFF,
-                        _ => 0,
-                    }
+        for trace_idx in 0..2usize {
+            let mut rng =
+                SplitMix64::new(0x5EED_0412_0001u64.wrapping_add((trace_idx as u64) * 0x9E37));
+            let mut pro_env_opt = None;
+            for attempt in 0..12 {
+                let mut init = seed_init_env(&pro_sd, ir, &mut rng, trace_idx == 1);
+                if equalize_prefixes {
+                    equalize_same_ty_buf_prefixes(&pro_sd, ir, &mut init, &mut rng);
                 }
-                SlotLoc::Stack64(off) => pro_x86
-                    .stack
-                    .get(off)
-                    .map_or(0, |rv| eval_sym(&pro_sd, &pro_env, &rv.bv)),
-                SlotLoc::Const64(c) => *c,
-            })
-            .collect();
-        let mut cur_x86_mems: Vec<EvalVal> = pro_x86
-            .mems
-            .iter()
-            .map(|m| eval_sym_val(&pro_sd, &pro_env, m))
-            .collect();
-
-        let base_col = trace_idx * 3;
-        for (s, &v) in cur_ir_vals.iter().enumerate() {
-            ir_sigs[s][base_col] = v;
-        }
-        for (c, &v) in cur_x86_vals.iter().enumerate() {
-            x86_sigs[c][base_col] = v;
-        }
-
-        // Copy shared prologue constants (in_arg_*, buf_len_*, byte_buf_ptr_*) into step envs.
-        let copy_shared = |sd: &ScriptData, dst: &mut [EvalVal]| {
-            for (idx, decl) in sd.decls.iter().enumerate() {
-                if sd.defs[idx].is_none()
-                    && let Some(&p_idx) = pro_sd.decl_map.get(&decl.name)
-                {
-                    dst[idx] = pro_env[p_idx].clone();
+                if attempt >= 8 {
+                    equalize_dyn_buf_lens(
+                        &pro_sd,
+                        ir,
+                        &mut init,
+                        if trace_idx == 1 { 128 } else { 64 },
+                    );
+                }
+                let evaluated = eval_all_defs(&pro_sd, &init);
+                if enter_cond == "true" || eval_sym(&pro_sd, &evaluated, enter_cond) != 0 {
+                    pro_env_opt = Some(evaluated);
+                    break;
                 }
             }
-        };
+            let pro_env = pro_env_opt.ok_or_else(|| {
+                TvError::LoweringStructure("SplitMix64 failed to satisfy enter_cond".to_owned())
+            })?;
 
-        for step in 1..=2usize {
-            let mut ir_in = vec![EvalVal::Other; step_ir_sd.decls.len()];
-            copy_shared(&step_ir_sd, &mut ir_in);
-            for (s, sym) in sym_ir_slots.iter().enumerate() {
-                if let Some(&idx) = step_ir_sd.decl_map.get(sym) {
-                    ir_in[idx] = EvalVal::Bv(u128::from(cur_ir_vals[s]), 64);
-                }
-            }
-            for (m, mem_sym) in ir_step_mems.iter().enumerate() {
-                if let Some(&idx) = step_ir_sd.decl_map.get(mem_sym) {
-                    ir_in[idx] = cur_ir_mems[m].clone();
-                }
-            }
-            let ir_out = eval_all_defs(&step_ir_sd, &ir_in);
-            cur_ir_vals = next_ir_slots
+            let mut cur_ir_vals: Vec<u64> = pro_ir_slots
                 .iter()
-                .map(|s| eval_sym(&step_ir_sd, &ir_out, s))
+                .map(|s| eval_sym(&pro_sd, &pro_env, s))
                 .collect();
-            cur_ir_mems = next_ir_mems
+            let mut cur_ir_mems: Vec<EvalVal> = pro_mems
                 .iter()
-                .map(|m| eval_sym_val(&step_ir_sd, &ir_out, m))
+                .map(|m| eval_sym_val(&pro_sd, &pro_env, m))
                 .collect();
-            for (s, &v) in cur_ir_vals.iter().enumerate() {
-                ir_sigs[s][base_col + step] = v;
-            }
 
-            let mut x_in = vec![EvalVal::Other; step_x86_sd.decls.len()];
-            copy_shared(&step_x86_sd, &mut x_in);
-            for (c, loc) in x86_cands.iter().enumerate() {
-                let v = cur_x86_vals[c];
-                match loc {
-                    SlotLoc::Gpr(r) => {
-                        if let Some(&idx) =
-                            step_x86_sd.decl_map.get(&sym_x86.regs[usize::from(*r)].bv)
-                        {
-                            x_in[idx] = EvalVal::Bv(u128::from(v), 64);
-                        }
-                    }
-                    SlotLoc::XmmLo32(r) => {
-                        if let Some(&idx) = step_x86_sd.decl_map.get(&sym_x86.ymms[usize::from(*r)])
-                        {
-                            x_in[idx] = EvalVal::BvWide([u128::from(v), 0, 0, 0], 256);
-                        }
-                    }
-                    SlotLoc::Stack64(off) => {
-                        if let Some(rv) = sym_x86.stack.get(off)
-                            && let Some(&idx) = step_x86_sd.decl_map.get(&rv.bv)
-                        {
-                            x_in[idx] = EvalVal::Bv(u128::from(v), 64);
-                        }
-                    }
-                    SlotLoc::Const64(_) => {}
-                }
-            }
-            for (m, mem_sym) in x86_step_mems.iter().enumerate() {
-                if let Some(&idx) = step_x86_sd.decl_map.get(mem_sym) {
-                    x_in[idx] = cur_x86_mems[m].clone();
-                }
-            }
-            let x_out = eval_all_defs(&step_x86_sd, &x_in);
-            cur_x86_vals = x86_cands
+            let mut cur_x86_vals: Vec<u64> = x86_cands
                 .iter()
                 .map(|loc| match loc {
                     SlotLoc::Gpr(r) => {
-                        eval_sym(&step_x86_sd, &x_out, &next_x86.regs[usize::from(*r)].bv)
+                        eval_sym(&pro_sd, &pro_env, &pro_x86.regs[usize::from(*r)].bv)
                     }
                     SlotLoc::XmmLo32(r) => {
-                        match eval_sym_val(&step_x86_sd, &x_out, &next_x86.ymms[usize::from(*r)]) {
+                        match eval_sym_val(&pro_sd, &pro_env, &pro_x86.ymms[usize::from(*r)]) {
                             EvalVal::Bv(v, _) => (v as u64) & 0xFFFF_FFFF,
                             EvalVal::BvWide(l, _) => (l[0] as u64) & 0xFFFF_FFFF,
                             _ => 0,
                         }
                     }
-                    SlotLoc::Stack64(off) => next_x86
+                    SlotLoc::Stack64(off) => pro_x86
                         .stack
                         .get(off)
-                        .map_or(0, |rv| eval_sym(&step_x86_sd, &x_out, &rv.bv)),
+                        .map_or(0, |rv| eval_sym(&pro_sd, &pro_env, &rv.bv)),
                     SlotLoc::Const64(c) => *c,
                 })
                 .collect();
-            cur_x86_mems = next_x86
+            let mut cur_x86_mems: Vec<EvalVal> = pro_x86
                 .mems
                 .iter()
-                .map(|m| eval_sym_val(&step_x86_sd, &x_out, m))
+                .map(|m| eval_sym_val(&pro_sd, &pro_env, m))
                 .collect();
+
+            let base_col = trace_idx * 3;
+            for (s, &v) in cur_ir_vals.iter().enumerate() {
+                ir_sigs[s][base_col] = v;
+            }
             for (c, &v) in cur_x86_vals.iter().enumerate() {
-                x86_sigs[c][base_col + step] = v;
+                x86_sigs[c][base_col] = v;
+            }
+
+            // Copy shared prologue constants (in_arg_*, buf_len_*, byte_buf_ptr_*) into step envs.
+            let copy_shared = |sd: &ScriptData, dst: &mut [EvalVal]| {
+                for (idx, decl) in sd.decls.iter().enumerate() {
+                    if sd.defs[idx].is_none()
+                        && let Some(&p_idx) = pro_sd.decl_map.get(&decl.name)
+                    {
+                        dst[idx] = pro_env[p_idx].clone();
+                    }
+                }
+            };
+
+            for step in 1..=2usize {
+                let mut ir_in = vec![EvalVal::Other; step_ir_sd.decls.len()];
+                copy_shared(&step_ir_sd, &mut ir_in);
+                for (s, sym) in sym_ir_slots.iter().enumerate() {
+                    if let Some(&idx) = step_ir_sd.decl_map.get(sym) {
+                        ir_in[idx] = EvalVal::Bv(u128::from(cur_ir_vals[s]), 64);
+                    }
+                }
+                for (m, mem_sym) in ir_step_mems.iter().enumerate() {
+                    if let Some(&idx) = step_ir_sd.decl_map.get(mem_sym) {
+                        ir_in[idx] = cur_ir_mems[m].clone();
+                    }
+                }
+                let ir_out = eval_all_defs(&step_ir_sd, &ir_in);
+                cur_ir_vals = next_ir_slots
+                    .iter()
+                    .map(|s| eval_sym(&step_ir_sd, &ir_out, s))
+                    .collect();
+                cur_ir_mems = next_ir_mems
+                    .iter()
+                    .map(|m| eval_sym_val(&step_ir_sd, &ir_out, m))
+                    .collect();
+                for (s, &v) in cur_ir_vals.iter().enumerate() {
+                    ir_sigs[s][base_col + step] = v;
+                }
+
+                let mut x_in = vec![EvalVal::Other; step_x86_sd.decls.len()];
+                copy_shared(&step_x86_sd, &mut x_in);
+                for (c, loc) in x86_cands.iter().enumerate() {
+                    let v = cur_x86_vals[c];
+                    match loc {
+                        SlotLoc::Gpr(r) => {
+                            if let Some(&idx) =
+                                step_x86_sd.decl_map.get(&sym_x86.regs[usize::from(*r)].bv)
+                            {
+                                x_in[idx] = EvalVal::Bv(u128::from(v), 64);
+                            }
+                        }
+                        SlotLoc::XmmLo32(r) => {
+                            if let Some(&idx) =
+                                step_x86_sd.decl_map.get(&sym_x86.ymms[usize::from(*r)])
+                            {
+                                x_in[idx] = EvalVal::BvWide([u128::from(v), 0, 0, 0], 256);
+                            }
+                        }
+                        SlotLoc::Stack64(off) => {
+                            if let Some(rv) = sym_x86.stack.get(off)
+                                && let Some(&idx) = step_x86_sd.decl_map.get(&rv.bv)
+                            {
+                                x_in[idx] = EvalVal::Bv(u128::from(v), 64);
+                            }
+                        }
+                        SlotLoc::Const64(_) => {}
+                    }
+                }
+                for (m, mem_sym) in x86_step_mems.iter().enumerate() {
+                    if let Some(&idx) = step_x86_sd.decl_map.get(mem_sym) {
+                        x_in[idx] = cur_x86_mems[m].clone();
+                    }
+                }
+                let x_out = eval_all_defs(&step_x86_sd, &x_in);
+                cur_x86_vals = x86_cands
+                    .iter()
+                    .map(|loc| match loc {
+                        SlotLoc::Gpr(r) => {
+                            eval_sym(&step_x86_sd, &x_out, &next_x86.regs[usize::from(*r)].bv)
+                        }
+                        SlotLoc::XmmLo32(r) => {
+                            match eval_sym_val(
+                                &step_x86_sd,
+                                &x_out,
+                                &next_x86.ymms[usize::from(*r)],
+                            ) {
+                                EvalVal::Bv(v, _) => (v as u64) & 0xFFFF_FFFF,
+                                EvalVal::BvWide(l, _) => (l[0] as u64) & 0xFFFF_FFFF,
+                                _ => 0,
+                            }
+                        }
+                        SlotLoc::Stack64(off) => next_x86
+                            .stack
+                            .get(off)
+                            .map_or(0, |rv| eval_sym(&step_x86_sd, &x_out, &rv.bv)),
+                        SlotLoc::Const64(c) => *c,
+                    })
+                    .collect();
+                cur_x86_mems = next_x86
+                    .mems
+                    .iter()
+                    .map(|m| eval_sym_val(&step_x86_sd, &x_out, m))
+                    .collect();
+                for (c, &v) in cur_x86_vals.iter().enumerate() {
+                    x86_sigs[c][base_col + step] = v;
+                }
             }
         }
+        Ok((ir_sigs, x86_sigs))
+    };
+
+    let (ind_slot_pos, limit_slot_pos, limit_signed) = detect_ind_and_limit(slices);
+    let (mut ir_sigs, mut x86_sigs) = run_traces(false)?;
+    let trace_stalled = |sig: &[u64; 6]| {
+        (sig[1] == sig[0] && sig[2] == sig[0]) || (sig[4] == sig[3] && sig[5] == sig[3])
+    };
+    let x86_advances = x86_sigs
+        .iter()
+        .any(|sig| sig[1] != sig[0] || sig[2] != sig[0] || sig[4] != sig[3] || sig[5] != sig[3]);
+    let ir_stalled = ir.bufs.len() >= 2
+        && !ir_sigs.is_empty()
+        && x86_advances
+        && (ind_slot_pos.is_some_and(|p| trace_stalled(&ir_sigs[p]))
+            || ir_sigs.iter().all(trace_stalled));
+    if ir_stalled {
+        (ir_sigs, x86_sigs) = run_traces(true)?;
     }
 
     let Op::Theta { body, .. } = &ir.nodes[slices.plan.theta_nid].op else {
@@ -513,7 +569,6 @@ pub(crate) fn synthesize_frame_map(
         })
     };
 
-    let (ind_slot_pos, limit_slot_pos, limit_signed) = detect_ind_and_limit(slices);
     let mut used_locs = vec![false; x86_cands.len()];
     let mut slot_locs: Vec<Option<SlotLoc>> = vec![None; n_slots];
     // Pass 1: exact 6-tuple (t=0,1,2 across 2 SplitMix64 traces) match.

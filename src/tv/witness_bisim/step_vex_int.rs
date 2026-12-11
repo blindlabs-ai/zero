@@ -3,7 +3,7 @@
 use crate::ir::Function;
 use crate::tv::smt2::{
     SmtBuilder, TvError, bv_i64, bv_u64, bvadd, bvand, bveq, bvmul, bvnot, bvor, bvslt, bvsub,
-    bvxor, concat, extract, smt_ite, zero_extend,
+    bvxor, concat, extract, sign_extend, smt_ite, zero_extend,
 };
 use crate::tv::x86_decode::mem::{concat_le_lanes, extract_w, zext_to_64};
 use crate::tv::x86_decode::vex::{
@@ -128,6 +128,13 @@ pub(super) fn step_vex_int(
                     VecAluKind::Add => bvadd(&a, &c),
                     VecAluKind::Sub => bvsub(&a, &c),
                     VecAluKind::MulLow => bvmul(&a, &c),
+                    VecAluKind::MulAddWd => {
+                        let a0 = sign_extend(16, &extract(15, 0, &a));
+                        let c0 = sign_extend(16, &extract(15, 0, &c));
+                        let a1 = sign_extend(16, &extract(31, 16, &a));
+                        let c1 = sign_extend(16, &extract(31, 16, &c));
+                        bvadd(&bvmul(&a0, &c0), &bvmul(&a1, &c1))
+                    }
                     VecAluKind::And => bvand(&a, &c),
                     VecAluKind::AndNot => bvand(&bvnot(&a), &c),
                     VecAluKind::Or => bvor(&a, &c),

@@ -84,6 +84,27 @@ fn find_input_decl(sd: &ScriptData, base: &str) -> Option<usize> {
     })
 }
 
+fn seed_buf_elem(rng: &mut SplitMix64, is_f32_buf: bool) -> u128 {
+    let raw = rng.next_u64();
+    if is_f32_buf {
+        let exp = (126 + (raw % 5)) as u32;
+        let frac = raw & 0x7F_FFFF;
+        u128::from((exp << 23) | (frac as u32))
+    } else {
+        u128::from(raw)
+    }
+}
+
+fn buf_elem_ty(sd: &ScriptData, ir: &Function, decl_idx: usize) -> Option<ElemTy> {
+    sd.decls[decl_idx]
+        .name
+        .strip_prefix("buf_mem_")
+        .and_then(|s| s.split('_').next())
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|b_id| ir.bufs.get(b_id))
+        .map(|b| b.elem_ty)
+}
+
 pub(super) fn seed_init_env(
     sd: &ScriptData,
     ir: &Function,
@@ -95,24 +116,10 @@ pub(super) fn seed_init_env(
         .map(|i| {
             let d = &sd.decls[i];
             if d.is_array {
-                let is_f32_buf = d
-                    .name
-                    .strip_prefix("buf_mem_")
-                    .and_then(|s| s.split('_').next())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|b_id| ir.bufs.get(b_id))
-                    .is_some_and(|b| b.elem_ty == ElemTy::F32);
+                let is_f32_buf = buf_elem_ty(sd, ir, i) == Some(ElemTy::F32);
                 let mut map = HashMap::new();
                 for k in 0u128..128 {
-                    let raw = rng.next_u64();
-                    let val = if is_f32_buf {
-                        let exp = (126 + (raw % 5)) as u32;
-                        let frac = raw & 0x7F_FFFF;
-                        u128::from((exp << 23) | (frac as u32))
-                    } else {
-                        u128::from(raw)
-                    };
-                    map.insert(k, val);
+                    map.insert(k, seed_buf_elem(rng, is_f32_buf));
                 }
                 EvalVal::Arr(map, rng.next_u64(), d.arr_elem_width.unwrap_or(64))
             } else if d.is_fp32 {
@@ -220,6 +227,46 @@ pub(super) fn equalize_dyn_buf_lens(
             && let Some(idx) = find_input_decl(sd, &format!("buf_len_{b_idx}"))
         {
             env[idx] = EvalVal::Bv(u128::from(eq_len), 64);
+        }
+    }
+}
+
+/// Replaces `0..128` elements of same-`ElemTy` multi-buffer arrays with shared
+/// deterministic `SplitMix64` prefixes so prefix-matching scans advance cleanly.
+pub(super) fn equalize_same_ty_buf_prefixes(
+    sd: &ScriptData,
+    ir: &Function,
+    env: &mut [EvalVal],
+    rng: &mut SplitMix64,
+) {
+    if ir.bufs.len() < 2 {
+        return;
+    }
+    let mut shared_by_ty: HashMap<ElemTy, Vec<u128>> = HashMap::new();
+    for (i, a) in ir.bufs.iter().enumerate() {
+        if shared_by_ty.contains_key(&a.elem_ty) {
+            continue;
+        }
+        if ir.bufs[i + 1..].iter().any(|b| b.elem_ty == a.elem_ty) {
+            let is_f32 = a.elem_ty == ElemTy::F32;
+            let vals = (0..128).map(|_| seed_buf_elem(rng, is_f32)).collect();
+            shared_by_ty.insert(a.elem_ty, vals);
+        }
+    }
+    if shared_by_ty.is_empty() {
+        return;
+    }
+    for i in 0..sd.decls.len() {
+        let Some(ty) = buf_elem_ty(sd, ir, i) else {
+            continue;
+        };
+        let Some(vals) = shared_by_ty.get(&ty) else {
+            continue;
+        };
+        if let EvalVal::Arr(map, _, _) = &mut env[i] {
+            for (k, &v) in vals.iter().enumerate() {
+                map.insert(k as u128, v);
+            }
         }
     }
 }

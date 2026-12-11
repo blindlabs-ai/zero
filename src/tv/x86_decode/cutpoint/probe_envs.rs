@@ -664,6 +664,9 @@ pub(in crate::tv::x86_decode::cutpoint) fn validate_sat_model_on_full(
     } else {
         deadline
     };
+    if Instant::now() >= val_dl {
+        return Ok(None);
+    }
     let prep_scalars: Vec<&str> = collect_free_syms(script, prepared)
         .into_iter()
         .filter(|&idx| !script.decls[idx].is_array)

@@ -396,7 +396,13 @@ impl X86Builder {
             (AluKind::Sub, SelectedClass::VecI16x16) => (1, 0xF9),
             (AluKind::Sub, SelectedClass::VecI32x8) => (1, 0xFA),
             (AluKind::Sub, SelectedClass::VecI64x4) => (1, 0xFB),
-            (AluKind::Mul, SelectedClass::VecI16x16) => (1, 0xD5),
+            (AluKind::Mul, SelectedClass::VecI16x16) => {
+                if matches!(wop, MachineOp::Alu { width_bits: 32, .. }) {
+                    (1, 0xF5)
+                } else {
+                    (1, 0xD5)
+                }
+            }
             (AluKind::Mul, SelectedClass::VecI32x8) => (2, 0x40),
             (
                 AluKind::And,

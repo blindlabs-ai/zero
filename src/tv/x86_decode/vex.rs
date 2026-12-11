@@ -185,6 +185,27 @@ pub(crate) fn encode_vex_vec_alu(
                 &zero_extend(32, &extract(31, 0, &la)),
                 &zero_extend(32, &extract(31, 0, &rb)),
             ),
+            VecAluKind::MulAddWd => {
+                let mut mul_half = |sub: &str, hi: u16, lo: u16| -> String {
+                    let a32 = sign_extend(16, &extract(hi, lo, &la));
+                    let prod = if rb == la {
+                        let aw = builder.define_bv(
+                            &format!("{tag}_a{sub}w_{k}"),
+                            64,
+                            &sign_extend(32, &a32),
+                        );
+                        let a32_sym = extract(31, 0, &aw);
+                        bvmul(&a32_sym, &a32_sym)
+                    } else {
+                        let b32 = sign_extend(16, &extract(hi, lo, &rb));
+                        bvmul(&a32, &b32)
+                    };
+                    builder.define_bv(&format!("{tag}_m{sub}w_{k}"), 64, &sign_extend(32, &prod))
+                };
+                let p0w = mul_half("0", 15, 0);
+                let p1w = mul_half("1", 31, 16);
+                bvadd(&extract(31, 0, &p0w), &extract(31, 0, &p1w))
+            }
             VecAluKind::MinSigned => bv_smin(&la, &rb),
             VecAluKind::MaxSigned => bv_smax(&la, &rb),
             VecAluKind::MinUnsigned => smt_ite(&bvult(&la, &rb), &la, &rb),

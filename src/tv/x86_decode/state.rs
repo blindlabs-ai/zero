@@ -177,6 +177,7 @@ pub enum VecAluKind {
     Sub,
     MulLow,
     MulUdq,
+    MulAddWd,
     And,
     AndNot,
     Or,

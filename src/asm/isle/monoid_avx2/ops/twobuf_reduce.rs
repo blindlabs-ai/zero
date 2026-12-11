@@ -1,6 +1,6 @@
 //! Unified AVX2 + scalar-popcnt lowering for [`TwoBufReduceSpec`]:
-//! - `WidenMulU8I32`, `SubSqU8I32`, `Cosine3U8I32`: `vpmovzxbw` + `vpunpcklwd`/`vpunpckhwd`
-//!   + `vpsubd`/`vpmulld`/`vpaddd` + `SimdHReduceSum(I32)`, 0 YMM on `len < 16` short path.
+//! - `WidenMulU8I32`, `SubSqU8I32`, `Cosine3U8I32`: `vpmovzxbw` + `vpsubw`/`vpmaddwd`/`vpaddd`
+//!   + `SimdHReduceSum(I32)` (`0` `vpmulld`), 0 YMM on `len < 16` short path.
 //! - `XorPopcntU64`, `XorPopcntU8` and `F32FmaDot`, `F32L2Sq`: see `twobuf_reduce_aux.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,9 +13,8 @@ use crate::monoid::{
     resolve_to_root,
 };
 
-use super::super::consts::{OPC_VPUNPCKHWD, OPC_VPUNPCKLWD};
 use super::super::types::LowerCtx;
-use super::ctx::CtxStep::{Alu, CmpBr, HReduce, Load, LoadExtend, Pack, Store, Unary};
+use super::ctx::CtxStep::{Alu, CmpBr, HReduce, Load, LoadExtend, Store, Unary};
 use super::guard_epilogue::{
     OuterGuardState, eval_outer_and_root_results, finalize_with_guards_opt, live_scalar_param_gprs,
 };
@@ -191,15 +190,21 @@ pub(super) fn emit_twobuf_entry_guards(
     spec: &TwoBufReduceSpec,
     map: &RegMap,
 ) -> Option<OuterGuardState> {
-    let is_cos3_out = spec.op == TwoBufReduceOp::Cosine3U8I32
-        && spec.out_buf.is_some()
-        && spec.acc_slots.len() == 3;
-    let elide_eligible =
-        (spec.op.is_fp_assoc() || spec.epilogue == TwoBufPostEpilogue::NegI32 || is_cos3_out)
-            && spec.loc.outer_gamma_chain.len() == 1
-            && spec.loc.post_exit_gammas.is_empty()
-            && (spec.out_buf.is_none() || is_cos3_out)
-            && !spec.acc_slots.is_empty();
+    let is_cos3 = spec.op == TwoBufReduceOp::Cosine3U8I32 && spec.acc_slots.len() == 3;
+    let is_direct_i32_id = matches!(
+        spec.op,
+        TwoBufReduceOp::WidenMulU8I32 | TwoBufReduceOp::SubSqU8I32
+    ) && spec.epilogue == TwoBufPostEpilogue::IdentityI32
+        && spec.out_buf.is_none()
+        && spec.acc_slots.len() == 1;
+    let elide_eligible = (spec.op.is_fp_assoc()
+        || spec.epilogue == TwoBufPostEpilogue::NegI32
+        || is_cos3
+        || is_direct_i32_id)
+        && spec.loc.outer_gamma_chain.len() == 1
+        && spec.loc.post_exit_gammas.is_empty()
+        && (spec.out_buf.is_none() || is_cos3)
+        && !spec.acc_slots.is_empty();
     if elide_eligible
         && let Some((gamma_id, cont_br)) = spec.loc.outer_gamma_chain.first().copied()
         && let Op::Gamma {
@@ -250,7 +255,27 @@ pub(super) fn emit_twobuf_entry_guards(
                 _ => false,
             }
         });
-        if all_slots_match {
+        let direct_root_ok = if is_direct_i32_id {
+            let root_non_mem: Vec<NodeId> = func.regions[func.root_region]
+                .results
+                .iter()
+                .copied()
+                .filter(|&r| !func.nodes[r].ty.is_mem_token())
+                .collect();
+            let slot0 = spec.acc_slots[0];
+            root_non_mem.len() == 1
+                && func.return_tys.contains(&E::I32)
+                && matches!(
+                    func.nodes[root_non_mem[0]].op,
+                    Op::Project { owner, index } if owner == gamma_id && matches!(
+                        func.regions[cont_reg_id].results.get(index).map(|&n| &func.nodes[n].op),
+                        Some(Op::Project { owner: th, index: s }) if *th == spec.loc.theta_node && *s == slot0
+                    )
+                )
+        } else {
+            true
+        };
+        if all_slots_match && direct_root_ok {
             let entry_blk = ctx.new_block(func.root_region, false, false);
             let mut aliases = BTreeMap::new();
             let cont_reg = &func.regions[cont_reg_id];
@@ -283,6 +308,7 @@ pub(super) struct TwoBufVecScaffold {
     pub(super) pre_blk: usize,
     pub(super) vec_pre_blk: usize,
     pub(super) vec_main_blk: usize,
+    pub(super) vec_main_post: usize,
     pub(super) v1_hdr: usize,
     pub(super) v1_blk: usize,
     pub(super) hred_blk: usize,
@@ -294,19 +320,35 @@ pub(super) struct TwoBufVecScaffold {
     pub(super) r_vec_end: PhysReg,
 }
 
-pub(super) fn init_twobuf_vec_scaffold(
+pub(super) fn init_twobuf_vec_scaffold_slots(
     func: &Function,
     map: &RegMap,
     spec: &TwoBufReduceSpec,
     small_step: i64,
-    init_i32_slot: Option<usize>,
-) -> Option<(TwoBufVecScaffold, Option<PhysReg>)> {
+    init_slots: &[usize],
+) -> Option<(TwoBufVecScaffold, Vec<PhysReg>)> {
+    init_twobuf_vec_scaffold_ex(func, map, spec, small_step, init_slots, false)
+}
+
+pub(super) fn init_twobuf_vec_scaffold_ex(
+    func: &Function,
+    map: &RegMap,
+    spec: &TwoBufReduceSpec,
+    small_step: i64,
+    init_slots: &[usize],
+    with_main_post: bool,
+) -> Option<(TwoBufVecScaffold, Vec<PhysReg>)> {
     let (root_id, body_id) = (func.root_region, spec.loc.theta_body);
     let mut ctx = LowerCtx::new(func, map);
     let mut guard_state = emit_twobuf_entry_guards(&mut ctx, func, spec, map)?;
     let pre_blk = guard_state.loop_pre_blk;
     let vec_pre_blk = ctx.new_block(root_id, false, false);
     let vec_main_blk = ctx.new_block(body_id, true, true);
+    let vec_main_post = if with_main_post {
+        ctx.new_block(root_id, false, false)
+    } else {
+        usize::MAX
+    };
     let v1_hdr = ctx.new_block(root_id, false, false);
     let v1_blk = ctx.new_block(body_id, true, true);
     let hred_blk = ctx.new_block(root_id, false, false);
@@ -324,7 +366,10 @@ pub(super) fn init_twobuf_vec_scaffold(
         &mut guard_state.cache,
         &guard_state.aliases,
     )?;
-    let r_acc = if let Some(slot) = init_i32_slot {
+    let mut r_accs = Vec::with_capacity(init_slots.len());
+    let mut keep = Vec::with_capacity(1 + init_slots.len());
+    keep.push(r_lim);
+    for &slot in init_slots {
         let acc = materialize_init_acc(
             &mut ctx,
             func,
@@ -333,12 +378,10 @@ pub(super) fn init_twobuf_vec_scaffold(
             map,
             &mut guard_state.cache,
         )?;
-        guard_state.release_pre_cache(&mut ctx, &[r_lim, acc]);
-        Some(acc)
-    } else {
-        guard_state.release_pre_cache(&mut ctx, &[r_lim]);
-        None
-    };
+        keep.push(acc);
+        r_accs.push(acc);
+    }
+    guard_state.release_pre_cache(&mut ctx, &keep);
     ctx.release_scalar_params_except(&live_scalar_param_gprs(func, &spec.loc, map));
 
     let (r_i, r_vec_end) = (ctx.alloc_gpr()?, ctx.alloc_gpr()?);
@@ -362,6 +405,7 @@ pub(super) fn init_twobuf_vec_scaffold(
         pre_blk,
         vec_pre_blk,
         vec_main_blk,
+        vec_main_post,
         v1_hdr,
         v1_blk,
         hred_blk,
@@ -372,7 +416,31 @@ pub(super) fn init_twobuf_vec_scaffold(
         r_i,
         r_vec_end,
     };
-    Some((scaffold, r_acc))
+    Some((scaffold, r_accs))
+}
+
+pub(super) fn init_twobuf_vec_scaffold(
+    func: &Function,
+    map: &RegMap,
+    spec: &TwoBufReduceSpec,
+    small_step: i64,
+    init_i32_slot: Option<usize>,
+) -> Option<(TwoBufVecScaffold, Option<PhysReg>)> {
+    init_twobuf_vec_scaffold_with_post(func, map, spec, small_step, init_i32_slot, false)
+}
+
+pub(super) fn init_twobuf_vec_scaffold_with_post(
+    func: &Function,
+    map: &RegMap,
+    spec: &TwoBufReduceSpec,
+    small_step: i64,
+    init_i32_slot: Option<usize>,
+    with_main_post: bool,
+) -> Option<(TwoBufVecScaffold, Option<PhysReg>)> {
+    let slots: Vec<usize> = init_i32_slot.into_iter().collect();
+    let (sc, mut accs) =
+        init_twobuf_vec_scaffold_ex(func, map, spec, small_step, &slots, with_main_post)?;
+    Some((sc, accs.pop()))
 }
 
 pub(super) fn emit_twobuf_vec_loops(
@@ -429,108 +497,59 @@ pub(super) fn emit_twobuf_vec_loops(
     );
 }
 
+fn emit_u8x16_pair_load(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    spec: &TwoBufReduceSpec,
+    r_i: PhysReg,
+    disp: i32,
+    v_a16: PhysReg,
+    v_b16: PhysReg,
+) {
+    let steps: Vec<_> = [(spec.buf_a, v_a16), (spec.buf_b, v_b16)]
+        .into_iter()
+        .map(|(buf, dst)| LoadExtend(S::VecI16x16, dst, buf, Some(r_i), disp, E::U8, E::U16, 16))
+        .collect();
+    ctx.emit_steps(blk, &steps);
+}
+
+fn emit_i16_mul_acc(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    v_acc: PhysReg,
+    v_lhs: PhysReg,
+    v_rhs: PhysReg,
+    v_prod: PhysReg,
+) {
+    ctx.emit_steps(
+        blk,
+        &[
+            Alu(S::VecI16x16, A::Mul, v_prod, v_lhs, Reg(v_rhs), E::I32),
+            Alu(S::VecI32x8, A::Add, v_acc, v_acc, Reg(v_prod), E::I32),
+        ],
+    );
+}
+
 fn emit_u8_i32_chunk(
     ctx: &mut LowerCtx,
     blk: usize,
     spec: &TwoBufReduceSpec,
     r_i: PhysReg,
     disp: i32,
-    v_zero: PhysReg,
     v_acc: PhysReg,
-    v_tmp: [PhysReg; 6],
+    v_a16: PhysReg,
+    v_b16: PhysReg,
 ) {
-    let [v_a16, v_b16, v_la, v_lb, v_ha, v_hb] = v_tmp;
-    ctx.emit_steps(
-        blk,
-        &[
-            LoadExtend(
-                S::VecI16x16,
-                v_a16,
-                spec.buf_a,
-                Some(r_i),
-                disp,
-                E::U8,
-                E::U16,
-                16,
-            ),
-            LoadExtend(
-                S::VecI16x16,
-                v_b16,
-                spec.buf_b,
-                Some(r_i),
-                disp,
-                E::U8,
-                E::U16,
-                16,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKLWD,
-                1,
-                v_la,
-                v_a16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKLWD,
-                1,
-                v_lb,
-                v_b16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKHWD,
-                1,
-                v_ha,
-                v_a16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKHWD,
-                1,
-                v_hb,
-                v_b16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-        ],
-    );
+    emit_u8x16_pair_load(ctx, blk, spec, r_i, disp, v_a16, v_b16);
     if spec.op == TwoBufReduceOp::SubSqU8I32 {
         ctx.emit_steps(
             blk,
-            &[
-                Alu(S::VecI32x8, A::Sub, v_la, v_la, Reg(v_lb), E::I32),
-                Alu(S::VecI32x8, A::Sub, v_ha, v_ha, Reg(v_hb), E::I32),
-                Alu(S::VecI32x8, A::Mul, v_la, v_la, Reg(v_la), E::I32),
-                Alu(S::VecI32x8, A::Mul, v_ha, v_ha, Reg(v_ha), E::I32),
-            ],
+            &[Alu(S::VecI16x16, A::Sub, v_a16, v_a16, Reg(v_b16), E::I16)],
         );
+        emit_i16_mul_acc(ctx, blk, v_acc, v_a16, v_a16, v_a16);
     } else {
-        ctx.emit_steps(
-            blk,
-            &[
-                Alu(S::VecI32x8, A::Mul, v_la, v_la, Reg(v_lb), E::I32),
-                Alu(S::VecI32x8, A::Mul, v_ha, v_ha, Reg(v_hb), E::I32),
-            ],
-        );
+        emit_i16_mul_acc(ctx, blk, v_acc, v_a16, v_b16, v_a16);
     }
-    ctx.emit_steps(
-        blk,
-        &[
-            Alu(S::VecI32x8, A::Add, v_acc, v_acc, Reg(v_la), E::I32),
-            Alu(S::VecI32x8, A::Add, v_acc, v_acc, Reg(v_ha), E::I32),
-        ],
-    );
 }
 
 fn lower_u8_i32_reduce(
@@ -543,35 +562,29 @@ fn lower_u8_i32_reduce(
     let (mut sc, r_acc_opt) = init_twobuf_vec_scaffold(func, map, spec, 16, Some(acc_slot))?;
     let r_acc = r_acc_opt?;
 
-    let (v_zero, v_acc0, v_acc1) = (
+    let (v_acc0, v_acc1) = (sc.ctx.alloc_vec()?, sc.ctx.alloc_vec()?);
+    let (v_a0, v_b0, v_a1, v_b1) = (
+        sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
     );
-    let v_tmp = [
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-    ];
     sc.ctx.bcast_seq(
         sc.vec_pre_blk,
         S::VecI32x8,
         E::I32,
         8,
-        &[(v_zero, Imm(0)), (v_acc0, Imm(0)), (v_acc1, Imm(0))],
+        &[(v_acc0, Imm(0)), (v_acc1, Imm(0))],
     );
     emit_twobuf_vec_loops(
         &mut sc,
         32,
         16,
         |ctx, blk, r_i| {
-            emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_zero, v_acc0, v_tmp);
-            emit_u8_i32_chunk(ctx, blk, spec, r_i, 16, v_zero, v_acc1, v_tmp);
+            emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_acc0, v_a0, v_b0);
+            emit_u8_i32_chunk(ctx, blk, spec, r_i, 16, v_acc1, v_a1, v_b1);
         },
-        |ctx, blk, r_i| emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_zero, v_acc0, v_tmp),
+        |ctx, blk, r_i| emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_acc0, v_a0, v_b0),
     );
 
     let r_tmp = sc.ctx.alloc_gpr()?;
@@ -579,7 +592,7 @@ fn lower_u8_i32_reduce(
         sc.hred_blk,
         &[
             Alu(S::VecI32x8, A::Add, v_acc0, v_acc0, Reg(v_acc1), E::I32),
-            HReduce(S::VecI32x8, r_tmp, v_acc0, v_tmp[0], v_tmp[1], E::I32),
+            HReduce(S::VecI32x8, r_tmp, v_acc0, v_a0, v_b0, E::I32),
             Alu(S::Scalar32, A::Add, r_acc, r_acc, Reg(r_tmp), E::I32),
         ],
     );
@@ -625,9 +638,12 @@ fn lower_u8_i32_reduce(
     let mut end_blk = exit_blk;
     let mut final_rets = vec![r_acc];
     let non_mem_rets = func.return_tys.iter().filter(|t| !t.is_mem_token()).count();
+    let outer_elided =
+        !spec.loc.outer_gamma_chain.is_empty() && sc.guard_state.fail_sites.is_empty();
     let needs_outer = !spec.loc.post_exit_gammas.is_empty()
         || (!spec.loc.outer_gamma_chain.is_empty()
-            && spec.epilogue == TwoBufPostEpilogue::IdentityI32)
+            && spec.epilogue == TwoBufPostEpilogue::IdentityI32
+            && !outer_elided)
         || non_mem_rets != final_rets.len();
     if needs_outer {
         if spec.epilogue != TwoBufPostEpilogue::IdentityI32 {
@@ -683,6 +699,23 @@ fn lower_u8_i32_reduce(
     )
 }
 
+fn emit_cosine3_u8_chunk(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    spec: &TwoBufReduceSpec,
+    r_i: PhysReg,
+    disp: i32,
+    accs: [PhysReg; 3],
+    tmps: [PhysReg; 3],
+) {
+    let [v_dot, v_n1, v_n2] = accs;
+    let [v_a16, v_b16, v_prod] = tmps;
+    emit_u8x16_pair_load(ctx, blk, spec, r_i, disp, v_a16, v_b16);
+    emit_i16_mul_acc(ctx, blk, v_dot, v_a16, v_b16, v_prod);
+    emit_i16_mul_acc(ctx, blk, v_n1, v_a16, v_a16, v_a16);
+    emit_i16_mul_acc(ctx, blk, v_n2, v_b16, v_b16, v_b16);
+}
+
 fn lower_cosine3_u8_i32(
     func: &Function,
     map: &RegMap,
@@ -693,196 +726,74 @@ fn lower_cosine3_u8_i32(
         return None;
     }
     let (s_dot, s_n1, s_n2) = (spec.acc_slots[0], spec.acc_slots[1], spec.acc_slots[2]);
-    let (root_id, body_id) = (func.root_region, spec.loc.theta_body);
-    let mut ctx = LowerCtx::new(func, map);
-    let mut guard_state = emit_twobuf_entry_guards(&mut ctx, func, spec, map)?;
-    let pre_blk = guard_state.loop_pre_blk;
-    let vec_pre_blk = ctx.new_block(root_id, false, false);
-    let vec_blk = ctx.new_block(body_id, true, true);
-    let hred_blk = ctx.new_block(root_id, false, false);
-    let tail_hdr_blk = ctx.new_block(root_id, false, false);
-    let tail_blk = ctx.new_block(body_id, true, true);
-    let exit_blk = ctx.new_block(root_id, false, false);
+    let (mut sc, r_accs) =
+        init_twobuf_vec_scaffold_slots(func, map, spec, 16, &[s_dot, s_n1, s_n2])?;
+    let [r_dot, r_n1, r_n2] = r_accs.as_slice() else {
+        return None;
+    };
+    let (r_dot, r_n1, r_n2) = (*r_dot, *r_n1, *r_n2);
 
-    let r_lim = materialize_bound_nodes(
-        &mut ctx,
-        func,
-        &spec.iv.bound_nodes,
-        spec.iv.signed_cmp,
-        pre_blk,
-        map,
-        &mut guard_state.cache,
-        &guard_state.aliases,
-    )?;
-    let r_dot = materialize_init_acc(
-        &mut ctx,
-        func,
-        eval_init_acc_opt(func, spec, s_dot),
-        pre_blk,
-        map,
-        &mut guard_state.cache,
-    )?;
-    let r_n1 = materialize_init_acc(
-        &mut ctx,
-        func,
-        eval_init_acc_opt(func, spec, s_n1),
-        pre_blk,
-        map,
-        &mut guard_state.cache,
-    )?;
-    let r_n2 = materialize_init_acc(
-        &mut ctx,
-        func,
-        eval_init_acc_opt(func, spec, s_n2),
-        pre_blk,
-        map,
-        &mut guard_state.cache,
-    )?;
-    guard_state.release_pre_cache(&mut ctx, &[r_lim, r_dot, r_n1, r_n2]);
-    ctx.release_scalar_params_except(&live_scalar_param_gprs(func, &spec.loc, map));
-
-    let (r_i, r_vec_end) = (ctx.alloc_gpr()?, ctx.alloc_gpr()?);
-    if spec.iv.signed_cmp {
-        ctx.emit_steps(pre_blk, &[CmpBr(CmpKind::Lt, r_lim, Imm(0), exit_blk)]);
-    }
-    ctx.mov_imm(pre_blk, r_i, spec.iv.init_val);
-    emit_vec_precheck(
-        &mut ctx,
-        pre_blk,
-        r_i,
-        r_lim,
-        r_vec_end,
-        spec.iv.init_val,
-        16,
-        tail_hdr_blk,
+    let (v_dot0, v_dot1, v_n1_0, v_n1_1, v_n2_0, v_n2_1) = (
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
     );
-
-    let (v_zero, v_dot, v_n1, v_n2) = (
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-    );
-    let (v_a16, v_b16, v_la, v_lb, v_ha, v_hb) = (
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-        ctx.alloc_vec()?,
-    );
-    ctx.bcast_seq(
-        vec_pre_blk,
+    let v_tmp = [
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    ];
+    sc.ctx.bcast_seq(
+        sc.vec_pre_blk,
         S::VecI32x8,
         E::I32,
         8,
         &[
-            (v_zero, Imm(0)),
-            (v_dot, Imm(0)),
-            (v_n1, Imm(0)),
-            (v_n2, Imm(0)),
+            (v_dot0, Imm(0)),
+            (v_dot1, Imm(0)),
+            (v_n1_0, Imm(0)),
+            (v_n1_1, Imm(0)),
+            (v_n2_0, Imm(0)),
+            (v_n2_1, Imm(0)),
         ],
     );
-    ctx.emit_steps(
-        vec_blk,
-        &[
-            LoadExtend(
-                S::VecI16x16,
-                v_a16,
-                spec.buf_a,
-                Some(r_i),
-                0,
-                E::U8,
-                E::U16,
-                16,
-            ),
-            LoadExtend(
-                S::VecI16x16,
-                v_b16,
-                spec.buf_b,
-                Some(r_i),
-                0,
-                E::U8,
-                E::U16,
-                16,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKLWD,
-                1,
-                v_la,
-                v_a16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKLWD,
-                1,
-                v_lb,
-                v_b16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKHWD,
-                1,
-                v_ha,
-                v_a16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Pack(
-                S::VecI32x8,
-                OPC_VPUNPCKHWD,
-                1,
-                v_hb,
-                v_b16,
-                v_zero,
-                E::U16,
-                E::I32,
-            ),
-            Alu(S::VecI32x8, A::Mul, v_a16, v_la, Reg(v_lb), E::I32),
-            Alu(S::VecI32x8, A::Mul, v_b16, v_ha, Reg(v_hb), E::I32),
-            Alu(S::VecI32x8, A::Add, v_dot, v_dot, Reg(v_a16), E::I32),
-            Alu(S::VecI32x8, A::Add, v_dot, v_dot, Reg(v_b16), E::I32),
-            Alu(S::VecI32x8, A::Mul, v_la, v_la, Reg(v_la), E::I32),
-            Alu(S::VecI32x8, A::Mul, v_ha, v_ha, Reg(v_ha), E::I32),
-            Alu(S::VecI32x8, A::Add, v_n1, v_n1, Reg(v_la), E::I32),
-            Alu(S::VecI32x8, A::Add, v_n1, v_n1, Reg(v_ha), E::I32),
-            Alu(S::VecI32x8, A::Mul, v_lb, v_lb, Reg(v_lb), E::I32),
-            Alu(S::VecI32x8, A::Mul, v_hb, v_hb, Reg(v_hb), E::I32),
-            Alu(S::VecI32x8, A::Add, v_n2, v_n2, Reg(v_lb), E::I32),
-            Alu(S::VecI32x8, A::Add, v_n2, v_n2, Reg(v_hb), E::I32),
-            Alu(S::Scalar64, A::Add, r_i, r_i, Imm(16), E::U64),
-            CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), vec_blk),
-        ],
+    emit_twobuf_vec_loops(
+        &mut sc,
+        32,
+        16,
+        |ctx, blk, r_i| {
+            emit_cosine3_u8_chunk(ctx, blk, spec, r_i, 0, [v_dot0, v_n1_0, v_n2_0], v_tmp);
+            emit_cosine3_u8_chunk(ctx, blk, spec, r_i, 16, [v_dot1, v_n1_1, v_n2_1], v_tmp);
+        },
+        |ctx, blk, r_i| {
+            emit_cosine3_u8_chunk(ctx, blk, spec, r_i, 0, [v_dot0, v_n1_0, v_n2_0], v_tmp);
+        },
     );
 
-    ctx.free_gpr(r_vec_end);
-    let r_tmp = ctx.alloc_gpr()?;
-    for (v_acc, r_acc) in [(v_dot, r_dot), (v_n1, r_n1), (v_n2, r_n2)] {
-        ctx.emit_steps(
-            hred_blk,
+    let r_tmp = sc.ctx.alloc_gpr()?;
+    for (v0, v1, r_acc) in [
+        (v_dot0, v_dot1, r_dot),
+        (v_n1_0, v_n1_1, r_n1),
+        (v_n2_0, v_n2_1, r_n2),
+    ] {
+        sc.ctx.emit_steps(
+            sc.hred_blk,
             &[
-                HReduce(S::VecI32x8, r_tmp, v_acc, v_la, v_lb, E::I32),
+                Alu(S::VecI32x8, A::Add, v0, v0, Reg(v1), E::I32),
+                HReduce(S::VecI32x8, r_tmp, v0, v_tmp[0], v_tmp[1], E::I32),
                 Alu(S::Scalar32, A::Add, r_acc, r_acc, Reg(r_tmp), E::I32),
             ],
         );
     }
-    ctx.vzeroupper(hred_blk);
-    ctx.free_gpr(r_tmp);
+    sc.ctx.vzeroupper(sc.hred_blk);
+    sc.ctx.free_gpr(r_tmp);
 
-    ctx.emit_steps(
-        tail_hdr_blk,
-        &[CmpBr(CmpKind::Uge, r_i, Reg(r_lim), exit_blk)],
-    );
-    let (r_t0, r_t1) = (ctx.alloc_gpr()?, ctx.alloc_gpr()?);
-    ctx.emit_steps(
+    let (r_i, r_lim, tail_blk, exit_blk) = (sc.r_i, sc.r_lim, sc.tail_blk, sc.exit_blk);
+    let (r_t0, r_t1) = (sc.ctx.alloc_gpr()?, sc.ctx.alloc_gpr()?);
+    sc.ctx.emit_steps(
         tail_blk,
         &[
             Load(S::Scalar64, r_t0, spec.buf_a, Some(r_i), 0, E::U8, 1),
@@ -898,13 +809,13 @@ fn lower_cosine3_u8_i32(
             CmpBr(CmpKind::Ult, r_i, Reg(r_lim), tail_blk),
         ],
     );
-    ctx.free_gpr(r_t0);
-    ctx.free_gpr(r_t1);
-    ctx.free_gpr(r_i);
-    ctx.free_gpr(r_lim);
+    sc.ctx.free_gpr(r_t0);
+    sc.ctx.free_gpr(r_t1);
+    sc.ctx.free_gpr(r_i);
+    sc.ctx.free_gpr(r_lim);
 
     let rets = if let Some(ob) = spec.out_buf {
-        ctx.emit_steps(
+        sc.ctx.emit_steps(
             exit_blk,
             &[
                 Store(S::Scalar32, ob, None, 0, r_dot, E::I32, 1),
@@ -935,10 +846,10 @@ fn lower_cosine3_u8_i32(
             to: E::I32,
             signed: true,
         };
-        ctx.emit(exit_blk, zx_dot, S::Scalar64);
-        ctx.emit(exit_blk, zx_n1, S::Scalar64);
-        ctx.emit(exit_blk, sx_n2, S::Scalar64);
-        ctx.emit_steps(
+        sc.ctx.emit(exit_blk, zx_dot, S::Scalar64);
+        sc.ctx.emit(exit_blk, zx_n1, S::Scalar64);
+        sc.ctx.emit(exit_blk, sx_n2, S::Scalar64);
+        sc.ctx.emit_steps(
             exit_blk,
             &[
                 Alu(S::Scalar64, A::Shl, r_n1, r_n1, Imm(32), E::U64),
@@ -949,7 +860,7 @@ fn lower_cosine3_u8_i32(
     };
 
     finalize_with_guards_opt(
-        ctx,
+        sc.ctx,
         func,
         &spec.loc,
         map,
@@ -957,7 +868,7 @@ fn lower_cosine3_u8_i32(
         S::VecI32x8,
         exit_blk,
         rets,
-        Some(&guard_state),
+        Some(&sc.guard_state),
         false,
     )
 }

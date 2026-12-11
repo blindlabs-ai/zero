@@ -13,7 +13,7 @@ use super::guard_epilogue::{
 };
 use super::tail::{emit_vec_precheck, materialize_bound_nodes, materialize_init_acc};
 use super::twobuf_reduce::{
-    emit_twobuf_entry_guards, emit_twobuf_vec_loops, eval_init_acc_opt, init_twobuf_vec_scaffold,
+    emit_twobuf_entry_guards, eval_init_acc_opt, init_twobuf_vec_scaffold_with_post,
 };
 use crate::asm::isle::{LoweredFunction, LoweredOp, SelectedClass, UnaryKind};
 
@@ -295,7 +295,7 @@ pub(super) fn lower_f32_reduce(
     spec: &TwoBufReduceSpec,
 ) -> Option<LoweredFunction> {
     let acc_slot = *spec.acc_slots.first()?;
-    let (mut sc, _) = init_twobuf_vec_scaffold(func, map, spec, 8, None)?;
+    let (mut sc, _) = init_twobuf_vec_scaffold_with_post(func, map, spec, 8, None, true)?;
     let x_acc = sc.ctx.alloc_vec()?;
     materialize_init_f32(
         &mut sc.ctx,
@@ -312,39 +312,76 @@ pub(super) fn lower_f32_reduce(
         sc.ctx.alloc_vec()?,
     );
     let (v_a, v_b) = (sc.ctx.alloc_vec()?, sc.ctx.alloc_vec()?);
+    sc.ctx
+        .bcast_seq(sc.vec_pre_blk, S::VecF32x8, E::F32, 8, &[(v_acc0, Imm(0))]);
+    let vec_main_post = sc.vec_main_post;
+    let (r_i, r_lim, r_vec_end) = (sc.r_i, sc.r_lim, sc.r_vec_end);
+    sc.ctx.emit_steps(
+        sc.vec_pre_blk,
+        &[
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
+            CmpBr(CmpKind::Ult, r_vec_end, Imm(32), sc.v1_hdr),
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(32), E::U64),
+        ],
+    );
     sc.ctx.bcast_seq(
         sc.vec_pre_blk,
         S::VecF32x8,
         E::F32,
         8,
+        &[(v_acc1, Imm(0)), (v_acc2, Imm(0)), (v_acc3, Imm(0))],
+    );
+    for (k, v_acc) in [v_acc0, v_acc1, v_acc2, v_acc3].into_iter().enumerate() {
+        emit_f32_chunk(
+            &mut sc.ctx,
+            sc.vec_main_blk,
+            spec,
+            r_i,
+            (k as i32) * 32,
+            v_acc,
+            v_a,
+            v_b,
+        );
+    }
+    sc.ctx.emit_steps(
+        sc.vec_main_blk,
         &[
-            (v_acc0, Imm(0)),
-            (v_acc1, Imm(0)),
-            (v_acc2, Imm(0)),
-            (v_acc3, Imm(0)),
+            Alu(S::Scalar64, A::Add, r_i, r_i, Imm(32), E::U64),
+            CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), sc.vec_main_blk),
+            super::ctx::CtxStep::Jmp(vec_main_post),
         ],
     );
-
-    emit_twobuf_vec_loops(
-        &mut sc,
-        32,
-        8,
-        |ctx, blk, r_i| {
-            for (k, v_acc) in [v_acc0, v_acc1, v_acc2, v_acc3].into_iter().enumerate() {
-                emit_f32_chunk(ctx, blk, spec, r_i, (k as i32) * 32, v_acc, v_a, v_b);
-            }
-        },
-        |ctx, blk, r_i| emit_f32_chunk(ctx, blk, spec, r_i, 0, v_acc0, v_a, v_b),
-    );
-
     sc.ctx.emit_steps(
-        sc.hred_blk,
+        vec_main_post,
         &[
             Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc1), E::F32),
             Alu(S::VecF32x8, A::FAdd, v_acc2, v_acc2, Reg(v_acc3), E::F32),
             Alu(S::VecF32x8, A::FAdd, v_acc0, v_acc0, Reg(v_acc2), E::F32),
+            super::ctx::CtxStep::Jmp(sc.v1_hdr),
         ],
     );
+    sc.ctx.emit_steps(
+        sc.v1_hdr,
+        &[
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Reg(r_i), E::U64),
+            CmpBr(CmpKind::Ult, r_vec_end, Imm(8), sc.hred_blk),
+            Alu(S::Scalar64, A::Sub, r_vec_end, r_lim, Imm(8), E::U64),
+        ],
+    );
+    emit_f32_chunk(&mut sc.ctx, sc.v1_blk, spec, r_i, 0, v_acc0, v_a, v_b);
+    sc.ctx.emit_steps(
+        sc.v1_blk,
+        &[
+            Alu(S::Scalar64, A::Add, r_i, r_i, Imm(8), E::U64),
+            CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), sc.v1_blk),
+        ],
+    );
+    sc.ctx.free_gpr(r_vec_end);
+    sc.ctx.emit_steps(
+        sc.tail_hdr_blk,
+        &[CmpBr(CmpKind::Uge, r_i, Reg(r_lim), sc.exit_blk)],
+    );
+
     emit_f32_hreduce(&mut sc.ctx, sc.hred_blk, x_acc, v_acc0, v_a, v_b);
     sc.ctx.vzeroupper(sc.hred_blk);
 

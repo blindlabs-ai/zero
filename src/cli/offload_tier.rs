@@ -9,7 +9,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::asm::{
-    ElfObjectSummary, LoweredFunction, LoweredInstr, LoweredOp, UnaryKind, verify_elf64_object,
+    ElfObjectSummary, LoweredFunction, LoweredInstr, LoweredOp, SelectedClass, UnaryKind,
+    block_is_xmm16_only, verify_elf64_object,
 };
 use crate::audit::catalyze::tiers::{CrateMirMap, build_crate_mir_map};
 use crate::audit::catalyze::{
@@ -19,7 +20,7 @@ use crate::audit::lint::{LintOptions, scan_crate_dir_with_opts};
 use crate::audit::scanner::{ScannedFn, load_crate_sources, scan_module_items};
 use crate::fe::{parse_rust_kernel, parse_rust_module};
 use crate::ir::host_effect::{EffectClass, classify_rvsdg_op};
-use crate::ir::{ArchProfile, ElemTy, Function, Op};
+use crate::ir::{AluKind, ArchProfile, ElemTy, Function, Op};
 
 use super::closed_loop::is_crypto_or_ct_candidate;
 use super::soma_exec::run_soma_closed_loop_audit;
@@ -280,14 +281,11 @@ pub fn is_0d_vacuum_admissible(
     compute_0d_vacuum_cost(func, is_inline_attr, is_hybrid).vacuum_admissible(vec_w)
 }
 
-/// Exact SQ-space break-even cutoff matching `ZeroPhiMasterSpec.hybridCutoffElems` bit-for-bit.
-/// Returns `0` sentinel when `c_scalar_step * vec_w <= c_vec_step` (`delta == 0`).
-#[must_use]
-pub const fn hybrid_cutoff_elems(
+const fn hybrid_cutoff_elems_u128(
     c_scalar_step: u64,
     c_vec_step: u64,
     c_call: u64,
-    unroll: u64,
+    floor_elems: u128,
     vec_w: u64,
 ) -> u64 {
     let scalar_w = (c_scalar_step as u128) * (vec_w as u128);
@@ -296,9 +294,8 @@ pub const fn hybrid_cutoff_elems(
         let delta = scalar_w - vec_step;
         let call_w = (c_call as u128) * (vec_w as u128);
         let ceil_break_even = (call_w + delta - 1) / delta;
-        let min_unroll = (unroll as u128) * (vec_w as u128);
-        let cutoff = if min_unroll > ceil_break_even {
-            min_unroll
+        let cutoff = if floor_elems > ceil_break_even {
+            floor_elems
         } else {
             ceil_break_even
         };
@@ -312,9 +309,76 @@ pub const fn hybrid_cutoff_elems(
     }
 }
 
+/// Exact SQ-space break-even cutoff matching `ZeroPhiMasterSpec.hybridCutoffElems` bit-for-bit.
+/// Returns `0` sentinel when `c_scalar_step * vec_w <= c_vec_step` (`delta == 0`).
+#[must_use]
+pub const fn hybrid_cutoff_elems(
+    c_scalar_step: u64,
+    c_vec_step: u64,
+    c_call: u64,
+    unroll: u64,
+    vec_w: u64,
+) -> u64 {
+    hybrid_cutoff_elems_u128(
+        c_scalar_step,
+        c_vec_step,
+        c_call,
+        (unroll as u128) * (vec_w as u128),
+        vec_w,
+    )
+}
+
+/// Decoupled SQ-space break-even cutoff matching `ZeroQdrantFpSpec.decoupledCutoffElems`
+/// bit-for-bit, where `min_vec_elems` is the smallest active vector/short tier.
+#[must_use]
+pub const fn hybrid_cutoff_elems_decoupled(
+    c_scalar_step: u64,
+    c_vec_step: u64,
+    c_call: u64,
+    min_vec_elems: u64,
+    vec_w: u64,
+) -> u64 {
+    hybrid_cutoff_elems_u128(
+        c_scalar_step,
+        c_vec_step,
+        c_call,
+        min_vec_elems as u128,
+        vec_w,
+    )
+}
+
+fn min_fma_loop_elems(lf: &LoweredFunction) -> Option<u64> {
+    let mut best_min: Option<u64> = None;
+    for blk in &lf.blocks {
+        let is_self_loop = blk.instrs.iter().any(|i| {
+            matches!(
+                i.op,
+                LoweredOp::CmpBranch { target_block, .. } if target_block == blk.id
+            )
+        });
+        if !is_self_loop {
+            continue;
+        }
+        let (mut fma_ops, mut fma_lanes) = (0u64, 0u64);
+        for instr in &blk.instrs {
+            if let LoweredOp::Fma { .. } = instr.op
+                && instr.class.is_vec()
+            {
+                fma_ops += 1;
+                fma_lanes = fma_lanes.max(u64::from(instr.class.lanes()));
+            }
+        }
+        if fma_ops > 0 && fma_lanes > 0 {
+            let elems = fma_ops.saturating_mul(fma_lanes);
+            best_min = Some(best_min.map_or(elems, |m| m.min(elems)));
+        }
+    }
+    best_min
+}
+
 /// Computes the analytical hybrid dispatch cutoff in elements strictly from
 /// RVSDG cost (`compute_0d_vacuum_cost`), lowered loop geometry (`emitted_unroll_geometry`),
-/// lowered IR epilogue/mode-switch ops (`VZeroUpper`, `SimdHReduceSum`), and
+/// decoupled short/1-vec tiers (`min_vec_elems`), lowered IR epilogue/mode-switch ops, and
 /// `has_post_epilogue` (zero crate or function-name hardcoding).
 #[must_use]
 pub fn compute_hybrid_cutoff_elems(
@@ -329,19 +393,43 @@ pub fn compute_hybrid_cutoff_elems(
     let vc = compute_0d_vacuum_cost(func, false, true);
     let mut has_vzeroupper = false;
     let mut has_widen_load_extend = false;
+    let mut has_vpmaddwd = false;
+    let mut has_nibble_lut = false;
     let mut hreduce_count = 0u64;
     for blk in &lf.blocks {
         for instr in &blk.instrs {
             match instr.op {
                 LoweredOp::VZeroUpper => has_vzeroupper = true,
                 LoweredOp::LoadExtend { .. } => has_widen_load_extend = true,
+                LoweredOp::Alu {
+                    kind: AluKind::Mul,
+                    elem_ty: ElemTy::I32 | ElemTy::U32,
+                    ..
+                } if instr.class == SelectedClass::VecI16x16 => has_vpmaddwd = true,
+                LoweredOp::Shuffle { mask, .. } if mask[1] == 0xB0 => has_nibble_lut = true,
                 LoweredOp::SimdHReduceSum { .. } => hreduce_count += 1,
                 _ => {}
             }
         }
     }
+    let has_16b_xmm = !has_widen_load_extend && lf.blocks.iter().any(block_is_xmm16_only);
+    let high_c_scalar_nibble = has_nibble_lut && vc.c0d_scalar >= 350;
+    let min_vec_elems = if let Some(fma_min) = min_fma_loop_elems(lf) {
+        fma_min
+    } else if high_c_scalar_nibble {
+        1
+    } else if has_16b_xmm {
+        16
+    } else {
+        unroll.saturating_mul(vec_w)
+    };
     let base_call = 800u64;
-    let vzero_cost = if has_vzeroupper { 600 } else { 0 };
+    let short_no_vzero = has_16b_xmm || high_c_scalar_nibble;
+    let vzero_cost = if has_vzeroupper && !short_no_vzero {
+        600
+    } else {
+        0
+    };
     let hreduce_cost = hreduce_count.saturating_mul(400);
     let post_cost = if has_post_epilogue {
         if has_widen_load_extend && hreduce_count > 0 {
@@ -358,7 +446,13 @@ pub fn compute_hybrid_cutoff_elems(
         .saturating_add(vzero_cost)
         .saturating_add(hreduce_cost)
         .saturating_add(post_cost);
-    let cutoff = hybrid_cutoff_elems(vc.c0d_scalar, vc.c_vec_step, c_call, unroll, vec_w);
+    let c_vec_step = if has_vpmaddwd {
+        (vc.c_vec_step / 4).max(1)
+    } else {
+        vc.c_vec_step
+    };
+    let cutoff =
+        hybrid_cutoff_elems_decoupled(vc.c0d_scalar, c_vec_step, c_call, min_vec_elems, vec_w);
     usize::try_from(cutoff).unwrap_or(usize::MAX)
 }
 

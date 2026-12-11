@@ -2,7 +2,8 @@
 //! (both 1D `nostd_hex_encode_batch` and 0D `[u8; 8] -> [u16; 8]`).
 
 use crate::ir::{
-    AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOperand, Op, PhysReg, RegMap,
+    AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOp, MachineOperand, Op, PhysReg,
+    RegMap, RegionId,
 };
 
 use super::super::consts::{
@@ -11,8 +12,8 @@ use super::super::consts::{
 use super::super::types::{LowerCtx, MonoidLoopPlan, ZeroDLut8Plan};
 use super::ctx::CtxStep::{Insert128, Load, Pack, Pshufb, Store, Unary};
 use super::guard_epilogue::{early_exit_needs_iv, eval_early_exit_and_root_results};
-use super::tail::{EarlyScanPre, StripScaffold, finalize_lowered_function};
-use crate::asm::isle::{LoweredFunction, SelectedClass, UnaryKind};
+use super::tail::{EarlyScanPre, EarlyScanScaffold, StripScaffold, finalize_lowered_function};
+use crate::asm::isle::{LoweredFunction, LoweredOp, SelectedClass, UnaryKind};
 use crate::monoid::{ByteClassPred, extract_byte_class_pred_for_scan};
 
 use AluKind as A;
@@ -121,6 +122,243 @@ pub(super) fn lower_byte_pred_scan(
     sc.finish(func, map, profile, plan, S::VecU8x32, th, 32, vec![r_ret])
 }
 
+pub(super) fn insert_xmm_probe_blocks(
+    sc: &mut EarlyScanScaffold,
+    root: RegionId,
+    theta_body: RegionId,
+) -> (usize, usize, usize) {
+    let short_chk = sc.tail_hdr;
+    let (xmm_blk, found_xmm) = (short_chk + 1, short_chk + 2);
+    for _ in 0..3 {
+        sc.ctx.new_block(root, false, false);
+    }
+    for f in [
+        &mut sc.tail_hdr,
+        &mut sc.tail_blk,
+        &mut sc.tail_step,
+        &mut sc.clean_exit,
+        &mut sc.found_vec,
+        &mut sc.hit_exit,
+    ] {
+        *f += 3;
+    }
+    for (idx, reg, a16, hdr) in [
+        (short_chk, root, false, false),
+        (xmm_blk, root, false, false),
+        (found_xmm, root, false, false),
+        (sc.tail_hdr, root, false, false),
+        (sc.tail_blk, theta_body, true, true),
+        (sc.clean_exit, root, false, false),
+        (sc.found_vec, root, false, false),
+        (sc.hit_exit, root, false, false),
+    ] {
+        let blk = &mut sc.ctx.blocks[idx];
+        debug_assert!(blk.instrs.is_empty());
+        blk.region = reg;
+        blk.align16 = a16;
+        blk.is_loop_header = hdr;
+    }
+    (short_chk, xmm_blk, found_xmm)
+}
+
+pub(super) fn invert_scan_mask(ctx: &mut LowerCtx, blk: usize, r_mask: PhysReg, lanes: u8) {
+    if lanes == 16 {
+        ctx.alu_i(blk, S::Scalar32, A::Xor, [r_mask, r_mask], 0xFFFF, E::U32);
+    } else {
+        ctx.emit_steps(blk, &[Unary(UnaryKind::BitNot, r_mask, r_mask, E::U32)]);
+    }
+}
+
+fn emit_target_probe(
+    sc: &mut EarlyScanScaffold,
+    setup_blk: usize,
+    body_blk: usize,
+    buf: u8,
+    ety: ElemTy,
+    r_needle: PhysReg,
+    vecs: [PhysReg; 3],
+    exit_on_eq: bool,
+    lanes: u8,
+) {
+    let [vn, vc, vcmp] = vecs;
+    sc.ctx
+        .bcast(setup_blk, S::VecU8x32, vn, Reg(r_needle), E::U8, lanes);
+    sc.ctx.emit_steps(
+        body_blk,
+        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, lanes)],
+    );
+    sc.ctx
+        .cmp(body_blk, S::VecU8x32, C::Eq, vcmp, vc, Reg(vn), E::U8, true);
+    sc.ctx.vpmovmskb(body_blk, sc.r_mask, vcmp);
+    if !exit_on_eq {
+        invert_scan_mask(&mut sc.ctx, body_blk, sc.r_mask, lanes);
+    }
+}
+
+fn emit_const_set_probe(
+    sc: &mut EarlyScanScaffold,
+    setup_blk: usize,
+    body_blk: usize,
+    buf: u8,
+    ety: ElemTy,
+    vc: PhysReg,
+    vb: &[PhysReg],
+    bytes: &[u8],
+    vcmp: PhysReg,
+    vacc: PhysReg,
+    hit_on_member: bool,
+    lanes: u8,
+) {
+    for (&vj, &b) in vb.iter().zip(bytes.iter()) {
+        sc.ctx
+            .bcast(setup_blk, S::VecU8x32, vj, Imm(i64::from(b)), E::U8, lanes);
+    }
+    sc.ctx.emit_steps(
+        body_blk,
+        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, lanes)],
+    );
+    sc.ctx.cmp(
+        body_blk,
+        S::VecU8x32,
+        C::Eq,
+        vacc,
+        vc,
+        Reg(vb[0]),
+        E::U8,
+        true,
+    );
+    for &vj in &vb[1..] {
+        sc.ctx
+            .cmp(body_blk, S::VecU8x32, C::Eq, vcmp, vc, Reg(vj), E::U8, true);
+        sc.ctx
+            .alu_r(body_blk, S::VecU8x32, A::Or, [vacc, vacc, vcmp], E::U8);
+    }
+    sc.ctx.vpmovmskb(body_blk, sc.r_mask, vacc);
+    if !hit_on_member {
+        invert_scan_mask(&mut sc.ctx, body_blk, sc.r_mask, lanes);
+    }
+}
+
+fn emit_range_probe(
+    sc: &mut EarlyScanScaffold,
+    setup_blk: usize,
+    body_blk: usize,
+    buf: u8,
+    ety: ElemTy,
+    vc: PhysReg,
+    lo: u8,
+    width: u8,
+    hit_on_in_range: bool,
+    v_setup: Option<[PhysReg; 3]>,
+    v_lo: Option<PhysReg>,
+    lanes: u8,
+) {
+    if let Some([v_80, v_bias, vcmp]) = v_setup {
+        let bias = width.wrapping_add(1) ^ 0x80;
+        if let Some(vl) = v_lo {
+            sc.ctx
+                .bcast(setup_blk, S::VecU8x32, vl, Imm(i64::from(lo)), E::U8, lanes);
+        }
+        sc.ctx
+            .bcast(setup_blk, S::VecU8x32, v_80, Imm(0x80), E::U8, lanes);
+        sc.ctx.bcast(
+            setup_blk,
+            S::VecU8x32,
+            v_bias,
+            Imm(i64::from(bias)),
+            E::U8,
+            lanes,
+        );
+        sc.ctx.emit_steps(
+            body_blk,
+            &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, lanes)],
+        );
+        let vd = if let Some(vl) = v_lo {
+            sc.ctx
+                .alu_r(body_blk, S::VecU8x32, A::Sub, [vcmp, vc, vl], E::U8);
+            vcmp
+        } else {
+            vc
+        };
+        sc.ctx
+            .alu_r(body_blk, S::VecU8x32, A::Xor, [vcmp, vd, v_80], E::U8);
+        sc.ctx.cmp(
+            body_blk,
+            S::VecU8x32,
+            C::Gt,
+            vcmp,
+            v_bias,
+            Reg(vcmp),
+            E::U8,
+            true,
+        );
+        sc.ctx.vpmovmskb(body_blk, sc.r_mask, vcmp);
+        if !hit_on_in_range {
+            invert_scan_mask(&mut sc.ctx, body_blk, sc.r_mask, lanes);
+        }
+    } else {
+        let bit7_is_hit = (lo == 0 && !hit_on_in_range) || (lo == 128 && hit_on_in_range);
+        sc.ctx.emit_steps(
+            body_blk,
+            &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, lanes)],
+        );
+        sc.ctx.vpmovmskb(body_blk, sc.r_mask, vc);
+        if !bit7_is_hit {
+            invert_scan_mask(&mut sc.ctx, body_blk, sc.r_mask, lanes);
+        }
+    }
+}
+
+fn finish_xmm_probe(sc: &mut EarlyScanScaffold, blks: (usize, usize, usize), init_iv: i64) {
+    let (short_chk, xmm_blk, found_xmm) = blks;
+    if init_iv == 0 {
+        sc.ctx.cbr_i(short_chk, C::Ult, sc.r_lim, 16, sc.tail_hdr);
+    } else {
+        sc.ctx
+            .cbr_r(short_chk, C::Ule, sc.r_lim, sc.r_i, sc.tail_hdr);
+        sc.ctx.alu_r(
+            short_chk,
+            S::Scalar64,
+            A::Sub,
+            [sc.r_vend, sc.r_lim, sc.r_i],
+            E::U64,
+        );
+        sc.ctx.cbr_i(short_chk, C::Ult, sc.r_vend, 16, sc.tail_hdr);
+    }
+    sc.ctx.cbr_i(xmm_blk, C::Ne, sc.r_mask, 0, found_xmm);
+    sc.ctx
+        .alu_i(xmm_blk, S::Scalar64, A::Add, [sc.r_i, sc.r_i], 16, E::U64);
+    sc.ctx.jmp(xmm_blk, sc.tail_hdr);
+    sc.ctx.emit_steps(
+        found_xmm,
+        &[Unary(UnaryKind::Tzcnt, sc.r_b, sc.r_mask, E::U32)],
+    );
+    sc.ctx.alu_r(
+        found_xmm,
+        S::Scalar64,
+        A::Add,
+        [sc.r_i, sc.r_i, sc.r_b],
+        E::U64,
+    );
+    sc.ctx.jmp(found_xmm, sc.hit_exit);
+
+    let pre_len = sc.ctx.blocks[sc.pre_blk].instrs.len();
+    sc.emit_scan_cfg_edges(init_iv, &[]);
+    for ins in &mut sc.ctx.blocks[sc.pre_blk].instrs[pre_len..] {
+        if let LoweredOp::CmpBranch { target_block, .. } = &mut ins.op
+            && *target_block == sc.tail_hdr
+        {
+            *target_block = short_chk;
+        }
+        if let MachineOp::CmpBranch { target_block, .. } = &mut ins.witness_op
+            && *target_block == sc.tail_hdr
+        {
+            *target_block = short_chk;
+        }
+    }
+    sc.ctx.jmp(sc.vec_post, sc.tail_hdr);
+}
+
 fn lower_early_exit_byte_pred_scan(
     func: &Function,
     map: &RegMap,
@@ -141,7 +379,7 @@ fn lower_early_exit_byte_pred_scan(
         plan.signed_cmp,
     )?;
 
-    let mut sc = if let Some(target_node) = plan.target_node {
+    let (mut sc, xmm_blks) = if let Some(target_node) = plan.target_node {
         let exit_on_eq = match ef.direct_cmp {
             Some(cn) => match func.nodes.get(cn)?.op {
                 Op::Cmp(C::Eq, _, _) => false,
@@ -177,29 +415,30 @@ fn lower_early_exit_byte_pred_scan(
             sc.ctx.alloc_vec()?,
         );
         let vec_entry = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
-        sc.ctx
-            .bcast(vec_entry, S::VecU8x32, vn, Reg(r_needle), E::U8, 32);
-        sc.ctx.emit_steps(
-            sc.vec_blk,
-            &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
+        let xmm_blks = insert_xmm_probe_blocks(&mut sc, func.root_region, plan.theta_body);
+        let vec_blk = sc.vec_blk;
+        emit_target_probe(
+            &mut sc,
+            vec_entry,
+            vec_blk,
+            buf,
+            ety,
+            r_needle,
+            [vn, vc, vcmp],
+            exit_on_eq,
+            32,
         );
-        sc.ctx.cmp(
-            sc.vec_blk,
-            S::VecU8x32,
-            C::Eq,
-            vcmp,
-            vc,
-            Reg(vn),
-            E::U8,
-            true,
+        emit_target_probe(
+            &mut sc,
+            xmm_blks.1,
+            xmm_blks.1,
+            buf,
+            ety,
+            r_needle,
+            [vn, vc, vcmp],
+            exit_on_eq,
+            16,
         );
-        sc.ctx.vpmovmskb(sc.vec_blk, sc.r_mask, vcmp);
-        if !exit_on_eq {
-            sc.ctx.emit_steps(
-                sc.vec_blk,
-                &[Unary(UnaryKind::BitNot, sc.r_mask, sc.r_mask, E::U32)],
-            );
-        }
         sc.ctx.emit_steps(
             sc.tail_blk,
             &[Load(S::Scalar64, sc.r_b, buf, Some(sc.r_i), 0, ety, 1)],
@@ -222,13 +461,13 @@ fn lower_early_exit_byte_pred_scan(
             sc.hit_exit,
         );
         sc.ctx.free_gpr(r_needle);
-        sc
+        (sc, xmm_blks)
     } else {
         let pred = extract_byte_class_pred_for_scan(func, plan.theta_body, ef, plan.tb_i)?;
         let r_lim = pre.r_lim;
         let mut sc = pre.release_and_alloc(func, &plan.loc, map, &[r_lim], plan.init_iv)?;
         let vc = sc.ctx.alloc_vec()?;
-        match pred {
+        let xmm_blks = match pred {
             ByteClassPred::DynamicEq { .. } => return None,
             ByteClassPred::ConstSet {
                 bytes,
@@ -242,50 +481,40 @@ fn lower_early_exit_byte_pred_scan(
                 let vcmp = sc.ctx.alloc_vec()?;
                 let mut vb = [vc; 4];
                 for slot in vb.iter_mut().take(n) {
-                    let v = sc.ctx.alloc_vec()?;
-                    *slot = v;
+                    *slot = sc.ctx.alloc_vec()?;
                 }
                 let vacc = if n > 1 { sc.ctx.alloc_vec()? } else { vcmp };
                 let vec_entry = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
-                for (j, &b) in bytes.iter().take(n).enumerate() {
-                    sc.ctx
-                        .bcast(vec_entry, S::VecU8x32, vb[j], Imm(i64::from(b)), E::U8, 32);
-                }
-                sc.ctx.emit_steps(
-                    sc.vec_blk,
-                    &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
-                );
-                sc.ctx.cmp(
-                    sc.vec_blk,
-                    S::VecU8x32,
-                    C::Eq,
-                    vacc,
+                let xmm_blks = insert_xmm_probe_blocks(&mut sc, func.root_region, plan.theta_body);
+                let vec_blk = sc.vec_blk;
+                emit_const_set_probe(
+                    &mut sc,
+                    vec_entry,
+                    vec_blk,
+                    buf,
+                    ety,
                     vc,
-                    Reg(vb[0]),
-                    E::U8,
-                    true,
+                    &vb[..n],
+                    &bytes[..n],
+                    vcmp,
+                    vacc,
+                    hit_on_member,
+                    32,
                 );
-                for &vj in vb.iter().take(n).skip(1) {
-                    sc.ctx.cmp(
-                        sc.vec_blk,
-                        S::VecU8x32,
-                        C::Eq,
-                        vcmp,
-                        vc,
-                        Reg(vj),
-                        E::U8,
-                        true,
-                    );
-                    sc.ctx
-                        .alu_r(sc.vec_blk, S::VecU8x32, A::Or, [vacc, vacc, vcmp], E::U8);
-                }
-                sc.ctx.vpmovmskb(sc.vec_blk, sc.r_mask, vacc);
-                if !hit_on_member {
-                    sc.ctx.emit_steps(
-                        sc.vec_blk,
-                        &[Unary(UnaryKind::BitNot, sc.r_mask, sc.r_mask, E::U32)],
-                    );
-                }
+                emit_const_set_probe(
+                    &mut sc,
+                    xmm_blks.1,
+                    xmm_blks.1,
+                    buf,
+                    ety,
+                    vc,
+                    &vb[..n],
+                    &bytes[..n],
+                    vcmp,
+                    vacc,
+                    hit_on_member,
+                    16,
+                );
                 sc.ctx.emit_steps(
                     sc.tail_blk,
                     &[Load(S::Scalar64, sc.r_b, buf, Some(sc.r_i), 0, ety, 1)],
@@ -338,6 +567,7 @@ fn lower_early_exit_byte_pred_scan(
                     sc.ctx.free_gpr(r_c);
                     sc.ctx.free_gpr(r_t);
                 }
+                xmm_blks
             }
             ByteClassPred::Range {
                 lo,
@@ -349,22 +579,9 @@ fn lower_early_exit_byte_pred_scan(
                     return None;
                 }
                 let fast_msb = (lo == 0 && hi == 127) || (lo == 128 && hi == 255);
-                if fast_msb {
-                    let bit7_is_hit = (lo == 0 && hi == 127 && !hit_on_in_range)
-                        || (lo == 128 && hi == 255 && hit_on_in_range);
-                    sc.ctx.emit_steps(
-                        sc.vec_blk,
-                        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
-                    );
-                    sc.ctx.vpmovmskb(sc.vec_blk, sc.r_mask, vc);
-                    if !bit7_is_hit {
-                        sc.ctx.emit_steps(
-                            sc.vec_blk,
-                            &[Unary(UnaryKind::BitNot, sc.r_mask, sc.r_mask, E::U32)],
-                        );
-                    }
+                let (vec_entry, v_setup, v_lo) = if fast_msb {
+                    (sc.vec_blk, None, None)
                 } else {
-                    let bias = width.wrapping_add(1) ^ 0x80;
                     let v_80 = sc.ctx.alloc_vec()?;
                     let v_bias = sc.ctx.alloc_vec()?;
                     let vcmp = sc.ctx.alloc_vec()?;
@@ -373,52 +590,39 @@ fn lower_early_exit_byte_pred_scan(
                     } else {
                         None
                     };
-                    let vec_entry = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
-                    if let Some(vl) = v_lo {
-                        sc.ctx
-                            .bcast(vec_entry, S::VecU8x32, vl, Imm(i64::from(lo)), E::U8, 32);
-                    }
-                    sc.ctx
-                        .bcast(vec_entry, S::VecU8x32, v_80, Imm(0x80), E::U8, 32);
-                    sc.ctx.bcast(
-                        vec_entry,
-                        S::VecU8x32,
-                        v_bias,
-                        Imm(i64::from(bias)),
-                        E::U8,
-                        32,
-                    );
-                    sc.ctx.emit_steps(
-                        sc.vec_blk,
-                        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
-                    );
-                    let vd = if let Some(vl) = v_lo {
-                        sc.ctx
-                            .alu_r(sc.vec_blk, S::VecU8x32, A::Sub, [vcmp, vc, vl], E::U8);
-                        vcmp
-                    } else {
-                        vc
-                    };
-                    sc.ctx
-                        .alu_r(sc.vec_blk, S::VecU8x32, A::Xor, [vcmp, vd, v_80], E::U8);
-                    sc.ctx.cmp(
-                        sc.vec_blk,
-                        S::VecU8x32,
-                        C::Gt,
-                        vcmp,
-                        v_bias,
-                        Reg(vcmp),
-                        E::U8,
-                        true,
-                    );
-                    sc.ctx.vpmovmskb(sc.vec_blk, sc.r_mask, vcmp);
-                    if !hit_on_in_range {
-                        sc.ctx.emit_steps(
-                            sc.vec_blk,
-                            &[Unary(UnaryKind::BitNot, sc.r_mask, sc.r_mask, E::U32)],
-                        );
-                    }
-                }
+                    let ve = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
+                    (ve, Some([v_80, v_bias, vcmp]), v_lo)
+                };
+                let xmm_blks = insert_xmm_probe_blocks(&mut sc, func.root_region, plan.theta_body);
+                let vec_blk = sc.vec_blk;
+                emit_range_probe(
+                    &mut sc,
+                    vec_entry,
+                    vec_blk,
+                    buf,
+                    ety,
+                    vc,
+                    lo,
+                    width,
+                    hit_on_in_range,
+                    v_setup,
+                    v_lo,
+                    32,
+                );
+                emit_range_probe(
+                    &mut sc,
+                    xmm_blks.1,
+                    xmm_blks.1,
+                    buf,
+                    ety,
+                    vc,
+                    lo,
+                    width,
+                    hit_on_in_range,
+                    v_setup,
+                    v_lo,
+                    16,
+                );
                 sc.ctx.emit_steps(
                     sc.tail_blk,
                     &[Load(S::Scalar64, sc.r_b, buf, Some(sc.r_i), 0, ety, 1)],
@@ -457,28 +661,28 @@ fn lower_early_exit_byte_pred_scan(
                     i64::from(width),
                     sc.hit_exit,
                 );
+                xmm_blks
             }
             ByteClassPred::NibbleLut {
                 lo_lut,
                 hi_lut,
                 hit_on_nonzero,
-            } => {
-                super::nibble_lut_scan::emit_nibble_lut_scan(
-                    &mut sc,
-                    func.root_region,
-                    plan.theta_body,
-                    buf,
-                    ety,
-                    vc,
-                    lo_lut,
-                    hi_lut,
-                    hit_on_nonzero,
-                )?;
-            }
-        }
-        sc
+            } => super::nibble_lut_scan::emit_nibble_lut_scan(
+                &mut sc,
+                func.root_region,
+                plan.theta_body,
+                buf,
+                ety,
+                vc,
+                lo_lut,
+                hi_lut,
+                hit_on_nonzero,
+            )?,
+        };
+        (sc, xmm_blks)
     };
-    sc.emit_scan_cfg_edges(plan.init_iv, &[]);
+
+    finish_xmm_probe(&mut sc, xmm_blks, plan.init_iv);
 
     let need_iv = early_exit_needs_iv(func, &plan.loc, plan.iv_slot, plan.tb_i, ef);
     if !need_iv {

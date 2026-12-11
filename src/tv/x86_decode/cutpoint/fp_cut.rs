@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn xmm_frontier_zext96_vs_zero_soundness_knockout_and_1ms_timeout() {
         let (raw, part, _) = build_fp_xmm_gamma_fixture(1, MutKind::None);
-        let goal = "(not (= ((_ extract 127 32) xmm_in) (_ bv0 96)))";
+        let goal = "(not (= ((_ extract 127 32) xmm_alias) (_ bv0 96)))";
         let combined = format!(
             "{raw}(declare-const xmm_alias (_ BitVec 128))\n(assert (= xmm_alias xmm_in))\n(assert (and {} {goal}))\n",
             part[0]

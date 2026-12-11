@@ -97,6 +97,7 @@ fn alu_entry(map: u8, pp: u8, opc: u8) -> Option<(VecAluKind, u8)> {
         (1, 0xEB) => (Or, 64),
         (1, 0xEF) => (Xor, 64),
         (1, 0xF4) => (MulUdq, 64),
+        (1, 0xF5) => (MulAddWd, 32),
         (1, 0xF8..=0xFB) => (Sub, 8u8 << (opc - 0xF8)),
         (1, 0xFC..=0xFE) => (Add, 8u8 << (opc - 0xFC)),
         (2, 0x29) => (CmpEq, 64),

@@ -9,6 +9,10 @@ fn vex_int(v: VexInsn, map: u8) -> bool {
     v.kind != VexKind::Evex && v.map == map && v.pp == 1 && v.w == 0
 }
 
+fn is_mul_primary(v: VexInsn) -> bool {
+    (vex_int(v, 1) && matches!(v.opc, 0xD5 | 0xF4 | 0xF5)) || (vex_int(v, 2) && v.opc == 0x40)
+}
+
 fn fp_opc(kind: AluKind) -> Option<u8> {
     match kind {
         AluKind::Add | AluKind::FAdd => Some(0x58),
@@ -82,10 +86,7 @@ pub(super) fn matches_alu_group_primary(
     match kind {
         AluKind::Add => vex_int(v, 1) && matches!(v.opc, 0xFC | 0xFD | 0xFE | 0xD4) && v.reg == vd,
         AluKind::Sub => vex_int(v, 1) && matches!(v.opc, 0xF8..=0xFB) && v.reg == vd,
-        AluKind::Mul => {
-            ((vex_int(v, 1) && matches!(v.opc, 0xD5 | 0xF4)) || (vex_int(v, 2) && v.opc == 0x40))
-                && v.reg == vd
-        }
+        AluKind::Mul => is_mul_primary(v) && v.reg == vd,
         AluKind::And => vex_int(v, 1) && v.opc == 0xDB && v.reg == vd,
         AluKind::Or => vex_int(v, 1) && v.opc == 0xEB && v.reg == vd,
         AluKind::Xor => {
@@ -201,8 +202,7 @@ pub(super) fn check_alu_vex(
             check_bin_regs(v)
         }
         AluKind::Mul => {
-            let primary =
-                (vex_int(v, 1) && matches!(v.opc, 0xD5 | 0xF4)) || (vex_int(v, 2) && v.opc == 0x40);
+            let primary = is_mul_primary(v);
             let i64_helper = vex_int(v, 1)
                 && (matches!(v.opc, 0xD4 | 0xEB) || (v.opc == 0x73 && matches!(v.reg3, 2 | 6)));
             if !primary && !i64_helper {

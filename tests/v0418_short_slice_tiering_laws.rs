@@ -342,7 +342,7 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
         assert_eq!(lf.emitted_unroll_geometry(&f), (4, 8));
         assert_eq!(lf.vec_unroll_elems(&f), 32);
         let cutoff = compute_hybrid_cutoff_elems(&f, &lf, false);
-        assert_eq!(cutoff, 32, "{name} cutoff={cutoff}");
+        assert_eq!(cutoff, 8, "{name} 1-ymm decoupled cutoff={cutoff}");
     }
 
     for name in ["dot_bytes_i32", "euclid_bytes_i32"] {
@@ -380,12 +380,12 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     let (cos_b, _, _) = compile_and_classify_native_elf(&cos_factored.f_int).expect("cos_f_int");
     assert_eq!(
         cos_b.lowered.emitted_unroll_geometry(&cos_factored.f_int),
-        (1, 16)
+        (2, 16)
     );
     let cos_epi_false = compute_hybrid_cutoff_elems(&cos_factored.f_int, &cos_b.lowered, false);
     let cos_epi_true = compute_hybrid_cutoff_elems(&cos_factored.f_int, &cos_b.lowered, true);
     let cos_vc = compute_0d_vacuum_cost(&cos_factored.f_int, false, true);
-    assert_eq!(cos_epi_false, 16, "cos_epi_false={cos_epi_false}");
+    assert_eq!(cos_epi_false, 32, "cos_epi_false={cos_epi_false}");
     assert!(
         (33..=64).contains(&cos_epi_true),
         "cosine_bytes_f32 cutoff={cos_epi_true} must cure d=32 and preserve d>=64 (vc={cos_vc:?})"
@@ -411,13 +411,13 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     let (scan_b, _, _) = compile_and_classify_native_elf(&scan).expect("scan");
     assert_eq!(scan_b.lowered.emitted_unroll_geometry(&scan), (1, 32));
     assert_eq!(scan_b.lowered.vec_unroll_elems(&scan), 32);
-    assert_eq!(
-        compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, false),
-        32
+    assert!(
+        (1..=4).contains(&compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, false)),
+        "high-c_scalar nibble_b64_scan decoupled cutoff must be 1..=4"
     );
-    assert_eq!(
-        compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, true),
-        32
+    assert!(
+        (1..=4).contains(&compute_hybrid_cutoff_elems(&scan, &scan_b.lowered, true)),
+        "high-c_scalar nibble_b64_scan decoupled cutoff (epilogue=true) must be 1..=4"
     );
 }
 

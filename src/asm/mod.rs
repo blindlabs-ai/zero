@@ -33,13 +33,13 @@ pub use target::{
 pub use wasm32::{CompiledWasm32, WasmSummary, compile_wasm32, verify_wasm_module};
 pub use x86_64::{
     CompiledX86, EM_AARCH64, EM_X86_64, ET_EXEC, ET_REL, EvexDecoded, EvexMem, ExecHostStub,
-    ExecSpec, HostCallSegments, HostTableReg, build_host_call_segments, compile_evex_object,
-    compile_x86_64_exec, compile_x86_64_exec_with_hosts, compile_x86_64_object, decode_evex_insn,
-    emit_host_call_trampoline, emit_vex_alu_mem, encode_evex_mem_compressed,
-    encode_evex_mem_exact_disp, encode_evex_vbroadcastss_mem, encode_evex_vfmadd231ps,
-    encode_evex_vmovss_load, encode_evex_vmovss_store, encode_evex_vmovups_load,
-    encode_evex_vmovups_rr, encode_evex_vmovups_store, encode_evex_vxorps, encode_vzeroupper,
-    evex_tuple_scale, evex4_bytes,
+    ExecSpec, HostCallSegments, HostTableReg, block_is_xmm16_only, build_host_call_segments,
+    compile_evex_object, compile_x86_64_exec, compile_x86_64_exec_with_hosts,
+    compile_x86_64_object, decode_evex_insn, emit_host_call_trampoline, emit_vex_alu_mem,
+    encode_evex_mem_compressed, encode_evex_mem_exact_disp, encode_evex_vbroadcastss_mem,
+    encode_evex_vfmadd231ps, encode_evex_vmovss_load, encode_evex_vmovss_store,
+    encode_evex_vmovups_load, encode_evex_vmovups_rr, encode_evex_vmovups_store,
+    encode_evex_vxorps, encode_vzeroupper, evex_tuple_scale, evex4_bytes,
 };
 
 use crate::ir::{ArchProfile, DangerSignal, Function, RegMap, SafetyWitness};

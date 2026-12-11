@@ -1,6 +1,8 @@
 //! Scalar GPR lowering, System V ABI setup, and instruction dispatch for `X86Builder`.
 
-use crate::asm::isle::{LoweredFunction, LoweredInstr, LoweredOp, SelectedClass, UnaryKind};
+use crate::asm::isle::{
+    LoweredBlock, LoweredFunction, LoweredInstr, LoweredOp, SelectedClass, UnaryKind,
+};
 use crate::ir::{
     AluKind, ArchProfile, DangerSignal, ElemTy, MachineOp, MachineOperand, NodeId, RegClass,
 };
@@ -10,6 +12,76 @@ use super::encode::{
     modrm, rex_byte, vec_vex_l,
 };
 use super::hot_cold::{X86HotColdLayout, partition_hot_cold_blocks};
+
+pub fn block_is_xmm16_only(blk: &LoweredBlock) -> bool {
+    let mut has_u8_16 = false;
+    for instr in &blk.instrs {
+        match &instr.op {
+            LoweredOp::Load {
+                vec_lanes, elem_ty, ..
+            } => {
+                if *vec_lanes == 16
+                    && matches!(elem_ty, ElemTy::U8 | ElemTy::I8)
+                    && instr.class == SelectedClass::VecU8x32
+                {
+                    has_u8_16 = true;
+                } else if *vec_lanes > 16
+                    || usize::from(*vec_lanes) * usize::from(elem_ty.bytes()) > 16
+                {
+                    return false;
+                }
+            }
+            LoweredOp::Store {
+                vec_lanes, elem_ty, ..
+            } => {
+                if *vec_lanes > 16 || usize::from(*vec_lanes) * usize::from(elem_ty.bytes()) > 16 {
+                    return false;
+                }
+            }
+            LoweredOp::Broadcast { lanes, elem_ty, .. } => {
+                if *lanes > 16 || usize::from(*lanes) * usize::from(elem_ty.bits()) > 128 {
+                    return false;
+                }
+            }
+            LoweredOp::Shuffle { mask, .. } => {
+                if !matches!(mask[1], 0x0E | 0xA0 | 0xB0)
+                    || (matches!(mask[1], 0xA0 | 0xB0) && (mask[2] & 1) == 1)
+                {
+                    return false;
+                }
+            }
+            LoweredOp::SimdConstMask { lanes, .. } => {
+                if *lanes > 16 {
+                    return false;
+                }
+            }
+            LoweredOp::Alu {
+                kind: AluKind::Ushr,
+                elem_ty: ElemTy::U16,
+                ..
+            } if instr.class == SelectedClass::VecI16x16 => {}
+            LoweredOp::Alu { .. }
+            | LoweredOp::Unary { .. }
+            | LoweredOp::Cmp { .. }
+            | LoweredOp::Select { .. }
+            | LoweredOp::Mov { .. }
+                if matches!(
+                    instr.class,
+                    SelectedClass::Scalar32 | SelectedClass::Scalar64 | SelectedClass::VecU8x32
+                ) => {}
+            LoweredOp::SliceLen { .. }
+            | LoweredOp::Cast { .. }
+            | LoweredOp::Prefetch { .. }
+            | LoweredOp::TrapIf { .. }
+            | LoweredOp::BranchIf { .. }
+            | LoweredOp::CmpBranch { .. }
+            | LoweredOp::Jump { .. }
+            | LoweredOp::Ret { .. } => {}
+            _ => return false,
+        }
+    }
+    has_u8_16
+}
 
 fn fn_has_vex3_insn(lf: &LoweredFunction) -> bool {
     lf.blocks.iter().any(|b| {
@@ -147,6 +219,7 @@ impl X86Builder {
                 }
                 self.emit_abi_arg_setup(lf);
             }
+            let force_l0 = block_is_xmm16_only(block);
             let mut u8_gprs = [false; 16];
             for (ii, instr) in block.instrs.iter().enumerate() {
                 if idx + 1 < seg.blocks.len()
@@ -158,6 +231,7 @@ impl X86Builder {
                 self.emit_lowered_op(
                     lf,
                     instr,
+                    force_l0,
                     &callee_used,
                     emit_prologue_epilogue,
                     has_stack_args,
@@ -211,12 +285,14 @@ impl X86Builder {
         &mut self,
         lf: &LoweredFunction,
         instr: &LoweredInstr,
+        force_l0: bool,
         callee_used: &[u8],
         emit_epilogue: bool,
         has_stack_args: bool,
         u8_gprs: &mut [bool; 16],
     ) -> Result<(), DangerSignal> {
         let (sn, wop) = (instr.source_node, instr.witness_op.clone());
+        let vex_l = |cls| if force_l0 { 0 } else { vec_vex_l(lf, cls) };
         match &instr.op {
             LoweredOp::Mov { dst, src } if dst.class == RegClass::Gpr => {
                 let d = map_gpr(*dst);
@@ -230,7 +306,7 @@ impl X86Builder {
                             SelectedClass::VecI64x4 | SelectedClass::Scalar64 => {
                                 self.emit_vex_rrr(1, 1, 0, 1, 0x7E, vs, 0, d, wop, sn);
                             }
-                            _ => self.emit_vpmovmskb(vec_vex_l(lf, instr.class), d, vs, wop, sn),
+                            _ => self.emit_vpmovmskb(vex_l(instr.class), d, vs, wop, sn),
                         }
                     }
                     MachineOperand::Reg(s) => self.emit_mov_rr(d, map_gpr(s), wop, sn),
@@ -412,7 +488,7 @@ impl X86Builder {
                     self.emit_vec_alu(
                         lf,
                         instr.class,
-                        vec_vex_l(lf, instr.class),
+                        vex_l(instr.class),
                         *kind,
                         *dst,
                         *lhs,
@@ -448,15 +524,7 @@ impl X86Builder {
                 elem_ty,
             } => {
                 if dst.class == RegClass::Vec {
-                    self.emit_vec_unary(
-                        instr.class,
-                        vec_vex_l(lf, instr.class),
-                        *op,
-                        *dst,
-                        *src,
-                        wop,
-                        sn,
-                    );
+                    self.emit_vec_unary(instr.class, vex_l(instr.class), *op, *dst, *src, wop, sn);
                 } else {
                     self.emit_scalar_unary(*op, *dst, *src, *elem_ty, wop, sn);
                 }
@@ -472,7 +540,7 @@ impl X86Builder {
                     self.emit_vec_cmp(
                         lf,
                         instr.class,
-                        vec_vex_l(lf, instr.class),
+                        vex_l(instr.class),
                         *kind,
                         *dst,
                         *lhs,
@@ -497,7 +565,7 @@ impl X86Builder {
                 if dst.class == RegClass::Vec && cond.class == RegClass::Gpr {
                     self.emit_vec_gpr_select(*dst, *cond, *t_val, *f_val, wop, sn);
                 } else if dst.class == RegClass::Vec {
-                    let l = vec_vex_l(lf, instr.class);
+                    let l = vex_l(instr.class);
                     let (vd, vc, vt, vf) = (
                         map_vec(*dst, self.max_vecs),
                         map_vec(*cond, self.max_vecs),
@@ -608,9 +676,9 @@ impl X86Builder {
             } => {
                 let vd = map_vec(*dst, self.max_vecs);
                 let l = if instr.class.is_vec() {
-                    vec_vex_l(lf, instr.class)
+                    vex_l(instr.class)
                 } else {
-                    u8::from(usize::from(*lanes) * usize::from(elem_ty.bits()) > 128)
+                    u8::from(!force_l0 && usize::from(*lanes) * usize::from(elem_ty.bits()) > 128)
                 };
                 let b_opc = match elem_ty {
                     ElemTy::I8 | ElemTy::U8 => 0x78,
@@ -661,7 +729,7 @@ impl X86Builder {
                 let (vd, vl) = (map_vec(*dst, self.max_vecs), map_vec(*lhs, self.max_vecs));
                 let is_shuf = matches!(wop, MachineOp::SimdShuffle { .. });
                 if is_shuf && mask[1] == 0x0E {
-                    let l = vec_vex_l(lf, instr.class);
+                    let l = vex_l(instr.class);
                     let imm8 = *lanes;
                     if rhs.class == RegClass::Gpr {
                         let br = map_gpr(*rhs);
@@ -824,7 +892,7 @@ impl X86Builder {
                 both_u32,
             } => {
                 self.emit_vec_mul_i64_lo32(
-                    vec_vex_l(lf, instr.class),
+                    vex_l(instr.class),
                     *dst,
                     *lhs,
                     *rhs,

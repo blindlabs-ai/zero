@@ -350,6 +350,15 @@ fn wrap_bound_ret_expr(spec: &BridgeFnSpec) -> String {
     spec.ret_expr.clone()
 }
 
+fn zero_d0_ret_expr(spec: &BridgeFnSpec) -> Option<&'static str> {
+    if spec.pair_struct.is_some_and(|p| p.contains("ZeroCos3")) && spec.ret_expr.contains("0.0f32")
+    {
+        Some("0.0f32")
+    } else {
+        None
+    }
+}
+
 /// Emits a line-preserving minimal hybrid `>= vec_width` body with direct guarded FFI/bridge
 /// dispatch so short inputs inline the original body directly without a double-call thunk.
 #[must_use]
@@ -367,18 +376,20 @@ pub fn emit_hybrid_body(
     if starts_with_inner_attr(orig_inner) {
         return None;
     }
+    let ret = if spec.rust_ret_ty == "()" {
+        String::new()
+    } else {
+        format!(" -> {}", spec.rust_ret_ty)
+    };
     let fast_expr = if let Some(bc) = bridge_crate {
+        let cold_args = spec.bridge_param_names.join(", ");
         format!(
-            "extern crate {bc} as __zw; __zw::call_{idx}({args})",
+            "#[cold] #[inline(never)] fn __zw_cold({params}){ret} {{ extern crate {bc} as __zw; __zw::call_{idx}({cold_args}) }} __zw_cold({args})",
+            params = spec.bridge_params,
             args = spec.hybrid_call_args,
         )
     } else {
         let pair = spec.pair_struct.unwrap_or("");
-        let ret = if spec.rust_ret_ty == "()" {
-            String::new()
-        } else {
-            format!(" -> {}", spec.rust_ret_ty)
-        };
         let inner_expr = wrap_bound_ret_expr(spec);
         format!(
             "#[cold] #[inline(never)] fn __zw_fast({params}){ret} {{ {pair}unsafe extern \"C\" {{ {decl} }} {inner_expr} }} __zw_fast({args})",
@@ -387,6 +398,11 @@ pub fn emit_hybrid_body(
             args = spec.hybrid_call_args,
         )
     };
+    if !mask_cutoff && let Some(zret) = zero_d0_ret_expr(spec) {
+        return Some(format!(
+            "{{ let __zw_n = {cond_lhs}; if __zw_n == 0 {{ return {zret}; }} if __zw_n >= {vec_width} {{ return {{ {fast_expr} }}; }} {orig_inner} }}"
+        ));
+    }
     let cond = if mask_cutoff
         && let Some((a, b_rest)) = cond_lhs.split_once(".min(")
         && let Some(b) = b_rest.strip_suffix(')')
@@ -427,7 +443,7 @@ pub fn bridge_rlib_source(specs: &[&BridgeFnSpec]) -> String {
             format!(" -> {}", s.rust_ret_ty)
         };
         let attrs = if s.hybrid_guard.is_some() {
-            "#[cold]\n#[inline(never)]\n"
+            "#[inline(always)]\n"
         } else {
             "#[inline]\n"
         };

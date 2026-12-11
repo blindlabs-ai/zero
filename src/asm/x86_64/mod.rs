@@ -37,4 +37,5 @@ pub use host_call::{
     HostCallSegments, HostTableReg, build_host_call_segments, emit_host_call_trampoline,
 };
 pub use hot_cold::X86HotColdLayout;
+pub use scalar::block_is_xmm16_only;
 pub use simd::ENABLE_VEC_I64X4_MEM_FOLD;

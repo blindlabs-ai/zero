@@ -252,13 +252,18 @@ pub(super) fn discover_and_prove_cutpoints(
     }
 
     let mut frontier: HashSet<usize> = subst
-        .values()
-        .copied()
-        .filter(|&i| can_skolemize_frontier(script, i))
+        .iter()
+        .filter(|&(&b, &i)| {
+            can_skolemize_frontier(script, i) && scope_needed.is_none_or(|mask| mask[b])
+        })
+        .map(|(_, &i)| i)
         .collect();
     let mut work_items: Vec<(usize, Vec<usize>)> = Vec::new();
     for (ir_idx, sig) in ir_order {
-        if subst.values().any(|&v| v == ir_idx) {
+        let already_covered = subst
+            .iter()
+            .any(|(&b, &v)| v == ir_idx && scope_needed.is_none_or(|mask| mask[b]));
+        if already_covered {
             continue;
         }
         let Some(b_cands) = b_by_sig.get(&sig) else {
@@ -300,7 +305,7 @@ pub(super) fn discover_and_prove_cutpoints(
     let mut unproved = 0usize;
     let mut tot_to = 0usize;
     let mut consec_to = 0usize;
-    let mut exp_bm = 4usize;
+    let mut exp_bm = 8usize;
     let mut lean_bm = sessions.len().max(4) * 2;
     let consec_cap = if scope_needed.is_none() { 6 } else { 10 };
     let total_cap = if scope_needed.is_none() { 12 } else { 20 };
@@ -388,7 +393,7 @@ pub(super) fn discover_and_prove_cutpoints(
                 consec_to = 0;
             }
             if expanded && accepted == batch_pairs.len() {
-                exp_bm = (exp_bm * 2).min(12);
+                exp_bm = (exp_bm * 2).min(24);
             } else if expanded && accepted == 0 {
                 exp_bm = 1;
             } else if !expanded && !inductive {

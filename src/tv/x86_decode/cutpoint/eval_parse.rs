@@ -368,7 +368,7 @@ pub(crate) fn parse_script_data_with_tail(
     for &d_idx in &raw_defs_order {
         visit_def_topo(d_idx, &defs, &mut topo_state, &mut defs_order);
     }
-    let has_vec128 = decls.iter().any(|d| d.bv_width == Some(128));
+    let has_vec128 = decls.iter().any(|d| matches!(d.bv_width, Some(128 | 256)));
     let mut uses_fp = decls.iter().any(|d| d.is_fp32);
     let mut has_sdiv_rem = false;
     let may_fp =

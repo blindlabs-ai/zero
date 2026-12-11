@@ -232,10 +232,12 @@ pub fn is_rustc_wrapper_call(args: &[String]) -> bool {
             .any(|a| a == "--crate-name" || a == "-vV" || a == "--emit")
 }
 
-/// Returns `true` when `ZERO_ALLOW_FP_ASSOC=1` opts into non-associative float vectorization.
+/// Returns `true` when `ZERO_ALLOW_FP_ASSOC=1` or `ZERO_FP_CONTRACT=tree-fma-bound`
+/// opts into bounded tree-FMA float vectorization.
 #[must_use]
 pub fn allow_fp_assoc_enabled() -> bool {
     env::var("ZERO_ALLOW_FP_ASSOC").ok().as_deref() == Some("1")
+        || env::var("ZERO_FP_CONTRACT").ok().as_deref() == Some("tree-fma-bound")
 }
 
 fn parse_c_bool(val: &str) -> Option<bool> {

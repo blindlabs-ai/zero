@@ -73,7 +73,7 @@ fn check_sat_with_partition_with_mode(
         if rem <= 5 {
             return Ok(TvVerdict::Unknown("timeout".to_owned()));
         }
-        let cut_ms = if rem > 4_000 { rem.min(3_500) } else { rem };
+        let cut_ms = if rem > 4_000 { rem.min(18_000) } else { rem };
         let cut_verdict = crate::tv::x86_decode::cutpoint::solve_partition_with_cutpoints(
             builder,
             z3_path,

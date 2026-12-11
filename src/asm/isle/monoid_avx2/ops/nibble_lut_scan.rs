@@ -4,9 +4,9 @@ use crate::ir::{AluKind, CmpKind, ElemTy, MachineOperand, PhysReg, RegionId};
 use crate::monoid::nibble_lut_words;
 
 use super::super::consts::{MASK_0F_I64, OPC_VPUNPCKLQDQ};
-use super::ctx::CtxStep::{Load, Pack, Pshufb, Unary};
+use super::ctx::CtxStep::{Load, Pack, Pshufb};
 use super::tail::EarlyScanScaffold;
-use crate::asm::isle::{SelectedClass, UnaryKind};
+use crate::asm::isle::SelectedClass;
 
 use AluKind as A;
 use CmpKind as C;
@@ -123,7 +123,105 @@ const fn r_t0_or_w(r_w0: PhysReg, r_w: PhysReg, zero_on_ge_128: bool) -> PhysReg
     if zero_on_ge_128 { r_w0 } else { r_w }
 }
 
-/// Emits the 32B `vpshufb` vector probe (after `len < 32`) and 256-bit `u64` bitmask tail.
+fn emit_nibble_lut_probe(
+    sc: &mut EarlyScanScaffold,
+    setup_blk: usize,
+    body_blk: usize,
+    buf: u8,
+    ety: ElemTy,
+    vc: PhysReg,
+    regs: [PhysReg; 6],
+    luts: ([u64; 2], [u64; 2]),
+    hit_on_nonzero: bool,
+    l: u8,
+    lanes: u8,
+) {
+    let [v0f, vlo_lut, vhi_lut, vtmp, vlo, vhi] = regs;
+    let ([lo0, lo1], [hi0, hi1]) = luts;
+    let i64_lanes = if l == 0 { 2 } else { 4 };
+    sc.ctx.bcast_seq(
+        setup_blk,
+        S::VecI64x4,
+        E::I64,
+        i64_lanes,
+        &[
+            (v0f, Imm(MASK_0F_I64)),
+            (vlo_lut, Imm(lo0 as i64)),
+            (vtmp, Imm(lo1 as i64)),
+        ],
+    );
+    sc.ctx.emit_steps(
+        setup_blk,
+        &[Pack(
+            S::VecI64x4,
+            OPC_VPUNPCKLQDQ,
+            l,
+            vlo_lut,
+            vlo_lut,
+            vtmp,
+            E::U64,
+            E::U64,
+        )],
+    );
+    sc.ctx.bcast_seq(
+        setup_blk,
+        S::VecI64x4,
+        E::I64,
+        i64_lanes,
+        &[(vhi_lut, Imm(hi0 as i64)), (vtmp, Imm(hi1 as i64))],
+    );
+    sc.ctx.emit_steps(
+        setup_blk,
+        &[Pack(
+            S::VecI64x4,
+            OPC_VPUNPCKLQDQ,
+            l,
+            vhi_lut,
+            vhi_lut,
+            vtmp,
+            E::U64,
+            E::U64,
+        )],
+    );
+    sc.ctx
+        .bcast(setup_blk, S::VecU8x32, vtmp, Imm(0), E::U8, lanes);
+
+    sc.ctx.emit_steps(
+        body_blk,
+        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, lanes)],
+    );
+    sc.ctx
+        .alu_r(body_blk, S::VecU8x32, A::And, [vlo, vc, v0f], E::U8);
+    sc.ctx
+        .alu_i(body_blk, S::VecI16x16, A::Ushr, [vhi, vc], 4, E::U16);
+    sc.ctx
+        .alu_r(body_blk, S::VecU8x32, A::And, [vhi, vhi, v0f], E::U8);
+    sc.ctx.emit_steps(
+        body_blk,
+        &[
+            Pshufb(S::VecU8x32, l, vlo, vlo_lut, vlo),
+            Pshufb(S::VecU8x32, l, vhi, vhi_lut, vhi),
+        ],
+    );
+    sc.ctx
+        .alu_r(body_blk, S::VecU8x32, A::And, [vlo, vlo, vhi], E::U8);
+    sc.ctx.cmp(
+        body_blk,
+        S::VecU8x32,
+        C::Eq,
+        vlo,
+        vlo,
+        Reg(vtmp),
+        E::U8,
+        true,
+    );
+    sc.ctx.vpmovmskb(body_blk, sc.r_mask, vlo);
+    if hit_on_nonzero {
+        super::scan_lut::invert_scan_mask(&mut sc.ctx, body_blk, sc.r_mask, lanes);
+    }
+}
+
+/// Emits the 32B `vpshufb` vector probe, 16B XMM pre-tail probe, and 256-bit `u64` bitmask tail.
 pub(super) fn emit_nibble_lut_scan(
     sc: &mut EarlyScanScaffold,
     root: RegionId,
@@ -134,8 +232,9 @@ pub(super) fn emit_nibble_lut_scan(
     lo_lut: [u8; 16],
     hi_lut: [u8; 16],
     hit_on_nonzero: bool,
-) -> Option<()> {
+) -> Option<(usize, usize, usize)> {
     let vec_entry = sc.insert_vec_entry_block(root, theta_body);
+    let xmm_blks = super::scan_lut::insert_xmm_probe_blocks(sc, root, theta_body);
     let (v0f, vlo_lut, vhi_lut, vtmp, vlo, vhi) = (
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
@@ -146,89 +245,35 @@ pub(super) fn emit_nibble_lut_scan(
     );
     let (lo0, lo1) = nibble_lut_words(&lo_lut);
     let (hi0, hi1) = nibble_lut_words(&hi_lut);
-    sc.ctx.bcast_seq(
+    let regs = [v0f, vlo_lut, vhi_lut, vtmp, vlo, vhi];
+    let luts = ([lo0, lo1], [hi0, hi1]);
+    let vec_blk = sc.vec_blk;
+    emit_nibble_lut_probe(
+        sc,
         vec_entry,
-        S::VecI64x4,
-        E::I64,
-        4,
-        &[
-            (v0f, Imm(MASK_0F_I64)),
-            (vlo_lut, Imm(lo0 as i64)),
-            (vtmp, Imm(lo1 as i64)),
-        ],
+        vec_blk,
+        buf,
+        ety,
+        vc,
+        regs,
+        luts,
+        hit_on_nonzero,
+        1,
+        32,
     );
-    sc.ctx.emit_steps(
-        vec_entry,
-        &[Pack(
-            S::VecI64x4,
-            OPC_VPUNPCKLQDQ,
-            1,
-            vlo_lut,
-            vlo_lut,
-            vtmp,
-            E::U64,
-            E::U64,
-        )],
+    emit_nibble_lut_probe(
+        sc,
+        xmm_blks.1,
+        xmm_blks.1,
+        buf,
+        ety,
+        vc,
+        regs,
+        luts,
+        hit_on_nonzero,
+        0,
+        16,
     );
-    sc.ctx.bcast_seq(
-        vec_entry,
-        S::VecI64x4,
-        E::I64,
-        4,
-        &[(vhi_lut, Imm(hi0 as i64)), (vtmp, Imm(hi1 as i64))],
-    );
-    sc.ctx.emit_steps(
-        vec_entry,
-        &[Pack(
-            S::VecI64x4,
-            OPC_VPUNPCKLQDQ,
-            1,
-            vhi_lut,
-            vhi_lut,
-            vtmp,
-            E::U64,
-            E::U64,
-        )],
-    );
-    sc.ctx
-        .bcast(vec_entry, S::VecU8x32, vtmp, Imm(0), E::U8, 32);
-
-    sc.ctx.emit_steps(
-        sc.vec_blk,
-        &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
-    );
-    sc.ctx
-        .alu_r(sc.vec_blk, S::VecU8x32, A::And, [vlo, vc, v0f], E::U8);
-    sc.ctx
-        .alu_i(sc.vec_blk, S::VecI16x16, A::Ushr, [vhi, vc], 4, E::U16);
-    sc.ctx
-        .alu_r(sc.vec_blk, S::VecU8x32, A::And, [vhi, vhi, v0f], E::U8);
-    sc.ctx.emit_steps(
-        sc.vec_blk,
-        &[
-            Pshufb(S::VecU8x32, 1, vlo, vlo_lut, vlo),
-            Pshufb(S::VecU8x32, 1, vhi, vhi_lut, vhi),
-        ],
-    );
-    sc.ctx
-        .alu_r(sc.vec_blk, S::VecU8x32, A::And, [vlo, vlo, vhi], E::U8);
-    sc.ctx.cmp(
-        sc.vec_blk,
-        S::VecU8x32,
-        C::Eq,
-        vlo,
-        vlo,
-        Reg(vtmp),
-        E::U8,
-        true,
-    );
-    sc.ctx.vpmovmskb(sc.vec_blk, sc.r_mask, vlo);
-    if hit_on_nonzero {
-        sc.ctx.emit_steps(
-            sc.vec_blk,
-            &[Unary(UnaryKind::BitNot, sc.r_mask, sc.r_mask, E::U32)],
-        );
-    }
 
     sc.ctx.emit_steps(
         sc.tail_blk,
@@ -274,5 +319,5 @@ pub(super) fn emit_nibble_lut_scan(
         sc.ctx.cbr_i(step_blk, C::Ne, r_w, 0, sc.hit_exit);
     }
     sc.ctx.free_gpr(r_w);
-    Some(())
+    Some(xmm_blks)
 }

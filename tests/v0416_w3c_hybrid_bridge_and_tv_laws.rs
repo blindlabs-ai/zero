@@ -177,9 +177,9 @@ fn law1_hybrid_bridge_parity_cold_attribute_inner_attr_fallback_and_zero_unused_
     );
     assert!(
         hybrid.contains(
-            "if s.len() >= 32 { return { extern crate __zw_bridge as __zw; __zw::call_0(s) }; }"
+            "if s.len() >= 32 { return { #[cold] #[inline(never)] fn __zw_cold(s: &[u8]) -> Option<usize> { extern crate __zw_bridge as __zw; __zw::call_0(s) } __zw_cold(s) }; }"
         ),
-        "missing direct >= 32 __zw::call_0 fast guard in:\n{hybrid}"
+        "missing single-hop cold __zw_cold -> __zw::call_0 fast guard in:\n{hybrid}"
     );
     assert!(
         !hybrid.contains(".min(s.len())"),
@@ -779,7 +779,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         "usize",
         false,
     );
-    assert_eq!(fm_guard, Some(("s.len()".to_owned(), 32)));
+    assert_eq!(fm_guard, Some(("s.len()".to_owned(), 16)));
     assert!(
         fm_bound,
         "FirstMatchIndexOrBound usize must enable bound_ret_by_guard_len"
@@ -795,7 +795,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         "bool",
         false,
     );
-    assert_eq!(all_guard, Some(("s.len()".to_owned(), 32)));
+    assert_eq!(all_guard, Some(("s.len()".to_owned(), 16)));
     assert!(!all_bound);
 
     let bool_fn = get_fn("all_bool_bytes");
@@ -808,7 +808,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         "bool",
         false,
     );
-    assert_eq!(bool_guard, Some(("s.len()".to_owned(), 32)));
+    assert_eq!(bool_guard, Some(("s.len()".to_owned(), 16)));
     assert!(!bool_bound);
 
     // NibbleLut scan (`scan_b64_nibble`) also restores general hybrid guard + bounded usize return.
@@ -822,7 +822,10 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
         "usize",
         false,
     );
-    assert_eq!(nib_guard, Some(("s.len()".to_owned(), 32)));
+    assert!(
+        matches!(nib_guard, Some((ref lhs, c)) if lhs == "s.len()" && (1..=4).contains(&c)),
+        "high-c_scalar nibble scan must use decoupled short cutoff in 1..=4, got {nib_guard:?}"
+    );
     assert!(nib_bound);
 
     // Packed u64 reduction uses analytical VacuumCost cutoff (>= vec_w=4 elements).
@@ -917,7 +920,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
     let safe_bound = emit_hybrid_body(Some("__zw_b"), 0, &bound_spec, "{ 0 }", false).unwrap();
     assert_eq!(
         safe_bound,
-        "{ if s.len() >= 32 { return { extern crate __zw_b as __zw; __zw::call_0(s) }; }  0  }"
+        "{ if s.len() >= 32 { return { #[cold] #[inline(never)] fn __zw_cold(s: &[u8]) -> usize { extern crate __zw_b as __zw; __zw::call_0(s) } __zw_cold(s) }; }  0  }"
     );
     let unsafe_bound = emit_hybrid_body(None, 0, &bound_spec, "{ 0 }", false).unwrap();
     assert!(
@@ -949,7 +952,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
     .unwrap();
     assert_eq!(
         safe_bool,
-        "{ if s.len() >= 32 { return { extern crate __zw_b as __zw; __zw::call_0(s) }; }  s.iter().all(|&b| b <= 1)  }"
+        "{ if s.len() >= 32 { return { #[cold] #[inline(never)] fn __zw_cold(s: &[u8]) -> bool { extern crate __zw_b as __zw; __zw::call_0(s) } __zw_cold(s) }; }  s.iter().all(|&b| b <= 1)  }"
     );
     let unsafe_bool =
         emit_hybrid_body(None, 0, &bool_spec, "{ s.iter().all(|&b| b <= 1) }", false).unwrap();
@@ -980,34 +983,39 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
     let safe_two = emit_hybrid_body(Some("__zw_b"), 1, &two_spec, "{ a == b }", false).unwrap();
     assert_eq!(
         safe_two,
-        "{ if a.len().min(b.len()) >= 32 { return { extern crate __zw_b as __zw; __zw::call_1(a, b) }; }  a == b  }"
+        "{ if a.len().min(b.len()) >= 32 { return { #[cold] #[inline(never)] fn __zw_cold(a: &str, b: &str) -> bool { extern crate __zw_b as __zw; __zw::call_1(a, b) } __zw_cold(a, b) }; }  a == b  }"
     );
 
-    // Bridge-rlib cold/inline discipline counterfactual: hybrid -> #[cold] #[inline(never)], direct -> #[inline].
+    // Bridge-rlib inline discipline counterfactual: hybrid -> #[inline(always)], direct -> #[inline].
     let direct_spec = BridgeFnSpec {
         hybrid_guard: None,
         fn_name: "fixed_xor_8".to_owned(),
         ..bound_spec
     };
     let rlib_src = bridge_rlib_source(&[&two_spec, &direct_spec]);
-    let c0_start = rlib_src.find("#[cold]").expect("call_0 cold");
+    let c0_start = rlib_src
+        .find("#[inline(always)]")
+        .expect("call_0 inline(always)");
     let c0_end = c0_start + rlib_src[c0_start..].find("\n}\n").expect("call_0 end") + 3;
     let call0_blk = &rlib_src[c0_start..c0_end];
     let call1_blk = &rlib_src[c0_end..];
     assert!(
-        call0_blk.contains("#[cold]\n#[inline(never)]\npub fn call_0("),
-        "hybrid call_0 must be cold + inline(never):\n{rlib_src}"
+        call0_blk.contains("#[inline(always)]\npub fn call_0(")
+            && !call0_blk.contains("#[cold]")
+            && !call0_blk.contains("#[inline(never)]"),
+        "hybrid call_0 must be inline(always) without cold/inline(never) double-GOT:\n{rlib_src}"
     );
     assert!(
         call1_blk.contains("#[inline]\npub fn call_1(")
             && !call1_blk.contains("#[cold]")
-            && !call1_blk.contains("#[inline(never)]"),
+            && !call1_blk.contains("#[inline(never)]")
+            && !call1_blk.contains("#[inline(always)]"),
         "direct call_1 must be #[inline] and never #[cold]:\n{rlib_src}"
     );
     assert_ne!(
-        call0_blk.contains("#[cold]"),
-        call1_blk.contains("#[cold]"),
-        "hybrid vs direct cold attribute counterfactual failed"
+        call0_blk.contains("#[inline(always)]"),
+        call1_blk.contains("#[inline(always)]"),
+        "hybrid vs direct inline(always) attribute counterfactual failed"
     );
 }
 

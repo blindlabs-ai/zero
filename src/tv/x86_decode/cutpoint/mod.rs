@@ -44,7 +44,7 @@ const CUTPOINT_Z3_TIMEOUT_MS: u32 = 80;
 const CUTPOINT_FALLBACK_TIMEOUT_MS: u32 = 25;
 const FAST_CELL_DEF_THRESHOLD: usize = 250;
 const LEAN_FAST_CELL_TIMEOUT_MS: u32 = 100;
-const EXPANDED_FAST_CELL_TIMEOUT_MS: u32 = 180;
+const EXPANDED_FAST_CELL_TIMEOUT_MS: u32 = 280;
 const CUTPOINT_WORKERS: usize = 8;
 
 fn is_expanded_profile(script: &ScriptData) -> bool {
@@ -628,8 +628,73 @@ struct CellFallbackCtx<'a> {
     budget: Duration,
 }
 
+fn discover_cohort_subst(
+    shared: &CellFallbackCtx<'_>,
+    cohort_cells: &[&Expr],
+    cohort_facts: &BoolFacts,
+    sessions: &mut [Z3Session],
+) -> Result<Option<(HashMap<usize, usize>, Vec<Vec<EvalVal>>)>, TvError> {
+    let rem = || -> u32 {
+        u32::try_from(
+            shared
+                .budget
+                .saturating_sub(shared.start.elapsed())
+                .as_millis(),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let left = rem();
+    if left <= 50 || cohort_cells.len() < 2 {
+        return Ok(None);
+    }
+    let mut or_items = Vec::with_capacity(cohort_cells.len() + 1);
+    or_items.push(Expr::Atom("or".to_owned()));
+    or_items.extend(cohort_cells.iter().map(|&c| c.clone()));
+    let cohort_guard = Expr::List(or_items);
+    let Some(envs) = build_eval_envs(
+        shared.script,
+        primary_session(sessions)?,
+        Some(&cohort_guard),
+        left.min(300),
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut cohort_subst = shared.base_subst.clone();
+    let scope_needed = cell_needed_mask(
+        shared.script,
+        &cohort_guard,
+        shared.goal_expr,
+        &cohort_subst,
+        cohort_facts,
+        false,
+    );
+    let left2 = rem();
+    if left2 <= 20 {
+        return Ok(None);
+    }
+    let pass_budget = ((left2 * 2) / 5).min(3_500).max(200).min(left2);
+    let pass_deadline = Instant::now() + Duration::from_millis(u64::from(pass_budget));
+    discover_and_prove_cutpoints(
+        shared.script,
+        &envs,
+        sessions,
+        &mut cohort_subst,
+        Some(&cohort_guard),
+        Some(&scope_needed),
+        shared.start,
+        shared.budget,
+        pass_deadline,
+    )?;
+    if cohort_subst.len() <= shared.base_subst.len() {
+        return Ok(None);
+    }
+    Ok(Some((cohort_subst, envs)))
+}
+
 fn solve_cell_fallback(
     shared: &CellFallbackCtx<'_>,
+    seed: Option<(&HashMap<usize, usize>, &[Vec<EvalVal>])>,
     cell_expr: &Expr,
     bool_facts: &BoolFacts,
     sessions: &mut [Z3Session],
@@ -647,7 +712,7 @@ fn solve_cell_fallback(
     if left2 <= 5 {
         return Ok(CellCheck::Unresolved("timeout".to_owned()));
     }
-    let mut cell_subst = shared.base_subst.clone();
+    let mut cell_subst = seed.map_or(shared.base_subst, |(s, _)| s).clone();
     let mut cell_envs = None;
     if let Some(envs) = build_eval_envs(
         shared.script,
@@ -655,6 +720,17 @@ fn solve_cell_fallback(
         Some(cell_expr),
         left2.min(300),
     )? {
+        if let Some(TvVerdict::Counterexample(model)) = try_eval_envs_counterexample(
+            shared.script,
+            std::slice::from_ref(cell_expr),
+            shared.goal_expr,
+            &cell_subst,
+            &envs,
+            primary_session(sessions)?,
+            &rem,
+        )? {
+            return Ok(CellCheck::Counterexample(model));
+        }
         let scope_needed = cell_needed_mask(
             shared.script,
             cell_expr,
@@ -685,7 +761,10 @@ fn solve_cell_fallback(
         script: shared.script,
         subst: &cell_subst,
         bool_facts,
-        envs: cell_envs.as_deref().or(shared.global_envs),
+        envs: cell_envs
+            .as_deref()
+            .or(seed.map(|(_, e)| e))
+            .or(shared.global_envs),
         deadline: shared.start + shared.budget,
     };
     check_cell_or_recheck(

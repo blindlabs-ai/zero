@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use crate::tv::sexpr::{SExpr, parse_all_sexprs};
 
-use super::eval::{Expr, ScriptData};
+use super::eval::{Expr, ScriptData, parse_expr_bv_lit};
 use super::fp_cut;
 use super::probe::BoolFacts;
 use super::render::{
@@ -90,6 +90,23 @@ fn eval_known_bool(
     }
 }
 
+fn pow2_mul_as_shl<'a>(items: &'a [Expr]) -> Option<(&'a Expr, u16, u16)> {
+    if items.len() != 3 || !items[0].is_atom("bvmul") {
+        return None;
+    }
+    fn check<'a>(lit: &Expr, other: &'a Expr) -> Option<(&'a Expr, u16, u16)> {
+        let (val, w) = parse_expr_bv_lit(lit)?;
+        if val.is_power_of_two() && val > 1 {
+            let sh = u16::try_from(val.trailing_zeros()).ok()?;
+            if sh < w {
+                return Some((other, sh, w));
+            }
+        }
+        None
+    }
+    check(&items[1], &items[2]).or_else(|| check(&items[2], &items[1]))
+}
+
 fn rewrite_with_facts(
     e: &Expr,
     lut: &SubstLut,
@@ -167,6 +184,11 @@ fn rewrite_with_facts(
                 }
                 out.push(')');
                 return;
+            } else if let Some((arg, sh, w)) = pow2_mul_as_shl(items) {
+                out.push_str("(bvshl ");
+                rewrite_with_facts(arg, lut, bool_facts, script, out);
+                let _ = write!(out, " (_ bv{sh} {w}))");
+                return;
             }
             out.push('(');
             for (i, item) in items.iter().enumerate() {
@@ -185,19 +207,19 @@ fn visit_rewritten_refs(
     lut: &SubstLut,
     bool_facts: &BoolFacts,
     script: &ScriptData,
-    on_ref: &mut impl FnMut(usize) -> bool,
+    on_ref: &mut impl FnMut(usize, usize) -> bool,
 ) -> bool {
     match e {
         Expr::Sym(idx) => {
             let t = lut.target[*idx];
-            (lut.extract_lo[*idx] == 0 && bool_facts.atoms.contains_key(&t)) || on_ref(t)
+            (lut.extract_lo[*idx] == 0 && bool_facts.atoms.contains_key(&t)) || on_ref(*idx, t)
         }
         Expr::Atom(s) => {
             eval_known_bool(e, lut, bool_facts, script).is_some()
                 || script
                     .decl_map
                     .get(s.as_str())
-                    .is_none_or(|&idx| on_ref(lut.target[idx]))
+                    .is_none_or(|&idx| on_ref(idx, lut.target[idx]))
         }
         Expr::List(items) => {
             let head = items.first().and_then(Expr::as_atom);
@@ -234,6 +256,8 @@ fn visit_rewritten_refs(
                 return kept
                     .into_iter()
                     .all(|arg| visit_rewritten_refs(arg, lut, bool_facts, script, on_ref));
+            } else if let Some((arg, _, _)) = pow2_mul_as_shl(items) {
+                return visit_rewritten_refs(arg, lut, bool_facts, script, on_ref);
             }
             items
                 .iter()
@@ -249,8 +273,14 @@ fn collect_rewritten_refs(
     script: &ScriptData,
     needed: &mut [bool],
     work: &mut Vec<usize>,
+    mut hit_via_subst: Option<&mut [bool]>,
 ) {
-    visit_rewritten_refs(e, lut, bool_facts, script, &mut |t| {
+    visit_rewritten_refs(e, lut, bool_facts, script, &mut |orig, t| {
+        if orig != t
+            && let Some(hit) = hit_via_subst.as_deref_mut()
+        {
+            hit[t] = true;
+        }
         if !needed[t] {
             needed[t] = true;
             work.push(t);
@@ -266,7 +296,7 @@ fn all_rewritten_refs_needed(
     script: &ScriptData,
     needed: &[bool],
 ) -> bool {
-    visit_rewritten_refs(e, lut, bool_facts, script, &mut |t| needed[t])
+    visit_rewritten_refs(e, lut, bool_facts, script, &mut |_, t| needed[t])
 }
 
 fn drain_cell_needed_work(
@@ -276,13 +306,22 @@ fn drain_cell_needed_work(
     frontier: Option<&HashSet<usize>>,
     needed: &mut [bool],
     work: &mut Vec<usize>,
+    mut hit_via_subst: Option<&mut [bool]>,
 ) {
     while let Some(cur) = work.pop() {
         if frontier.is_some_and(|f| f.contains(&cur)) {
             continue;
         }
         if let Some(def) = &script.defs[cur] {
-            collect_rewritten_refs(&def.rhs, lut, bool_facts, script, needed, work);
+            collect_rewritten_refs(
+                &def.rhs,
+                lut,
+                bool_facts,
+                script,
+                needed,
+                work,
+                hit_via_subst.as_deref_mut(),
+            );
         }
     }
 }
@@ -295,18 +334,51 @@ fn cell_needed_mask_with_frontier(
     bool_facts: &BoolFacts,
     include_all_non_defs: bool,
     frontier: Option<&HashSet<usize>>,
+    mut hit_via_subst: Option<&mut [bool]>,
 ) -> Vec<bool> {
     let mut needed = vec![false; script.decls.len()];
     let mut work = Vec::new();
     let empty_facts = BoolFacts::default();
-    collect_rewritten_refs(cell_expr, lut, &empty_facts, script, &mut needed, &mut work);
-    collect_rewritten_refs(goal_expr, lut, bool_facts, script, &mut needed, &mut work);
+    collect_rewritten_refs(
+        cell_expr,
+        lut,
+        &empty_facts,
+        script,
+        &mut needed,
+        &mut work,
+        hit_via_subst.as_deref_mut(),
+    );
+    collect_rewritten_refs(
+        goal_expr,
+        lut,
+        bool_facts,
+        script,
+        &mut needed,
+        &mut work,
+        hit_via_subst.as_deref_mut(),
+    );
     if include_all_non_defs {
         for nd in &script.non_defs {
-            collect_rewritten_refs(&nd.expr, lut, &empty_facts, script, &mut needed, &mut work);
+            collect_rewritten_refs(
+                &nd.expr,
+                lut,
+                &empty_facts,
+                script,
+                &mut needed,
+                &mut work,
+                hit_via_subst.as_deref_mut(),
+            );
         }
     }
-    drain_cell_needed_work(script, lut, bool_facts, frontier, &mut needed, &mut work);
+    drain_cell_needed_work(
+        script,
+        lut,
+        bool_facts,
+        frontier,
+        &mut needed,
+        &mut work,
+        hit_via_subst.as_deref_mut(),
+    );
     if !include_all_non_defs && super::eval_parse::is_inductive_script(script) {
         for _ in 0..4 {
             let mut added = false;
@@ -316,6 +388,11 @@ fn cell_needed_mask_with_frontier(
                 {
                     for &r in &nd.refs {
                         let t = lut.target[r];
+                        if r != t
+                            && let Some(hit) = hit_via_subst.as_deref_mut()
+                        {
+                            hit[t] = true;
+                        }
                         if !needed[t] {
                             needed[t] = true;
                             work.push(t);
@@ -327,7 +404,15 @@ fn cell_needed_mask_with_frontier(
             if !added {
                 break;
             }
-            drain_cell_needed_work(script, lut, bool_facts, frontier, &mut needed, &mut work);
+            drain_cell_needed_work(
+                script,
+                lut,
+                bool_facts,
+                frontier,
+                &mut needed,
+                &mut work,
+                hit_via_subst.as_deref_mut(),
+            );
         }
     }
     needed
@@ -350,6 +435,7 @@ pub(super) fn cell_needed_mask(
         bool_facts,
         include_all_non_defs,
         None,
+        None,
     )
 }
 
@@ -364,7 +450,7 @@ pub(super) fn render_cell_script(
 ) -> (String, bool) {
     let n = script.decls.len();
     let lut = build_subst_lut(script, subst);
-    let frontier: HashSet<usize> = if include_all_non_defs {
+    let cand_frontier: HashSet<usize> = if include_all_non_defs {
         HashSet::new()
     } else {
         subst
@@ -373,15 +459,51 @@ pub(super) fn render_cell_script(
             .filter(|&i| super::render::can_skolemize_frontier(script, i))
             .collect()
     };
-    let needed = cell_needed_mask_with_frontier(
-        script,
-        cell_expr,
-        goal_expr,
-        &lut,
-        bool_facts,
-        include_all_non_defs,
-        (!frontier.is_empty()).then_some(&frontier),
-    );
+    let (frontier, needed) = if cand_frontier.is_empty() {
+        let needed = cell_needed_mask_with_frontier(
+            script,
+            cell_expr,
+            goal_expr,
+            &lut,
+            bool_facts,
+            include_all_non_defs,
+            None,
+            None,
+        );
+        (HashSet::new(), needed)
+    } else {
+        let mut hit_via_subst = vec![false; n];
+        let cand_needed = cell_needed_mask_with_frontier(
+            script,
+            cell_expr,
+            goal_expr,
+            &lut,
+            bool_facts,
+            include_all_non_defs,
+            Some(&cand_frontier),
+            Some(&mut hit_via_subst),
+        );
+        let scoped: HashSet<usize> = cand_frontier
+            .iter()
+            .copied()
+            .filter(|&i| hit_via_subst[i])
+            .collect();
+        if scoped.len() == cand_frontier.len() {
+            (scoped, cand_needed)
+        } else {
+            let needed = cell_needed_mask_with_frontier(
+                script,
+                cell_expr,
+                goal_expr,
+                &lut,
+                bool_facts,
+                include_all_non_defs,
+                (!scoped.is_empty()).then_some(&scoped),
+                None,
+            );
+            (scoped, needed)
+        }
+    };
     let empty_facts = BoolFacts::default();
     let mut kept_nd = vec![false; script.non_defs.len()];
     let mut skipped_any_nd = false;

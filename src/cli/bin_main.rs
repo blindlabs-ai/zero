@@ -78,12 +78,12 @@ enum CliAction {
 }
 
 const USAGE: &str = "Usage:\n  \
- zero verify <file.rs> [--frontend fast|mir] [--tv]\n  \
- zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv]\n  \
+ zero verify <file.rs> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero mir <file.rs>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
- zero cargo <build|run|test|bench> [args...]\n  \
+ zero cargo [--fp-contract=strict|tree-fma-bound] <build|run|test|bench> [args...]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
  zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
@@ -744,7 +744,19 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
 }
 
 pub(super) fn main_entry() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let (args, early_exit) = match super::fp_contract::handle_fp_contract_entry(&raw_args, || {
+        audit_tcb(&ws_root()).map(|r| r.tcb_loc).unwrap_or(9567)
+    }) {
+        Ok(res) => res,
+        Err(m) => {
+            eprintln!("error: {m}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(code) = early_exit {
+        return code;
+    }
     if let Some(res) = super::cargo_wrap::try_handle_cargo_wrap(&args) {
         return res.unwrap_or_else(|e| {
             eprintln!("cargo-wrap failed: {e}");

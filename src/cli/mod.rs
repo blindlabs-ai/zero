@@ -11,6 +11,7 @@ pub mod bench_multiblock;
 mod bin_main;
 pub mod cargo_wrap;
 pub mod closed_loop;
+pub mod fp_contract;
 pub mod h2h_soma;
 pub mod h2h_zipf;
 pub mod harvest_bench;
