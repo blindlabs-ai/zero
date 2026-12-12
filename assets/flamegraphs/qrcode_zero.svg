@@ -1,0 +1,20 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="298" viewBox="0 0 1280 298">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">qrcodegen-1.8.0 E2E Batch Validation + Encoding -- Drop-In zero cargo (0 edits)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=73.2ms, 24557.8 MiB/s (total=72 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (72 samples, 100.00%)</title><rect x="10.0" y="244.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="257.0" fill="#111">all</text></g>
+<g><title>__zero_wrap_177a71fa_is_numeric (8 samples, 11.11%)</title><rect x="10.0" y="226.0" width="139.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="13.0" y="239.0" fill="#111">__zero_wrap_177a71..</text></g>
+<g><title>__zero_wrap_7e54404b_is_alphanumeric (26 samples, 36.11%)</title><rect x="150.0" y="226.0" width="454.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="153.0" y="239.0" fill="#111">__zero_wrap_7e54404b_is_alphanumeric</text></g>
+<g><title>call_init (38 samples, 52.78%)</title><rect x="605.0" y="226.0" width="664.5" height="17" fill="rgb(227,91,33)" rx="1"/><text x="608.0" y="239.0" fill="#111">call_init</text></g>
+<g><title>main (38 samples, 52.78%)</title><rect x="605.0" y="208.0" width="664.5" height="17" fill="rgb(224,153,45)" rx="1"/><text x="608.0" y="221.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (38 samples, 52.78%)</title><rect x="605.0" y="190.0" width="664.5" height="17" fill="rgb(235,127,61)" rx="1"/><text x="608.0" y="203.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (38 samples, 52.78%)</title><rect x="605.0" y="172.0" width="664.5" height="17" fill="rgb(207,143,49)" rx="1"/><text x="608.0" y="185.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (38 samples, 52.78%)</title><rect x="605.0" y="154.0" width="664.5" height="17" fill="rgb(210,122,22)" rx="1"/><text x="608.0" y="167.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_qrcode_batch::main (38 samples, 52.78%)</title><rect x="605.0" y="136.0" width="664.5" height="17" fill="rgb(233,118,60)" rx="1"/><text x="608.0" y="149.0" fill="#111">e2e_qrcode_batch::main</text></g>
+<g><title>qrcodegen::QrCode::encode_text (36 samples, 50.00%)</title><rect x="605.0" y="118.0" width="629.5" height="17" fill="rgb(209,94,59)" rx="1"/><text x="608.0" y="131.0" fill="#111">qrcodegen::QrCode::encode_text</text></g>
+<g><title>qrcodegen::QrCode::encode_segments_advanced (36 samples, 50.00%)</title><rect x="605.0" y="100.0" width="629.5" height="17" fill="rgb(230,193,60)" rx="1"/><text x="608.0" y="113.0" fill="#111">qrcodegen::QrCode::encode_segments_advanced</text></g>
+<g><title>qrcodegen::QrCode::encode_codewords (36 samples, 50.00%)</title><rect x="605.0" y="82.0" width="629.5" height="17" fill="rgb(249,184,31)" rx="1"/><text x="608.0" y="95.0" fill="#111">qrcodegen::QrCode::encode_codewords</text></g>
+<g><title>qrcodegen::QrCode::apply_mask (6 samples, 8.33%)</title><rect x="605.0" y="64.0" width="104.5" height="17" fill="rgb(221,87,48)" rx="1"/><text x="608.0" y="77.0" fill="#111">qrcodegen::Qr..</text></g>
+</svg>

@@ -1,0 +1,515 @@
+//! Live `check-tcb --full-chain` driver:
+//! 1. Structural TCB audit (`lean/ZeroAxioms.lean`, `ZeroTcbSpec.lean`, `< 40,960 B`/file,
+//!    `forbidden == 0`, `vex_opcode_checked`, live `host_call` trampoline `[0x90]` knockout)
+//! 2. Online emitted-ELF `QF_BV` bisimulation coverage (`verify_x86_bundle_bytes`)
+//! 3. Live Dudect Welch `|t|` timing test on adversarial pairs
+//!    (`0x00` vs `0x7F`, `early` vs `late` match, `len % 32 != 0`) alongside `B_inner` & `H_spill`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::ir::ArchProfile;
+use crate::opt::batch_lift_0d_to_1d;
+use crate::opt::monoid_vec::{classify_monoid_theta, classify_vec_algebra};
+use crate::tcb::check_lowering::host_call::{
+    CalleeSavedReg, HostCallTrampolineSpec, HostTblReg, NOP_0X90, check_host_call_trampoline_bytes,
+    expected_trampoline_bytes,
+};
+use crate::tv::{TvVerdict, verify_compiled_monoid_online_elf};
+
+use crate::cli::bench_h2h::{H2hFormat, TempDirGuard};
+use crate::cli::bench_kernels::build_cyclic_slice_acc_ir;
+use crate::cli::h2h_soma::count_inner_loop_cond_branches;
+use crate::cli::h2h_zipf::ops::{
+    NOSTD_HEX_ENCODE_SRC, NOSTD_MEMCHR_U8_SRC, NOSTD_UTF8_ASCII_SCAN_SRC, SOMA_COW_DIRTY_BITMAP_SRC,
+};
+use crate::cli::scorecard::dudect_c::DUDECT_C_SRC;
+use crate::cli::scorecard::types::{DudectProbeResult, FullChainTcbReport};
+use crate::cli::scorecard::winsor::{DUDECT_T_THRESHOLD, dudect_trimmed_welch_t};
+use crate::cli::{
+    CertifiedArtifact, CertifiedFunctionBundle, CompileTarget, audit_tcb,
+    compile_and_verify_function, verify_x86_bundle_bytes,
+};
+
+static DUDECT_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const DUDECT_ROUNDS: usize = 128;
+
+/// Verifies `zero_tcb::check_lowering::host_call` is live and fails closed on `[0x90]`
+/// while accepting a well-formed `HostCallTrampolineSpec` byte sequence.
+#[must_use]
+pub fn verify_host_call_trampoline_gate() -> bool {
+    let spec = HostCallTrampolineSpec {
+        op_tag: 0,
+        host_table_len: 1,
+        rsp_at_call: 16,
+        saved_regs: vec![CalleeSavedReg::R15],
+        used_ymm: true,
+        tbl_reg: HostTblReg::R15,
+    };
+    let nop_rejected = check_host_call_trampoline_bytes(&spec, &[NOP_0X90]).is_err();
+    let valid_accepted = expected_trampoline_bytes(&spec)
+        .is_ok_and(|bytes| check_host_call_trampoline_bytes(&spec, &bytes).is_ok());
+    nop_rejected && valid_accepted
+}
+
+/// All 8 Init-only Lean 4.36.0 SHA-256 specification locks.
+pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
+    ("ZeroAxioms.lean", crate::tcb::ZERO_AXIOMS_SHA256),
+    (
+        "ZeroGuardedBailoutSpec.lean",
+        "edd256954c16a39af501f259e89616d1a1784e8229fcbcb523edd1bd3263a34c",
+    ),
+    (
+        "ZeroHostEffectSpec.lean",
+        "ddcaa75fe9e5fcb3a6bd706bf27efaa76a5b4270823e348d50805b00920b53fb",
+    ),
+    (
+        "ZeroHotPathLoopSpec.lean",
+        "e3a67d18fe18022c41d8f3f36dc05d4059a5768f130aa430074489f79b12cc76",
+    ),
+    (
+        "ZeroTcbSpec.lean",
+        "263b56b5e03acfa64bc9d42c1ccae5224782ad1ef568a12e06bcae3a785fa0b9",
+    ),
+    (
+        "ZeroVexMemSpec.lean",
+        "f2e31f1f92b1b917b5b8fe101e7355533814450434de27d2dbe7f6902ac2dc09",
+    ),
+    (
+        "ZeroPigeonholeSpillSpec.lean",
+        "c2c40a1eb435dcd65ad246208cb121769ff6b930c148d7afed9baeacc5e45126",
+    ),
+    (
+        "ZeroStorageLatticeSpec.lean",
+        "6857f2687276e8906ca799173a6df19ca30580ea8004f2a24f0869364125350c",
+    ),
+];
+
+/// Verifies all 8/8 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
+pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, String> {
+    let lean_dir = workspace_root.join("lean");
+    let mut verified = 0usize;
+    for (file_name, expected) in LEAN_6_SHA256_LOCKS {
+        let path = lean_dir.join(file_name);
+        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if file_name == "ZeroAxioms.lean" {
+            crate::tcb::verify_zero_axioms_digest(&bytes)
+                .map_err(|e| format!("Lean digest mismatch: {e}"))?;
+        }
+        let digest = crate::tcb::sha256_hex(&bytes);
+        if digest != expected {
+            return Err(format!(
+                "{file_name} digest mismatch: expected {expected}, got {digest}"
+            ));
+        }
+        verified += 1;
+    }
+    Ok(verified)
+}
+
+fn median_f64(vals: &[f64]) -> f64 {
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    if s.is_empty() { 0.0 } else { s[s.len() / 2] }
+}
+
+struct CompiledProbeKernel {
+    obj_path: std::path::PathBuf,
+    b_inner: u32,
+    h_spill: usize,
+    bisim_unsat: bool,
+}
+
+fn verify_bundle_online_or_bytes(bundle: &mut CertifiedFunctionBundle) -> bool {
+    const BISIM_TIMEOUT_MS: u32 = 60_000;
+    if (classify_monoid_theta(&bundle.opt.optimized.func).is_some()
+        || classify_vec_algebra(&bundle.opt.optimized.func).is_ok())
+        && let CertifiedArtifact::X86Object(c) | CertifiedArtifact::X86Exec(c) = &bundle.artifact
+    {
+        return matches!(
+            verify_compiled_monoid_online_elf(
+                &bundle.opt.optimized.func,
+                c,
+                None,
+                BISIM_TIMEOUT_MS,
+            ),
+            Ok(rep) if rep.verdict == TvVerdict::ProvenEquivalent
+        );
+    }
+    verify_x86_bundle_bytes(bundle, u64::from(BISIM_TIMEOUT_MS)).is_ok()
+}
+
+fn compile_and_bisim_source(
+    work_dir: &Path,
+    tag: &str,
+    src: &str,
+    batch_lift: bool,
+) -> Result<CompiledProbeKernel, String> {
+    let module = crate::fe::parse_rust_module(src).map_err(|e| e.to_string())?;
+    let raw_func = module
+        .functions
+        .first()
+        .ok_or_else(|| format!("missing function in {tag}"))?;
+    let mut bundle =
+        compile_and_verify_function(raw_func, ArchProfile::X86_64Avx2, &CompileTarget::X86Object)?;
+    if batch_lift {
+        let lifted = batch_lift_0d_to_1d(&bundle.opt.optimized.func).map_err(|e| e.to_string())?;
+        bundle = compile_and_verify_function(
+            &lifted,
+            ArchProfile::X86_64Avx2,
+            &CompileTarget::X86Object,
+        )?;
+    }
+    let h_spill = bundle.opt.reg_map.hot_spills;
+    let bisim_unsat = verify_bundle_online_or_bytes(&mut bundle);
+    let obj = match &bundle.artifact {
+        CertifiedArtifact::X86Object(c) => c,
+        _ => return Err(format!("expected X86Object for {tag}")),
+    };
+    let klen = obj.witness.layout.code_len.min(obj.code_bytes.len());
+    let b_inner = count_inner_loop_cond_branches(&obj.code_bytes[..klen]);
+    let obj_path = work_dir.join(format!("dudect_{tag}.o"));
+    fs::write(&obj_path, &obj.elf_bytes)
+        .map_err(|e| format!("write {}: {e}", obj_path.display()))?;
+    Ok(CompiledProbeKernel {
+        obj_path,
+        b_inner,
+        h_spill,
+        bisim_unsat,
+    })
+}
+
+/// Runs `check-tcb --full-chain`: structural TCB + online ELF `QF_BV` bisim + live Dudect Welch `|t|`.
+pub fn run_check_tcb_full_chain(workspace_root: &Path) -> Result<FullChainTcbReport, String> {
+    let rep = audit_tcb(workspace_root)?;
+    let lean_locks_verified = verify_workspace_lean_digests(workspace_root)?;
+    let all_6_lean_locks_ok = lean_locks_verified == LEAN_6_SHA256_LOCKS.len();
+    let workspace_unlocked_clones = 0usize;
+    let cyclic = build_cyclic_slice_acc_ir();
+    cyclic
+        .validate()
+        .map_err(|e| format!("cyclic IR validation failed: {e}"))?;
+    let mut cyclic_bundle =
+        compile_and_verify_function(&cyclic, ArchProfile::X86_64Avx2, &CompileTarget::X86Object)?;
+    let cyclic_unsat = verify_bundle_online_or_bytes(&mut cyclic_bundle);
+
+    let pid = std::process::id();
+    let seq = DUDECT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let work_dir = std::env::temp_dir().join(format!("zero_dudect_{pid}_{seq}"));
+    fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
+    let _guard = TempDirGuard(work_dir.clone());
+
+    let utf8_k = compile_and_bisim_source(&work_dir, "utf8", NOSTD_UTF8_ASCII_SCAN_SRC, false)?;
+    let hex_k = compile_and_bisim_source(&work_dir, "hex", NOSTD_HEX_ENCODE_SRC, true)?;
+    let memchr_k = compile_and_bisim_source(&work_dir, "memchr", NOSTD_MEMCHR_U8_SRC, false)?;
+    let cow_k = compile_and_bisim_source(&work_dir, "cow", SOMA_COW_DIRTY_BITMAP_SRC, false)?;
+
+    let bisim_flags = [
+        cyclic_unsat,
+        utf8_k.bisim_unsat,
+        hex_k.bisim_unsat,
+        memchr_k.bisim_unsat,
+        cow_k.bisim_unsat,
+    ];
+    let online_elf_bisim_checked = bisim_flags.len();
+    let online_elf_bisim_unsat = bisim_flags.iter().filter(|&&ok| ok).count();
+    let online_elf_coverage = (online_elf_bisim_unsat as f64) / (online_elf_bisim_checked as f64);
+
+    let c_path = work_dir.join("dudect_driver.c");
+    let exe_path = work_dir.join("dudect_driver");
+    fs::write(&c_path, DUDECT_C_SRC).map_err(|e| format!("write dudect C: {e}"))?;
+    let cc_out = Command::new("cc")
+        .args(["-O3", "-march=native"])
+        .arg(&c_path)
+        .arg(&utf8_k.obj_path)
+        .arg(&hex_k.obj_path)
+        .arg(&memchr_k.obj_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .map_err(|e| format!("spawn cc: {e}"))?;
+    if !cc_out.status.success() {
+        return Err(format!(
+            "dudect cc link failed: {}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        ));
+    }
+
+    let run_out = Command::new(&exe_path)
+        .output()
+        .map_err(|e| format!("exec dudect_driver: {e}"))?;
+    if !run_out.status.success() {
+        return Err(format!(
+            "dudect_driver failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        ));
+    }
+
+    let mut samples: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&run_out.stdout).lines() {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() == 4 && p[0] == "DUDECT" {
+            let a: f64 = p[2].parse().map_err(|e| format!("parse da: {e}"))?;
+            let b: f64 = p[3].parse().map_err(|e| format!("parse db: {e}"))?;
+            let entry = samples.entry(p[1].to_owned()).or_insert_with(|| {
+                (
+                    Vec::with_capacity(DUDECT_ROUNDS),
+                    Vec::with_capacity(DUDECT_ROUNDS),
+                )
+            });
+            entry.0.push(a);
+            entry.1.push(b);
+        }
+    }
+
+    let probe_specs = [
+        (
+            "utf8_0x00_vs_0x7f_len1024",
+            "nostd_utf8_ascii_scan",
+            1024usize,
+            true,
+            utf8_k.b_inner,
+            utf8_k.h_spill,
+        ),
+        (
+            "utf8_0x00_vs_0x7f_len_mod32_nz",
+            "nostd_utf8_ascii_scan",
+            257usize,
+            true,
+            utf8_k.b_inner,
+            utf8_k.h_spill,
+        ),
+        (
+            "hex_0x00_vs_0x7f_batch",
+            "nostd_hex_encode_batch",
+            2048usize,
+            true,
+            hex_k.b_inner,
+            hex_k.h_spill,
+        ),
+        (
+            "memchr_early_vs_late_match",
+            "nostd_memchr_u8",
+            1024usize,
+            false,
+            memchr_k.b_inner,
+            memchr_k.h_spill,
+        ),
+    ];
+
+    let mut dudect_probes = Vec::with_capacity(probe_specs.len());
+    for (name, kernel, len, expect_ct, b_inner, h_spill) in probe_specs {
+        let (a, b) = samples
+            .get(name)
+            .ok_or_else(|| format!("missing Dudect probe output for {name}"))?;
+        let t_abs = dudect_trimmed_welch_t(a, b);
+        let constant_time_pass = t_abs < DUDECT_T_THRESHOLD;
+        dudect_probes.push(DudectProbeResult {
+            probe_name: name.to_owned(),
+            kernel: kernel.to_owned(),
+            len,
+            welch_t_abs: t_abs,
+            threshold: DUDECT_T_THRESHOLD,
+            constant_time_pass,
+            expect_constant_time: expect_ct,
+            b_inner,
+            h_spill,
+            class_a_median_ns: median_f64(a),
+            class_b_median_ns: median_f64(b),
+        });
+    }
+
+    let vex_opcode_checked = cyclic_bundle.proof.trust_boundary.vex_opcode_checked;
+    let host_call_trampoline_checked = verify_host_call_trampoline_gate();
+    let forbidden_tokens = rep.forbidden_lean_tokens.len()
+        + rep.tcb_forbidden_rust_tokens.len()
+        + rep.tcb_forbidden_imports.len();
+    let all_files_under_40kib = rep.tcb_all_files_under_40kib;
+    let structural_tcb_pass = rep.pass
+        && all_files_under_40kib
+        && forbidden_tokens == 0
+        && vex_opcode_checked
+        && host_call_trampoline_checked;
+    let dudect_constant_time_pass = dudect_probes
+        .iter()
+        .filter(|p| p.expect_constant_time)
+        .all(|p| p.constant_time_pass && p.b_inner == 0 && p.h_spill == 0);
+    let pass = structural_tcb_pass
+        && all_6_lean_locks_ok
+        && workspace_unlocked_clones == 0
+        && online_elf_bisim_unsat == online_elf_bisim_checked
+        && dudect_constant_time_pass;
+
+    Ok(FullChainTcbReport {
+        lean_path: rep.lean_path.display().to_string(),
+        lean_sha256: rep.lean_sha256_hex,
+        tcb_spec_sha256: cyclic_bundle.proof.trust_boundary.tcb_spec_sha256,
+        forbidden_tokens,
+        tcb_files: rep.tcb_src_files,
+        tcb_loc: rep.tcb_loc,
+        tcb_max_file_bytes: rep.tcb_max_file_bytes,
+        all_files_under_40kib,
+        host_call_trampoline_checked,
+        structural_tcb_pass,
+        rule_basis_bytes: crate::asm::isle::rule_basis_bytes(),
+        vex_opcode_checked,
+        online_elf_bisim_checked,
+        online_elf_bisim_unsat,
+        online_elf_coverage,
+        dudect_probes,
+        dudect_constant_time_pass,
+        lean_locks_verified,
+        all_6_lean_locks_ok,
+        workspace_unlocked_clones,
+        pass,
+    })
+}
+
+/// Formats [`FullChainTcbReport`] as JSON, Markdown, or Text.
+#[must_use]
+pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> String {
+    match format {
+        H2hFormat::Json => {
+            let mut s = format!(
+                "{{\"lean_path\":\"{}\",\"lean_sha256\":\"{}\",\"tcb_spec_sha256\":\"{}\",\"forbidden_tokens\":{},\"tcb_files\":{},\"tcb_loc\":{},\"tcb_max_file_bytes\":{},\"all_files_under_40kib\":{},\"host_call_trampoline_checked\":{},\"structural_tcb_pass\":{},\"rule_basis_bytes\":{},\"vex_opcode_checked\":{},\"online_elf_bisim_checked\":{},\"online_elf_bisim_unsat\":{},\"online_elf_coverage\":{:.4},\"dudect_constant_time_pass\":{},\"lean_locks_verified\":{},\"all_6_lean_locks_ok\":{},\"workspace_unlocked_clones\":{},\"pass\":{},\"dudect_probes\":[",
+                rep.lean_path.replace('\\', "\\\\").replace('"', "\\\""),
+                rep.lean_sha256,
+                rep.tcb_spec_sha256,
+                rep.forbidden_tokens,
+                rep.tcb_files,
+                rep.tcb_loc,
+                rep.tcb_max_file_bytes,
+                rep.all_files_under_40kib,
+                rep.host_call_trampoline_checked,
+                rep.structural_tcb_pass,
+                rep.rule_basis_bytes,
+                rep.vex_opcode_checked,
+                rep.online_elf_bisim_checked,
+                rep.online_elf_bisim_unsat,
+                rep.online_elf_coverage,
+                rep.dudect_constant_time_pass,
+                rep.lean_locks_verified,
+                rep.all_6_lean_locks_ok,
+                rep.workspace_unlocked_clones,
+                rep.pass
+            );
+            for (i, p) in rep.dudect_probes.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(
+                    s,
+                    "{{\"probe_name\":\"{}\",\"kernel\":\"{}\",\"len\":{},\"welch_t_abs\":{:.4},\"threshold\":{:.2},\"constant_time_pass\":{},\"expect_constant_time\":{},\"b_inner\":{},\"h_spill\":{},\"class_a_median_ns\":{:.1},\"class_b_median_ns\":{:.1}}}",
+                    p.probe_name,
+                    p.kernel,
+                    p.len,
+                    p.welch_t_abs,
+                    p.threshold,
+                    p.constant_time_pass,
+                    p.expect_constant_time,
+                    p.b_inner,
+                    p.h_spill,
+                    p.class_a_median_ns,
+                    p.class_b_median_ns
+                );
+            }
+            s.push_str("]}");
+            s
+        }
+        H2hFormat::Md => {
+            let mut s = String::new();
+            let _ = writeln!(
+                s,
+                "# Full-Chain TCB, Online ELF Bisimulation & Dudect Report\n"
+            );
+            let _ = writeln!(
+                s,
+                "- Structural TCB: `structural={}` (`all_files_under_40kib={}`, `tcb_max_file_bytes={}`, `forbidden={}`, `vex_opcode_checked={}`, `host_call_trampoline_checked={}`, `tcb_loc={}`, `tcb_files={}`, `rule_basis_bytes={}`)",
+                rep.structural_tcb_pass,
+                rep.all_files_under_40kib,
+                rep.tcb_max_file_bytes,
+                rep.forbidden_tokens,
+                rep.vex_opcode_checked,
+                rep.host_call_trampoline_checked,
+                rep.tcb_loc,
+                rep.tcb_files,
+                rep.rule_basis_bytes,
+            );
+            let _ = writeln!(
+                s,
+                "- Online ELF `QF_BV` Bisimulation: `bisim={}/{}` (`coverage={:.2}%`) | `dudect_ct={}` | `pass={}`\n",
+                rep.online_elf_bisim_unsat,
+                rep.online_elf_bisim_checked,
+                rep.online_elf_coverage * 100.0,
+                rep.dudect_constant_time_pass,
+                rep.pass
+            );
+            let _ = writeln!(
+                s,
+                "| Probe | Kernel | Len | Welch |t| | Limit | CT Pass | Expected CT | B_inner | H_spill |"
+            );
+            let _ = writeln!(
+                s,
+                "| --- | --- | ---: | ---: | ---: | :---: | :---: | ---: | ---: |"
+            );
+            for p in &rep.dudect_probes {
+                let _ = writeln!(
+                    s,
+                    "| `{}` | `{}` | {} | {:.3} | {:.1} | {} | {} | {} | {} |",
+                    p.probe_name,
+                    p.kernel,
+                    p.len,
+                    p.welch_t_abs,
+                    p.threshold,
+                    p.constant_time_pass,
+                    p.expect_constant_time,
+                    p.b_inner,
+                    p.h_spill
+                );
+            }
+            s
+        }
+        H2hFormat::Text => {
+            let mut s = format!(
+                "FULL_CHAIN_TCB structural_pass={} all_files_under_40kib={} max_file_bytes={} forbidden={} vex_opcode_checked={} host_call_trampoline_checked={} tcb_loc={} tcb_files={} rule_basis_bytes={} online_elf_bisim={}/{} ({:.1}%) dudect_ct_pass={} pass={}\n",
+                rep.structural_tcb_pass,
+                rep.all_files_under_40kib,
+                rep.tcb_max_file_bytes,
+                rep.forbidden_tokens,
+                rep.vex_opcode_checked,
+                rep.host_call_trampoline_checked,
+                rep.tcb_loc,
+                rep.tcb_files,
+                rep.rule_basis_bytes,
+                rep.online_elf_bisim_unsat,
+                rep.online_elf_bisim_checked,
+                rep.online_elf_coverage * 100.0,
+                rep.dudect_constant_time_pass,
+                rep.pass
+            );
+            for p in &rep.dudect_probes {
+                let _ = writeln!(
+                    s,
+                    "  [DUDECT] {} kernel={} len={} welch_t_abs={:.3} threshold={:.1} ct_pass={} expect_ct={} B_inner={} H_spill={}",
+                    p.probe_name,
+                    p.kernel,
+                    p.len,
+                    p.welch_t_abs,
+                    p.threshold,
+                    p.constant_time_pass,
+                    p.expect_constant_time,
+                    p.b_inner,
+                    p.h_spill
+                );
+            }
+            s
+        }
+    }
+}

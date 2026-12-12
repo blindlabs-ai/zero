@@ -1,0 +1,65 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="334" viewBox="0 0 1280 334">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">xml-1.4.0 + binfarce-0.2.2 E2E Pipeline -- Drop-In zero cargo (0 edits)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=307.9ms, 192.6 MiB/s (total=295 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (295 samples, 100.00%)</title><rect x="10.0" y="280.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="293.0" fill="#111">all</text></g>
+<g><title>__zero_wrap_f3df8995_is_whitespace_str (5 samples, 1.69%)</title><rect x="10.0" y="262.0" width="20.9" height="17" fill="rgb(34,158,217)" rx="1"/></g>
+<g><title>call_init (290 samples, 98.31%)</title><rect x="31.4" y="262.0" width="1238.1" height="17" fill="rgb(227,91,33)" rx="1"/><text x="34.4" y="275.0" fill="#111">call_init</text></g>
+<g><title>main (290 samples, 98.31%)</title><rect x="31.4" y="244.0" width="1238.1" height="17" fill="rgb(224,153,45)" rx="1"/><text x="34.4" y="257.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (290 samples, 98.31%)</title><rect x="31.4" y="226.0" width="1238.1" height="17" fill="rgb(235,127,61)" rx="1"/><text x="34.4" y="239.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (290 samples, 98.31%)</title><rect x="31.4" y="208.0" width="1238.1" height="17" fill="rgb(207,143,49)" rx="1"/><text x="34.4" y="221.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (290 samples, 98.31%)</title><rect x="31.4" y="190.0" width="1238.1" height="17" fill="rgb(210,122,22)" rx="1"/><text x="34.4" y="203.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_xml_demangle::main (290 samples, 98.31%)</title><rect x="31.4" y="172.0" width="1238.1" height="17" fill="rgb(207,186,40)" rx="1"/><text x="34.4" y="185.0" fill="#111">e2e_xml_demangle::main</text></g>
+<g><title>__GI___libc_free (12 samples, 4.07%)</title><rect x="31.4" y="154.0" width="50.8" height="17" fill="rgb(247,117,54)" rx="1"/><text x="34.4" y="167.0" fill="#111">__GI..</text></g>
+<g><title>_int_free (5 samples, 1.69%)</title><rect x="31.4" y="136.0" width="20.9" height="17" fill="rgb(247,106,23)" rx="1"/></g>
+<g><title>malloc_consolidate (2 samples, 0.68%)</title><rect x="31.4" y="118.0" width="8.0" height="17" fill="rgb(222,60,33)" rx="1"/></g>
+<g><title>tcache_put (4 samples, 1.36%)</title><rect x="52.7" y="136.0" width="16.6" height="17" fill="rgb(218,147,50)" rx="1"/></g>
+<g><title>__memcpy_avx_unaligned_erms (2 samples, 0.68%)</title><rect x="82.6" y="154.0" width="8.0" height="17" fill="rgb(208,96,61)" rx="1"/></g>
+<g><title>__memmove_avx_unaligned (1 samples, 0.34%)</title><rect x="91.2" y="154.0" width="3.8" height="17" fill="rgb(223,165,42)" rx="1"/></g>
+<g><title>arena_for_chunk (1 samples, 0.34%)</title><rect x="95.4" y="154.0" width="3.8" height="17" fill="rgb(211,161,47)" rx="1"/></g>
+<g><title>binfarce::demangle::SymbolName::demangle (52 samples, 17.63%)</title><rect x="99.7" y="154.0" width="221.6" height="17" fill="rgb(206,145,28)" rx="1"/><text x="102.7" y="167.0" fill="#111">binfarce::demangle::SymbolName..</text></g>
+<g><title>__GI___libc_malloc (4 samples, 1.36%)</title><rect x="99.7" y="136.0" width="16.6" height="17" fill="rgb(234,81,59)" rx="1"/></g>
+<g><title>__memcpy_avx_unaligned_erms (2 samples, 0.68%)</title><rect x="116.8" y="136.0" width="8.0" height="17" fill="rgb(208,96,61)" rx="1"/></g>
+<g><title>binfarce::demangle::demangle (44 samples, 14.92%)</title><rect x="125.3" y="136.0" width="187.4" height="17" fill="rgb(207,140,20)" rx="1"/><text x="128.3" y="149.0" fill="#111">binfarce::demangle::deman..</text></g>
+<g><title>binfarce::demangle::v0::Parser::skip_path (4 samples, 1.36%)</title><rect x="125.3" y="118.0" width="16.6" height="17" fill="rgb(253,170,35)" rx="1"/></g>
+<g><title>binfarce::demangle::v0::Parser::skip_path (4 samples, 1.36%)</title><rect x="125.3" y="100.0" width="16.6" height="17" fill="rgb(253,170,35)" rx="1"/></g>
+<g><title>binfarce::demangle::v0::Parser::skip_path (2 samples, 0.68%)</title><rect x="125.3" y="82.0" width="8.0" height="17" fill="rgb(253,170,35)" rx="1"/></g>
+<g><title>core::str::pattern::StrSearcher::new (13 samples, 4.41%)</title><rect x="142.4" y="118.0" width="55.0" height="17" fill="rgb(210,158,30)" rx="1"/><text x="145.4" y="131.0" fill="#111">core:..</text></g>
+<g><title>__memcmp_avx2_movbe (4 samples, 1.36%)</title><rect x="142.4" y="100.0" width="16.6" height="17" fill="rgb(253,120,64)" rx="1"/></g>
+<g><title>core::ptr::drop_in_place&lt;alloc::collections::btree::map::BTreeMap&lt;alloc::string::String,alloc::string::String&gt;&gt; (3 samples, 1.02%)</title><rect x="321.8" y="154.0" width="12.3" height="17" fill="rgb(240,120,60)" rx="1"/></g>
+<g><title>alloc::collections::btree::map::IntoIter&lt;K,V,A&gt;::dying_next (3 samples, 1.02%)</title><rect x="321.8" y="136.0" width="12.3" height="17" fill="rgb(232,155,41)" rx="1"/></g>
+<g><title>__GI___libc_free (2 samples, 0.68%)</title><rect x="321.8" y="118.0" width="8.0" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>_int_free (2 samples, 0.68%)</title><rect x="321.8" y="100.0" width="8.0" height="17" fill="rgb(247,106,23)" rx="1"/></g>
+<g><title>core::ptr::drop_in_place&lt;xml::reader::events::XmlEvent&gt; (2 samples, 0.68%)</title><rect x="334.6" y="154.0" width="8.0" height="17" fill="rgb(239,154,58)" rx="1"/></g>
+<g><title>__GI___libc_free (1 samples, 0.34%)</title><rect x="334.6" y="136.0" width="3.8" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>xml::reader::lexer::Lexer::dispatch_char (59 samples, 20.00%)</title><rect x="343.2" y="154.0" width="251.5" height="17" fill="rgb(217,84,47)" rx="1"/><text x="346.2" y="167.0" fill="#111">xml::reader::lexer::Lexer::dispatch..</text></g>
+<g><title>xml::common::is_name_char (1 samples, 0.34%)</title><rect x="343.2" y="136.0" width="3.8" height="17" fill="rgb(247,76,39)" rx="1"/></g>
+<g><title>xml::reader::parser::PullParser::dispatch_token (91 samples, 30.85%)</title><rect x="595.2" y="154.0" width="388.2" height="17" fill="rgb(215,97,63)" rx="1"/><text x="598.2" y="167.0" fill="#111">xml::reader::parser::PullParser::dispatch_token</text></g>
+<g><title>alloc::raw_vec::RawVecInner&lt;A&gt;::reserve::do_reserve_and_handle (7 samples, 2.37%)</title><rect x="595.2" y="136.0" width="29.4" height="17" fill="rgb(205,132,34)" rx="1"/></g>
+<g><title>alloc::raw_vec::finish_grow (6 samples, 2.03%)</title><rect x="595.2" y="118.0" width="25.1" height="17" fill="rgb(244,133,49)" rx="1"/></g>
+<g><title>__GI___libc_realloc (4 samples, 1.36%)</title><rect x="595.2" y="100.0" width="16.6" height="17" fill="rgb(222,117,23)" rx="1"/></g>
+<g><title>_int_realloc (4 samples, 1.36%)</title><rect x="595.2" y="82.0" width="16.6" height="17" fill="rgb(252,116,29)" rx="1"/></g>
+<g><title>_int_malloc (3 samples, 1.02%)</title><rect x="595.2" y="64.0" width="12.3" height="17" fill="rgb(228,133,41)" rx="1"/></g>
+<g><title>checked_request2size (1 samples, 0.34%)</title><rect x="612.2" y="100.0" width="3.8" height="17" fill="rgb(234,154,63)" rx="1"/></g>
+<g><title>xml::common::is_name_char (4 samples, 1.36%)</title><rect x="625.1" y="136.0" width="16.6" height="17" fill="rgb(247,76,39)" rx="1"/></g>
+<g><title>xml::reader::parser::PullParser::emit_start_element (5 samples, 1.69%)</title><rect x="642.1" y="136.0" width="20.9" height="17" fill="rgb(224,146,64)" rx="1"/></g>
+<g><title>&lt;xml::name::OwnedName as core::clone::Clone&gt;::clone (1 samples, 0.34%)</title><rect x="642.1" y="118.0" width="3.8" height="17" fill="rgb(245,135,55)" rx="1"/></g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (1 samples, 0.34%)</title><rect x="642.1" y="100.0" width="3.8" height="17" fill="rgb(227,109,48)" rx="1"/></g>
+<g><title>__memcpy_avx_unaligned_erms (1 samples, 0.34%)</title><rect x="642.1" y="82.0" width="3.8" height="17" fill="rgb(208,96,61)" rx="1"/></g>
+<g><title>__memcmp_avx2_movbe (1 samples, 0.34%)</title><rect x="646.4" y="118.0" width="3.8" height="17" fill="rgb(253,120,64)" rx="1"/></g>
+<g><title>xml::namespace::NamespaceStack::squash (3 samples, 1.02%)</title><rect x="650.7" y="118.0" width="12.3" height="17" fill="rgb(254,185,58)" rx="1"/></g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (1 samples, 0.34%)</title><rect x="650.7" y="100.0" width="3.8" height="17" fill="rgb(227,109,48)" rx="1"/></g>
+<g><title>tcache_get (1 samples, 0.34%)</title><rect x="650.7" y="82.0" width="3.8" height="17" fill="rgb(205,91,46)" rx="1"/></g>
+<g><title>alloc::collections::btree::map::entry::VacantEntry&lt;K,V,A&gt;::insert_entry (1 samples, 0.34%)</title><rect x="654.9" y="100.0" width="3.8" height="17" fill="rgb(222,101,63)" rx="1"/></g>
+<g><title>xml::reader::parser::PullParser::read_qualified_name::{{closure}} (14 samples, 4.75%)</title><rect x="663.5" y="136.0" width="59.3" height="17" fill="rgb(229,149,46)" rx="1"/><text x="666.5" y="149.0" fill="#111">xml::r..</text></g>
+<g><title>&lt;xml::name::OwnedName as core::str::traits::FromStr&gt;::from_str (2 samples, 0.68%)</title><rect x="663.5" y="118.0" width="8.0" height="17" fill="rgb(230,127,49)" rx="1"/></g>
+<g><title>&lt;core::str::pattern::CharSearcher as core::str::pattern::Searcher&gt;::next_match (1 samples, 0.34%)</title><rect x="663.5" y="100.0" width="3.8" height="17" fill="rgb(223,77,50)" rx="1"/></g>
+<g><title>__GI___libc_malloc (1 samples, 0.34%)</title><rect x="667.8" y="100.0" width="3.8" height="17" fill="rgb(234,81,59)" rx="1"/></g>
+<g><title>xml::reader::parser::PullParser::emit_end_element (1 samples, 0.34%)</title><rect x="672.0" y="118.0" width="3.8" height="17" fill="rgb(224,151,52)" rx="1"/></g>
+<g><title>xml::reader::parser::PullParser::emit_start_element (8 samples, 2.71%)</title><rect x="676.3" y="118.0" width="33.7" height="17" fill="rgb(224,146,64)" rx="1"/><text x="679.3" y="131.0" fill="#111">xm..</text></g>
+<g><title>__GI___libc_malloc (1 samples, 0.34%)</title><rect x="676.3" y="100.0" width="3.8" height="17" fill="rgb(234,81,59)" rx="1"/></g>
+<g><title>xml::namespace::NamespaceStack::squash (6 samples, 2.03%)</title><rect x="680.6" y="100.0" width="25.1" height="17" fill="rgb(254,185,58)" rx="1"/></g>
+<g><title>&lt;alloc::string::String as core::clone::Clone&gt;::clone (2 samples, 0.68%)</title><rect x="680.6" y="82.0" width="8.0" height="17" fill="rgb(227,109,48)" rx="1"/></g>
+</svg>

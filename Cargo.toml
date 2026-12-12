@@ -1,0 +1,12 @@
+[package]
+name = "zero"
+version = "0.4.23"
+edition = "2024"
+
+[lib]
+name = "zero"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zero-cli"
+path = "src/bin/zero-cli.rs"

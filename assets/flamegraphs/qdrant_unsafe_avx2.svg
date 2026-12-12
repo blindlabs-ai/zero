@@ -1,0 +1,27 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="298" viewBox="0 0 1280 298">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">Qdrant v1.20.3 E2E Vector Search -- Hand-Written unsafe AVX2+FMA</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=159.8ms, QPS=2603.4 (total=191 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (191 samples, 100.00%)</title><rect x="10.0" y="244.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="257.0" fill="#111">all</text></g>
+<g><title>call_init (191 samples, 100.00%)</title><rect x="10.0" y="226.0" width="1259.5" height="17" fill="rgb(227,91,33)" rx="1"/><text x="13.0" y="239.0" fill="#111">call_init</text></g>
+<g><title>main (191 samples, 100.00%)</title><rect x="10.0" y="208.0" width="1259.5" height="17" fill="rgb(224,153,45)" rx="1"/><text x="13.0" y="221.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (191 samples, 100.00%)</title><rect x="10.0" y="190.0" width="1259.5" height="17" fill="rgb(235,127,61)" rx="1"/><text x="13.0" y="203.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (191 samples, 100.00%)</title><rect x="10.0" y="172.0" width="1259.5" height="17" fill="rgb(207,143,49)" rx="1"/><text x="13.0" y="185.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (191 samples, 100.00%)</title><rect x="10.0" y="154.0" width="1259.5" height="17" fill="rgb(210,122,22)" rx="1"/><text x="13.0" y="167.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_qdrant_unsafe::main (191 samples, 100.00%)</title><rect x="10.0" y="136.0" width="1259.5" height="17" fill="rgb(230,126,22)" rx="1"/><text x="13.0" y="149.0" fill="#111">e2e_qdrant_unsafe::main</text></g>
+<g><title>__GI___libc_free (2 samples, 1.05%)</title><rect x="10.0" y="118.0" width="12.7" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>__GI___munmap (2 samples, 1.05%)</title><rect x="10.0" y="100.0" width="12.7" height="17" fill="rgb(205,152,23)" rx="1"/></g>
+<g><title>qdrant_unsafe_avx2::cosine_similarity_bytes (19 samples, 9.95%)</title><rect x="23.2" y="118.0" width="124.8" height="17" fill="rgb(214,62,62)" rx="1"/><text x="26.2" y="131.0" fill="#111">qdrant_unsafe_av..</text></g>
+<g><title>qdrant_unsafe_avx2::dot_similarity_bytes (12 samples, 6.28%)</title><rect x="148.5" y="118.0" width="78.7" height="17" fill="rgb(223,73,64)" rx="1"/><text x="151.5" y="131.0" fill="#111">qdrant_un..</text></g>
+<g><title>qdrant_unsafe_avx2::dot_similarity_f32 (43 samples, 22.51%)</title><rect x="227.7" y="118.0" width="283.2" height="17" fill="rgb(216,61,26)" rx="1"/><text x="230.7" y="131.0" fill="#111">qdrant_unsafe_avx2::dot_similarity_f32</text></g>
+<g><title>qdrant_unsafe_avx2::euclid_similarity_bytes (9 samples, 4.71%)</title><rect x="511.4" y="118.0" width="58.9" height="17" fill="rgb(229,180,24)" rx="1"/><text x="514.4" y="131.0" fill="#111">qdrant..</text></g>
+<g><title>qdrant_unsafe_avx2::euclid_similarity_f32 (45 samples, 23.56%)</title><rect x="570.7" y="118.0" width="296.4" height="17" fill="rgb(246,74,25)" rx="1"/><text x="573.7" y="131.0" fill="#111">qdrant_unsafe_avx2::euclid_similarity_f32</text></g>
+<g><title>qdrant_unsafe_avx2::xor_popcnt_u64 (14 samples, 7.33%)</title><rect x="867.6" y="118.0" width="91.9" height="17" fill="rgb(225,184,44)" rx="1"/><text x="870.6" y="131.0" fill="#111">qdrant_unsa..</text></g>
+<g><title>qdrant_unsafe_avx2::xor_popcnt_u8 (11 samples, 5.76%)</title><rect x="959.9" y="118.0" width="72.1" height="17" fill="rgb(233,137,25)" rx="1"/><text x="962.9" y="131.0" fill="#111">qdrant_u..</text></g>
+<g><title>std::time::Instant::elapsed (1 samples, 0.52%)</title><rect x="1032.5" y="118.0" width="6.1" height="17" fill="rgb(242,100,38)" rx="1"/></g>
+<g><title>std::sys::pal::unix::time::Timespec::now (1 samples, 0.52%)</title><rect x="1032.5" y="100.0" width="6.1" height="17" fill="rgb(225,178,52)" rx="1"/></g>
+<g><title>__GI___clock_gettime (1 samples, 0.52%)</title><rect x="1032.5" y="82.0" width="6.1" height="17" fill="rgb(206,104,42)" rx="1"/></g>
+<g><title>linux-vdso.so.1+0x9a6 (1 samples, 0.52%)</title><rect x="1032.5" y="64.0" width="6.1" height="17" fill="rgb(224,107,51)" rx="1"/></g>
+</svg>

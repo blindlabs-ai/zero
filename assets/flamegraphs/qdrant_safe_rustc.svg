@@ -1,0 +1,27 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="298" viewBox="0 0 1280 298">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">Qdrant v1.20.3 E2E Vector Search -- Safe rustc -O3</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=631.8ms, QPS=658.4 (total=659 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (659 samples, 100.00%)</title><rect x="10.0" y="244.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="257.0" fill="#111">all</text></g>
+<g><title>call_init (659 samples, 100.00%)</title><rect x="10.0" y="226.0" width="1259.5" height="17" fill="rgb(227,91,33)" rx="1"/><text x="13.0" y="239.0" fill="#111">call_init</text></g>
+<g><title>main (659 samples, 100.00%)</title><rect x="10.0" y="208.0" width="1259.5" height="17" fill="rgb(224,153,45)" rx="1"/><text x="13.0" y="221.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (659 samples, 100.00%)</title><rect x="10.0" y="190.0" width="1259.5" height="17" fill="rgb(235,127,61)" rx="1"/><text x="13.0" y="203.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (659 samples, 100.00%)</title><rect x="10.0" y="172.0" width="1259.5" height="17" fill="rgb(207,143,49)" rx="1"/><text x="13.0" y="185.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (659 samples, 100.00%)</title><rect x="10.0" y="154.0" width="1259.5" height="17" fill="rgb(210,122,22)" rx="1"/><text x="13.0" y="167.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_qdrant_safe::main (659 samples, 100.00%)</title><rect x="10.0" y="136.0" width="1259.5" height="17" fill="rgb(210,118,40)" rx="1"/><text x="13.0" y="149.0" fill="#111">e2e_qdrant_safe::main</text></g>
+<g><title>__GI___libc_free (2 samples, 0.30%)</title><rect x="10.0" y="118.0" width="3.3" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>__GI___munmap (2 samples, 0.30%)</title><rect x="10.0" y="100.0" width="3.3" height="17" fill="rgb(205,152,23)" rx="1"/></g>
+<g><title>qdrant_safe::cosine_similarity_bytes (39 samples, 5.92%)</title><rect x="13.8" y="118.0" width="74.1" height="17" fill="rgb(245,189,27)" rx="1"/><text x="16.8" y="131.0" fill="#111">qdrant_s..</text></g>
+<g><title>qdrant_safe::dot_similarity_bytes (14 samples, 2.12%)</title><rect x="88.4" y="118.0" width="26.3" height="17" fill="rgb(214,169,49)" rx="1"/></g>
+<g><title>qdrant_safe::dot_similarity_f32 (219 samples, 33.23%)</title><rect x="115.2" y="118.0" width="418.2" height="17" fill="rgb(253,134,57)" rx="1"/><text x="118.2" y="131.0" fill="#111">qdrant_safe::dot_similarity_f32</text></g>
+<g><title>qdrant_safe::euclid_similarity_bytes (22 samples, 3.34%)</title><rect x="533.9" y="118.0" width="41.6" height="17" fill="rgb(235,73,28)" rx="1"/><text x="536.9" y="131.0" fill="#111">qdr..</text></g>
+<g><title>qdrant_safe::euclid_similarity_f32 (217 samples, 32.93%)</title><rect x="575.9" y="118.0" width="414.4" height="17" fill="rgb(210,184,53)" rx="1"/><text x="578.9" y="131.0" fill="#111">qdrant_safe::euclid_similarity_f32</text></g>
+<g><title>qdrant_safe::xor_popcnt_u64 (13 samples, 1.97%)</title><rect x="990.8" y="118.0" width="24.4" height="17" fill="rgb(223,89,55)" rx="1"/></g>
+<g><title>qdrant_safe::xor_popcnt_u8 (101 samples, 15.33%)</title><rect x="1015.7" y="118.0" width="192.6" height="17" fill="rgb(250,136,63)" rx="1"/><text x="1018.7" y="131.0" fill="#111">qdrant_safe::xor_popcnt_u8</text></g>
+<g><title>std::fs::read_to_string::inner (1 samples, 0.15%)</title><rect x="1208.8" y="118.0" width="1.4" height="17" fill="rgb(227,199,32)" rx="1"/></g>
+<g><title>std::io::default_read_to_end (1 samples, 0.15%)</title><rect x="1208.8" y="100.0" width="1.4" height="17" fill="rgb(223,134,33)" rx="1"/></g>
+<g><title>std::io::default_read_to_end::small_probe_read (1 samples, 0.15%)</title><rect x="1208.8" y="82.0" width="1.4" height="17" fill="rgb(240,192,49)" rx="1"/></g>
+<g><title>__GI___libc_read (1 samples, 0.15%)</title><rect x="1208.8" y="64.0" width="1.4" height="17" fill="rgb(234,113,30)" rx="1"/></g>
+</svg>
