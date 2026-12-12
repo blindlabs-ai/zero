@@ -178,6 +178,10 @@ impl X86Builder {
             let mut bytes = Vec::with_capacity(10);
             emit_vex_alu_mem_scaled(&mut bytes, opc, vd, vl, br, ix, disp, l != 0);
             self.emit_raw_insn(&bytes, wop, sn);
+        } else if br < 8 && ix.is_none_or(|(i, _)| i < 8) {
+            let b1 = ((!(vd >> 3) & 1) << 7) | ((!vl & 0x0F) << 3) | ((l & 1) << 2) | (pp & 3);
+            let insn = Self::encode_mem(&[0xC5, b1], &[opc], vd, br, ix, disp, false);
+            self.emit_raw_insn(&insn, wop, sn);
         } else {
             self.emit_vex_mem_rri([1, pp, l, 0], opc, vd, vl, (br, ix, disp), None, wop, sn);
         }

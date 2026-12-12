@@ -1,0 +1,713 @@
+//! `O(0)`/`O(2)` main-loop lockstep and post-condition slice verification for `MainAndTail`.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::ir::{CmpKind, ElemTy, EquivWitness, Function, Node, NodeId, Op};
+use crate::monoid::unwrap_cast_only;
+use crate::tv::rvsdg_bv::{SharedBvInputs, return_values_equal};
+use crate::tv::smt2::{
+    SmtBuilder, TvError, TvVerdict, bv_u64, bvne, bvsle, bvule, extract, smt_and, smt_not, smt_or,
+};
+use crate::tv::x86_decode::ExecState;
+
+use super::frame::{FrameMap, build_frame_eqs, build_p_inv, synthesize_frame_map};
+use super::frame_eval::{
+    X86PinLoc, build_x86_pin_eqs, collect_x86_pins, is_x86_loc_unmodified, x86_pin_matches_state,
+};
+use super::step_ir::{
+    IrLoopSlices, assert_slot_domains, conjoin_k_conts, encode_ir_epilogue, encode_ir_k_steps,
+};
+use super::step_x86::{
+    X86LoopSeg, alloc_symbolic_exec_state, merge_arms, merge_ret_arms, step_x86_segment,
+};
+use super::{Z3Pool, count_smt_nodes, first_body_gamma_split, seed_x86_step_state};
+
+fn is_add_one_of(nodes: &[Node], nid: NodeId, arg_id: NodeId) -> bool {
+    let mut u = nid;
+    for _ in 0..8 {
+        if let Op::Cast { val, to, .. } = nodes[u].op
+            && to.is_int()
+        {
+            u = val;
+        } else {
+            break;
+        }
+    }
+    matches!(
+        nodes[u].op,
+        Op::Add(l, r)
+            if (l == arg_id && matches!(nodes[r].op, Op::ConstInt(1)))
+                || (r == arg_id && matches!(nodes[l].op, Op::ConstInt(1)))
+    )
+}
+
+fn guarded_step_cond(nodes: &[Node], nid: NodeId, arg_id: NodeId) -> Option<NodeId> {
+    if let Op::Select { cond, t_val, f_val } = nodes[nid].op
+        && f_val == arg_id
+        && is_add_one_of(nodes, t_val, arg_id)
+    {
+        Some(cond)
+    } else {
+        None
+    }
+}
+
+fn limit_node_to_smt(
+    slices: &IrLoopSlices,
+    base_inputs: &SharedBvInputs,
+    pro_ir_slots: &[String],
+    nid: NodeId,
+    depth: u8,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let body_fn = &slices.body_step_fn;
+    match &body_fn.nodes[nid].op {
+        Op::SliceLen(b) => base_inputs.buf_lens.get(usize::from(*b)).cloned(),
+        Op::ConstInt(c) => Some(bv_u64(*c as u64, 64)),
+        Op::Cast { val, to, .. } if to.is_int() => {
+            limit_node_to_smt(slices, base_inputs, pro_ir_slots, *val, depth + 1)
+        }
+        Op::RegionArg { region, index } if *region == body_fn.root_region => {
+            let n_theta = slices.plan.slot_tys.len();
+            if *index < n_theta {
+                slices
+                    .plan
+                    .scalar_slots
+                    .iter()
+                    .position(|&s| s == *index && slices.plan.invariant_slots[s])
+                    .map(|pos| pro_ir_slots[pos].clone())
+            } else {
+                base_inputs.scalar_args.get(*index - n_theta).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn recover_guarded_zip_ind_limit(
+    slices: &IrLoopSlices,
+    base_inputs: &SharedBvInputs,
+    pro_ir_slots: &[String],
+    frame: &mut FrameMap,
+) {
+    if frame.ind_slot_pos.is_some() && frame.limit_slot_pos.is_some() {
+        return;
+    }
+    let body_fn = &slices.body_step_fn;
+    let breg = &body_fn.regions[body_fn.root_region];
+    let nodes = &body_fn.nodes;
+    let Some(ind_pos) = frame.ind_slot_pos.or_else(|| {
+        slices.plan.scalar_slots.iter().position(|&orig_slot| {
+            let arg_id = breg.arguments[orig_slot];
+            let res_id = breg.results[orig_slot + 1];
+            guarded_step_cond(nodes, res_id, arg_id).is_some()
+        })
+    }) else {
+        return;
+    };
+    let orig_slot = slices.plan.scalar_slots[ind_pos];
+    let arg_id = breg.arguments[orig_slot];
+    let res_id = breg.results[orig_slot + 1];
+
+    let mut work = vec![breg.results[0]];
+    if let Some(cond) = guarded_step_cond(nodes, res_id, arg_id) {
+        work.push(cond);
+    }
+    let mut visited = BTreeSet::new();
+    let mut exprs: Vec<String> = Vec::new();
+    if let Some(existing) = &frame.limit_expr {
+        exprs.push(existing.clone());
+    }
+    let mut any_signed = frame.limit_signed;
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        match nodes[cur].op {
+            Op::BitAnd(a, b) => {
+                work.push(a);
+                work.push(b);
+            }
+            Op::Cmp(CmpKind::Ne, a, b) => {
+                if matches!(nodes[b].op, Op::ConstInt(0)) {
+                    work.push(a);
+                } else if matches!(nodes[a].op, Op::ConstInt(0)) {
+                    work.push(b);
+                }
+            }
+            Op::Cmp(kind @ (CmpKind::Ult | CmpKind::Lt), l, r) => {
+                let lu = unwrap_cast_only(body_fn, l);
+                let mut is_iv = lu == arg_id || lu == res_id || is_add_one_of(nodes, lu, arg_id);
+                if !is_iv && let Some(c2) = guarded_step_cond(nodes, lu, arg_id) {
+                    is_iv = true;
+                    work.push(c2);
+                }
+                if is_iv
+                    && let Some(lim_smt) =
+                        limit_node_to_smt(slices, base_inputs, pro_ir_slots, r, 0)
+                    && !exprs.contains(&lim_smt)
+                {
+                    any_signed |= kind == CmpKind::Lt;
+                    exprs.push(lim_smt);
+                }
+            }
+            _ => {}
+        }
+    }
+    if exprs.is_empty() {
+        return;
+    }
+    let mut combined = exprs[0].clone();
+    for e in &exprs[1..] {
+        let le = if any_signed {
+            bvsle(&combined, e)
+        } else {
+            bvule(&combined, e)
+        };
+        combined = format!("(ite {le} {combined} {e})");
+    }
+    frame.ind_slot_pos = Some(ind_pos);
+    frame.limit_expr = Some(combined);
+    frame.limit_signed = any_signed;
+}
+
+pub(super) fn check_main_o0_and_o2(
+    pool: &Z3Pool,
+    base_builder: &SmtBuilder,
+    ir: &Function,
+    equiv: &EquivWitness,
+    code_bytes: &[u8],
+    code_len: usize,
+    base_inputs: &SharedBvInputs,
+    slices: &IrLoopSlices,
+    enter_cond: &str,
+    enter_limit: Option<&str>,
+    pro_ir_slots: &[String],
+    pro_x86_main: &ExecState,
+    pro_ir_mems: &[String],
+    main_seg: &X86LoopSeg,
+    tail_seg: &X86LoopSeg,
+    pro_tail_arms: Option<&[(String, ExecState)]>,
+    stride: usize,
+    simd_bv: bool,
+) -> Result<(TvVerdict, FrameMap, FrameMap, usize, usize), TvError> {
+    let mut step_b = base_builder.clone();
+    let sym_mems: Vec<String> = (0..ir.bufs.len())
+        .map(|b_id| step_b.declare_array(&format!("cut_mem_{b_id}")))
+        .collect();
+    let sym_ir_slots: Vec<String> = (0..slices.plan.scalar_slots.len())
+        .map(|pos| step_b.declare_bv(&format!("cut_ir_{pos}"), 64))
+        .collect();
+    assert_slot_domains(&mut step_b, slices, &sym_ir_slots);
+    let (sym_x86, ptr_invs) =
+        alloc_symbolic_exec_state(&mut step_b, ir, pro_x86_main, sym_mems.clone(), "cut_x");
+
+    let pre_pro_script = base_builder.render_body(pool.timeout_ms());
+    let mut ir_probe = step_b.clone();
+    let k_out_p = encode_ir_k_steps(
+        &mut ir_probe,
+        slices,
+        base_inputs,
+        &sym_ir_slots,
+        &sym_mems,
+        stride,
+        "st_ir",
+    )?;
+    let ir_step_script = ir_probe.render_body(pool.timeout_ms());
+
+    let mut x_probe = step_b.clone();
+    let x_out_p = step_x86_segment(
+        &mut x_probe,
+        ir,
+        code_bytes,
+        code_len,
+        base_inputs,
+        vec![("true".to_owned(), sym_x86.clone())],
+        main_seg.header_pc,
+        Some(main_seg.header_pc),
+        &main_seg.exit_pcs,
+        "st_x",
+    )?;
+    if x_out_p.backedge_arms.is_empty() {
+        return Err(TvError::LoweringStructure(
+            "x86 main loop body has no backedge arm".to_owned(),
+        ));
+    }
+    let (_cont_p, next_x_p) = merge_arms(&mut x_probe, "o2_back", &x_out_p.backedge_arms)?;
+    let x86_step_script = x_probe.render_body(pool.timeout_ms());
+
+    let mut frame_main = synthesize_frame_map(
+        ir,
+        equiv,
+        slices,
+        &pre_pro_script,
+        enter_cond,
+        pro_ir_slots,
+        pro_x86_main,
+        pro_ir_mems,
+        &ir_step_script,
+        &sym_ir_slots,
+        &sym_mems,
+        &k_out_p.next_slots,
+        &k_out_p.next_mems,
+        &x86_step_script,
+        &sym_x86,
+        &sym_mems,
+        &next_x_p,
+        stride,
+    )?;
+    if frame_main.limit_slot_pos.is_none() {
+        frame_main.limit_expr = enter_limit.map(str::to_owned);
+    }
+    recover_guarded_zip_ind_limit(slices, base_inputs, pro_ir_slots, &mut frame_main);
+    frame_main.x86_pins = collect_x86_pins(pro_x86_main, &sym_x86, &next_x_p, None);
+    let mut frame_tail = FrameMap {
+        stride: 1,
+        ..frame_main.clone()
+    };
+
+    let mut o0_b = step_b.clone();
+    for p in build_p_inv(
+        slices,
+        &frame_main,
+        enter_cond,
+        pro_ir_slots,
+        &sym_ir_slots,
+        &ptr_invs,
+    ) {
+        step_b.assert(&p);
+    }
+    let sym_x86_step =
+        seed_x86_step_state(&mut step_b, slices, &frame_main, &sym_ir_slots, &sym_x86);
+    let k_out = encode_ir_k_steps(
+        &mut step_b,
+        slices,
+        base_inputs,
+        &sym_ir_slots,
+        &sym_mems,
+        stride,
+        "st_ir",
+    )?;
+    let x_seg = step_x86_segment(
+        &mut step_b,
+        ir,
+        code_bytes,
+        code_len,
+        base_inputs,
+        vec![("true".to_owned(), sym_x86_step.clone())],
+        main_seg.header_pc,
+        Some(main_seg.header_pc),
+        &main_seg.exit_pcs,
+        "st_x",
+    )?;
+    let (cont_x86, next_x86) = merge_arms(&mut step_b, "o2_back", &x_seg.backedge_arms)?;
+    if next_x86.rsp_off != pro_x86_main.rsp_off {
+        return Err(TvError::LoweringStructure(
+            "x86 main loop modifies rsp_off across iteration".to_owned(),
+        ));
+    }
+
+    let mut bridge_tail_arms: Vec<(String, ExecState)> = Vec::new();
+    let mut bridge_ret_arms = x_seg.ret_arms.clone();
+    let mut bridge_traps = x_seg.trap_conds.clone();
+    let mut bridge_insns = x_seg.decoded_insns;
+    let tail_stop: BTreeSet<usize> = [tail_seg.header_pc].into_iter().collect();
+    for (&exit_pc, arms) in &x_seg.stop_exits {
+        if exit_pc == tail_seg.header_pc {
+            bridge_tail_arms.extend(arms.iter().cloned());
+        } else {
+            let br = step_x86_segment(
+                &mut step_b,
+                ir,
+                code_bytes,
+                code_len,
+                base_inputs,
+                arms.clone(),
+                exit_pc,
+                None,
+                &tail_stop,
+                &format!("br_{exit_pc}"),
+            )?;
+            bridge_insns += br.decoded_insns;
+            bridge_traps.extend(br.trap_conds);
+            bridge_ret_arms.extend(br.ret_arms);
+            if let Some(t_arms) = br.stop_exits.get(&tail_seg.header_pc) {
+                bridge_tail_arms.extend(t_arms.iter().cloned());
+            }
+        }
+    }
+
+    for eq in build_frame_eqs(
+        &mut o0_b,
+        slices,
+        &frame_main,
+        &sym_ir_slots,
+        &sym_x86,
+        "inv_c",
+    ) {
+        o0_b.assert(&eq);
+    }
+    for eq in build_frame_eqs(
+        &mut step_b,
+        slices,
+        &frame_main,
+        &sym_ir_slots,
+        &sym_x86,
+        "inv_c",
+    ) {
+        step_b.assert(&eq);
+    }
+    for p in build_p_inv(
+        slices,
+        &frame_main,
+        enter_cond,
+        pro_ir_slots,
+        &sym_ir_slots,
+        &ptr_invs,
+    ) {
+        o0_b.assert(&p);
+    }
+    for eq in build_x86_pin_eqs(&frame_main.x86_pins, &sym_x86) {
+        o0_b.assert(&eq);
+        step_b.assert(&eq);
+    }
+    for bp in &k_out.bound_preconds {
+        o0_b.assert(bp);
+        step_b.assert(bp);
+    }
+
+    // (O0 Non-Vacuity)
+    let o0_nodes = count_smt_nodes(&o0_b);
+    let o0_script = o0_b.render_body(pool.timeout_ms());
+    match pool.check_slices_push_pop(&o0_script, &["true".to_owned()], simd_bv)? {
+        TvVerdict::Counterexample(_) => {}
+        TvVerdict::ProvenEquivalent => {
+            return Ok((
+                TvVerdict::Unknown("vacuous_invariant".to_owned()),
+                frame_main,
+                frame_tail,
+                o0_nodes,
+                bridge_insns,
+            ));
+        }
+        TvVerdict::Unknown(u) => {
+            return Ok((
+                TvVerdict::Unknown(u),
+                frame_main,
+                frame_tail,
+                o0_nodes,
+                bridge_insns,
+            ));
+        }
+    }
+
+    let cont_ir = conjoin_k_conts(&k_out.step_conts);
+    let not_cont_x86 = smt_not(&cont_x86);
+    let mut o2_slices = Vec::new();
+    if !bridge_traps.is_empty() {
+        o2_slices.push(smt_or(&bridge_traps));
+    }
+    o2_slices.push(smt_and(&[cont_x86.clone(), smt_not(&cont_ir)]));
+
+    for p in build_p_inv(
+        slices,
+        &frame_main,
+        enter_cond,
+        pro_ir_slots,
+        &k_out.next_slots,
+        &[],
+    ) {
+        if p != "true" {
+            o2_slices.push(smt_and(&[cont_x86.clone(), smt_not(&p)]));
+        }
+    }
+    let pin_back_fails: Vec<String> = build_x86_pin_eqs(&frame_main.x86_pins, &next_x86)
+        .into_iter()
+        .map(|eq| step_b.normalize_term(&smt_and(&[cont_x86.clone(), smt_not(&eq)]), None))
+        .filter(|s| s != "false")
+        .collect();
+    if !pin_back_fails.is_empty() {
+        o2_slices.push(smt_or(&pin_back_fails));
+    }
+    let branches: Vec<String> = match first_body_gamma_split(slices, &step_b, "st_ir") {
+        Some([b1, b0]) => vec![b1, b0],
+        None => vec!["true".to_owned()],
+    };
+    let mut post_conds: Vec<(String, Vec<String>)> = Vec::new();
+    let mut post_cond_idx: HashMap<String, usize> = HashMap::new();
+    let inv_mc = build_frame_eqs(
+        &mut step_b,
+        slices,
+        &frame_main,
+        &k_out.next_slots,
+        &next_x86,
+        "inv_mc",
+    );
+    if branches.len() == 1 {
+        for eq in &inv_mc {
+            push_post_cond(
+                &step_b,
+                &mut post_conds,
+                &mut post_cond_idx,
+                &cont_x86,
+                smt_not(eq),
+            );
+        }
+        for (im, xm) in k_out.next_mems.iter().zip(next_x86.mems.iter()) {
+            if im != xm {
+                push_post_cond(
+                    &step_b,
+                    &mut post_conds,
+                    &mut post_cond_idx,
+                    &cont_x86,
+                    bvne(im, xm),
+                );
+            }
+        }
+    } else {
+        for b_pred in &branches {
+            let g = smt_and(&[cont_x86.clone(), b_pred.clone()]);
+            for eq in &inv_mc {
+                o2_slices.push(smt_and(&[g.clone(), smt_not(eq)]));
+            }
+            for (im, xm) in k_out.next_mems.iter().zip(next_x86.mems.iter()) {
+                if im != xm {
+                    o2_slices.push(smt_and(&[g.clone(), bvne(im, xm)]));
+                }
+            }
+        }
+    }
+
+    let (has_br_tail, br_tail_st) = if bridge_tail_arms.is_empty() {
+        ("false".to_owned(), None)
+    } else {
+        let (ht, st) = merge_arms(&mut step_b, "br_tail", &bridge_tail_arms)?;
+        (ht, Some(st))
+    };
+    let pro_tail_st = match pro_tail_arms {
+        Some(arms) if !arms.is_empty() => Some(merge_arms(&mut step_b, "pro_tail_pin", arms)?.1),
+        _ => None,
+    };
+    let (has_br_ret, br_ret_x86, br_mem_x86) = if bridge_ret_arms.is_empty() {
+        ("false".to_owned(), Vec::new(), Vec::new())
+    } else {
+        merge_ret_arms(&mut step_b, ir, "br_ret", &bridge_ret_arms)
+    };
+    o2_slices.push(smt_and(&[
+        not_cont_x86,
+        smt_not(&smt_or(&[has_br_tail.clone(), has_br_ret.clone()])),
+    ]));
+
+    if br_tail_st.is_some() || pro_tail_st.is_some() {
+        let mut kept_tail_pins = Vec::with_capacity(frame_tail.x86_pins.len());
+        for (loc, pro_bv) in frame_tail.x86_pins.drain(..) {
+            let ok_br = br_tail_st
+                .as_ref()
+                .is_none_or(|t_st| is_x86_loc_unmodified(&loc, &sym_x86_step, t_st, None));
+            let ok_pro = pro_tail_st
+                .as_ref()
+                .is_none_or(|pt| x86_pin_matches_state(&loc, &pro_bv, pt));
+            if ok_br && ok_pro {
+                kept_tail_pins.push((loc, pro_bv));
+            } else if let X86PinLoc::Ymm(r) = loc {
+                if let Some(arms) = pro_tail_arms
+                    && !arms.is_empty()
+                {
+                    let ri = usize::from(r);
+                    let all_init = arms
+                        .iter()
+                        .all(|(_, st)| !st.ymms[ri].starts_with("byte_init_ymm"));
+                    let same_ymm = arms.windows(2).all(|w| w[0].1.ymms[ri] == w[1].1.ymms[ri]);
+                    if all_init && same_ymm {
+                        kept_tail_pins
+                            .push((X86PinLoc::XmmLo32(r), extract(31, 0, &arms[0].1.ymms[ri])));
+                    }
+                } else {
+                    kept_tail_pins.push((X86PinLoc::XmmLo32(r), extract(31, 0, &pro_bv)));
+                }
+            }
+        }
+        frame_tail.x86_pins = kept_tail_pins;
+    }
+
+    if let Some(t_st) = br_tail_st {
+        o2_slices.push(smt_and(&[has_br_tail.clone(), smt_not(&cont_ir)]));
+        for p in build_p_inv(
+            slices,
+            &frame_tail,
+            enter_cond,
+            pro_ir_slots,
+            &k_out.next_slots,
+            &[],
+        ) {
+            if p != "true" {
+                o2_slices.push(smt_and(&[has_br_tail.clone(), smt_not(&p)]));
+            }
+        }
+        let pin_tail_fails: Vec<String> = build_x86_pin_eqs(&frame_tail.x86_pins, &t_st)
+            .into_iter()
+            .map(|eq| step_b.normalize_term(&smt_and(&[has_br_tail.clone(), smt_not(&eq)]), None))
+            .filter(|s| s != "false")
+            .collect();
+        if !pin_tail_fails.is_empty() {
+            o2_slices.push(smt_or(&pin_tail_fails));
+        }
+        for eq in build_frame_eqs(
+            &mut step_b,
+            slices,
+            &frame_tail,
+            &k_out.next_slots,
+            &t_st,
+            "inv_mt",
+        ) {
+            push_post_cond(
+                &step_b,
+                &mut post_conds,
+                &mut post_cond_idx,
+                &has_br_tail,
+                smt_not(&eq),
+            );
+        }
+        for (im, xm) in k_out.next_mems.iter().zip(t_st.mems.iter()) {
+            if im != xm {
+                push_post_cond(
+                    &step_b,
+                    &mut post_conds,
+                    &mut post_cond_idx,
+                    &has_br_tail,
+                    bvne(im, xm),
+                );
+            }
+        }
+    }
+    if !bridge_ret_arms.is_empty() {
+        let ir_epi = encode_ir_epilogue(
+            &mut step_b,
+            slices,
+            base_inputs,
+            &k_out.next_slots,
+            &k_out.next_mems,
+            "m_epi",
+        )?;
+        o2_slices.push(smt_and(&[has_br_ret.clone(), cont_ir]));
+        let ret_tys: Vec<ElemTy> = ir
+            .return_tys
+            .iter()
+            .copied()
+            .filter(|t| !t.is_mem_token())
+            .collect();
+        for ((ir_r, x_r), &ty) in ir_epi
+            .returns
+            .iter()
+            .zip(br_ret_x86.iter())
+            .zip(ret_tys.iter())
+        {
+            push_post_cond(
+                &step_b,
+                &mut post_conds,
+                &mut post_cond_idx,
+                &has_br_ret,
+                smt_not(&return_values_equal(ir_r, x_r, ty)),
+            );
+        }
+        for (im, xm) in ir_epi.final_mems.iter().zip(br_mem_x86.iter()) {
+            if im != xm {
+                push_post_cond(
+                    &step_b,
+                    &mut post_conds,
+                    &mut post_cond_idx,
+                    &has_br_ret,
+                    bvne(im, xm),
+                );
+            }
+        }
+    }
+    for (cond, guards) in post_conds {
+        o2_slices.push(smt_and(&[smt_or(&guards), cond]));
+    }
+
+    let o2_nodes = count_smt_nodes(&step_b);
+    let verdict = run_o2_slices(pool, &step_b, o2_slices, simd_bv)?;
+    Ok((verdict, frame_main, frame_tail, o2_nodes, bridge_insns))
+}
+
+pub(super) fn run_o2_slices(
+    pool: &Z3Pool,
+    step_b: &SmtBuilder,
+    o2_slices: Vec<String>,
+    simd_bv: bool,
+) -> Result<TvVerdict, TvError> {
+    let o2_script = step_b.render_body(pool.timeout_ms());
+    let kept_slices: Vec<String> = o2_slices
+        .into_iter()
+        .map(|s| step_b.normalize_term(&s, None))
+        .filter(|s| s != "false")
+        .collect();
+    let should_coi_prune = (o2_script.contains("(_ FloatingPoint")
+        || (o2_script.contains("(Array ") && kept_slices.len() >= 2))
+        && !kept_slices.is_empty()
+        && kept_slices.iter().all(|s| !s.starts_with("(= "));
+    let (eff_script, eff_slices) = if should_coi_prune {
+        coi_prune_o2_slices(&o2_script, &kept_slices).unwrap_or((o2_script, kept_slices))
+    } else {
+        (o2_script, kept_slices)
+    };
+    let eff_slices: Vec<String> = eff_slices.into_iter().filter(|s| s != "false").collect();
+    let use_parallel = simd_bv
+        || eff_script.contains("(_ FloatingPoint")
+        || (eff_slices.len() > 4 && eff_script.contains("(Array ") && eff_script.len() > 8_192);
+    if use_parallel {
+        pool.check_slices_parallel(&eff_script, &eff_slices, simd_bv)
+    } else {
+        pool.check_slices_push_pop(&eff_script, &eff_slices, simd_bv)
+    }
+}
+
+fn coi_prune_o2_slices(base: &str, slices: &[String]) -> Option<(String, Vec<String>)> {
+    let mut tagged = String::with_capacity(base.len() + slices.len() * 128);
+    tagged.push_str(base);
+    for sl in slices {
+        tagged.push_str("(assert ");
+        tagged.push_str(sl);
+        tagged.push_str(")\n");
+    }
+    let pruned = crate::tv::smt2_prune::prune_and_ackermannize(&tagged);
+    let mut lines: Vec<&str> = pruned.lines().collect();
+    if lines.len() < slices.len() {
+        return None;
+    }
+    let split_at = lines.len() - slices.len();
+    let tail = lines.split_off(split_at);
+    let mut out_slices = Vec::with_capacity(slices.len());
+    for line in tail {
+        let inner = line.strip_prefix("(assert ")?.strip_suffix(')')?;
+        out_slices.push(inner.to_owned());
+    }
+    let mut out_base = lines.join("\n");
+    out_base.push('\n');
+    Some((out_base, out_slices))
+}
+
+fn push_post_cond(
+    builder: &SmtBuilder,
+    out: &mut Vec<(String, Vec<String>)>,
+    idx_map: &mut HashMap<String, usize>,
+    guard: &str,
+    raw_cond: String,
+) {
+    let cond = builder.normalize_term(&raw_cond, None);
+    if cond == "false" {
+        return;
+    }
+    if let Some(&idx) = idx_map.get(&cond) {
+        let guards = &mut out[idx].1;
+        if !guards.iter().any(|g| g == guard) {
+            guards.push(guard.to_owned());
+        }
+    } else {
+        idx_map.insert(cond.clone(), out.len());
+        out.push((cond, vec![guard.to_owned()]));
+    }
+}

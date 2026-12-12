@@ -945,10 +945,7 @@ fn lower_cosine3_u8_i32(
     }
     let (mut sc, _) = init_twobuf_vec_scaffold_ex(func, map, spec, 16, &[], true)?;
 
-    let (v_dot0, v_dot1, v_n1_0, v_n1_1, v_n2_0, v_n2_1) = (
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
+    let (v_dot0, v_n1_0, v_n2_0) = (
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
@@ -958,6 +955,11 @@ fn lower_cosine3_u8_i32(
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
     ];
+    let (v_dot1, v_n1_1, v_n2_1) = (
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    );
     sc.ctx.bcast_seq(
         sc.vec_pre_blk,
         S::VecI32x8,

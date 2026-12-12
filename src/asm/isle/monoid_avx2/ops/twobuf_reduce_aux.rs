@@ -91,15 +91,84 @@ fn emit_f32_unrolled_chunks(
     v_accs: &[PhysReg],
     v_scratch: &[PhysReg; 4],
 ) {
-    for (k, &v_acc) in v_accs.iter().enumerate() {
-        let (v_a, v_b) = if spec.op == TwoBufReduceOp::F32L2Sq {
-            let vs = v_scratch[k % 4];
-            (vs, vs)
-        } else {
-            let pair = (k % 2) * 2;
-            (v_scratch[pair], v_scratch[pair + 1])
-        };
-        emit_f32_chunk(ctx, blk, spec, r_i, (k as i32) * 32, v_acc, v_a, v_b);
+    if spec.op == TwoBufReduceOp::F32L2Sq {
+        for (half_idx, half) in v_accs.chunks(4).enumerate() {
+            let base = half_idx * 4;
+            for (k, _) in half.iter().enumerate() {
+                let disp = ((base + k) as i32) * 32;
+                ctx.emit_steps(
+                    blk,
+                    &[Load(
+                        S::VecF32x8,
+                        v_scratch[k],
+                        spec.buf_a,
+                        Some(r_i),
+                        disp,
+                        E::F32,
+                        8,
+                    )],
+                );
+            }
+            for (k, _) in half.iter().enumerate() {
+                let disp = ((base + k) as i32) * 32;
+                ctx.emit_steps(
+                    blk,
+                    &[Alu(
+                        S::VecF32x8,
+                        A::FSub,
+                        v_scratch[k],
+                        v_scratch[k],
+                        MachineOperand::Mem {
+                            buf: spec.buf_b,
+                            index: Some(r_i),
+                            disp,
+                            elem_bytes: 4,
+                        },
+                        E::F32,
+                    )],
+                );
+            }
+            for (k, &v_acc) in half.iter().enumerate() {
+                ctx.emit(
+                    blk,
+                    LoweredOp::Fma {
+                        dst: v_acc,
+                        a: v_scratch[k],
+                        b: v_scratch[k],
+                        c: v_acc,
+                    },
+                    S::VecF32x8,
+                );
+            }
+        }
+    } else {
+        for (pair_idx, pair) in v_accs.chunks(2).enumerate() {
+            let base = pair_idx * 2;
+            for (j, _) in pair.iter().enumerate() {
+                let disp = ((base + j) as i32) * 32;
+                let (v_a, v_b) = (v_scratch[j * 2], v_scratch[j * 2 + 1]);
+                ctx.emit_steps(
+                    blk,
+                    &[
+                        Load(S::VecF32x8, v_a, spec.buf_a, Some(r_i), disp, E::F32, 8),
+                        Load(S::VecF32x8, v_b, spec.buf_b, Some(r_i), disp, E::F32, 8),
+                    ],
+                );
+            }
+            for (j, &v_acc) in pair.iter().enumerate() {
+                let (v_a, v_b) = (v_scratch[j * 2], v_scratch[j * 2 + 1]);
+                ctx.emit(
+                    blk,
+                    LoweredOp::Fma {
+                        dst: v_acc,
+                        a: v_a,
+                        b: v_b,
+                        c: v_acc,
+                    },
+                    S::VecF32x8,
+                );
+            }
+        }
     }
 }
 
@@ -211,6 +280,12 @@ pub(super) fn lower_f32_reduce(
         x_acc,
     )?;
 
+    let v_scratch = [
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    ];
     let (v_acc0, v_acc1, v_acc2, v_acc3) = (
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
@@ -223,12 +298,6 @@ pub(super) fn lower_f32_reduce(
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
     );
-    let v_scratch = [
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-        sc.ctx.alloc_vec()?,
-    ];
     let (v_a0, v_a1) = (v_scratch[0], v_scratch[1]);
     let (root_id, body_id) = (func.root_region, spec.loc.theta_body);
     let vec8_tail4_blk = sc.ctx.new_block(root_id, false, false);

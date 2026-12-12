@@ -2,6 +2,16 @@
 
 All notable changes to `zero` are documented in this file.
 
+## [0.4.23] - Wave-13 Closure: Qdrant 9/9 `d=1536` Sweep, `0xC5` VEX Fast-Path & Tissue Star-Splits
+
+### Added & Hardened
+- **Qdrant `d=1536` `9/9` Sweep & `0xC5` 2-Byte VEX Memory Fast-Path (`src/asm/x86_64/simd.rs`, `src/asm/isle/monoid_avx2/ops/twobuf_reduce*.rs`)**:
+  - Added 2-byte `0xC5` VEX encoding fast-path in `emit_vex_alu_mem_op` when `reg < 8 && b_ext == 0 && x_ext == 0 && map == 1`, shrinking loop bodies (`euclid_f32` `149` B) and eliminating 3-byte `0xC4` overhead on low YMM registers.
+  - Lowered `euclid_f32` scratch and `cosine_bytes` temporary registers below `ymm8` (`v_scratch < ymm8`, `v_tmp < ymm8`) with batched `4 Load -> 4 FSub [mem] -> 4 Fma` scheduling, achieving `9/9 > 1.00x` wins vs Qdrant AVX2 at `d=1536` on both Core 11 ISO (`1.002x..1.841x`) and Core 0 (`1.006x..1.842x`) with `333/333` 3-way parity (`int_mismatches=0`, `fp_violations=0`, `got_indirect=0`, `0` warnings).
+- **Short-Bridge `0.99x` Hygiene & Star-Topology Tissue Splits (`src/tv/inductive_loop/`, `src/cli/cargo_wrap/`)**:
+  - Split `src/tv/inductive_loop/main_tail.rs` into `main_o0_o2.rs` and `o1_base.rs`, and split `src/cli/cargo_wrap/` (`args_emit.rs`, `bridge_spec_ret.rs`, `discover_scan.rs`, `impl_match.rs`, `wrap_compile.rs`, `wrap_driver.rs`) so all `23` `src/cli/cargo_wrap/*.rs` files stay `< 15,000` B with `L_tcb == 9,597` (`+0` TCB LOC, `22` TCB files, `6/6` Lean SHA-256 locks).
+  - Verified with `tests/v0423_w13{a..e}_*.rs`, `audit_domain_laws` (`35/35`), `check-tcb --full-chain`, and Lean `4.36.0` + `leanchecker --fresh`.
+
 ## [0.4.0] - Unified Single-Crate Release, KS1 Closure, Pure-IR CT Invariance & Blind Holdout_20 Seal `[V040-HOLDOUT20-SEALED]`
 
 ### Added & Hardened

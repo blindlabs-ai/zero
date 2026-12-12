@@ -2,7 +2,9 @@
 
 pub mod frame;
 pub mod frame_eval;
+pub mod main_o0_o2;
 pub mod main_tail;
+pub mod o1_base;
 pub mod pool;
 pub mod step_ir;
 pub mod step_ir_clone;
