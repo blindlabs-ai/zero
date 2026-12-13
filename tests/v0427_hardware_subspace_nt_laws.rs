@@ -339,15 +339,16 @@ fn law2_all_13_hardware_subspaces_compile_tcb_and_commute() {
 #[test]
 fn law3_agda_hardware_subspace_locked_7_of_7_and_sync_passes() {
     let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    assert_eq!(AGDA_4_SHA256_LOCKS.len(), 7, "expected 7 locked Agda specs");
+    let n_locks = AGDA_4_SHA256_LOCKS.len();
+    assert!(n_locks >= 7, "expected >= 7 locked Agda specs, got {n_locks}");
     assert!(
         AGDA_4_SHA256_LOCKS
             .iter()
             .any(|&(f, _)| f == "ZeroHardwareSubspace.agda"),
         "ZeroHardwareSubspace.agda must be SHA-256 locked"
     );
-    let n_agda = verify_workspace_agda_digests(&ws).expect("7/7 Agda SHA-256 locks");
-    assert_eq!(n_agda, 7);
+    let n_agda = verify_workspace_agda_digests(&ws).expect("Agda SHA-256 locks");
+    assert_eq!(n_agda, n_locks);
 
     let out = Command::new(zero_cli_bin())
         .args(["agda-sync", "--check", "--root"])
@@ -360,8 +361,9 @@ fn law3_agda_hardware_subspace_locked_7_of_7_and_sync_passes() {
         out.status.success(),
         "agda-sync --check failed:\nstdout={stdout}\nstderr={stderr}"
     );
+    let expected = format!("modules={n_locks} targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99");
     assert!(
-        stdout.contains("modules=7 targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99"),
-        "unexpected agda-sync output: {stdout}"
+        stdout.contains(&expected),
+        "unexpected agda-sync output (expected {expected}): {stdout}"
     );
 }

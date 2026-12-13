@@ -131,7 +131,7 @@ fn nm_has_zero_wrap_symbol(bin_path: &Path) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines().any(|l| l.contains("__zero_wrap_"))
+    text.lines().any(|l| l.contains("__zero_kernel_"))
 }
 
 #[test]

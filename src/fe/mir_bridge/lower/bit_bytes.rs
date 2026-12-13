@@ -425,7 +425,7 @@ pub(super) fn lower_cast_or_transmute_rvalue(
     is_transmute: bool,
 ) -> Result<MirVal, FrontendError> {
     let mut a = eval_operand_node(ctx, mir_fn, region, op, state)?;
-    let mut from = ctx.func.nodes[a].ty;
+    let from = ctx.func.nodes[a].ty;
     if is_transmute {
         let is_bitcast_ty = |t: ElemTy| t.is_float() || (t.is_int() && t != ElemTy::Bool);
         // Directional `Bool -> U8|I8` is total and zero-extending (`false -> 0, true -> 1`);
@@ -452,10 +452,19 @@ pub(super) fn lower_cast_or_transmute_rvalue(
         || (from.is_float() && to.is_float()))
     {
         return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
-    } else if from == ElemTy::U64 && to.is_float() {
-        return Err(FrontendError::new(format!(
-            "unsupported unsigned cast `{from:?}->{to:?}`: fail-closed"
-        )));
+    }
+    let mut cast_signed = from.is_signed();
+    if from == ElemTy::U64 && to.is_float() {
+        a = ctx.op(
+            region,
+            ElemTy::I64,
+            Op::Cast {
+                val: a,
+                to: ElemTy::I64,
+                signed: false,
+            },
+        );
+        cast_signed = false;
     } else if matches!(from, ElemTy::U8 | ElemTy::U16 | ElemTy::U32) && to.is_float() {
         a = ctx.op(
             region,
@@ -466,7 +475,7 @@ pub(super) fn lower_cast_or_transmute_rvalue(
                 signed: false,
             },
         );
-        from = ElemTy::I64;
+        cast_signed = true;
     } else if matches!(from, ElemTy::I8 | ElemTy::I16) && to.is_float() {
         a = ctx.op(
             region,
@@ -477,7 +486,7 @@ pub(super) fn lower_cast_or_transmute_rvalue(
                 signed: true,
             },
         );
-        from = ElemTy::I32;
+        cast_signed = true;
     }
     let id = ctx.op(
         region,
@@ -485,7 +494,7 @@ pub(super) fn lower_cast_or_transmute_rvalue(
         Op::Cast {
             val: a,
             to,
-            signed: from.is_signed(),
+            signed: cast_signed,
         },
     );
     Ok(MirVal::Scalar(id, to))

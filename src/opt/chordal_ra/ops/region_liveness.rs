@@ -222,6 +222,28 @@ pub(crate) fn compute_region_liveness<'a>(
                     ctx.graph.add_edge(nid, other);
                 }
             }
+            if matches!(
+                ctx.func.nodes[nid].op,
+                Op::Gamma { .. } | Op::Theta { .. }
+            ) {
+                let mut sibs: [Vec<NodeId>; 2] = [Vec::new(), Vec::new()];
+                for &cand in &reg.nodes {
+                    if let Op::Project { owner, .. } = ctx.func.nodes[cand].op
+                        && owner == nid
+                        && ctx.active[cand]
+                        && let Some(cls) = ctx.node_class[cand]
+                    {
+                        sibs[usize::from(cls == RegClass::Vec)].push(cand);
+                    }
+                }
+                for group in &sibs {
+                    for (i, &u) in group.iter().enumerate() {
+                        for &v in &group[i + 1..] {
+                            ctx.graph.add_edge(u, v);
+                        }
+                    }
+                }
+            }
             ops.clear();
             ctx.func.nodes[nid].op.operands(&mut ops);
             if ctx.active[nid] {

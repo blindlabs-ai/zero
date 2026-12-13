@@ -101,16 +101,18 @@ fn law2_cold_shrink_wrap_and_zw_slow_isolation_counterfactuals() {
     let contains_unsafe =
         emit_hybrid_body(None, 0, &contains_spec, contains_body, false).expect("cu");
 
-    assert!(contains_safe.contains("#[cold] #[inline(never)] fn __zw_cold"));
+    assert!(!contains_safe.contains("__zw_cold"));
     assert!(contains_safe.contains("#[inline(never)] fn __zw_slow(s: &str) -> bool"));
-    assert!(contains_unsafe.contains("#[cold] #[inline(never)] fn __zw_fast"));
+    assert!(contains_unsafe.contains("unsafe extern \"C\" { #[cold] "));
+    assert!(!contains_unsafe.contains("__zw_fast"));
     assert!(contains_unsafe.contains("#[inline(never)] fn __zw_slow(s: &str) -> bool"));
 
     let scan_spec = make_single_buf_spec("scan_idx", "b: &[u8]", "b", "usize", 16, true);
     let scan_body =
         "{ for (i, &x) in b.iter().enumerate() { if x == b'-' { return i; } } b.len() }";
     let scan_unsafe = emit_hybrid_body(None, 1, &scan_spec, scan_body, false).expect("su");
-    assert!(scan_unsafe.contains("#[cold] #[inline(never)] fn __zw_fast"));
+    assert!(scan_unsafe.contains("unsafe extern \"C\" { #[cold] "));
+    assert!(!scan_unsafe.contains("__zw_fast"));
     assert!(!scan_unsafe.contains("__zw_slow"));
     assert_ne!(
         contains_unsafe.contains("__zw_slow"),

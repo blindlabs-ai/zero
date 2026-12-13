@@ -244,19 +244,8 @@ pub fn emit_hybrid_body(
     }
     let epilogue_kind = classify_post_epilogue(spec);
     let (ret, params, args) = (ret_sig(spec), &spec.bridge_params, &spec.hybrid_call_args);
-    let cold = |nm: &str, body: &str| {
-        format!("#[cold] #[inline(never)] fn {nm}({params}){ret} {{ {body} }} {nm}({args})")
-    };
     let fast_expr = if let Some(bc) = bridge_crate {
-        if !epilogue_kind.uses_cold_shrink_wrap() {
-            format!("extern crate {bc} as __zw; __zw::call_{idx}({args})")
-        } else {
-            let ca = spec.bridge_param_names.join(", ");
-            cold(
-                "__zw_cold",
-                &format!("extern crate {bc} as __zw; __zw::call_{idx}({ca})"),
-            )
-        }
+        format!("extern crate {bc} as __zw; __zw::call_{idx}({args})")
     } else {
         let p = spec.pair_struct.unwrap_or("");
         let b = if epilogue_kind.needs_inline_binds() {
@@ -264,16 +253,16 @@ pub fn emit_hybrid_body(
         } else {
             String::new()
         };
-        let raw = format!(
-            "{p}{b}unsafe extern \"C\" {{ {} }} {}",
+        let cold_attr = if epilogue_kind.uses_cold_shrink_wrap() {
+            "#[cold] "
+        } else {
+            ""
+        };
+        format!(
+            "{p}{b}unsafe extern \"C\" {{ {cold_attr}{} }} {}",
             spec.extern_decl,
             wrap_bound_ret_expr(spec)
-        );
-        if !epilogue_kind.uses_cold_shrink_wrap() {
-            raw
-        } else {
-            cold("__zw_fast", &raw)
-        }
+        )
     };
     let slow_expr = if !mask_cutoff
         && orig_inner.contains(".contains(")
@@ -321,6 +310,9 @@ pub fn bridge_rlib_source(specs: &[&BridgeFnSpec]) -> String {
                 seen_pair[slot] = true;
                 let _ = writeln!(src, "{ps}");
             }
+        }
+        if s.hybrid_guard.is_some() && classify_post_epilogue(s).uses_cold_shrink_wrap() {
+            let _ = writeln!(ext, "    #[cold]");
         }
         let _ = writeln!(ext, "    {}", s.extern_decl);
         let (ret, expr) = (ret_sig(s), wrap_bound_ret_expr(s));

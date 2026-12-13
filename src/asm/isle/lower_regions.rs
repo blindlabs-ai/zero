@@ -322,7 +322,7 @@ impl<'a> GeneralLowerCtx<'a> {
     ) -> Result<(usize, ThetaCont), DangerSignal> {
         let (theta_entry_mask, theta_exit_mask, _) = self.region_live_masks[body];
         let init_pairs =
-            self.collect_arg_pairs(&self.func.regions[body].arguments, inputs, false)?;
+            self.collect_arg_pairs(&self.func.regions[body].arguments, inputs, true)?;
         self.emit_parallel_arg_moves(entry_block, theta_entry_mask, &init_pairs)?;
 
         let header_block = self.new_block(body, true, true);

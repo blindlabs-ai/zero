@@ -336,9 +336,37 @@ impl X86Builder {
                     self.op_rr2(false, 0x0F, 0xB7, R11, gs, &wop, sn);
                     self.emit_vex_rrr(1, pp, 0, 1, 0x2A, vd, vd, R11, wop, sn);
                 }
-                (ElemTy::U32, true) => {
+                (ElemTy::U32, _) => {
                     self.op_rr(false, 0x89, gs, R11, &wop, sn);
                     self.emit_vex_rrr(1, pp, 0, 1, 0x2A, vd, vd, R11, wop, sn);
+                }
+                (ElemTy::I64 | ElemTy::U64, false) => {
+                    // Exact IEEE-754 unsigned u64 -> f32/f64 using only R11 scratch:
+                    // if gs >= 0 (MSB == 0): vcvtsi2ss/sd vd, vd, gs
+                    // else: r11 = (gs >> 1) | (gs & 1); vcvtsi2ss/sd vd, vd, r11; vaddss/sd vd, vd, vd
+                    self.op_rr(true, 0x85, gs, gs, &wop, sn);
+                    let jns_pos = self.code.len();
+                    self.raw(&[0x79, 0x00], &wop, sn);
+                    self.emit_mov_rr(R11, gs, wop.clone(), sn);
+                    self.raw(&[0x49, 0xD1, 0xEB], &wop, sn); // shr r11, 1 (CF = bit 0)
+                    self.raw(&[0x73, 0x04], &wop, sn); // jnc +4
+                    self.raw(&[0x49, 0x83, 0xCB, 0x01], &wop, sn); // or r11, 1
+                    self.emit_vex_rrr(1, pp, 0, 1, 0x2A, vd, vd, R11, wop.clone(), sn);
+                    let fadd_wop = MachineOp::Alu {
+                        kind: AluKind::FAdd,
+                        dst,
+                        lhs: dst,
+                        rhs: MachineOperand::Reg(dst),
+                        width_bits: if to == ElemTy::F64 { 64 } else { 32 },
+                    };
+                    self.emit_vex_rrr(1, pp, 0, 0, 0x58, vd, vd, vd, fadd_wop, sn);
+                    let jmp_pos = self.code.len();
+                    self.raw(&[0xEB, 0x00], &wop, sn);
+                    let pos_lbl = self.code.len();
+                    self.code[jns_pos + 1] = (pos_lbl - (jns_pos + 2)) as u8;
+                    self.emit_vex_rrr(1, pp, 0, 1, 0x2A, vd, vd, gs, wop, sn);
+                    let end_lbl = self.code.len();
+                    self.code[jmp_pos + 1] = (end_lbl - (jmp_pos + 2)) as u8;
                 }
                 (ElemTy::I8, true) => {
                     self.op_rr2(true, 0x0F, 0xBE, R11, gs, &wop, sn);

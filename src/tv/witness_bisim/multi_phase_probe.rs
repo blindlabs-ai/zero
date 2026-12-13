@@ -63,21 +63,42 @@ pub(super) struct PhaseIrCut {
     pub(super) lim_extras: Vec<(NodeId, ElemTy, crate::ir::ValueDomain, String)>,
 }
 
-fn collect_cmp_lims(ir: &Function, nid: NodeId, out: &mut Vec<NodeId>, signed: &mut bool) {
+fn collect_cmp_lims(
+    ir: &Function,
+    nid: NodeId,
+    iv_arg: NodeId,
+    iv_res: NodeId,
+    body_regs: &BTreeSet<crate::ir::RegionId>,
+    out: &mut Vec<NodeId>,
+    signed: &mut bool,
+) -> bool {
     match ir.nodes[nid].op {
-        Op::Cmp(kind, _, rhs) => {
+        Op::Cmp(kind, lhs, rhs) => {
+            if !matches!(
+                kind,
+                CmpKind::Lt | CmpKind::Ult | CmpKind::Le | CmpKind::Ule
+            ) {
+                return false;
+            }
+            if lhs != iv_arg && lhs != iv_res {
+                return false;
+            }
+            if body_regs.contains(&ir.nodes[rhs].region) {
+                return false;
+            }
             if matches!(kind, CmpKind::Lt | CmpKind::Le) {
                 *signed = true;
             }
             if !out.contains(&rhs) {
                 out.push(rhs);
             }
+            true
         }
         Op::BitAnd(a, b) => {
-            collect_cmp_lims(ir, a, out, signed);
-            collect_cmp_lims(ir, b, out, signed);
+            collect_cmp_lims(ir, a, iv_arg, iv_res, body_regs, out, signed)
+                && collect_cmp_lims(ir, b, iv_arg, iv_res, body_regs, out, signed)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -125,14 +146,6 @@ pub(super) fn analyze_theta_shape(
             "multi-phase Theta missing accumulator slot".to_owned(),
         ));
     }
-    let mut lim_nodes = Vec::new();
-    let mut signed_cmp = false;
-    collect_cmp_lims(ir, cp.cont_pred_node, &mut lim_nodes, &mut signed_cmp);
-    if lim_nodes.is_empty() || lim_nodes.len() > 2 {
-        return Err(TvError::LoweringStructure(format!(
-            "unsupported multi-phase limit nodes: {lim_nodes:?}"
-        )));
-    }
     let mut body_regs = BTreeSet::new();
     let mut reg_stack = vec![cp.body_region];
     while let Some(rid) = reg_stack.pop() {
@@ -146,6 +159,28 @@ pub(super) fn analyze_theta_shape(
                 reg_stack.push(body);
             }
         }
+    }
+    let iv_arg = cp.carry_slots[iv_slot].arg_node;
+    let iv_res = cp.carry_slots[iv_slot].result_node;
+    let mut lim_nodes = Vec::new();
+    let mut signed_cmp = false;
+    if !collect_cmp_lims(
+        ir,
+        cp.cont_pred_node,
+        iv_arg,
+        iv_res,
+        &body_regs,
+        &mut lim_nodes,
+        &mut signed_cmp,
+    ) {
+        return Err(TvError::LoweringStructure(
+            "multi-phase Theta requires pure IV-bound continuation predicate".to_owned(),
+        ));
+    }
+    if lim_nodes.is_empty() || lim_nodes.len() > 2 {
+        return Err(TvError::LoweringStructure(format!(
+            "unsupported multi-phase limit nodes: {lim_nodes:?}"
+        )));
     }
     let mut ops = Vec::new();
     for &rid in &body_regs {

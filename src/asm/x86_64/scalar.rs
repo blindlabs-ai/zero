@@ -626,8 +626,24 @@ impl X86Builder {
                 self.emit_fp_cast(*dst, *src, *from, *to, *signed, wop, sn)?;
             }
             LoweredOp::Cast {
-                dst, src, from, to, ..
+                dst,
+                src,
+                from,
+                to,
+                signed,
             } => {
+                let is_raw_fp_bitcast = matches!(
+                    (from, to, signed),
+                    (ElemTy::U32, ElemTy::F32, false)
+                        | (ElemTy::U64, ElemTy::F64, false)
+                        | (ElemTy::F32, ElemTy::U32, false)
+                        | (ElemTy::F64, ElemTy::U64, false)
+                ) || from == to;
+                if (from.is_float() || to.is_float()) && !is_raw_fp_bitcast {
+                    return Err(crate::asm::backend_common::mal_bin(format!(
+                        "numeric float Cast {from:?}->{to:?} (signed={signed}) reached GPR emitter"
+                    )));
+                }
                 let (d, s) = (map_gpr(*dst), map_gpr(*src));
                 match to {
                     ElemTy::U8 => self.op_rr2(false, 0x0F, 0xB6, d, s, &wop, sn),
