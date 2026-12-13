@@ -31,17 +31,35 @@ impl Default for NativeBuildKind {
 }
 
 /// Configuration for a Cargo-free `zero build` / `zero run` / `zero test` execution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeBuildCmd {
     pub kind: NativeBuildKind,
     pub manifest_path: Option<PathBuf>,
     pub target_dir: Option<PathBuf>,
     pub release: bool,
+    pub portable: bool,
     pub fp_contract: Option<FpContractMode>,
     pub bin_name: Option<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub passthrough_args: Vec<String>,
+}
+
+impl Default for NativeBuildCmd {
+    fn default() -> Self {
+        Self {
+            kind: NativeBuildKind::Build,
+            manifest_path: None,
+            target_dir: None,
+            release: true,
+            portable: false,
+            fp_contract: None,
+            bin_name: None,
+            features: Vec::new(),
+            no_default_features: false,
+            passthrough_args: Vec::new(),
+        }
+    }
 }
 
 /// Deterministic build/execution summary returned by [`run_native_build`].

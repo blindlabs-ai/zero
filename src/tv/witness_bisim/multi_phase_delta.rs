@@ -9,6 +9,7 @@ use crate::tv::smt2::{
     smt_ite, smt_not, smt_or,
 };
 
+use super::multi_phase_bitslice::try_verify_popcnt_lane_bitsliced;
 use super::multi_phase_cfg::{DecodedCfg, TopoDagResult, exec_dag_topo_with_delta};
 use super::multi_phase_inv::{build_phase_cut_opt, check_phase_state_inv_opt, step_ir_n};
 use super::multi_phase_probe::{MultiPhasePlan, PhaseIrCut, eval_hw_acc};
@@ -373,13 +374,13 @@ fn check_chunk_per_lane(
     timeout_ms: u32,
     total_ms: &mut u64,
     max_ms: &mut u64,
-) -> Result<bool, TvError> {
+) -> Result<Option<TvVerdict>, TvError> {
     let si = plan.shape.acc_slots[ai];
     let ty = plan.cp.carry_slots[si].elem_ty;
     let lane_bits: u16 = if ty.bits() == 32 { 32 } else { 64 };
     let n_lanes = usize::from(256 / lane_bits);
     if n_lanes <= 1 || chunk_len % n_lanes != 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let elem_bytes = usize::from(plan.shape.elem_bytes).max(1);
     let elems_per_ymm = 32 / elem_bytes;
@@ -422,10 +423,12 @@ fn check_chunk_per_lane(
         let hi = lo + lane_bits - 1;
         let lane_before = extract(hi, lo, &cut_st.ymms[usize::from(y_reg)]);
         let mut checks = Vec::new();
+        let mut hw_arms: Vec<(String, String)> = Vec::new();
         for (cond, st, _) in back_arms {
             let lane_after = extract(hi, lo, &st.ymms[usize::from(y_reg)]);
             let hw_delta = bvsub(&lane_after, &lane_before);
             checks.push(smt_ite(cond, &bveq(&hw_delta, &ir_lane), "true"));
+            hw_arms.push((cond.clone(), hw_delta));
         }
         for &epc in &plan.cfg.phases[pk].exit_pcs {
             if let Some(arms) = step_dag.stopped.get(&epc) {
@@ -433,7 +436,32 @@ fn check_chunk_per_lane(
                     let lane_after = extract(hi, lo, &st.ymms[usize::from(y_reg)]);
                     let hw_delta = bvsub(&lane_after, &lane_before);
                     checks.push(smt_ite(cond, &bveq(&hw_delta, &ir_lane), "true"));
+                    hw_arms.push((cond.clone(), hw_delta));
                 }
+            }
+        }
+        let has_popcnt = plan
+            .ir
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, crate::ir::Op::Popcnt(_)));
+        if has_popcnt && n_chunks >= 8 {
+            let hw_ri_bv = &cut_st.regs[usize::from(plan.cfg.phases[pk].r_i_hw)].bv;
+            match try_verify_popcnt_lane_bitsliced(
+                &b_l,
+                &hw_arms,
+                &ir_lane,
+                plan.shape.elem_bytes,
+                hw_ri_bv,
+                &cut_ir.idx,
+                sess,
+                timeout_ms,
+                total_ms,
+                max_ms,
+            )? {
+                Some(TvVerdict::ProvenEquivalent) => continue,
+                Some(ce @ TvVerdict::Counterexample(_)) => return Ok(Some(ce)),
+                _ => {}
             }
         }
         let v_lane = run_negated_check(
@@ -445,11 +473,13 @@ fn check_chunk_per_lane(
             total_ms,
             max_ms,
         )?;
-        if v_lane != TvVerdict::ProvenEquivalent {
-            return Ok(false);
+        match v_lane {
+            TvVerdict::ProvenEquivalent => {}
+            TvVerdict::Counterexample(_) => return Ok(Some(v_lane)),
+            TvVerdict::Unknown(_) => return Ok(None),
         }
     }
-    Ok(true)
+    Ok(Some(TvVerdict::ProvenEquivalent))
 }
 
 pub(super) fn try_verify_phase_factored(
@@ -671,8 +701,27 @@ pub(super) fn try_verify_phase_factored(
         } else {
             timeout_ms
         };
+        let has_popcnt_wide = has_popcnt
+            && can_split_lanes
+            && chunk_len.saturating_mul(usize::from(plan.shape.elem_bytes)) >= 256;
         for (ci, &y_reg) in ordered_ymms.iter().enumerate() {
             let chunk_off = ci * chunk_len;
+            if has_popcnt_wide {
+                if let Some(v_lane) = check_chunk_per_lane(
+                    &b_hw_base, plan, pk, &cut_st, &cut_ir, back_arms, &step_dag, ai, y_reg,
+                    chunk_off, chunk_len, sess, timeout_ms, total_ms, max_ms,
+                )? {
+                    if v_lane == TvVerdict::ProvenEquivalent {
+                        continue;
+                    }
+                    return Ok(Some(WitnessBisimReceipt {
+                        verified_steps: w.steps.len(),
+                        total_z3_ms: *total_ms,
+                        max_step_ms: *max_ms,
+                        verdict: v_lane,
+                    }));
+                }
+            }
             let v_reg = check_chunk_reg_query(
                 &b_hw_base,
                 plan,
@@ -701,30 +750,42 @@ pub(super) fn try_verify_phase_factored(
                     }));
                 }
                 TvVerdict::Unknown(_) => {
-                    let lane_ok = if can_split_lanes {
+                    let lane_verdict = if can_split_lanes && !has_popcnt_wide {
                         check_chunk_per_lane(
                             &b_hw_base, plan, pk, &cut_st, &cut_ir, back_arms, &step_dag, ai,
                             y_reg, chunk_off, chunk_len, sess, timeout_ms, total_ms, max_ms,
                         )?
                     } else {
-                        false
+                        None
                     };
-                    if !lane_ok {
-                        let v_full = if can_split_lanes && timeout_ms > reg_timeout {
-                            check_chunk_reg_query(
-                                &b_hw_base, plan, pk, &cut_st, &cut_ir, back_arms, &step_dag, ai,
-                                y_reg, chunk_off, chunk_len, sess, timeout_ms, total_ms, max_ms,
-                            )?
-                        } else {
-                            v_reg
-                        };
-                        if v_full != TvVerdict::ProvenEquivalent {
+                    match lane_verdict {
+                        Some(TvVerdict::ProvenEquivalent) => {}
+                        Some(ce @ TvVerdict::Counterexample(_)) => {
                             return Ok(Some(WitnessBisimReceipt {
                                 verified_steps: w.steps.len(),
                                 total_z3_ms: *total_ms,
                                 max_step_ms: *max_ms,
-                                verdict: v_full,
+                                verdict: ce,
                             }));
+                        }
+                        _ => {
+                            let v_full = if can_split_lanes && timeout_ms > reg_timeout {
+                                check_chunk_reg_query(
+                                    &b_hw_base, plan, pk, &cut_st, &cut_ir, back_arms, &step_dag,
+                                    ai, y_reg, chunk_off, chunk_len, sess, timeout_ms, total_ms,
+                                    max_ms,
+                                )?
+                            } else {
+                                v_reg
+                            };
+                            if v_full != TvVerdict::ProvenEquivalent {
+                                return Ok(Some(WitnessBisimReceipt {
+                                    verified_steps: w.steps.len(),
+                                    total_z3_ms: *total_ms,
+                                    max_step_ms: *max_ms,
+                                    verdict: v_full,
+                                }));
+                            }
                         }
                     }
                 }

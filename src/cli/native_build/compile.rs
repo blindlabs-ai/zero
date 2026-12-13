@@ -8,7 +8,9 @@ use std::process::{Command, ExitCode};
 use crate::audit::dep_graph::DepOrigin;
 use crate::cli::cargo_wrap::args::RustcInvocation;
 use crate::cli::cargo_wrap::wrap_driver::wrap_and_compile;
-use crate::cli::fp_contract::FpContractMode;
+use crate::cli::fp_contract::{
+    ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode,
+};
 
 use super::build_script::{RustcToolchain, crate_pkg_envs};
 use super::cache::{
@@ -33,6 +35,7 @@ pub(super) struct BuildCtx<'a> {
     pub deps_dir: &'a Path,
     pub cache_dir: &'a Path,
     pub release: bool,
+    pub target_cpu: Option<&'a str>,
     pub prof: &'a ProfileSettings,
     pub prof_tag: &'a str,
     pub fp_contract: FpContractMode,
@@ -106,6 +109,9 @@ pub(super) fn compile_one_target(
             "-C".to_owned(),
             "codegen-units=1".to_owned(),
         ]);
+        if let Some(cpu) = ctx.target_cpu {
+            args.extend(["-C".to_owned(), format!("target-cpu={cpu}")]);
+        }
         if ctx.prof.overflow_checks != Some(true) {
             args.extend(["-C".to_owned(), "overflow-checks=off".to_owned()]);
         }
@@ -197,8 +203,9 @@ fn invoke_rustc_or_zero(
 ) -> Result<bool, String> {
     let allow_wrap = spec.crate_type != "proc-macro" && env::var("ZERO_WRAP").as_deref() != Ok("0");
     let mut zero_wrapped = false;
+    let env_fp_matches = resolve_env_mode().is_ok_and(|m| m == ctx.fp_contract);
 
-    if allow_wrap && bs_dirs.envs.is_empty() && bs_dirs.out_dir.as_os_str().is_empty() {
+    if allow_wrap && env_fp_matches && bs_dirs.envs.is_empty() && bs_dirs.out_dir.as_os_str().is_empty() {
         let mut wrap_argv = Vec::with_capacity(args.len() + 2);
         wrap_argv.push("zero".to_owned());
         wrap_argv.push(ctx.tc.rustc_bin.to_string_lossy().into_owned());
@@ -224,6 +231,15 @@ fn invoke_rustc_or_zero(
             .args(args)
             .env("ZERO_WRAP", "1")
             .env("CARGO_PRIMARY_PACKAGE", "1")
+            .env(ENV_FP_CONTRACT, ctx.fp_contract.as_cli_str())
+            .env(
+                ENV_ALLOW_FP_ASSOC,
+                if ctx.fp_contract.allows_tree_fma() {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .envs(envs.iter().cloned())
             .output()
             .map_err(|e| format!("spawn zero wrapper: {e}"))?;

@@ -25,6 +25,49 @@ pub(super) fn matches_agda_vex_rule(cls: VexBasisClass, v: VexInsn, vd: u8) -> b
     })
 }
 
+/// Evaluates one probe tuple against the Agda-extracted TCB VEX/EVEX basis table.
+#[must_use]
+pub fn check_vex_basis_probe(
+    cls_tag: u8,
+    map: u8,
+    pp: u8,
+    l: u8,
+    w: u8,
+    opc: u8,
+    evex: bool,
+    rm: u8,
+    vd: u8,
+) -> bool {
+    let cls = match cls_tag {
+        0 => VexBasisClass::LoadMem,
+        1 => VexBasisClass::LoadReg,
+        2 => VexBasisClass::StoreMem,
+        3 => VexBasisClass::FmaF32Scalar,
+        4 => VexBasisClass::FmaF32Packed,
+        5 => VexBasisClass::FmaF64Scalar,
+        6 => VexBasisClass::FmaF64Packed,
+        _ => return false,
+    };
+    let v = VexInsn {
+        kind: if evex { VexKind::Evex } else { VexKind::Vex3 },
+        map,
+        pp,
+        w,
+        l,
+        opc,
+        md: 0,
+        reg: 0,
+        vvvv: 0,
+        rm,
+        reg3: 0,
+        x: 0,
+        b: 0,
+        evex_b: 0,
+        modrm_off: 0,
+    };
+    matches_agda_vex_rule(cls, v, vd)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VexKind {
     Vex2,

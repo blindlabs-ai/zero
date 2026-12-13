@@ -3,6 +3,8 @@
 pub mod emit;
 mod ir_slice;
 mod multi_phase;
+mod multi_phase_bitslice;
+mod multi_phase_bitslice_sexpr;
 mod multi_phase_cfg;
 mod multi_phase_delta;
 mod multi_phase_inv;

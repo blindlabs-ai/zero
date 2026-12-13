@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agda_fuzzer_gen;
+pub mod agda_sync;
 pub mod archive;
 mod audit_fmt;
 pub mod bench_h2h;

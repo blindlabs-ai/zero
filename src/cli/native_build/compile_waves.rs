@@ -27,6 +27,7 @@ pub struct BuildExecSummary {
 pub fn execute_build_plan(
     plan: &BuildPlan,
     release: bool,
+    target_cpu: Option<&str>,
     fp_contract: FpContractMode,
     bin_filter: Option<&str>,
     build_tests: bool,
@@ -42,7 +43,8 @@ pub fn execute_build_plan(
     } else {
         &plan.dev_profile
     };
-    let prof_tag = opt_profile_tag(release, prof);
+    let cpu_tag = target_cpu.unwrap_or("portable");
+    let prof_tag = format!("{}:cpu={cpu_tag}", opt_profile_tag(release, prof));
     let ctx = BuildCtx {
         plan,
         tc: &tc,
@@ -50,6 +52,7 @@ pub fn execute_build_plan(
         deps_dir: &deps_dir,
         cache_dir,
         release,
+        target_cpu,
         prof,
         prof_tag: &prof_tag,
         fp_contract,

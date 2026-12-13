@@ -403,8 +403,6 @@ fn law3_agda_5_specs_and_2_extracted_rust_modules_tamper_fail_closed() {
 
     let tmp = TempDir::new("tamper");
     fs::create_dir_all(tmp.path.join("agda")).expect("mkdir agda");
-    fs::create_dir_all(tmp.path.join("src/tcb/check_lowering")).expect("mkdir tcb");
-    fs::create_dir_all(tmp.path.join("src/asm/isle")).expect("mkdir isle");
     for &(name, _) in &AGDA_4_SHA256_LOCKS {
         fs::copy(
             root.join("agda").join(name),
@@ -413,10 +411,20 @@ fn law3_agda_5_specs_and_2_extracted_rust_modules_tamper_fail_closed() {
         .expect("copy agda");
     }
     for &(rel, _) in &AGDA_EXTRACTED_RUST_LOCKS {
-        fs::copy(root.join(rel), tmp.path.join(rel)).expect("copy extracted rust");
+        let dst = tmp.path.join(rel);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p).expect("mkdir parent");
+        }
+        fs::copy(root.join(rel), &dst).expect("copy extracted rust");
     }
-    assert_eq!(verify_workspace_agda_digests(&tmp.path).unwrap(), 5);
-    assert_eq!(verify_agda_extracted_rust_digests(&tmp.path).unwrap(), 2);
+    assert_eq!(
+        verify_workspace_agda_digests(&tmp.path).unwrap(),
+        AGDA_4_SHA256_LOCKS.len()
+    );
+    assert_eq!(
+        verify_agda_extracted_rust_digests(&tmp.path).unwrap(),
+        AGDA_EXTRACTED_RUST_LOCKS.len()
+    );
 
     // 1-byte tamper on extracted vex_basis_gen.rs MUST fail closed.
     let vex_p = tmp.path.join("src/tcb/check_lowering/vex_basis_gen.rs");
@@ -429,7 +437,10 @@ fn law3_agda_5_specs_and_2_extracted_rust_modules_tamper_fail_closed() {
         "1-byte tamper on vex_basis_gen.rs must fail closed"
     );
     fs::write(&vex_p, &orig_vex).expect("restore vex_basis_gen.rs");
-    assert_eq!(verify_agda_extracted_rust_digests(&tmp.path).unwrap(), 2);
+    assert_eq!(
+        verify_agda_extracted_rust_digests(&tmp.path).unwrap(),
+        AGDA_EXTRACTED_RUST_LOCKS.len()
+    );
 
     // 1-byte tamper on agda/ZeroTcbBasis.agda MUST fail closed.
     let agda_p = tmp.path.join("agda/ZeroTcbBasis.agda");

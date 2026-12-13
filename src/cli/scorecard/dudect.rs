@@ -92,8 +92,8 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// All 5 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 5] = [
+/// All 6 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 6] = [
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -114,11 +114,16 @@ pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 5] = [
         "ZeroTcbBasis.agda",
         "b2c6921985a493fc0e0d790c4ffa573985657179e2641bc409958eb1b23362a4",
     ),
+    (
+        "ZeroProofFuzzer.agda",
+        "66e5e340fbd04983553611cb7ab5ad31b4c43c49472b09a08ae860f36d8747f9",
+    ),
 ];
 
-/// SHA-256 locks for Rust TCB/ISLE basis modules extracted directly by
-/// Cubical Agda (`--cubical --safe --guardedness`) from `agda/ZeroTcbBasis.agda`.
-pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 2] = [
+/// SHA-256 locks for Rust TCB/ISLE/fuzzer modules extracted directly by
+/// Cubical Agda (`--cubical --safe --guardedness`) from `agda/ZeroTcbBasis.agda`
+/// and `agda/ZeroProofFuzzer.agda`.
+pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 3] = [
     (
         "src/tcb/check_lowering/vex_basis_gen.rs",
         "d172ca27af52bc3e3ce2a7124260c8f0bd3202558ed3cf11292ba9a148095b3f",
@@ -126,6 +131,10 @@ pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 2] = [
     (
         "src/asm/isle/basis_gen.rs",
         "be73cc1e17b4af4c6056f740a43bfa43b0f4feb37f595f4fed998886964f828f",
+    ),
+    (
+        "src/cli/agda_fuzzer_gen.rs",
+        "66fdb4fc662e09ac6c40e39036bb577160b772fda9d0ffab81e96e747d4b5757",
     ),
 ];
 
@@ -158,14 +167,17 @@ pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, Str
     verify_workspace_spec_digests(&workspace_root.join("lean"), &LEAN_6_SHA256_LOCKS, true)
 }
 
-/// Verifies all 5/5 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
+/// Verifies all 6/6 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
 pub fn verify_workspace_agda_digests(workspace_root: &Path) -> Result<usize, String> {
     verify_workspace_spec_digests(&workspace_root.join("agda"), &AGDA_4_SHA256_LOCKS, false)
 }
 
-/// Verifies all 2/2 Cubical-Agda-extracted Rust basis modules under `workspace_root/`.
+/// Verifies all 3/3 Cubical-Agda-extracted Rust basis/fuzzer modules under `workspace_root/`
+/// and executes the live 130-vector Agda VEX/EVEX fuzzer against `zero::tcb`.
 pub fn verify_agda_extracted_rust_digests(workspace_root: &Path) -> Result<usize, String> {
-    verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false)
+    let n = verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false)?;
+    let _ = crate::cli::agda_sync::run_agda_vex_fuzzer()?;
+    Ok(n)
 }
 
 fn median_f64(vals: &[f64]) -> f64 {
