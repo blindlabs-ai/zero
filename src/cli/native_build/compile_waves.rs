@@ -8,11 +8,14 @@ use std::thread;
 
 use crate::cli::fp_contract::FpContractMode;
 
-use super::build_script::{ensure_build_script, opt_profile_tag, resolve_rustc_toolchain};
+use super::build_script::{RustcToolchain, ensure_build_script, opt_profile_tag};
 use super::compile::{
     BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
 };
-use super::compile_tests::{build_root_tests, record_counts, sorted_deps};
+use super::compile_tests::{
+    LibState, RootBinTask, build_root_tests, collect_root_bin_tasks, dep_is_proc_macro,
+    record_counts, sorted_deps,
+};
 use super::plan::BuildPlan;
 
 /// Output of executing all DAG crates and root targets for a build plan.
@@ -25,57 +28,6 @@ pub struct BuildExecSummary {
     pub built_binaries: Vec<PathBuf>,
     pub test_binaries: Vec<PathBuf>,
     pub rustc_version: String,
-}
-
-#[derive(Clone)]
-enum LibState {
-    Pending,
-    Running,
-    MetaReady {
-        rmeta_path: PathBuf,
-        rlib_path: PathBuf,
-        cache_key: String,
-    },
-    Done(Option<BuiltTarget>),
-}
-
-impl LibState {
-    fn is_meta_or_done(&self) -> bool {
-        matches!(self, Self::MetaReady { .. } | Self::Done(_))
-    }
-
-    fn is_done(&self) -> bool {
-        matches!(self, Self::Done(_))
-    }
-
-    fn to_dep_extern(&self, alias: &str) -> Option<DepExtern> {
-        match self {
-            Self::MetaReady {
-                rmeta_path,
-                rlib_path,
-                cache_key,
-            } => Some(DepExtern {
-                alias: alias.to_owned(),
-                link_path: rlib_path.clone(),
-                meta_path: rmeta_path.clone(),
-                cache_key: cache_key.clone(),
-            }),
-            Self::Done(Some(bt)) => Some(DepExtern {
-                alias: alias.to_owned(),
-                link_path: bt.artifact_path.clone(),
-                meta_path: bt.artifact_path.clone(),
-                cache_key: bt.cache_key.clone(),
-            }),
-            _ => None,
-        }
-    }
-}
-
-struct RootBinTask {
-    root_id: String,
-    bin_name: String,
-    bin_path: PathBuf,
-    dep_specs: Vec<(String, String)>,
 }
 
 enum BinState {
@@ -104,10 +56,22 @@ impl DagSched {
 }
 
 enum NextWork {
-    Lib(String, Vec<DepExtern>),
-    Bin(usize, Vec<DepExtern>),
+    Lib(String, Vec<DepExtern>, Vec<DepExtern>),
+    Bin(usize, Vec<DepExtern>, Vec<DepExtern>),
     Wait,
     Exit,
+}
+
+fn collect_edges_extern(
+    libs: &BTreeMap<String, LibState>,
+    edges: &[super::plan::DepEdge],
+) -> Vec<DepExtern> {
+    sorted_deps(
+        edges
+            .iter()
+            .filter_map(|e| libs.get(&e.node_id).and_then(|s| s.to_dep_extern(&e.alias)))
+            .collect(),
+    )
 }
 
 fn pop_next_work(
@@ -127,20 +91,19 @@ fn pop_next_work(
             continue;
         };
         let need_done = node.lib.as_ref().is_some_and(|l| l.proc_macro);
-        let ready = node.deps.iter().all(|e| {
-            st.libs.get(&e.node_id).is_none_or(|ls| {
-                if need_done { ls.is_done() } else { ls.is_meta_or_done() }
-            })
+        let deps_ready = node.deps.iter().all(|e| {
+            let d_done = need_done || dep_is_proc_macro(plan, &e.node_id);
+            st.libs.get(&e.node_id).is_none_or(|ls| if d_done { ls.is_done() } else { ls.is_meta_or_done() })
         });
-        if ready {
-            let deps = sorted_deps(
-                node.deps
-                    .iter()
-                    .filter_map(|e| st.libs.get(&e.node_id).and_then(|s| s.to_dep_extern(&e.alias)))
-                    .collect(),
-            );
+        let bdeps_ready = node
+            .build_deps
+            .iter()
+            .all(|e| st.libs.get(&e.node_id).is_none_or(LibState::is_done));
+        if deps_ready && bdeps_ready {
+            let deps = collect_edges_extern(&st.libs, &node.deps);
+            let bdeps = collect_edges_extern(&st.libs, &node.build_deps);
             st.libs.insert(id.clone(), LibState::Running);
-            return NextWork::Lib(id.clone(), deps);
+            return NextWork::Lib(id.clone(), deps, bdeps);
         }
     }
     let allow_bin = st.pending_libs() == 0 || max_workers <= 1 || st.active_bins + 1 < max_workers;
@@ -150,20 +113,27 @@ fn pop_next_work(
                 continue;
             }
             let ready = bt.dep_specs.iter().all(|(_, nid)| {
-                st.libs.get(nid).is_none_or(|ls| {
-                    if max_workers <= 1 { ls.is_done() } else { ls.is_meta_or_done() }
-                })
+                let d_done = max_workers <= 1 || dep_is_proc_macro(plan, nid);
+                st.libs.get(nid).is_none_or(|ls| if d_done { ls.is_done() } else { ls.is_meta_or_done() })
             });
-            if ready {
+            let bdeps_ready = plan.nodes.get(&bt.root_id).is_none_or(|n| {
+                n.build_deps
+                    .iter()
+                    .all(|e| st.libs.get(&e.node_id).is_none_or(LibState::is_done))
+            });
+            if ready && bdeps_ready {
                 let deps = sorted_deps(
                     bt.dep_specs
                         .iter()
                         .filter_map(|(a, nid)| st.libs.get(nid).and_then(|s| s.to_dep_extern(a)))
                         .collect(),
                 );
+                let bdeps = plan.nodes.get(&bt.root_id).map_or_else(Vec::new, |n| {
+                    collect_edges_extern(&st.libs, &n.build_deps)
+                });
                 st.bins[idx] = BinState::Running;
                 st.active_bins += 1;
-                return NextWork::Bin(idx, deps);
+                return NextWork::Bin(idx, deps, bdeps);
             }
         }
     }
@@ -173,14 +143,15 @@ fn pop_next_work(
 /// Compiles all DAG crates with `.rmeta` pipelining, plus root binaries or test harnesses.
 pub fn execute_build_plan(
     plan: &BuildPlan,
+    tc: &RustcToolchain,
     release: bool,
     target_cpu: Option<&str>,
     fp_contract: FpContractMode,
     bin_filter: Option<&str>,
     build_tests: bool,
+    lib_only: bool,
     cache_dir: &Path,
 ) -> Result<BuildExecSummary, String> {
-    let tc = resolve_rustc_toolchain(Some(cache_dir))?;
     let prof_name = if release { "release" } else { "debug" };
     let profile_dir = plan.target_dir.join("zero-native").join(prof_name);
     let deps_dir = profile_dir.join("deps");
@@ -190,7 +161,7 @@ pub fn execute_build_plan(
     let prof_tag = format!("{}:cpu={cpu_tag}", opt_profile_tag(release, prof));
     let ctx = BuildCtx {
         plan,
-        tc: &tc,
+        tc,
         profile_dir: &profile_dir,
         deps_dir: &deps_dir,
         cache_dir,
@@ -215,30 +186,7 @@ pub fn execute_build_plan(
         }
     }
 
-    let mut bin_tasks = Vec::new();
-    if !build_tests {
-        for root_id in &plan.root_ids {
-            let Some(node) = plan.nodes.get(root_id) else {
-                continue;
-            };
-            let mut dep_specs: Vec<(String, String)> =
-                node.deps.iter().map(|e| (e.alias.clone(), e.node_id.clone())).collect();
-            if let Some(lib) = &node.lib {
-                dep_specs.push((lib.name.clone(), root_id.clone()));
-            }
-            for b in &node.bins {
-                if bin_filter.is_some_and(|w| b.name != w) {
-                    continue;
-                }
-                bin_tasks.push(RootBinTask {
-                    root_id: root_id.clone(),
-                    bin_name: b.name.clone(),
-                    bin_path: b.path.clone(),
-                    dep_specs: dep_specs.clone(),
-                });
-            }
-        }
-    }
+    let bin_tasks = collect_root_bin_tasks(plan, bin_filter, build_tests);
 
     let bin_states: Vec<BinState> = (0..bin_tasks.len()).map(|_| BinState::Pending).collect();
     let total_tasks = lib_order.len() + bin_tasks.len();
@@ -272,8 +220,8 @@ pub fn execute_build_plan(
                 };
                 match work {
                     NextWork::Exit | NextWork::Wait => break,
-                    NextWork::Lib(id, deps) => {
-                        let res = compile_lib_pipelined(&id, &deps, ctx_ref, sched_ref);
+                    NextWork::Lib(id, deps, bdeps) => {
+                        let res = compile_lib_pipelined(&id, &deps, &bdeps, ctx_ref, sched_ref);
                         let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         match res {
                             Ok(bt) => {
@@ -284,8 +232,14 @@ pub fn execute_build_plan(
                         }
                         sched_ref.1.notify_all();
                     }
-                    NextWork::Bin(idx, deps) => {
-                        let res = compile_root_bin_pipelined(&bins_ref[idx], &deps, ctx_ref, sched_ref);
+                    NextWork::Bin(idx, deps, bdeps) => {
+                        let res = compile_root_bin_pipelined(
+                            &bins_ref[idx],
+                            &deps,
+                            &bdeps,
+                            ctx_ref,
+                            sched_ref,
+                        );
                         let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         g.active_bins = g.active_bins.saturating_sub(1);
                         match res {
@@ -323,7 +277,15 @@ pub fn execute_build_plan(
     let mut test_binaries = Vec::new();
     if build_tests {
         let counts = (&mut compiled, &mut cached, &mut wrapped);
-        build_root_tests(plan, &built_libs, &deps_dir, &ctx, counts, &mut test_binaries)?;
+        build_root_tests(
+            plan,
+            &built_libs,
+            &deps_dir,
+            &ctx,
+            lib_only,
+            counts,
+            &mut test_binaries,
+        )?;
     }
     Ok(BuildExecSummary {
         total_crates: plan.nodes.len(),
@@ -332,19 +294,29 @@ pub fn execute_build_plan(
         zero_wrapped_crates: wrapped,
         built_binaries,
         test_binaries,
-        rustc_version: tc.version_text,
+        rustc_version: tc.version_text.clone(),
     })
 }
 
 fn compile_lib_pipelined(
     id: &str,
     deps: &[DepExtern],
+    build_deps: &[DepExtern],
     ctx: &BuildCtx<'_>,
     sched: &(Mutex<DagSched>, Condvar),
 ) -> Result<BuiltTarget, String> {
     let node = ctx.plan.nodes.get(id).ok_or_else(|| format!("missing DAG node `{id}`"))?;
     let lib = node.lib.as_ref().ok_or_else(|| format!("missing lib target on `{id}`"))?;
-    let bs_dirs = ensure_build_script(node, ctx.tc, ctx.profile_dir, ctx.cache_dir, ctx.release, ctx.prof_tag)?;
+    let bs_dirs = ensure_build_script(
+        node,
+        build_deps,
+        ctx.deps_dir,
+        ctx.tc,
+        ctx.profile_dir,
+        ctx.cache_dir,
+        ctx.release,
+        ctx.prof_tag,
+    )?;
     let ct = if lib.proc_macro { "proc-macro" } else { "rlib" };
     let tag = format!("lib:{}", lib.name);
     let spec = TargetSpec {
@@ -373,11 +345,21 @@ fn compile_lib_pipelined(
 fn compile_root_bin_pipelined(
     task: &RootBinTask,
     deps: &[DepExtern],
+    build_deps: &[DepExtern],
     ctx: &BuildCtx<'_>,
     sched: &(Mutex<DagSched>, Condvar),
 ) -> Result<BuiltTarget, String> {
     let node = ctx.plan.nodes.get(&task.root_id).ok_or_else(|| format!("missing root node `{}`", task.root_id))?;
-    let bs_dirs = ensure_build_script(node, ctx.tc, ctx.profile_dir, ctx.cache_dir, ctx.release, ctx.prof_tag)?;
+    let bs_dirs = ensure_build_script(
+        node,
+        build_deps,
+        ctx.deps_dir,
+        ctx.tc,
+        ctx.profile_dir,
+        ctx.cache_dir,
+        ctx.release,
+        ctx.prof_tag,
+    )?;
     let cn = task.bin_name.replace('-', "_");
     let out = ctx.profile_dir.join(&task.bin_name);
     let tag = format!("bin:{}", task.bin_name);
@@ -395,7 +377,7 @@ fn compile_root_bin_pipelined(
             if let Some(err) = &g.first_err {
                 return Err(err.clone());
             }
-            if task.dep_specs.iter().all(|(_, nid)| g.libs.get(nid).is_none_or(LibState::is_done)) {
+            if g.libs.values().all(LibState::is_done) {
                 return Ok(());
             }
             g = sched.1.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);

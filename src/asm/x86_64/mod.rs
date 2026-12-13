@@ -2,6 +2,7 @@
 //! (`ET_REL` and `ET_EXEC`) emitter with exact `EquivWitness` generation.
 
 mod bit_step;
+pub mod delta_bitpar;
 mod encode;
 pub mod evex;
 mod exec;

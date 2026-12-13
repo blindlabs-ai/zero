@@ -269,53 +269,154 @@ pub fn parse_cargo_toml(raw: &str) -> CargoManifest {
             "features" => {
                 out.features.insert(key, parse_toml_string_list(&val));
             }
-            "dependencies" => {
-                let mut spec = CargoDepSpec {
-                    name: key,
-                    package: None,
-                    path: None,
-                    optional: false,
-                };
-                let vt = val.trim();
-                if vt.starts_with('{') && vt.ends_with('}') {
-                    for (pk, pv) in split_inline_table_pairs(&vt[1..vt.len() - 1]) {
-                        match pk {
-                            "package" => spec.package = Some(unquote_toml(pv)),
-                            "path" => spec.path = Some(unquote_toml(pv)),
-                            "optional" => spec.optional = pv == "true",
-                            _ => {}
-                        }
-                    }
-                }
-                out.deps.push(spec);
+            "lints" if key == "workspace" && val.trim() == "true" => {
+                out.lints_workspace = true;
             }
-            _ if section.starts_with("dependencies.") => {
-                let dep_name = section["dependencies.".len()..].to_owned();
-                let entry = if let Some(pos) = out.deps.iter().position(|d| d.name == dep_name) {
-                    &mut out.deps[pos]
-                } else {
-                    out.deps.push(CargoDepSpec {
-                        name: dep_name,
-                        package: None,
-                        path: None,
-                        optional: false,
-                    });
-                    let last = out.deps.len() - 1;
-                    &mut out.deps[last]
-                };
-                match key.as_str() {
-                    "package" => entry.package = Some(unquote_toml(&val)),
-                    "path" => entry.path = Some(unquote_toml(&val)),
-                    "optional" => entry.optional = val.trim() == "true",
-                    _ => {}
+            "workspace.lints.rust" => {
+                let lvl = extract_lint_level(&val);
+                if !lvl.is_empty() {
+                    out.workspace_rust_lints.insert(key, lvl);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some((kind, target_cfg, sub_dep)) = classify_dep_section(&section) {
+                    apply_dep_entry(&mut out, kind, target_cfg, sub_dep.as_deref(), &key, &val);
+                }
+            }
         }
         idx += 1;
     }
     let _ = BTreeMap::<String, String>::new();
     out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepSecKind {
+    Normal,
+    Dev,
+    Build,
+    Workspace,
+}
+
+fn extract_lint_level(raw: &str) -> String {
+    let vt = raw.trim();
+    if vt.starts_with('{') && vt.ends_with('}') {
+        for (pk, pv) in split_inline_table_pairs(&vt[1..vt.len() - 1]) {
+            if unquote_toml(pk) == "level" {
+                return unquote_toml(pv);
+            }
+        }
+        return String::new();
+    }
+    unquote_toml(vt)
+}
+
+fn classify_dep_section(section: &str) -> Option<(DepSecKind, Option<String>, Option<String>)> {
+    let (target_cfg, rest) = if let Some(after) = section.strip_prefix("target.") {
+        let parts = split_dotted_key(after);
+        if parts.len() < 2 {
+            return None;
+        }
+        let cfg = unquote_toml(&parts[0]);
+        let tail = parts[1..].join(".");
+        (Some(cfg), tail)
+    } else {
+        (None, section.to_owned())
+    };
+    let (kind, sub) = if rest == "dependencies" {
+        (DepSecKind::Normal, None)
+    } else if let Some(d) = rest.strip_prefix("dependencies.") {
+        (DepSecKind::Normal, Some(unquote_toml(d)))
+    } else if rest == "dev-dependencies" {
+        (DepSecKind::Dev, None)
+    } else if let Some(d) = rest.strip_prefix("dev-dependencies.") {
+        (DepSecKind::Dev, Some(unquote_toml(d)))
+    } else if rest == "build-dependencies" {
+        (DepSecKind::Build, None)
+    } else if let Some(d) = rest.strip_prefix("build-dependencies.") {
+        (DepSecKind::Build, Some(unquote_toml(d)))
+    } else if target_cfg.is_none() && rest == "workspace.dependencies" {
+        (DepSecKind::Workspace, None)
+    } else if target_cfg.is_none()
+        && let Some(d) = rest.strip_prefix("workspace.dependencies.")
+    {
+        (DepSecKind::Workspace, Some(unquote_toml(d)))
+    } else {
+        return None;
+    };
+    Some((kind, target_cfg, sub))
+}
+
+fn apply_dep_kv(spec: &mut CargoDepSpec, k: &str, v: &str) {
+    match k {
+        "package" => spec.package = Some(unquote_toml(v)),
+        "path" => spec.path = Some(unquote_toml(v)),
+        "optional" => spec.optional = v.trim() == "true",
+        "default-features" | "default_features" => spec.default_features = v.trim() != "false",
+        "features" => spec.features = parse_toml_string_list(v),
+        "workspace" => spec.workspace = v.trim() == "true",
+        _ => {}
+    }
+}
+
+fn apply_dep_inline(spec: &mut CargoDepSpec, val: &str) {
+    let vt = val.trim();
+    if vt.starts_with('{') && vt.ends_with('}') {
+        for (pk, pv) in split_inline_table_pairs(&vt[1..vt.len() - 1]) {
+            let clean_k = unquote_toml(pk);
+            apply_dep_kv(spec, &clean_k, pv);
+        }
+    }
+}
+
+fn apply_dep_entry(
+    out: &mut CargoManifest,
+    kind: DepSecKind,
+    target_cfg: Option<String>,
+    sub_dep: Option<&str>,
+    key: &str,
+    val: &str,
+) {
+    if kind == DepSecKind::Workspace {
+        if let Some(dn) = sub_dep {
+            let entry = out
+                .workspace_deps
+                .entry(dn.to_owned())
+                .or_insert_with(|| CargoDepSpec::new(dn.to_owned()));
+            apply_dep_kv(entry, key, val);
+        } else {
+            let mut spec = CargoDepSpec::new(key.to_owned());
+            apply_dep_inline(&mut spec, val);
+            out.workspace_deps.insert(key.to_owned(), spec);
+        }
+        return;
+    }
+    let list = match kind {
+        DepSecKind::Normal => &mut out.deps,
+        DepSecKind::Dev => &mut out.dev_deps,
+        DepSecKind::Build => &mut out.build_deps,
+        DepSecKind::Workspace => unreachable!(),
+    };
+    if let Some(dn) = sub_dep {
+        let entry = if let Some(pos) = list
+            .iter()
+            .position(|d| d.name == dn && d.target_cfg == target_cfg)
+        {
+            &mut list[pos]
+        } else {
+            let mut spec = CargoDepSpec::new(dn.to_owned());
+            spec.target_cfg = target_cfg;
+            list.push(spec);
+            let last = list.len() - 1;
+            &mut list[last]
+        };
+        apply_dep_kv(entry, key, val);
+    } else {
+        let mut spec = CargoDepSpec::new(key.to_owned());
+        spec.target_cfg = target_cfg;
+        apply_dep_inline(&mut spec, val);
+        list.push(spec);
+    }
 }
 
 /// Parses `[[package]]` records from a `Cargo.lock` file.

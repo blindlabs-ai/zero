@@ -92,12 +92,7 @@ pub(super) fn scan_manifest_extras(raw: &str) -> ManifestExtras {
                 }
             }
             "dev-dependencies" => {
-                let mut sp = CargoDepSpec {
-                    name: k,
-                    package: None,
-                    path: None,
-                    optional: false,
-                };
+                let mut sp = CargoDepSpec::new(k);
                 if v.starts_with('{') && v.ends_with('}') {
                     for pair in v[1..v.len() - 1].split(',') {
                         if let Some((pk, pv)) = pair.split_once('=') {
@@ -105,6 +100,10 @@ pub(super) fn scan_manifest_extras(raw: &str) -> ManifestExtras {
                                 "package" => sp.package = Some(unquote_toml(pv)),
                                 "path" => sp.path = Some(unquote_toml(pv)),
                                 "optional" => sp.optional = pv.trim() == "true",
+                                "default-features" | "default_features" => {
+                                    sp.default_features = pv.trim() != "false";
+                                }
+                                "workspace" => sp.workspace = pv.trim() == "true",
                                 _ => {}
                             }
                         }
@@ -130,6 +129,8 @@ fn apply_profile_kv(p: &mut ProfileSettings, k: &str, v: &str) {
         "codegen-units" => p.codegen_units = unquote_toml(v).parse::<u32>().ok(),
         "overflow-checks" => p.overflow_checks = Some(v == "true"),
         "debug-assertions" => p.debug_assertions = Some(v == "true"),
+        "panic" => p.panic = Some(unquote_toml(v)),
+        "strip" => p.strip = Some(unquote_toml(v)),
         _ => {}
     }
 }

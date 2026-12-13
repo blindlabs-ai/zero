@@ -3,9 +3,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -21,6 +20,7 @@ use super::bridge_emit::{
 };
 use super::depinfo::rewrite_dep_info;
 use super::discover::discover_crate_tree;
+pub(crate) use super::rmeta_stream::run_rustc_streamed;
 use super::splice::{BodySplice, write_shadow_tree};
 use super::tv_cache::TvReceiptCache;
 use super::wrap_compile::{compile_with_spill_rollback, match_discovered_fn, write_manifest};
@@ -33,81 +33,6 @@ pub(crate) struct WrapPipelineHooks<'a> {
     pub(crate) mir_extern_overrides: &'a [(String, PathBuf)],
     pub(crate) before_shadow_link: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
     pub(crate) on_rmeta: Option<&'a (dyn Fn(PathBuf) + Sync)>,
-}
-
-/// Extracts `"artifact":"..."` from a rustc `--json=artifacts` metadata line.
-pub(crate) fn parse_rustc_rmeta_artifact(line: &str) -> Option<PathBuf> {
-    if !line.contains("\"$message_type\":\"artifact\"") || !line.contains("\"emit\":\"metadata\"") {
-        return None;
-    }
-    let key = "\"artifact\":\"";
-    let start = line.find(key)? + key.len();
-    let rest = &line[start..];
-    let mut path = String::with_capacity(rest.len());
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            break;
-        }
-        if c == '\\' {
-            if let Some(esc) = chars.next() {
-                path.push(esc);
-            }
-        } else {
-            path.push(c);
-        }
-    }
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-/// Runs `rustc` streaming JSON stderr lines so `on_rmeta` fires immediately on `.rmeta` emission.
-pub(crate) fn run_rustc_streamed(
-    rustc_bin: &Path,
-    args: &[String],
-    envs: &[(String, String)],
-    on_rmeta: Option<&(dyn Fn(PathBuf) + Sync)>,
-) -> Result<(), String> {
-    let mut cmd = Command::new(rustc_bin);
-    cmd.args(args).envs(envs.iter().cloned());
-    if let Some(cb) = on_rmeta {
-        let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn rustc: {e}"))?;
-        let mut diag = String::new();
-        let mut emitted = false;
-        if let Some(stderr) = child.stderr.take() {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if !emitted
-                    && let Some(p) = parse_rustc_rmeta_artifact(&line)
-                {
-                    emitted = true;
-                    cb(p);
-                } else if !line.contains("\"$message_type\":\"artifact\"") {
-                    if !diag.is_empty() {
-                        diag.push('\n');
-                    }
-                    diag.push_str(&line);
-                }
-            }
-        }
-        let status = child.wait().map_err(|e| format!("wait rustc: {e}"))?;
-        if !status.success() {
-            return Err(format!("rustc exited with {status}:\n{diag}"));
-        }
-        Ok(())
-    } else {
-        let out = cmd.output().map_err(|e| format!("spawn rustc: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "rustc exited with {}:\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(())
-    }
 }
 
 fn has_candidate_kernel_body(tree: &super::discover::CrateTree) -> bool {
@@ -171,158 +96,176 @@ pub(crate) fn wrap_and_compile_with_hooks(
     let shadow_dir = out_dir.join(format!("zero_wrap_{cname}_{crate_hash16}"));
     fs::create_dir_all(&shadow_dir).map_err(|e| format!("mkdir shadow_dir: {e}"))?;
 
-    let (lowered_pairs, stub_name_map) = if !profit::wrap_all_enabled()
-        && let Some(fast) = super::stub_mir::try_isolated_stub_mir(inv, &tree, &shadow_dir)
-    {
-        (fast.0, Some(fast.1))
-    } else {
-        let mir_path = shadow_dir.join(format!("{cname}.mir"));
-        let mut mir_args = build_mir_emit_args(inv, &mir_path);
-        apply_mir_extern_overrides(&mut mir_args, hooks.mir_extern_overrides);
-        let mir_out = Command::new(&inv.rustc_bin)
-            .args(&mir_args)
-            .envs(hooks.extra_envs.iter().cloned())
-            .output()
-            .map_err(|e| format!("spawn rustc --emit=mir: {e}"))?;
-        if !mir_out.status.success() {
-            return Err(format!(
-                "rustc --emit=mir failed: {}",
-                String::from_utf8_lossy(&mir_out.stderr)
-            ));
-        }
-        let mir_text = fs::read_to_string(&mir_path)
-            .map_err(|e| format!("read MIR {}: {e}", mir_path.display()))?;
-        let pairs = parse_mir_crate_text(&mir_text).map_err(|e| format!("MIR parse: {e}"))?;
-        (pairs, None)
-    };
-    let mut rvsdg_fns = Vec::with_capacity(lowered_pairs.len());
-    let mut mir_names = Vec::with_capacity(lowered_pairs.len());
-    for (mn, f) in lowered_pairs {
-        mir_names.push(mn);
-        rvsdg_fns.push(f);
+    let mut compiled_df = BTreeMap::new();
+    let delta_kernels = super::delta_wrap::compile_delta_transport_kernels(
+        &tree,
+        &crate_hash16,
+        &compiled_df,
+    );
+    for k in &delta_kernels {
+        compiled_df.insert(k.df_idx, ());
     }
-    let orig_mod = RvsdgModule {
-        name: cname.to_owned(),
-        functions: rvsdg_fns,
-        entry: 0,
-    };
+    let has_other_candidates = tree.fns.iter().enumerate().any(|(idx, f)| {
+        !compiled_df.contains_key(&idx)
+            && (profit::wrap_all_enabled() || super::stub_mir::is_candidate_loop_fn(&tree, f))
+    });
 
-    let mut seen_df = BTreeMap::new();
-    let mut work_items: Vec<(usize, usize, String)> = Vec::new();
-    let trace = profit::trace_enabled();
-    for (fid, mname) in mir_names.iter().enumerate() {
-        let df_opt = if let Some(ref sm) = stub_name_map {
-            sm.get(mname).copied()
+    let mut kernels = delta_kernels;
+    if has_other_candidates {
+        let (lowered_pairs, stub_name_map) = if !profit::wrap_all_enabled()
+            && let Some(fast) = super::stub_mir::try_isolated_stub_mir(inv, &tree, &shadow_dir)
+        {
+            (fast.0, Some(fast.1))
         } else {
-            match_discovered_fn(&tree, mname, &orig_mod.functions[fid])
-        };
-        let Some(df_idx) = df_opt else {
-            if trace {
-                eprintln!("zero-wrap: skip {mname} (unmatched_fn)");
+            let mir_path = shadow_dir.join(format!("{cname}.mir"));
+            let mut mir_args = build_mir_emit_args(inv, &mir_path);
+            apply_mir_extern_overrides(&mut mir_args, hooks.mir_extern_overrides);
+            let mir_out = Command::new(&inv.rustc_bin)
+                .args(&mir_args)
+                .envs(hooks.extra_envs.iter().cloned())
+                .output()
+                .map_err(|e| format!("spawn rustc --emit=mir: {e}"))?;
+            if !mir_out.status.success() {
+                return Err(format!(
+                    "rustc --emit=mir failed: {}",
+                    String::from_utf8_lossy(&mir_out.stderr)
+                ));
             }
-            continue;
+            let mir_text = fs::read_to_string(&mir_path)
+                .map_err(|e| format!("read MIR {}: {e}", mir_path.display()))?;
+            let pairs =
+                parse_mir_crate_text(&mir_text).map_err(|e| format!("MIR parse: {e}"))?;
+            (pairs, None)
         };
-        if !tree.fns[df_idx].eligible || seen_df.contains_key(&df_idx) {
-            if trace {
-                let why = if !tree.fns[df_idx].eligible {
-                    "ineligible_sig"
-                } else {
-                    "duplicate_df"
-                };
-                eprintln!("zero-wrap: skip {mname} ({why})");
-            }
-            continue;
+        let mut rvsdg_fns = Vec::with_capacity(lowered_pairs.len());
+        let mut mir_names = Vec::with_capacity(lowered_pairs.len());
+        for (mn, f) in lowered_pairs {
+            mir_names.push(mn);
+            rvsdg_fns.push(f);
         }
-        seen_df.insert(df_idx, ());
-        work_items.push((fid, df_idx, mname.clone()));
-    }
+        let orig_mod = RvsdgModule {
+            name: cname.to_owned(),
+            functions: rvsdg_fns,
+            entry: 0,
+        };
 
-    // Parallel compilation & Z3 TV (verified schedule-invariant in agda/ZeroCompileQuotient.agda).
-    let tv_cache = TvReceiptCache::for_out_dir(&out_dir);
-    let max_threads = thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(6)
-        .min(work_items.len().max(1));
-    let next_idx = AtomicUsize::new(0);
-    let mut ordered_results: Vec<(usize, Option<super::wrap_compile::CompiledKernel>)> =
-        if max_threads <= 1 {
-            work_items
-                .iter()
-                .enumerate()
-                .map(|(ord, (fid, df_idx, mname))| {
-                    let res = match compile_with_spill_rollback(
-                        &tree,
-                        &orig_mod,
-                        *fid,
-                        *df_idx,
-                        &tree.fns[*df_idx],
-                        &crate_hash16,
-                        &tv_cache,
-                    ) {
-                        Ok(opt) => opt,
-                        Err(e) => {
-                            if trace {
-                                eprintln!("zero-wrap: skipped {mname}: {e}");
-                            }
-                            None
-                        }
-                    };
-                    (ord, res)
-                })
-                .collect()
-        } else {
-            let tree_ref = &tree;
-            let mod_ref = &orig_mod;
-            let hash_ref = crate_hash16.as_str();
-            let cache_ref = &tv_cache;
-            let work_ref = &work_items;
-            let next_ref = &next_idx;
-            thread::scope(|s| {
-                let handles: Vec<_> = (0..max_threads)
-                    .map(|_| {
-                        s.spawn(move || {
-                            let mut local = Vec::new();
-                            loop {
-                                let ord = next_ref.fetch_add(1, Ordering::Relaxed);
-                                if ord >= work_ref.len() {
-                                    break;
-                                }
-                                let (fid, df_idx, ref mname) = work_ref[ord];
-                                let res = match compile_with_spill_rollback(
-                                    tree_ref,
-                                    mod_ref,
-                                    fid,
-                                    df_idx,
-                                    &tree_ref.fns[df_idx],
-                                    hash_ref,
-                                    cache_ref,
-                                ) {
-                                    Ok(opt) => opt,
-                                    Err(e) => {
-                                        if trace {
-                                            eprintln!("zero-wrap: skipped {mname}: {e}");
-                                        }
-                                        None
-                                    }
-                                };
-                                local.push((ord, res));
-                            }
-                            local
-                        })
-                    })
-                    .collect();
-                let mut merged = Vec::with_capacity(work_items.len());
-                for h in handles {
-                    if let Ok(chunk) = h.join() {
-                        merged.extend(chunk);
-                    }
+        let mut seen_df = compiled_df;
+        let mut work_items: Vec<(usize, usize, String)> = Vec::new();
+        let trace = profit::trace_enabled();
+        for (fid, mname) in mir_names.iter().enumerate() {
+            let df_opt = if let Some(ref sm) = stub_name_map {
+                sm.get(mname).copied()
+            } else {
+                match_discovered_fn(&tree, mname, &orig_mod.functions[fid])
+            };
+            let Some(df_idx) = df_opt else {
+                if trace {
+                    eprintln!("zero-wrap: skip {mname} (unmatched_fn)");
                 }
-                merged
-            })
-        };
-    ordered_results.sort_by_key(|(ord, _)| *ord);
-    let kernels: Vec<_> = ordered_results.into_iter().filter_map(|(_, k)| k).collect();
+                continue;
+            };
+            if !tree.fns[df_idx].eligible || seen_df.contains_key(&df_idx) {
+                if trace {
+                    let why = if !tree.fns[df_idx].eligible {
+                        "ineligible_sig"
+                    } else {
+                        "duplicate_df"
+                    };
+                    eprintln!("zero-wrap: skip {mname} ({why})");
+                }
+                continue;
+            }
+            seen_df.insert(df_idx, ());
+            work_items.push((fid, df_idx, mname.clone()));
+        }
+
+        // Parallel compilation & Z3 TV (verified schedule-invariant in agda/ZeroCompileQuotient.agda).
+        let tv_cache = TvReceiptCache::for_out_dir(&out_dir);
+        let max_threads = thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(6)
+            .min(work_items.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let mut ordered_results: Vec<(usize, Option<super::wrap_compile::CompiledKernel>)> =
+            if max_threads <= 1 {
+                work_items
+                    .iter()
+                    .enumerate()
+                    .map(|(ord, (fid, df_idx, mname))| {
+                        let res = match compile_with_spill_rollback(
+                            &tree,
+                            &orig_mod,
+                            *fid,
+                            *df_idx,
+                            &tree.fns[*df_idx],
+                            &crate_hash16,
+                            &tv_cache,
+                        ) {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                if trace {
+                                    eprintln!("zero-wrap: skipped {mname}: {e}");
+                                }
+                                None
+                            }
+                        };
+                        (ord, res)
+                    })
+                    .collect()
+            } else {
+                let tree_ref = &tree;
+                let mod_ref = &orig_mod;
+                let hash_ref = crate_hash16.as_str();
+                let cache_ref = &tv_cache;
+                let work_ref = &work_items;
+                let next_ref = &next_idx;
+                thread::scope(|s| {
+                    let handles: Vec<_> = (0..max_threads)
+                        .map(|_| {
+                            s.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let ord = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if ord >= work_ref.len() {
+                                        break;
+                                    }
+                                    let (fid, df_idx, ref mname) = work_ref[ord];
+                                    let res = match compile_with_spill_rollback(
+                                        tree_ref,
+                                        mod_ref,
+                                        fid,
+                                        df_idx,
+                                        &tree_ref.fns[df_idx],
+                                        hash_ref,
+                                        cache_ref,
+                                    ) {
+                                        Ok(opt) => opt,
+                                        Err(e) => {
+                                            if trace {
+                                                eprintln!("zero-wrap: skipped {mname}: {e}");
+                                            }
+                                            None
+                                        }
+                                    };
+                                    local.push((ord, res));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    let mut merged = Vec::with_capacity(work_items.len());
+                    for h in handles {
+                        if let Ok(chunk) = h.join() {
+                            merged.extend(chunk);
+                        }
+                    }
+                    merged
+                })
+            };
+        ordered_results.sort_by_key(|(ord, _)| *ord);
+        kernels.extend(ordered_results.into_iter().filter_map(|(_, k)| k));
+    }
 
     if kernels.is_empty() {
         return Ok(None);

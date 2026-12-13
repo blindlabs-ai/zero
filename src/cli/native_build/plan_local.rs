@@ -1,12 +1,11 @@
 //! Lockless local path DAG fallback, feature closure, and workspace metadata helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audit::dep_graph::{
-    CargoManifest, DepCrateNode, DepOrigin, kahn_topo_sort, parse_cargo_toml,
-    resolve_package_version,
+    DepCrateNode, DepOrigin, kahn_topo_sort, parse_cargo_toml, resolve_package_version,
 };
 
 use super::plan_targets::scan_manifest_extras;
@@ -193,33 +192,4 @@ pub(super) fn crate_dir_from_node(node: &DepCrateNode) -> Result<PathBuf, String
         return Ok(p.to_path_buf());
     }
     Ok(sd.clone())
-}
-
-pub(super) fn collect_features(
-    m: &CargoManifest,
-    seeds: &[String],
-    include_default: bool,
-) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
-    let mut q = seeds.to_vec();
-    if include_default && m.features.contains_key("default") {
-        q.push("default".to_owned());
-    }
-    let mut vis = BTreeSet::new();
-    let mut dep_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    while let Some(f) = q.pop() {
-        if f.is_empty() || !vis.insert(f.clone()) {
-            continue;
-        }
-        if let Some(items) = m.features.get(&f) {
-            for item in items {
-                if let Some((lhs, rhs)) = item.split_once('/') {
-                    let dep = lhs.trim_end_matches('?').replace('-', "_");
-                    dep_feats.entry(dep).or_default().push(rhs.to_owned());
-                } else if !item.starts_with("dep:") && m.features.contains_key(item) {
-                    q.push(item.clone());
-                }
-            }
-        }
-    }
-    (vis.into_iter().collect(), dep_feats)
 }

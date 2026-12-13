@@ -11,6 +11,7 @@ pub mod batch_lift;
 pub mod chordal_ra;
 mod cold_spill;
 pub mod commutator;
+pub mod delta_transport;
 pub mod effect_relax;
 pub mod fixpoint;
 pub mod frontier;

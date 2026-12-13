@@ -1,6 +1,7 @@
 //! Lowers parsed `MirFn` CFGs into `zero_ir::Function` RVSDG regions (`Gamma`/`Theta`/mem).
 
 mod adt;
+mod as_chunks_zero;
 mod bit_bytes;
 mod builtins;
 mod char_closed;
@@ -219,7 +220,9 @@ pub(super) fn lower_mir_function<'a>(
         pending_region_inputs: BTreeMap::new(),
     };
     let stop_bbs = BTreeSet::new();
-    lower_cfg_segment(&mut ctx, mir_fn, root, 0, &stop_bbs, None, &mut state)?;
+    if !as_chunks_zero::try_lower_as_chunks_zero_scan(&mut ctx, mir_fn, root, &mut state) {
+        lower_cfg_segment(&mut ctx, mir_fn, root, 0, &stop_bbs, None, &mut state)?;
+    }
 
     let mut root_results = Vec::new();
     if !mir_fn.blocks.is_empty() && !func.return_tys.is_empty() {

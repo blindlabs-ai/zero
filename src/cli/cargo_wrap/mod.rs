@@ -1,4 +1,4 @@
-//! Drop-in `RUSTC_WRAPPER` and `zero cargo` wrapper driver.
+//! Drop-in zero-`build.rs` `RUSTC_WRAPPER` + `zero cargo` engine.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ pub mod bridge_emit;
 pub mod bridge_epilogue;
 pub mod bridge_spec_ret;
 pub mod bridge_tokens;
+pub mod delta_wrap;
 pub mod depinfo;
 pub mod discover;
 pub mod discover_scan;
@@ -18,6 +19,7 @@ pub mod impl_scan;
 pub mod lex;
 pub mod profit;
 pub mod receiver;
+mod rmeta_stream;
 pub mod splice;
 pub mod struct_receiver;
 mod stub_mir;

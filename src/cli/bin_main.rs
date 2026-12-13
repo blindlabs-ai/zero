@@ -78,9 +78,9 @@ enum CliAction {
 }
 
 const USAGE: &str = "Usage:\n  \
- zero [build] [--dev|--release] [--portable] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
- zero run [--dev|--release] [--portable] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
- zero test [--dev|--release] [--portable] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [-- <test_args...>]\n  \
+ zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
+ zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
+ zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
  zero verify <file.rs> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero mir <file.rs>\n  \

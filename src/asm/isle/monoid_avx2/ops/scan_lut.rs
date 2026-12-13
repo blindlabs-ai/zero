@@ -309,7 +309,12 @@ fn emit_range_probe(
     }
 }
 
-fn finish_xmm_probe(sc: &mut EarlyScanScaffold, blks: (usize, usize, usize), init_iv: i64) {
+fn finish_xmm_probe(
+    sc: &mut EarlyScanScaffold,
+    blks: (usize, usize, usize),
+    init_iv: i64,
+    vec_step: i64,
+) {
     let (short_chk, xmm_blk, found_xmm) = blks;
     if init_iv == 0 {
         sc.ctx.cbr_i(short_chk, C::Ult, sc.r_lim, 16, sc.tail_hdr);
@@ -343,7 +348,7 @@ fn finish_xmm_probe(sc: &mut EarlyScanScaffold, blks: (usize, usize, usize), ini
     sc.ctx.jmp(found_xmm, sc.hit_exit);
 
     let pre_len = sc.ctx.blocks[sc.pre_blk].instrs.len();
-    sc.emit_scan_cfg_edges(init_iv, &[]);
+    sc.emit_scan_cfg_edges_with_step(init_iv, &[], vec_step);
     for ins in &mut sc.ctx.blocks[sc.pre_blk].instrs[pre_len..] {
         if let LoweredOp::CmpBranch { target_block, .. } = &mut ins.op
             && *target_block == sc.tail_hdr
@@ -379,7 +384,7 @@ fn lower_early_exit_byte_pred_scan(
         plan.signed_cmp,
     )?;
 
-    let (mut sc, xmm_blks) = if let Some(target_node) = plan.target_node {
+    let (mut sc, xmm_blks, vec_step) = if let Some(target_node) = plan.target_node {
         let exit_on_eq = match ef.direct_cmp {
             Some(cn) => match func.nodes.get(cn)?.op {
                 Op::Cmp(C::Eq, _, _) => false,
@@ -406,6 +411,14 @@ fn lower_early_exit_byte_pred_scan(
             0xFF,
             E::U64,
         );
+        let need_iv_early = early_exit_needs_iv(func, &plan.loc, plan.iv_slot, plan.tb_i, ef);
+        let is_zero_bool_scan = !need_iv_early
+            && !exit_on_eq
+            && plan.init_iv == 0
+            && matches!(
+                func.nodes.get(target_node).map(|n| &n.op),
+                Some(Op::ConstInt(0))
+            );
         let r_lim = pre.r_lim;
         let mut sc =
             pre.release_and_alloc(func, &plan.loc, map, &[r_lim, r_needle], plan.init_iv)?;
@@ -415,19 +428,99 @@ fn lower_early_exit_byte_pred_scan(
             sc.ctx.alloc_vec()?,
         );
         let vec_entry = sc.insert_vec_entry_block(func.root_region, plan.theta_body);
+        let vec64_extra = if is_zero_bool_scan {
+            let vc1 = sc.ctx.alloc_vec()?;
+            let probe32_chk = sc.vec_post;
+            let probe32_blk = probe32_chk + 1;
+            for _ in 0..2 {
+                sc.ctx.new_block(func.root_region, false, false);
+            }
+            for f in [
+                &mut sc.vec_post,
+                &mut sc.tail_hdr,
+                &mut sc.tail_blk,
+                &mut sc.tail_step,
+                &mut sc.clean_exit,
+                &mut sc.found_vec,
+                &mut sc.hit_exit,
+            ] {
+                *f += 2;
+            }
+            for (idx, reg, a16, hdr) in [
+                (probe32_chk, func.root_region, false, false),
+                (probe32_blk, func.root_region, false, false),
+                (sc.vec_post, func.root_region, false, false),
+                (sc.tail_hdr, func.root_region, false, false),
+                (sc.tail_blk, plan.theta_body, true, true),
+                (sc.clean_exit, func.root_region, false, false),
+                (sc.found_vec, func.root_region, false, false),
+                (sc.hit_exit, func.root_region, false, false),
+            ] {
+                let blk = &mut sc.ctx.blocks[idx];
+                debug_assert!(blk.instrs.is_empty());
+                blk.region = reg;
+                blk.align16 = a16;
+                blk.is_loop_header = hdr;
+            }
+            Some((vc1, probe32_chk, probe32_blk))
+        } else {
+            None
+        };
         let xmm_blks = insert_xmm_probe_blocks(&mut sc, func.root_region, plan.theta_body);
         let vec_blk = sc.vec_blk;
-        emit_target_probe(
-            &mut sc,
-            vec_entry,
-            vec_blk,
-            buf,
-            ety,
-            r_needle,
-            [vn, vc, vcmp],
-            exit_on_eq,
-            32,
-        );
+        if let Some((vc1, probe32_chk, probe32_blk)) = vec64_extra {
+            sc.ctx
+                .bcast(vec_entry, S::VecU8x32, vn, Reg(r_needle), E::U8, 32);
+            sc.ctx.cbr_i(vec_entry, C::Ult, sc.r_lim, 64, probe32_chk);
+            sc.ctx
+                .alu_i(vec_entry, S::Scalar64, A::Sub, [sc.r_vend, sc.r_lim], 64, E::U64);
+            sc.ctx.emit_steps(
+                vec_blk,
+                &[
+                    Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32),
+                    Load(S::VecU8x32, vc1, buf, Some(sc.r_i), 32, ety, 32),
+                ],
+            );
+            sc.ctx
+                .alu_r(vec_blk, S::VecU8x32, A::Or, [vc, vc, vc1], E::U8);
+            sc.ctx
+                .cmp(vec_blk, S::VecU8x32, C::Eq, vcmp, vc, Reg(vn), E::U8, true);
+            sc.ctx.vpmovmskb(vec_blk, sc.r_mask, vcmp);
+            invert_scan_mask(&mut sc.ctx, vec_blk, sc.r_mask, 32);
+            sc.ctx.alu_r(
+                probe32_chk,
+                S::Scalar64,
+                A::Sub,
+                [sc.r_vend, sc.r_lim, sc.r_i],
+                E::U64,
+            );
+            sc.ctx
+                .cbr_i(probe32_chk, C::Ult, sc.r_vend, 32, sc.vec_post);
+            sc.ctx.emit_steps(
+                probe32_blk,
+                &[Load(S::VecU8x32, vc, buf, Some(sc.r_i), 0, ety, 32)],
+            );
+            sc.ctx
+                .cmp(probe32_blk, S::VecU8x32, C::Eq, vcmp, vc, Reg(vn), E::U8, true);
+            sc.ctx.vpmovmskb(probe32_blk, sc.r_mask, vcmp);
+            invert_scan_mask(&mut sc.ctx, probe32_blk, sc.r_mask, 32);
+            sc.ctx
+                .cbr_i(probe32_blk, C::Ne, sc.r_mask, 0, sc.found_vec);
+            sc.ctx
+                .alu_i(probe32_blk, S::Scalar64, A::Add, [sc.r_i, sc.r_i], 32, E::U64);
+        } else {
+            emit_target_probe(
+                &mut sc,
+                vec_entry,
+                vec_blk,
+                buf,
+                ety,
+                r_needle,
+                [vn, vc, vcmp],
+                exit_on_eq,
+                32,
+            );
+        }
         emit_target_probe(
             &mut sc,
             xmm_blks.1,
@@ -461,7 +554,7 @@ fn lower_early_exit_byte_pred_scan(
             sc.hit_exit,
         );
         sc.ctx.free_gpr(r_needle);
-        (sc, xmm_blks)
+        (sc, xmm_blks, if vec64_extra.is_some() { 64 } else { 32 })
     } else {
         let pred = extract_byte_class_pred_for_scan(func, plan.theta_body, ef, plan.tb_i)?;
         let r_lim = pre.r_lim;
@@ -679,10 +772,10 @@ fn lower_early_exit_byte_pred_scan(
                 hit_on_nonzero,
             )?,
         };
-        (sc, xmm_blks)
+        (sc, xmm_blks, 32)
     };
 
-    finish_xmm_probe(&mut sc, xmm_blks, plan.init_iv);
+    finish_xmm_probe(&mut sc, xmm_blks, plan.init_iv, vec_step);
 
     let need_iv = early_exit_needs_iv(func, &plan.loc, plan.iv_slot, plan.tb_i, ef);
     if !need_iv {
