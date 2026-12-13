@@ -828,14 +828,20 @@ pub(in crate::asm::isle) fn lower_sgemm_2col_panel(
         _ => None,
     };
     let mut next_j_tail = b_exit;
-    if n_rem.is_none_or(|rem| (rem % 8) != 0) {
-        next_j_tail = core.emit_tail_j_panel(1, next_j_tail)?;
-    }
-    if n_rem.is_none_or(|rem| (rem % 16) >= 8) {
-        next_j_tail = core.emit_tail_j_panel(8, next_j_tail)?;
-    }
-    if nr >= 32 && n_rem.is_none_or(|rem| rem >= 16) {
-        next_j_tail = core.emit_tail_j_panel(16, next_j_tail)?;
+    if spec.b_transposed {
+        if n_rem.is_none_or(|rem| rem != 0) {
+            next_j_tail = core.emit_tail_j_panel(1, next_j_tail)?;
+        }
+    } else {
+        if n_rem.is_none_or(|rem| (rem % 8) != 0) {
+            next_j_tail = core.emit_tail_j_panel(1, next_j_tail)?;
+        }
+        if n_rem.is_none_or(|rem| (rem % 16) >= 8) {
+            next_j_tail = core.emit_tail_j_panel(8, next_j_tail)?;
+        }
+        if nr >= 32 && n_rem.is_none_or(|rem| rem >= 16) {
+            next_j_tail = core.emit_tail_j_panel(16, next_j_tail)?;
+        }
     }
 
     let b_j_chk = core.new_block(root_id, false, false);

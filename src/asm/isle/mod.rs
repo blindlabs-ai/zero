@@ -38,6 +38,7 @@ use crate::ir::{ArchProfile, DangerSignal, Function, RegMap, SafetyWitness};
 
 pub use crate::ir::util::sequentialize_parallel_moves;
 pub use basis::{VEC_BASIS_RULES, VecBasisKind, VecBasisRule, rule_basis_bytes};
+pub use sgemm_detect::{build_sgemm_f32_const_ir, build_sgemm_f32_nt_const_ir};
 pub use closed_loop::{
     DEFAULT_LOOP_SELECTOR_ORDER, VerifiedCompiledPath, check_ct_taint_non_interference,
     collect_packed_simd_candidates, count_uop_window_crossings, encode_and_verify_path,
@@ -65,7 +66,6 @@ pub use vec_0d::{
 
 use closed_loop::try_select_packed_simd_for_cpu;
 use lower_regions::lower_general_rvsdg_with_stack_scratch;
-pub(crate) use sgemm_detect::build_sgemm_f32_const_ir;
 
 fn check_reg_map(map: &RegMap) -> Result<(), DangerSignal> {
     if map.hot_spills > 0 || map.spills != map.stack_slots.len() {

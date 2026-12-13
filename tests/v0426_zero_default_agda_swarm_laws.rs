@@ -342,8 +342,12 @@ fn law2_zero_agda_sync_and_live_130_vector_adversarial_fuzzer() {
         ok_out.status.success(),
         "agda-sync --check failed:\n{ok_stdout}\n{ok_stderr}"
     );
+    let exp_sync = format!(
+        "AGDA_SYNC mode=check modules={} targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99",
+        AGDA_4_SHA256_LOCKS.len()
+    );
     assert!(
-        ok_stdout.contains("AGDA_SYNC mode=check modules=6 targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99"),
+        ok_stdout.contains(&exp_sync),
         "unexpected agda-sync summary: {ok_stdout}"
     );
     assert_eq!(count_agdai(&root), 0, "repo must contain zero .agdai files");
