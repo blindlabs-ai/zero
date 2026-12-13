@@ -1,16 +1,15 @@
 //! VEX integer vector stepping helpers for `LocalState`.
 
 use crate::ir::Function;
-use crate::tv::smt2::{
-    SmtBuilder, TvError, bv_i64, bv_u64, bvadd, bvand, bveq, bvmul, bvnot, bvor, bvslt, bvsub,
-    bvxor, concat, extract, sign_extend, smt_ite, zero_extend,
-};
-use crate::tv::x86_decode::mem::{concat_le_lanes, extract_w, zext_to_64};
+use crate::tv::smt2::{SmtBuilder, TvError, concat, extract, zero_extend};
+use crate::tv::x86_decode::X86Op;
+use crate::tv::x86_decode::mem::{extract_w, zext_to_64};
 use crate::tv::x86_decode::vex::{
-    encode_vex_extend, encode_vex_perm2i128, encode_vex_pmovmskb, encode_vex_pshufb,
-    encode_vex_shift_imm, encode_vex_unpack,
+    encode_vex_extend, encode_vex_imm_blend, encode_vex_pack, encode_vex_perm2i128,
+    encode_vex_pmovmskb, encode_vex_psadbw, encode_vex_pshufb, encode_vex_pshufd,
+    encode_vex_shift_imm, encode_vex_sign_blend, encode_vex_unpack, encode_vex_var_shift,
+    encode_vex_vec_abs, encode_vex_vec_alu, encode_vex_vpermq,
 };
-use crate::tv::x86_decode::{VecAluKind, X86Op};
 
 use super::step_mem::{LocalState, LocalVal, read_scalar_rm, write_scalar_rm};
 use super::step_vex::{read_vec_rm, write_vec_rm};
@@ -115,52 +114,130 @@ pub(super) fn step_vex_int(
             let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
                 return Ok(true);
             };
-            let lb = u16::from(lane_bits);
-            let lanes = (usize::from(bytes) * 8) / usize::from(lb);
-            let mut out = Vec::with_capacity(lanes);
-            for k in 0..lanes {
-                let (lo, hi) = (k as u16 * lb, (k as u16 + 1) * lb - 1);
-                let (a, c) = (
-                    extract(hi, lo, &st.ymms[usize::from(lhs)]),
-                    extract(hi, lo, &rbv),
-                );
-                let res = match kind {
-                    VecAluKind::Add => bvadd(&a, &c),
-                    VecAluKind::Sub => bvsub(&a, &c),
-                    VecAluKind::MulLow => bvmul(&a, &c),
-                    VecAluKind::MulAddWd => {
-                        let a0 = sign_extend(16, &extract(15, 0, &a));
-                        let c0 = sign_extend(16, &extract(15, 0, &c));
-                        let a1 = sign_extend(16, &extract(31, 16, &a));
-                        let c1 = sign_extend(16, &extract(31, 16, &c));
-                        bvadd(&bvmul(&a0, &c0), &bvmul(&a1, &c1))
-                    }
-                    VecAluKind::And => bvand(&a, &c),
-                    VecAluKind::AndNot => bvand(&bvnot(&a), &c),
-                    VecAluKind::Or => bvor(&a, &c),
-                    VecAluKind::Xor => bvxor(&a, &c),
-                    VecAluKind::CmpEq => smt_ite(&bveq(&a, &c), &bv_i64(-1, lb), &bv_u64(0, lb)),
-                    VecAluKind::CmpGtSigned => {
-                        smt_ite(&bvslt(&c, &a), &bv_i64(-1, lb), &bv_u64(0, lb))
-                    }
-                    _ => {
-                        return Err(TvError::UnsupportedIr(format!(
-                            "VEX alu {kind:?} unsupported"
-                        )));
-                    }
-                };
-                out.push(res);
-            }
-            let joined = concat_le_lanes(&out);
-            st.ymms[usize::from(dst)] = b.define_bv(
-                tag,
-                256,
-                &if l == 0 {
-                    zero_extend(128, &joined)
-                } else {
-                    joined
-                },
-            );
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_vec_alu(b, kind, &lhs_bv, &rbv, lane_bits, l, tag);
+        }
+        X86Op::VexVecAbs {
+            dst,
+            rm,
+            lane_bits,
+            l,
+        } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(sbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            st.ymms[usize::from(dst)] = encode_vex_vec_abs(b, &sbv, lane_bits, l, tag);
+        }
+        X86Op::VexVecPack {
+            dst,
+            lhs,
+            rm,
+            src_ty,
+            dst_ty,
+            saturating,
+            l,
+        } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_pack(b, &lhs_bv, &rbv, src_ty, dst_ty, saturating, l, tag);
+        }
+        X86Op::VexPshufd { dst, rm, imm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(sbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            st.ymms[usize::from(dst)] = encode_vex_pshufd(b, &sbv, imm, l, tag);
+        }
+        X86Op::VexVpermq { dst, rm, imm } => {
+            let Some(sbv) = read_vec_rm(b, st, ir, text, code_len, rm, 32, tag)? else {
+                return Ok(true);
+            };
+            st.ymms[usize::from(dst)] = encode_vex_vpermq(b, &sbv, imm, tag);
+        }
+        X86Op::VexPsadbw { dst, lhs, rm, l } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] = encode_vex_psadbw(b, &lhs_bv, &rbv, l, tag);
+        }
+        X86Op::VexVpblendvb {
+            dst,
+            lhs,
+            rm,
+            mask_reg,
+            l,
+        }
+        | X86Op::VexVblendvps {
+            dst,
+            lhs,
+            rm,
+            mask_reg,
+            l,
+        } => {
+            let lane_bits = if matches!(op, X86Op::VexVpblendvb { .. }) {
+                8
+            } else {
+                32
+            };
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            let mask_bv = st.ymms[usize::from(mask_reg)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_sign_blend(b, &lhs_bv, &rbv, &mask_bv, lane_bits, l, tag);
+        }
+        X86Op::VexVpblendd {
+            dst,
+            lhs,
+            rm,
+            imm,
+            l,
+        }
+        | X86Op::VexVpblendw {
+            dst,
+            lhs,
+            rm,
+            imm,
+            l,
+        } => {
+            let lane_bits = if matches!(op, X86Op::VexVpblendd { .. }) {
+                32
+            } else {
+                16
+            };
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_imm_blend(b, &lhs_bv, &rbv, imm, lane_bits, l, tag);
+        }
+        X86Op::VexVarShift {
+            op,
+            dst,
+            lhs,
+            rm,
+            lane_bits,
+            l,
+        } => {
+            let bytes = if l != 0 { 32 } else { 16 };
+            let Some(rbv) = read_vec_rm(b, st, ir, text, code_len, rm, bytes, tag)? else {
+                return Ok(true);
+            };
+            let lhs_bv = st.ymms[usize::from(lhs)].clone();
+            st.ymms[usize::from(dst)] =
+                encode_vex_var_shift(b, op, &lhs_bv, &rbv, lane_bits, l, tag);
         }
         X86Op::VexVecShiftImm {
             op,
