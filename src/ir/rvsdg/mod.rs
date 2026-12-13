@@ -985,6 +985,7 @@ impl Function {
 
 pub mod effect_slice;
 mod eval;
+mod eval_pred;
 pub mod host_oracle;
 
 pub use effect_slice::{

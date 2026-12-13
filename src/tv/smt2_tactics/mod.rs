@@ -37,4 +37,5 @@ pub(crate) struct SmtNormalizer {
     nowrap_strides: HashMap<(String, u16), u128>,
     unsigned_upper_bounds: Vec<(String, u16, u128, String)>,
     uses_fp: bool,
+    simd_bv_tactic: bool,
 }

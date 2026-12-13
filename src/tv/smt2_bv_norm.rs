@@ -26,9 +26,13 @@ pub(crate) struct BvLaneNorm {
     ub_u8: HashMap<String, u16>,
     ub_u128: HashMap<String, u128>,
     vec_ub_u8: HashMap<String, Vec<(u16, u16)>>,
+    simd_bv_tactic: bool,
 }
 
 impl BvLaneNorm {
+    pub(crate) fn mark_simd_bv_tactic(&mut self) {
+        self.simd_bv_tactic = true;
+    }
     pub(crate) fn lookup_bv_and(&self, sym: &str) -> Option<(&str, &str)> {
         self.bv_ands.get(sym).map(|(a, b)| (a.as_str(), b.as_str()))
     }
@@ -407,8 +411,13 @@ impl BvLaneNorm {
                 if part_ubs.iter().any(|&(w, ub)| w == 8 && ub < 255) {
                     self.vec_ub_u8.insert(name.to_owned(), part_ubs);
                 }
-                if parts.iter().all(|(_, s)| s.len() <= 32_768)
-                    && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= 131_072
+                let (max_part_len, max_total_len) = if self.simd_bv_tactic {
+                    (4_096usize, 16_384usize)
+                } else {
+                    (32_768usize, 131_072usize)
+                };
+                if parts.iter().all(|(_, s)| s.len() <= max_part_len)
+                    && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= max_total_len
                 {
                     self.bv_parts.insert(name.to_owned(), parts);
                 }

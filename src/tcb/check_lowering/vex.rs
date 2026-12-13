@@ -918,124 +918,15 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             Ok(())
         }
         MachineOp::SimdShuffle { dst, lhs, rhs, .. } => {
-            if v.map == 3 && v.pp == 1 && v.w == 0 && v.opc == 0x0E {
-                return super::vex_mem::check_vpblendw_insn(*dst, *lhs, *rhs, v, slice);
-            }
-            let vd = check_vec_reg_op(*dst, "SimdShuffle dst")?;
-            let is_vpshufb = v.map == 2
-                && v.pp == 1
-                && v.w == 0
-                && v.opc == 0x00
-                && v.reg == vd
-                && lhs.class == RegClass::Vec
-                && rhs.class == RegClass::Vec
-                && v.vvvv == lhs.index
-                && v.rm == rhs.index;
-            let ok = v.md == 3
-                && (is_vpshufb
-                    || (v.map == 3 && v.pp == 1 && v.w == 1 && v.opc == 0x00 && v.vvvv == 0)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0x70 && v.vvvv == 0)
-                    || (v.map == 1
-                        && v.pp == 1
-                        && v.l == 0
-                        && v.w == 0
-                        && v.opc == 0x15
-                        && v.reg == vd)
-                    || (v.map == 3
-                        && v.pp == 1
-                        && v.l == 1
-                        && v.w == 0
-                        && v.opc == 0x19
-                        && v.vvvv == 0)
-                    || (v.map == 3 && v.pp == 1 && v.w == 0 && matches!(v.opc, 0x02 | 0x39))
-                    || (v.map == 3 && v.pp == 1 && v.w == 0 && v.opc == 0x38 && v.reg == vd)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0x73 && v.reg3 == 3));
-            if !ok {
-                return Err(format!(
-                    "disallowed SimdShuffle (map={}, pp={}, w={}, opc={:#04x})",
-                    v.map, v.pp, v.w, v.opc
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_simd_shuffle_vex(*dst, *lhs, *rhs, v, slice)
         }
         MachineOp::SimdPack { dst, lhs, rhs, .. } => {
-            let is_monoid_pack = v.md == 3
-                && v.map == 1
-                && v.pp == 1
-                && v.w == 0
-                && matches!(v.opc, 0x60 | 0x61 | 0x68 | 0x69 | 0x6C | 0xF6)
-                && dst.class == RegClass::Vec
-                && lhs.class == RegClass::Vec
-                && rhs.class == RegClass::Vec
-                && v.reg == dst.index
-                && v.vvvv == lhs.index
-                && v.rm == rhs.index;
-            let ok = is_monoid_pack
-                || (v.md == 3
-                    && ((v.map == 1
-                        && v.pp == 1
-                        && v.w == 0
-                        && matches!(v.opc, 0x63 | 0x67 | 0x70))
-                        || (v.map == 1
-                            && v.pp == 1
-                            && v.opc == 0x6E
-                            && v.vvvv == 0
-                            && v.rm == 11)
-                        || (v.map == 2
-                            && v.pp == 1
-                            && v.w == 0
-                            && matches!(v.opc, 0x2B | 0x37 | 0x59))
-                        || (v.map == 2
-                            && v.pp == 1
-                            && v.w == 0
-                            && v.vvvv == 0
-                            && matches!(v.opc, 0x33 | 0x35))
-                        || (v.map == 3 && v.pp == 1 && matches!(v.opc, 0x00 | 0x02 | 0x4C))))
-                || (v.md != 3
-                    && v.vvvv == 0
-                    && ((v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xD6)
-                        || (v.map == 1 && v.pp == 2 && v.w == 0 && v.opc == 0x7F)));
-            if !ok {
-                return Err(format!(
-                    "disallowed SimdPack (map={}, pp={}, opc={:#04x}, md={})",
-                    v.map, v.pp, v.opc, v.md
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_simd_pack_vex(*dst, *lhs, *rhs, v)
         }
         MachineOp::BarrettMulShift { dst, .. } => {
-            let _ = check_vec_reg_op(*dst, "VEX BarrettMulShift dst")?;
-            let ok = is_imm_broadcast_helper(v)
-                || (v.md == 3
-                    && v.map == 1
-                    && v.pp == 1
-                    && v.w == 0
-                    && (v.opc == 0xF4 || (v.opc == 0x73 && v.reg3 == 2)));
-            if !ok {
-                return Err(format!(
-                    "disallowed VEX BarrettMulShift (map={}, pp={}, opc={:#04x})",
-                    v.map, v.pp, v.opc
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_barrett_mul_shift_vex(*dst, v)
         }
-        MachineOp::MersenneFold { dst, .. } => {
-            let _ = check_vec_reg_op(*dst, "VEX MersenneFold dst")?;
-            let ok = is_imm_broadcast_helper(v)
-                || (v.md == 3
-                    && ((v.map == 1
-                        && v.pp == 1
-                        && v.w == 0
-                        && (matches!(v.opc, 0xD4 | 0xDB) || (v.opc == 0x73 && v.reg3 == 2)))
-                        || (v.map == 2 && v.pp == 1 && v.w == 0 && v.opc == 0x29)));
-            if !ok {
-                return Err(format!(
-                    "disallowed VEX MersenneFold (map={}, pp={}, opc={:#04x})",
-                    v.map, v.pp, v.opc
-                ));
-            }
-            Ok(())
-        }
+        MachineOp::MersenneFold { dst, .. } => super::vex_alu::check_mersenne_fold_vex(*dst, v),
         _ => Err("VEX/EVEX prefix disallowed on non-SIMD MachineOp".to_owned()),
     }
 }

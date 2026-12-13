@@ -95,6 +95,7 @@ impl SmtBuilder {
     /// Opts this query into the SIMD-oriented `QF_BV` Z3 tactic (`:flat false` + `:mul2concat true`).
     pub fn enable_simd_bv_tactic(&mut self) {
         self.simd_bv_tactic = true;
+        self.tactics.mark_simd_bv_tactic();
     }
 
     /// Allocates a unique symbol name with the given prefix.

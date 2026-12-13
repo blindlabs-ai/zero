@@ -20,6 +20,11 @@ impl SmtNormalizer {
         self.uses_fp = true;
     }
 
+    pub(crate) fn mark_simd_bv_tactic(&mut self) {
+        self.simd_bv_tactic = true;
+        self.lanes.mark_simd_bv_tactic();
+    }
+
     pub(crate) fn register_bv_const(&mut self, name: &str, bits: u16) {
         self.widths.insert(name.to_owned(), bits);
     }

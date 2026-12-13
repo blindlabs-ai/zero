@@ -419,7 +419,17 @@ impl SmtNormalizer {
             let sum_ub: u32 = inner[1..].iter().fold(0u32, |acc, t| {
                 acc.saturating_add(u32::from(self.lanes.expr_ub_u8(t, &iw)))
             });
-            if sum_ub <= 255 {
+            let allow_dist = if self.simd_bv_tactic {
+                let is_bvadd = |n: &SExpr<'_>| matches!(n, SExpr::List(xs) if xs.len() >= 3 && xs[0].is_atom("bvadd"));
+                inner.len() == 3
+                    && (self.lanes.expr_ub_u8(&inner[1], &iw) > 4
+                        || self.lanes.expr_ub_u8(&inner[2], &iw) > 4
+                        || is_bvadd(&inner[1])
+                        || is_bvadd(&inner[2]))
+            } else {
+                true
+            };
+            if sum_ub <= 255 && allow_dist {
                 let mut iter = inner[1..]
                     .iter()
                     .map(|t| self.simplify_extend(false, extra, t.clone()));
