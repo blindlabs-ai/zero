@@ -141,7 +141,20 @@ pub(super) fn skip_braced_block(lines: &[&str], start_idx: usize) -> usize {
     i
 }
 
-fn ensure_local_slot(locals: &mut Vec<MirLocalDecl>, idx: usize, ty_s: &str) {
+fn raw_ty_has_f128(ty_s: &str) -> bool {
+    ty_s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "f128")
+}
+
+fn ensure_local_slot(
+    locals: &mut Vec<MirLocalDecl>,
+    idx: usize,
+    ty_s: &str,
+) -> Result<(), FrontendError> {
+    let t = ty_s.trim();
+    if raw_ty_has_f128(t) {
+        return Err(FrontendError::new("unsupported f128: fail-closed"));
+    }
     while locals.len() <= idx {
         locals.push(MirLocalDecl {
             ty: super::MirTy::Opaque,
@@ -149,9 +162,9 @@ fn ensure_local_slot(locals: &mut Vec<MirLocalDecl>, idx: usize, ty_s: &str) {
             debug_name: None,
         });
     }
-    let t = ty_s.trim();
     locals[idx].ty = parse_mir_ty(t);
     locals[idx].raw_ty = t.to_owned();
+    Ok(())
 }
 
 pub(super) fn parse_one_mir_fn_with_consts(
@@ -171,6 +184,9 @@ pub(super) fn parse_one_mir_fn_with_consts(
         .strip_prefix("->")
         .map(|s| s.trim().trim_end_matches('{').trim())
         .unwrap_or("()");
+    if raw_ty_has_f128(ret_s) {
+        return Err(FrontendError::new("unsupported f128: fail-closed"));
+    }
     let mut locals = vec![MirLocalDecl {
         ty: parse_mir_ty(ret_s),
         raw_ty: ret_s.trim().to_owned(),
@@ -184,7 +200,7 @@ pub(super) fn parse_one_mir_fn_with_consts(
     {
         if let Some((lhs, ty_s)) = arg.split_once(':') {
             let idx = parse_local_id(lhs.trim()).unwrap_or(locals.len());
-            ensure_local_slot(&mut locals, idx, ty_s);
+            ensure_local_slot(&mut locals, idx, ty_s)?;
             arg_count = arg_count.max(idx);
         }
     }
@@ -220,7 +236,7 @@ pub(super) fn parse_one_mir_fn_with_consts(
                 if let Some((ls, ts)) = r.trim_end_matches(';').split_once(':')
                     && let Some(id) = parse_local_id(ls.trim())
                 {
-                    ensure_local_slot(&mut locals, id, ts);
+                    ensure_local_slot(&mut locals, id, ts)?;
                 }
             } else if line.starts_with("bb") && line.ends_with('{') {
                 let head = line
@@ -656,7 +672,7 @@ fn parse_rvalue(
             let to = match t_s {
                 "char" => Some(ElemTy::U32),
                 _ => ElemTy::from_rust_name(t_s)
-                    .filter(|e| *e == ElemTy::F32 || (e.is_int() && *e != ElemTy::Bool)),
+                    .filter(|e| e.is_float() || (e.is_int() && *e != ElemTy::Bool)),
             };
             if let Some(to) = to {
                 return Ok(MirRvalue::Transmute(op, to));
@@ -665,9 +681,11 @@ fn parse_rvalue(
         }
         let rhs_t = rhs.trim();
         let is_int_to_float = rhs_t.ends_with("(IntToFloat)");
+        let is_float_to_float = rhs_t.ends_with("(FloatToFloat)");
         let ty_tok = rhs_t
             .strip_suffix("(IntToInt)")
             .or_else(|| rhs_t.strip_suffix("(IntToFloat)"))
+            .or_else(|| rhs_t.strip_suffix("(FloatToFloat)"))
             .or_else(|| {
                 permissive
                     .then(|| rhs_t.strip_suffix("(PointerExposeProvenance)"))
@@ -680,8 +698,8 @@ fn parse_rvalue(
                 Some(ElemTy::U32)
             } else {
                 ElemTy::from_rust_name(t).filter(|e| {
-                    if is_int_to_float {
-                        *e == ElemTy::F32
+                    if is_int_to_float || is_float_to_float {
+                        e.is_float()
                     } else {
                         e.is_int()
                     }

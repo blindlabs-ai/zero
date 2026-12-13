@@ -20,6 +20,11 @@ impl SmtNormalizer {
         self.uses_fp = true;
     }
 
+    pub(crate) fn mark_simd_bv_tactic(&mut self) {
+        self.simd_bv_tactic = true;
+        self.lanes.mark_simd_bv_tactic();
+    }
+
     pub(crate) fn register_bv_const(&mut self, name: &str, bits: u16) {
         self.widths.insert(name.to_owned(), bits);
     }
@@ -71,14 +76,21 @@ impl SmtNormalizer {
     }
 
     pub(crate) fn commit_array(&mut self, name: String, canonical: String) {
-        if let Some(SExpr::List(items)) = parse_single_sexpr(&canonical)
-            && items.len() == 4
-            && items[0].is_atom("store")
-        {
-            let base = format_sexpr(&items[1]);
-            let idx = format_sexpr(&items[2]);
-            let val = format_sexpr(&items[3]);
-            self.arr_stores.insert(name.clone(), (base, idx, val));
+        if let Some(SExpr::List(items)) = parse_single_sexpr(&canonical) {
+            if items.len() == 4 && items[0].is_atom("store") {
+                let base = format_sexpr(&items[1]);
+                let idx = format_sexpr(&items[2]);
+                let val = format_sexpr(&items[3]);
+                self.arr_stores.insert(name.clone(), (base, idx, val));
+            } else if items.len() == 2
+                && let SExpr::List(as_items) = &items[0]
+                && as_items.len() == 3
+                && as_items[0].is_atom("as")
+                && as_items[1].is_atom("const")
+            {
+                self.arr_consts
+                    .insert(name.clone(), format_sexpr(&items[1]));
+            }
         }
         self.arr_cse.insert(canonical, name);
     }
@@ -595,7 +607,7 @@ pub(crate) fn parse_extract_parts(op: &str, hi_s: &str, lo_s: &str) -> Option<(u
     (hi >= lo).then_some((hi, lo))
 }
 
-pub(super) fn parse_extract_op(parts: &[SExpr<'_>]) -> Option<(u16, u16)> {
+pub(crate) fn parse_extract_op(parts: &[SExpr<'_>]) -> Option<(u16, u16)> {
     match parts {
         [p0, p1, p2, p3] if p0.is_atom("_") => {
             parse_extract_parts(p1.as_atom()?, p2.as_atom()?, p3.as_atom()?)
@@ -632,8 +644,12 @@ pub(super) fn infer_expr_width(node: &SExpr<'_>, widths: &HashMap<String, u16>) 
                     "concat" if items.len() == 3 => Some(
                         infer_expr_width(&items[1], widths)? + infer_expr_width(&items[2], widths)?,
                     ),
-                    "bvadd" | "bvsub" | "bvmul" | "bvudiv" | "bvsdiv" | "bvurem" | "bvsrem"
-                    | "bvshl" | "bvlshr" | "bvashr" | "bvand" | "bvor" | "bvxor"
+                    "bvadd" | "bvmul" | "bvand" | "bvor" | "bvxor" if items.len() >= 3 => items
+                        [1..]
+                        .iter()
+                        .find_map(|arg| infer_expr_width(arg, widths)),
+                    "bvsub" | "bvudiv" | "bvsdiv" | "bvurem" | "bvsrem" | "bvshl" | "bvlshr"
+                    | "bvashr"
                         if items.len() == 3 =>
                     {
                         infer_expr_width(&items[1], widths)

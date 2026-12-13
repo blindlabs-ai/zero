@@ -169,7 +169,9 @@ fn try_lower_nonzero_or_chunks(
         {
             if let MirVal::Scalar(pnode, ty) = *payload {
                 if ty != ElemTy::Ptr && ty != ElemTy::MemToken {
-                    let def = if ty.is_float() {
+                    let def = if ty == ElemTy::F64 {
+                        ctx.op(region, ty, Op::ConstF64(0))
+                    } else if ty == ElemTy::F32 {
                         ctx.op(region, ty, Op::ConstF32(0))
                     } else {
                         ctx.ci(region, ty, 0)
@@ -347,7 +349,7 @@ fn is_arithmetic_builtin(method: &str) -> bool {
 fn lower_scalar_builtin(
     f: &mut Function,
     r: RegionId,
-    callee: &str,
+    _callee: &str,
     m: &str,
     ty: ElemTy,
     ev: &[NodeId],
@@ -396,28 +398,25 @@ fn lower_scalar_builtin(
         "leading_zeros" if !ev.is_empty() => f.op(r, ElemTy::U32, Op::Lzcnt(ev[0])),
         "sqrt"
             if !ev.is_empty()
-                && ty == ElemTy::F32
-                && !callee.contains("f64")
-                && f.nodes[ev[0]].ty == ElemTy::F32 =>
+                && ty.is_float()
+                && f.nodes[ev[0]].ty == ty =>
         {
-            f.op(r, ElemTy::F32, Op::FSqrt(ev[0]))
+            f.op(r, ty, Op::FSqrt(ev[0]))
         }
         "mul_add"
             if ev.len() >= 3
-                && ty == ElemTy::F32
-                && !callee.contains("f64")
-                && ev[..3].iter().all(|&n| f.nodes[n].ty == ElemTy::F32) =>
+                && ty.is_float()
+                && ev[..3].iter().all(|&n| f.nodes[n].ty == ty) =>
         {
-            f.op(r, ElemTy::F32, Op::Fma(ev[0], ev[1], ev[2]))
+            f.op(r, ty, Op::Fma(ev[0], ev[1], ev[2]))
         }
         "powi"
             if ev.len() >= 2
-                && ty == ElemTy::F32
-                && !callee.contains("f64")
-                && f.nodes[ev[0]].ty == ElemTy::F32
+                && ty.is_float()
+                && f.nodes[ev[0]].ty == ty
                 && matches!(f.nodes[ev[1]].op, Op::ConstInt(2)) =>
         {
-            f.op(r, ElemTy::F32, Op::Mul(ev[0], ev[0]))
+            f.op(r, ty, Op::Mul(ev[0], ev[0]))
         }
         _ => return None,
     };
@@ -674,7 +673,7 @@ fn try_lower_ref_scalar_op(
     let (MirVal::Scalar(b, tb) | MirVal::BorrowedScalar(b, tb)) = rhs else {
         return Ok(false);
     };
-    if ta != tb || (ta.is_float() && (ta != ElemTy::F32 || !(3..=11).contains(&op_tag))) {
+    if ta != tb || (ta.is_float() && !(3..=11).contains(&op_tag)) {
         return Ok(false);
     }
     let u = ta.is_unsigned();

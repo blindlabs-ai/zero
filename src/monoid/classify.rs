@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{BufAccess, CmpKind, ElemTy, Function, NodeId, Op, RegionId};
+use crate::ir::{BufAccess, CmpKind, ElemTy, Function, NodeId, ObligationKind, Op, RegionId};
 
 use super::const_eval::{
     const_eval_i64, const_i64, is_cold_fail_branch, is_post_exit_cold_gamma, is_safe_gamma,
@@ -124,6 +124,17 @@ pub fn scan_theta_body(
     body: RegionId,
     theta_inputs: &[NodeId],
 ) -> Option<BodyInventory> {
+    scan_theta_body_with_opts(func, body, theta_inputs, false)
+}
+
+/// Scans `body` with optional nested pure `U16` FP-decode `Gamma` + statically-safe
+/// `ShiftBounds` assertion support for `TwoBufReduce` FP classification.
+pub fn scan_theta_body_with_opts(
+    func: &Function,
+    body: RegionId,
+    theta_inputs: &[NodeId],
+    allow_u16_fp_decode: bool,
+) -> Option<BodyInventory> {
     let breg = &func.regions[body];
     if breg.arguments.len() != theta_inputs.len() || breg.results.len() != theta_inputs.len() + 1 {
         return None;
@@ -134,7 +145,15 @@ pub fn scan_theta_body(
     let mut inner_gammas = Vec::new();
 
     for &nid in &breg.nodes {
-        if !collect_safe_mem_node(func, nid, &mut loads, &mut stores, &mut inner_gammas, 0) {
+        if !collect_safe_mem_node(
+            func,
+            nid,
+            &mut loads,
+            &mut stores,
+            &mut inner_gammas,
+            0,
+            allow_u16_fp_decode,
+        ) {
             return None;
         }
     }
@@ -187,26 +206,43 @@ fn collect_safe_mem_node(
     stores: &mut Vec<(u8, NodeId, NodeId)>,
     inner_gammas: &mut Vec<NodeId>,
     depth: u8,
+    allow_u16_fp_decode: bool,
 ) -> bool {
+    let max_gamma_depth = if allow_u16_fp_decode { 4 } else { 1 };
     match &func.nodes[nid].op {
         Op::HostEffect { .. }
         | Op::Theta { .. }
         | Op::Alloc { .. }
         | Op::Free { .. }
         | Op::CheckGen { .. }
-        | Op::SafetyAssert { .. }
         | Op::Div(..)
         | Op::Rem(..) => return false,
+        Op::SafetyAssert { cond, kind, .. } => {
+            let static_ok = const_eval_i64(func, *cond) == Some(1);
+            let fp_shift_ok =
+                allow_u16_fp_decode && matches!(kind, ObligationKind::ShiftBounds { .. });
+            if !static_ok && !fp_shift_ok {
+                return false;
+            }
+        }
         Op::Load { buf, idx, .. } => loads.push((*buf, *idx)),
         Op::Store { buf, idx, val, .. } => stores.push((*buf, *idx, *val)),
         Op::Gamma { branches, .. } => {
-            if depth >= 1 || branches.len() != 2 {
+            if depth >= max_gamma_depth || branches.len() != 2 {
                 return false;
             }
             inner_gammas.push(nid);
             for &br in branches {
                 for &bn in &func.regions[br].nodes {
-                    if !collect_safe_mem_node(func, bn, loads, stores, inner_gammas, depth + 1) {
+                    if !collect_safe_mem_node(
+                        func,
+                        bn,
+                        loads,
+                        stores,
+                        inner_gammas,
+                        depth + 1,
+                        allow_u16_fp_decode,
+                    ) {
                         return false;
                     }
                 }

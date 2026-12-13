@@ -9,7 +9,9 @@ use std::path::Path;
 use crate::cli::bench_h2h::H2hFormat;
 use crate::cli::h2h_soma::resolve_replay_dir;
 use crate::cli::h2h_zipf::execute_zipf_h2h_bench_with_mode;
-use crate::cli::scorecard::dudect::{LEAN_6_SHA256_LOCKS, run_check_tcb_full_chain};
+use crate::cli::scorecard::dudect::{
+    AGDA_4_SHA256_LOCKS, LEAN_6_SHA256_LOCKS, run_check_tcb_full_chain,
+};
 use crate::cli::scorecard::funnel::compute_corpus_funnel;
 use crate::cli::scorecard::tri_regime::{
     evaluate_tri_regime_holdout, format_soma_exec_slice, format_tri_regime_slice,
@@ -346,6 +348,8 @@ pub fn evaluate_zero_scorecard_gates(sc: &mut ZeroScorecard) {
         && tcb.vex_opcode_checked
         && tcb.all_6_lean_locks_ok
         && tcb.lean_locks_verified == LEAN_6_SHA256_LOCKS.len()
+        && tcb.all_4_agda_locks_ok
+        && tcb.agda_locks_verified == AGDA_4_SHA256_LOCKS.len()
         && tcb.online_elf_bisim_checked >= 5
         && tcb.online_elf_bisim_unsat == tcb.online_elf_bisim_checked
         && tcb.dudect_constant_time_pass
@@ -354,7 +358,7 @@ pub fn evaluate_zero_scorecard_gates(sc: &mut ZeroScorecard) {
         failure_reasons.push("full_chain_tcb_or_dudect_failed".to_owned());
     }
 
-    let is_external_corpus = sc.soma_exec.source_dir.contains("soma-audit");
+    let is_external_corpus = sc.soma_exec.source_dir.contains("soma");
     sc.soma_exec.pass = if is_external_corpus {
         sc.soma_exec.native_exec_loops >= 25
             && sc.soma_exec.real_monoid_hits >= 5

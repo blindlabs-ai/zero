@@ -387,6 +387,7 @@ fn infer_operand_mir_ty(op: &MirOperand, mir_fn: &MirFn) -> MirTy {
     match op {
         MirOperand::ConstInt(_, e) => MirTy::Scalar(*e),
         MirOperand::ConstF32(_) => MirTy::Scalar(ElemTy::F32),
+        MirOperand::ConstF64(_) => MirTy::Scalar(ElemTy::F64),
         MirOperand::ConstUnit => MirTy::Unit,
         MirOperand::ConstNone => MirTy::OptionTy(Box::new(MirTy::Opaque)),
         MirOperand::ConstRange(_, _, ty) => MirTy::Range(*ty),

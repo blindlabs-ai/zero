@@ -884,7 +884,9 @@ fn emit_checked_slice_access(
         return (in_bounds, None);
     }
 
-    let z0 = if elem.is_float() {
+    let z0 = if elem == ElemTy::F64 {
+        ctx.op(br0, elem, Op::ConstF64(0))
+    } else if elem == ElemTy::F32 {
         ctx.op(br0, elem, Op::ConstF32(0))
     } else {
         ctx.ci(br0, elem, 0)

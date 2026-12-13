@@ -13,8 +13,8 @@ pub mod winsor;
 
 pub use cli::{ScorecardCliAction, run_scorecard_cli_action, try_parse_scorecard_cli};
 pub use dudect::{
-    LEAN_6_SHA256_LOCKS, format_full_chain_tcb, run_check_tcb_full_chain,
-    verify_host_call_trampoline_gate, verify_workspace_lean_digests,
+    AGDA_4_SHA256_LOCKS, LEAN_6_SHA256_LOCKS, format_full_chain_tcb, run_check_tcb_full_chain,
+    verify_host_call_trampoline_gate, verify_workspace_agda_digests, verify_workspace_lean_digests,
 };
 pub use funnel::{compute_corpus_funnel, format_corpus_funnel};
 pub use runner::{

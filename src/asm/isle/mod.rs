@@ -1,6 +1,7 @@
 //! Declarative mini-ISLE typed instruction selector for `zero-asm`.
 
 mod basis;
+mod basis_gen;
 mod batch_0d1d;
 mod batch_0d1d_cfg;
 mod batch_0d1d_cyclic;
@@ -122,6 +123,52 @@ pub fn select_scalar_without_stack_scratch(
     select_scalar_inner_with_scratch(func, safety, reg_map, profile, false)
 }
 
+fn try_select_structured(
+    func: &Function,
+    safety: Option<&SafetyWitness>,
+    target_cpu: crate::asm::target::TargetCpu,
+    profile: ArchProfile,
+    allow_evex: bool,
+) -> Option<LoweredFunction> {
+    let base_map = packed_base_reg_map(func, profile).ok()?;
+    if !base_map.stack_slots.is_empty() {
+        return None;
+    }
+    if allow_evex
+        && target_cpu.spec().evex_512
+        && let Some(evex) =
+            sgemm_avx512::try_select_sgemm_avx512(func, safety, &base_map, target_cpu)
+    {
+        return Some(evex);
+    }
+    try_select_packed_simd_for_cpu(func, safety, &base_map, profile, target_cpu)
+}
+
+/// Returns `true` when structured vector/GEMM/monoid lowering accepts `func`
+/// without entering the scalar fallback path.
+#[must_use]
+pub fn selects_structured_vec_or_gemm(
+    func: &Function,
+    safety: Option<&SafetyWitness>,
+    profile: ArchProfile,
+) -> bool {
+    let target_cpu = match profile {
+        ArchProfile::X86_64Avx512 => crate::asm::target::TargetCpu::XeonSkylake,
+        _ => crate::asm::target::TargetCpu::Zen2,
+    };
+    let allow_evex = matches!(profile, ArchProfile::X86_64Avx512);
+    if try_select_structured(func, safety, target_cpu, profile, allow_evex).is_some() {
+        return true;
+    }
+    safety.is_none()
+        && crate::opt::fixpoint::analyze_function(func)
+            .ok()
+            .is_some_and(|fix| {
+                try_select_structured(func, Some(&fix.witness), target_cpu, profile, allow_evex)
+                    .is_some()
+            })
+}
+
 fn select_function_inner(
     func: &Function,
     safety: Option<&SafetyWitness>,
@@ -135,21 +182,10 @@ fn select_function_inner(
         check_reg_map(map)?;
     }
     if reg_map.is_none_or(|m| m.stack_slots.is_empty())
-        && let Ok(base_map) = packed_base_reg_map(func, profile)
-        && base_map.stack_slots.is_empty()
+        && let Some(structured) =
+            try_select_structured(func, safety, target_cpu, profile, allow_evex)
     {
-        if allow_evex
-            && target_cpu.spec().evex_512
-            && let Some(evex) =
-                sgemm_avx512::try_select_sgemm_avx512(func, safety, &base_map, target_cpu)
-        {
-            return Ok(evex);
-        }
-        if let Some(packed) =
-            try_select_packed_simd_for_cpu(func, safety, &base_map, profile, target_cpu)
-        {
-            return Ok(packed);
-        }
+        return Ok(structured);
     }
     select_scalar_inner(func, safety, reg_map, profile)
 }

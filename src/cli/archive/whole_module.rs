@@ -587,6 +587,65 @@ pub(crate) struct PreparedFn {
     pub(crate) alive_ok: bool,
 }
 
+fn selects_structured_after_gamma_collapse(func: &Function) -> bool {
+    if crate::asm::isle::selects_structured_vec_or_gemm(func, None, ArchProfile::X86_64Avx2) {
+        return true;
+    }
+    if !func.nodes.iter().any(|n| matches!(n.op, Op::Gamma { .. })) {
+        return false;
+    }
+    let mut scratch = func.clone();
+    collapse_pure_gammas_and_hoist_bounds(&mut scratch);
+    if crate::asm::isle::selects_structured_vec_or_gemm(&scratch, None, ArchProfile::X86_64Avx2) {
+        return true;
+    }
+    if let Ok(fix) = crate::opt::fixpoint::analyze_function(&scratch)
+        && let Ok(opt) =
+            crate::opt::aegraph::optimize_function_with_map_prevalidated(&scratch, &fix)
+    {
+        return crate::asm::isle::selects_structured_vec_or_gemm(
+            &opt.func,
+            None,
+            ArchProfile::X86_64Avx2,
+        );
+    }
+    false
+}
+
+/// Runs scalar spill-collapse and optional theta-boundary splitting ONLY when structured
+/// vector/GEMM/monoid selection declines, enforcing `[T_preRA, T_vec_sel] == 0`.
+fn run_scalar_fallback_collapse(
+    func: &mut Function,
+    protected: Option<(&[bool], &[bool])>,
+    allow_theta_split: bool,
+) {
+    if selects_structured_after_gamma_collapse(func) {
+        return;
+    }
+    match protected {
+        Some((pn, pr)) => chordal_ra::apply_pre_ra_collapse(func, Some(pn), Some(pr)),
+        None => chordal_ra::apply_pre_ra_collapse(func, None, None),
+    }
+    if allow_theta_split && chordal_ra::allocate_registers(func, ArchProfile::X86_64Avx2).is_err() {
+        let mut split_fn = func.clone();
+        let _ =
+            chordal_ra::split_theta_boundary_live_ranges(&mut split_fn, ArchProfile::X86_64Avx2);
+        let theta_ids: Vec<usize> = split_fn
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::Theta { .. }))
+            .map(|n| n.id)
+            .collect();
+        for tid in theta_ids {
+            let _ = chordal_ra::pack_theta_u32_invariants(&mut split_fn, tid, None);
+        }
+        chordal_ra::apply_pre_ra_collapse(&mut split_fn, None, None);
+        if chordal_ra::allocate_registers(&split_fn, ArchProfile::X86_64Avx2).is_ok() {
+            *func = split_fn;
+        }
+    }
+}
+
 /// SSOT pre-RA stage shared by `--whole-module` and `zero cargo`: inline, protected
 /// collapse, SoA/ADT, aegraph elaboration and RA retry (`+0` TCB).
 pub(crate) fn prepare_whole_module_fn(
@@ -612,10 +671,8 @@ pub(crate) fn prepare_whole_module_fn(
     })?;
     if !witness.trace.steps.is_empty() {
         let (pn, pr) = collect_inline_protected(&work_mod.functions[fid], &witness.trace);
-        chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], Some(&pn), Some(&pr));
+        run_scalar_fallback_collapse(&mut work_mod.functions[fid], Some((&pn, &pr)), false);
         verify_inline_tcb_boundary(orig_mod, &work_mod, fid, &witness.trace)?;
-    } else {
-        chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], None, None);
     }
     let mut cur_fn = work_mod.functions[fid].clone();
     if function_has_host_effects(&cur_fn) {
@@ -651,25 +708,7 @@ pub(crate) fn prepare_whole_module_fn(
             cur_fn = elab.func;
         }
     }
-    chordal_ra::apply_pre_ra_collapse(&mut cur_fn, None, None);
-    if chordal_ra::allocate_registers(&cur_fn, ArchProfile::X86_64Avx2).is_err() {
-        let mut split_fn = cur_fn.clone();
-        let _ =
-            chordal_ra::split_theta_boundary_live_ranges(&mut split_fn, ArchProfile::X86_64Avx2);
-        let theta_ids: Vec<usize> = split_fn
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.op, Op::Theta { .. }))
-            .map(|n| n.id)
-            .collect();
-        for tid in theta_ids {
-            let _ = chordal_ra::pack_theta_u32_invariants(&mut split_fn, tid, None);
-        }
-        chordal_ra::apply_pre_ra_collapse(&mut split_fn, None, None);
-        if chordal_ra::allocate_registers(&split_fn, ArchProfile::X86_64Avx2).is_ok() {
-            cur_fn = split_fn;
-        }
-    }
+    run_scalar_fallback_collapse(&mut cur_fn, None, true);
     Ok(Some(PreparedFn {
         func: cur_fn,
         witness,

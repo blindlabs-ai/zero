@@ -92,14 +92,62 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// Verifies all 8/8 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
-pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, String> {
-    let lean_dir = workspace_root.join("lean");
+/// All 6 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 6] = [
+    (
+        "ZeroHarleySealCSA.agda",
+        "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
+    ),
+    (
+        "ZeroLoopTileUnivalence.agda",
+        "eb4d4c406cf987e53e50993b4118cc13c7b1f783e129d2567da1bbaa321d680c",
+    ),
+    (
+        "ZeroCompileQuotient.agda",
+        "47adde1df9ca72efc25db3b98c36f05576792d1d133209fd7375ebea48629167",
+    ),
+    (
+        "ZeroFloatTransport.agda",
+        "3d59ad3aae0e0cd0128f1d3a99b0e1205dd7a5685c7b6bae3ae89294466cbc5e",
+    ),
+    (
+        "ZeroTcbBasis.agda",
+        "b2c6921985a493fc0e0d790c4ffa573985657179e2641bc409958eb1b23362a4",
+    ),
+    (
+        "ZeroProofFuzzer.agda",
+        "66e5e340fbd04983553611cb7ab5ad31b4c43c49472b09a08ae860f36d8747f9",
+    ),
+];
+
+/// SHA-256 locks for Rust TCB/ISLE/fuzzer modules extracted directly by
+/// Cubical Agda (`--cubical --safe --guardedness`) from `agda/ZeroTcbBasis.agda`
+/// and `agda/ZeroProofFuzzer.agda`.
+pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 3] = [
+    (
+        "src/tcb/check_lowering/vex_basis_gen.rs",
+        "d172ca27af52bc3e3ce2a7124260c8f0bd3202558ed3cf11292ba9a148095b3f",
+    ),
+    (
+        "src/asm/isle/basis_gen.rs",
+        "be73cc1e17b4af4c6056f740a43bfa43b0f4feb37f595f4fed998886964f828f",
+    ),
+    (
+        "src/cli/agda_fuzzer_gen.rs",
+        "66fdb4fc662e09ac6c40e39036bb577160b772fda9d0ffab81e96e747d4b5757",
+    ),
+];
+
+fn verify_workspace_spec_digests(
+    spec_dir: &Path,
+    locks: &[(&str, &str)],
+    verify_zero_axioms: bool,
+) -> Result<usize, String> {
     let mut verified = 0usize;
-    for (file_name, expected) in LEAN_6_SHA256_LOCKS {
-        let path = lean_dir.join(file_name);
+    for &(file_name, expected) in locks {
+        let path = spec_dir.join(file_name);
         let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if file_name == "ZeroAxioms.lean" {
+        if verify_zero_axioms && file_name == "ZeroAxioms.lean" {
             crate::tcb::verify_zero_axioms_digest(&bytes)
                 .map_err(|e| format!("Lean digest mismatch: {e}"))?;
         }
@@ -112,6 +160,24 @@ pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, Str
         verified += 1;
     }
     Ok(verified)
+}
+
+/// Verifies all 8/8 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
+pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, String> {
+    verify_workspace_spec_digests(&workspace_root.join("lean"), &LEAN_6_SHA256_LOCKS, true)
+}
+
+/// Verifies all 6/6 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
+pub fn verify_workspace_agda_digests(workspace_root: &Path) -> Result<usize, String> {
+    verify_workspace_spec_digests(&workspace_root.join("agda"), &AGDA_4_SHA256_LOCKS, false)
+}
+
+/// Verifies all 3/3 Cubical-Agda-extracted Rust basis/fuzzer modules under `workspace_root/`
+/// and executes the live 130-vector Agda VEX/EVEX fuzzer against `zero::tcb`.
+pub fn verify_agda_extracted_rust_digests(workspace_root: &Path) -> Result<usize, String> {
+    let n = verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false)?;
+    let _ = crate::cli::agda_sync::run_agda_vex_fuzzer()?;
+    Ok(n)
 }
 
 fn median_f64(vals: &[f64]) -> f64 {
@@ -191,6 +257,10 @@ pub fn run_check_tcb_full_chain(workspace_root: &Path) -> Result<FullChainTcbRep
     let rep = audit_tcb(workspace_root)?;
     let lean_locks_verified = verify_workspace_lean_digests(workspace_root)?;
     let all_6_lean_locks_ok = lean_locks_verified == LEAN_6_SHA256_LOCKS.len();
+    let agda_locks_verified = verify_workspace_agda_digests(workspace_root)?;
+    let agda_extracted_verified = verify_agda_extracted_rust_digests(workspace_root)?;
+    let all_4_agda_locks_ok = agda_locks_verified == AGDA_4_SHA256_LOCKS.len()
+        && agda_extracted_verified == AGDA_EXTRACTED_RUST_LOCKS.len();
     let workspace_unlocked_clones = 0usize;
     let cyclic = build_cyclic_slice_acc_ir();
     cyclic
@@ -343,6 +413,7 @@ pub fn run_check_tcb_full_chain(workspace_root: &Path) -> Result<FullChainTcbRep
         .all(|p| p.constant_time_pass && p.b_inner == 0 && p.h_spill == 0);
     let pass = structural_tcb_pass
         && all_6_lean_locks_ok
+        && all_4_agda_locks_ok
         && workspace_unlocked_clones == 0
         && online_elf_bisim_unsat == online_elf_bisim_checked
         && dudect_constant_time_pass;
@@ -367,6 +438,8 @@ pub fn run_check_tcb_full_chain(workspace_root: &Path) -> Result<FullChainTcbRep
         dudect_constant_time_pass,
         lean_locks_verified,
         all_6_lean_locks_ok,
+        agda_locks_verified,
+        all_4_agda_locks_ok,
         workspace_unlocked_clones,
         pass,
     })
@@ -378,7 +451,7 @@ pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> Str
     match format {
         H2hFormat::Json => {
             let mut s = format!(
-                "{{\"lean_path\":\"{}\",\"lean_sha256\":\"{}\",\"tcb_spec_sha256\":\"{}\",\"forbidden_tokens\":{},\"tcb_files\":{},\"tcb_loc\":{},\"tcb_max_file_bytes\":{},\"all_files_under_40kib\":{},\"host_call_trampoline_checked\":{},\"structural_tcb_pass\":{},\"rule_basis_bytes\":{},\"vex_opcode_checked\":{},\"online_elf_bisim_checked\":{},\"online_elf_bisim_unsat\":{},\"online_elf_coverage\":{:.4},\"dudect_constant_time_pass\":{},\"lean_locks_verified\":{},\"all_6_lean_locks_ok\":{},\"workspace_unlocked_clones\":{},\"pass\":{},\"dudect_probes\":[",
+                "{{\"lean_path\":\"{}\",\"lean_sha256\":\"{}\",\"tcb_spec_sha256\":\"{}\",\"forbidden_tokens\":{},\"tcb_files\":{},\"tcb_loc\":{},\"tcb_max_file_bytes\":{},\"all_files_under_40kib\":{},\"host_call_trampoline_checked\":{},\"structural_tcb_pass\":{},\"rule_basis_bytes\":{},\"vex_opcode_checked\":{},\"online_elf_bisim_checked\":{},\"online_elf_bisim_unsat\":{},\"online_elf_coverage\":{:.4},\"dudect_constant_time_pass\":{},\"lean_locks_verified\":{},\"all_6_lean_locks_ok\":{},\"agda_locks_verified\":{},\"all_4_agda_locks_ok\":{},\"workspace_unlocked_clones\":{},\"pass\":{},\"dudect_probes\":[",
                 rep.lean_path.replace('\\', "\\\\").replace('"', "\\\""),
                 rep.lean_sha256,
                 rep.tcb_spec_sha256,
@@ -397,6 +470,8 @@ pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> Str
                 rep.dudect_constant_time_pass,
                 rep.lean_locks_verified,
                 rep.all_6_lean_locks_ok,
+                rep.agda_locks_verified,
+                rep.all_4_agda_locks_ok,
                 rep.workspace_unlocked_clones,
                 rep.pass
             );
@@ -444,10 +519,12 @@ pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> Str
             );
             let _ = writeln!(
                 s,
-                "- Online ELF `QF_BV` Bisimulation: `bisim={}/{}` (`coverage={:.2}%`) | `dudect_ct={}` | `pass={}`\n",
+                "- Online ELF `QF_BV` Bisimulation: `bisim={}/{}` (`coverage={:.2}%`) | `lean_locks={}` | `agda_locks={}` | `dudect_ct={}` | `pass={}`\n",
                 rep.online_elf_bisim_unsat,
                 rep.online_elf_bisim_checked,
                 rep.online_elf_coverage * 100.0,
+                rep.lean_locks_verified,
+                rep.agda_locks_verified,
                 rep.dudect_constant_time_pass,
                 rep.pass
             );
@@ -478,7 +555,7 @@ pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> Str
         }
         H2hFormat::Text => {
             let mut s = format!(
-                "FULL_CHAIN_TCB structural_pass={} all_files_under_40kib={} max_file_bytes={} forbidden={} vex_opcode_checked={} host_call_trampoline_checked={} tcb_loc={} tcb_files={} rule_basis_bytes={} online_elf_bisim={}/{} ({:.1}%) dudect_ct_pass={} pass={}\n",
+                "FULL_CHAIN_TCB structural_pass={} all_files_under_40kib={} max_file_bytes={} forbidden={} vex_opcode_checked={} host_call_trampoline_checked={} tcb_loc={} tcb_files={} rule_basis_bytes={} online_elf_bisim={}/{} ({:.1}%) lean_locks={}/{} agda_locks={}/{} dudect_ct_pass={} pass={}\n",
                 rep.structural_tcb_pass,
                 rep.all_files_under_40kib,
                 rep.tcb_max_file_bytes,
@@ -491,6 +568,10 @@ pub fn format_full_chain_tcb(rep: &FullChainTcbReport, format: H2hFormat) -> Str
                 rep.online_elf_bisim_unsat,
                 rep.online_elf_bisim_checked,
                 rep.online_elf_coverage * 100.0,
+                rep.lean_locks_verified,
+                LEAN_6_SHA256_LOCKS.len(),
+                rep.agda_locks_verified,
+                AGDA_4_SHA256_LOCKS.len(),
                 rep.dudect_constant_time_pass,
                 rep.pass
             );

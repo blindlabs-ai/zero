@@ -289,7 +289,9 @@ pub(super) fn default_val_for_ty(
 }
 
 fn push_zero_node(func: &mut Function, region: RegionId, ty: ElemTy) -> NodeId {
-    if ty.is_float() {
+    if ty == ElemTy::F64 {
+        func.op(region, ty, Op::ConstF64(0))
+    } else if ty == ElemTy::F32 {
         func.op(region, ty, Op::ConstF32(0))
     } else {
         func.ci(region, ty, 0)

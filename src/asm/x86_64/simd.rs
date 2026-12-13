@@ -39,7 +39,7 @@ impl X86Builder {
         sn: Option<NodeId>,
     ) {
         if imm == 0 {
-            let eff_l = if class == SelectedClass::Scalar32 {
+            let eff_l = if matches!(class, SelectedClass::Scalar32 | SelectedClass::Scalar64) {
                 0
             } else {
                 l
@@ -47,9 +47,10 @@ impl X86Builder {
             self.v66(eff_l, 0xEF, dst, dst, dst, &wop, sn);
             return;
         }
-        if class == SelectedClass::Scalar32 {
+        if matches!(class, SelectedClass::Scalar32 | SelectedClass::Scalar64) {
             self.emit_mov_imm64(R11, imm, wop.clone(), sn);
-            self.emit_vex_rrr(1, 1, 0, 0, 0x6E, dst, 0, R11, wop, sn);
+            let w = u8::from(class == SelectedClass::Scalar64);
+            self.emit_vex_rrr(1, 1, 0, w, 0x6E, dst, 0, R11, wop, sn);
             return;
         }
         let hwop_opt = match &wop {
@@ -110,14 +111,21 @@ impl X86Builder {
             }
         }
         self.emit_mov_imm64(R11, imm, wop.clone(), sn);
-        let w = u8::from(matches!(class, SelectedClass::VecI64x4));
+        let w = u8::from(matches!(
+            class,
+            SelectedClass::VecI64x4 | SelectedClass::VecF64x4
+        ));
         self.emit_vex_rrr(1, 1, 0, w, 0x6E, dst, 0, R11, wop.clone(), sn);
         let opc = if class == SelectedClass::VecF32x8 {
             0x18
+        } else if class == SelectedClass::VecF64x4 {
+            0x19
         } else {
             [0x78, 0x79, 0x58, 0x59][cls_idx(class)]
         };
-        self.v38(l, opc, dst, 0, dst, &wop, sn);
+        if l == 1 || class != SelectedClass::VecF64x4 {
+            self.v38(l, opc, dst, 0, dst, &wop, sn);
+        }
     }
 
     fn emit_vec_sign_mask64(
@@ -218,6 +226,7 @@ impl X86Builder {
                 (AluKind::Add, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => (1, 0xD4),
                 (AluKind::Sub, SelectedClass::VecI64x4) if ENABLE_VEC_I64X4_MEM_FOLD => (1, 0xFB),
                 (AluKind::FSub, SelectedClass::VecF32x8) if l == 1 => (0, 0x5C),
+                (AluKind::FSub, SelectedClass::VecF64x4) if l == 1 => (1, 0x5C),
                 _ => {
                     return Err(mal_bin(format!(
                         "unsupported fused VEX Mem ALU ({kind:?}, {class:?})"
@@ -273,7 +282,10 @@ impl X86Builder {
             return Ok(());
         }
         if kind == AluKind::And
-            && !matches!(class, SelectedClass::VecF32x8 | SelectedClass::VecF32x16)
+            && !matches!(
+                class,
+                SelectedClass::VecF32x8 | SelectedClass::VecF32x16 | SelectedClass::VecF64x4
+            )
             && let MachineOperand::Imm(c) = rhs
             && let MachineOp::Alu {
                 kind: AluKind::And,
@@ -360,6 +372,9 @@ impl X86Builder {
             };
             self.emit_vex_rrr(1, 2, 0, 0, opc, vd, vl, vr, wop, sn);
             return Ok(());
+        }
+        if matches!(class, SelectedClass::VecF64x4 | SelectedClass::Scalar64) {
+            return self.emit_f64_vec_alu(class, l, kind, vd, vl, vr, wop, sn);
         }
         if matches!(kind, AluKind::Min | AluKind::Max) && class == SelectedClass::VecI64x4 {
             let mask = self.pick_vec_tmp(vd, vl, vr);
@@ -466,6 +481,10 @@ impl X86Builder {
             map_vec(src, self.max_vecs),
             self.max_vecs - 1,
         );
+        if matches!(class, SelectedClass::VecF64x4 | SelectedClass::Scalar64) {
+            self.emit_f64_vec_unary(class, l, op, vd, vs, wop, sn);
+            return;
+        }
         match op {
             UnaryKind::Abs
                 if matches!(class, SelectedClass::Scalar32 | SelectedClass::VecF32x8) =>
@@ -618,6 +637,10 @@ impl X86Builder {
         elem_ty: ElemTy,
         sn: Option<NodeId>,
     ) {
+        if elem_ty == ElemTy::F64 {
+            self.emit_f64_hreduce_sum(dst, src, tmp, tmp2, sn);
+            return;
+        }
         let (vs, vt, vt2, gd) = (
             map_vec(src, self.max_vecs),
             map_vec(tmp, self.max_vecs),

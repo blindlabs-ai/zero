@@ -107,6 +107,7 @@ fn is_pure_flat_branch(func: &Function, rid: RegionId) -> bool {
             node.op,
             Op::ConstInt(_)
                 | Op::ConstF32(_)
+                | Op::ConstF64(_)
                 | Op::Add(..)
                 | Op::Sub(..)
                 | Op::Mul(..)

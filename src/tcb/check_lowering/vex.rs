@@ -1,6 +1,72 @@
 use crate::ir::{ElemTy, MachineOp, MachineOperand, PhysReg, RegClass};
 
 use super::vex_alu::check_alu_vex;
+use super::vex_basis_gen::{
+    FP_CARRIER_PACKED_F32, FP_CARRIER_PACKED_F64, FP_CARRIER_SCALAR_F32, FP_CARRIER_SCALAR_F64,
+    VEX_BASIS_RULES, VexBasisClass,
+};
+
+pub(super) fn matches_agda_vex_rule(cls: VexBasisClass, v: VexInsn, vd: u8) -> bool {
+    let kbit = if v.kind == VexKind::Evex { 2u8 } else { 1u8 };
+    VEX_BASIS_RULES.iter().any(|r| {
+        r.cls == cls
+            && r.map == v.map
+            && ((r.pp_mask >> v.pp) & 1) == 1
+            && ((r.l_mask >> v.l) & 1) == 1
+            && r.w == v.w
+            && r.opc == v.opc
+            && (r.kind_mask & kbit) != 0
+            && match r.rm_mode {
+                0 => true,
+                1 => v.rm == 11,
+                2 => v.rm == vd,
+                _ => false,
+            }
+    })
+}
+
+/// Evaluates one probe tuple against the Agda-extracted TCB VEX/EVEX basis table.
+#[must_use]
+pub fn check_vex_basis_probe(
+    cls_tag: u8,
+    map: u8,
+    pp: u8,
+    l: u8,
+    w: u8,
+    opc: u8,
+    evex: bool,
+    rm: u8,
+    vd: u8,
+) -> bool {
+    let cls = match cls_tag {
+        0 => VexBasisClass::LoadMem,
+        1 => VexBasisClass::LoadReg,
+        2 => VexBasisClass::StoreMem,
+        3 => VexBasisClass::FmaF32Scalar,
+        4 => VexBasisClass::FmaF32Packed,
+        5 => VexBasisClass::FmaF64Scalar,
+        6 => VexBasisClass::FmaF64Packed,
+        _ => return false,
+    };
+    let v = VexInsn {
+        kind: if evex { VexKind::Evex } else { VexKind::Vex3 },
+        map,
+        pp,
+        w,
+        l,
+        opc,
+        md: 0,
+        reg: 0,
+        vvvv: 0,
+        rm,
+        reg3: 0,
+        x: 0,
+        b: 0,
+        evex_b: 0,
+        modrm_off: 0,
+    };
+    matches_agda_vex_rule(cls, v, vd)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VexKind {
@@ -284,11 +350,23 @@ pub(super) fn is_evex_fp(v: VexInsn, opc: u8) -> bool {
 }
 
 pub(super) fn is_scalar_f32_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 2 && v.l == 0 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_SCALAR_F32;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_packed_f32x8_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 0 && v.l == 1 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_PACKED_F32;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
+}
+
+pub(super) fn is_scalar_f64_vex(v: VexInsn, opc: u8) -> bool {
+    let (pp, l, _) = FP_CARRIER_SCALAR_F64;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
+}
+
+pub(super) fn is_packed_f64x4_vex(v: VexInsn, opc: u8) -> bool {
+    let (pp, l, _) = FP_CARRIER_PACKED_F64;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_vmovd_r11(v: VexInsn) -> bool {
@@ -302,27 +380,41 @@ pub(super) fn is_vmovd_r11(v: VexInsn) -> bool {
         && v.rm == 11
 }
 
-pub(super) fn is_packed_f32x8_fma_insn(v: VexInsn) -> bool {
-    v.map == 2
+pub(super) fn is_vmovq_r11(v: VexInsn) -> bool {
+    v.kind != VexKind::Evex
+        && v.map == 1
         && v.pp == 1
-        && v.w == 0
-        && v.md == 3
-        && ((v.kind == VexKind::Vex3 && v.l == 1 && matches!(v.opc, 0x98 | 0xA8 | 0xB8))
-            || (v.kind == VexKind::Evex && v.opc == 0xB8))
+        && v.l == 0
+        && v.w == 1
+        && v.opc == 0x6E
+        && v.vvvv == 0
+        && v.rm == 11
+}
+
+pub(super) fn is_packed_f32x8_fma_insn(v: VexInsn) -> bool {
+    v.md == 3
+        && matches!(v.kind, VexKind::Vex3 | VexKind::Evex)
+        && matches_agda_vex_rule(VexBasisClass::FmaF32Packed, v, 0)
 }
 
 pub(super) fn is_scalar_f32_fma_insn(v: VexInsn) -> bool {
-    v.kind != VexKind::Evex
-        && v.map == 2
-        && v.pp == 1
-        && v.l == 0
-        && v.w == 0
-        && v.md == 3
-        && matches!(v.opc, 0x99 | 0xA9 | 0xB9)
+    v.md == 3 && matches_agda_vex_rule(VexBasisClass::FmaF32Scalar, v, 0)
 }
 
 pub(super) fn is_scalar_f32_fma(slice: &[u8]) -> bool {
     matches!(decode_vex_evex(slice), Ok(v) if is_scalar_f32_fma_insn(v))
+}
+
+pub(super) fn is_packed_f64x4_fma_insn(v: VexInsn) -> bool {
+    v.md == 3 && v.kind == VexKind::Vex3 && matches_agda_vex_rule(VexBasisClass::FmaF64Packed, v, 0)
+}
+
+pub(super) fn is_scalar_f64_fma_insn(v: VexInsn) -> bool {
+    v.md == 3 && matches_agda_vex_rule(VexBasisClass::FmaF64Scalar, v, 0)
+}
+
+pub(super) fn is_scalar_f64_fma(slice: &[u8]) -> bool {
+    matches!(decode_vex_evex(slice), Ok(v) if is_scalar_f64_fma_insn(v))
 }
 
 pub(super) fn is_imm_broadcast_helper(v: VexInsn) -> bool {
@@ -337,7 +429,7 @@ pub(super) fn is_imm_broadcast_helper(v: VexInsn) -> bool {
             || (v.map == 2
                 && v.pp == 1
                 && v.w == 0
-                && matches!(v.opc, 0x78 | 0x79 | 0x58 | 0x59 | 0x18)
+                && matches!(v.opc, 0x78 | 0x79 | 0x58 | 0x59 | 0x18 | 0x19)
                 && v.vvvv == 0
                 && v.reg == v.rm))
 }
@@ -381,7 +473,7 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                 && vals[1].class == RegClass::Vec
                 && v.kind != VexKind::Evex
                 && v.map == 1
-                && v.pp == 0
+                && matches!(v.pp, 0 | 1)
                 && v.l == 0
                 && v.w == 0
                 && v.md == 3
@@ -417,27 +509,35 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                             v.l == 0
                                 && v.map == 1
                                 && v.pp == 1
-                                && v.w == 0
+                                && matches!(v.w, 0 | 1)
                                 && v.opc == 0x6E
                                 && v.vvvv == 0
                                 && v.rm == 11
                         }
                         MachineOperand::Reg(sreg) if sreg.class == RegClass::Vec => {
                             v.map == 1
-                                && v.pp == 0
                                 && v.w == 0
-                                && (v.opc == 0x10 && matches!(v.l, 0 | 1)
-                                    || (v.opc == 0x28 && v.l == 0))
-                                && v.vvvv == 0
                                 && v.rm == sreg.index
+                                && ((v.pp == 0
+                                    && v.vvvv == 0
+                                    && ((v.opc == 0x10 && matches!(v.l, 0 | 1))
+                                        || (v.opc == 0x28 && v.l == 0)))
+                                    || (matches!(v.pp, 2 | 3)
+                                        && v.l == 0
+                                        && v.opc == 0x5A
+                                        && v.vvvv == dst.index))
                         }
                         MachineOperand::Reg(sreg) if sreg.class == RegClass::Gpr => {
+                            let gpr_ok =
+                                super::scratch_frame::phys_reg_to_hw_gpr(*sreg) == Some(v.rm);
                             v.l == 0
                                 && v.map == 1
-                                && v.pp == 1
-                                && v.opc == 0x6E
-                                && v.vvvv == 0
-                                && super::scratch_frame::phys_reg_to_hw_gpr(*sreg) == Some(v.rm)
+                                && ((v.pp == 1 && v.opc == 0x6E && v.vvvv == 0 && gpr_ok)
+                                    || (matches!(v.pp, 2 | 3)
+                                        && matches!(v.w, 0 | 1)
+                                        && v.opc == 0x2A
+                                        && v.vvvv == dst.index
+                                        && (gpr_ok || v.rm == 11)))
                         }
                         _ => false,
                     };
@@ -475,18 +575,10 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
         }
         MachineOp::Load { dst, .. } => {
             let vd = check_vec_reg_op(*dst, "VEX Load dst")?;
-            let ok = v.md != 3
-                && v.vvvv == 0
+            let ok = v.vvvv == 0
                 && v.reg == vd
-                && ((v.map == 1 && matches!(v.pp, 0 | 2) && v.w == 0 && v.opc == 0x10)
-                    || (v.map == 1 && v.pp == 2 && v.w == 0 && matches!(v.opc, 0x6F | 0x7E))
-                    || (v.map == 2
-                        && v.pp == 1
-                        && v.w == 0
-                        && matches!(
-                            v.opc,
-                            0x18 | 0x20 | 0x30 | 0x33 | 0x35 | 0x58 | 0x59 | 0x78 | 0x79
-                        )));
+                && ((v.md != 3 && matches_agda_vex_rule(VexBasisClass::LoadMem, v, vd))
+                    || (v.md == 3 && matches_agda_vex_rule(VexBasisClass::LoadReg, v, vd)));
             if !ok {
                 return Err(format!(
                     "disallowed VEX Load (map={}, pp={}, w={}, opc={:#04x}, md={}, reg={}, vvvv={})",
@@ -500,9 +592,7 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             let ok = v.md != 3
                 && v.vvvv == 0
                 && v.reg == vs
-                && ((v.map == 1 && matches!(v.pp, 0 | 2) && v.w == 0 && v.opc == 0x11)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xD6)
-                    || (v.map == 1 && v.pp == 2 && v.w == 0 && v.opc == 0x7F));
+                && matches_agda_vex_rule(VexBasisClass::StoreMem, v, vs);
             if !ok {
                 return Err(format!(
                     "disallowed VEX Store (map={}, pp={}, w={}, opc={:#04x}, md={}, reg={}, vvvv={})",
@@ -525,6 +615,55 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             let vc = check_vec_reg_op(*c, "SimdFma c")?;
             if v.md != 3 {
                 return Err("SimdFma requires register-to-register ModRM (md=3)".to_owned());
+            }
+            if *elem_ty == ElemTy::F64 && *lanes == 1 {
+                if is_scalar_f64_fma_insn(v) {
+                    if v.opc == 0xB9 {
+                        check_fma_231_regs(v, vd, va, vb, vc, "scalar f64 SimdFma vfmadd231sd")?;
+                    } else if v.reg != vd {
+                        return Err(format!("scalar f64 SimdFma reg {} != dst {vd}", v.reg));
+                    }
+                    return Ok(());
+                }
+                let is_scalar_f64_mov = v.kind != VexKind::Evex
+                    && v.map == 1
+                    && v.pp == 3
+                    && v.l == 0
+                    && v.w == 0
+                    && v.opc == 0x10
+                    && v.vvvv == 0;
+                if is_scalar_f64_mov && ((v.reg == vd && v.rm == vc) || (v.rm == vd && v.reg != vd))
+                {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "scalar f64 SimdFma disallowed VEX (kind={:?}, map={}, pp={}, l={}, w={}, opc={:#04x})",
+                    v.kind, v.map, v.pp, v.l, v.w, v.opc
+                ));
+            }
+            if *elem_ty == ElemTy::F64 && *lanes == 4 {
+                if is_packed_f64x4_fma_insn(v) {
+                    if v.opc == 0xB8 {
+                        check_fma_231_regs(v, vd, va, vb, vc, "packed f64x4 SimdFma vfmadd231pd")?;
+                    } else if v.reg != vd {
+                        return Err(format!("packed f64x4 SimdFma reg {} != dst {vd}", v.reg));
+                    }
+                    return Ok(());
+                }
+                let is_ymm_f64_mov = v.kind != VexKind::Evex
+                    && v.map == 1
+                    && v.pp == 1
+                    && v.l == 1
+                    && v.w == 0
+                    && v.opc == 0x10
+                    && v.vvvv == 0;
+                if is_ymm_f64_mov && ((v.reg == vd && v.rm == vc) || (v.rm == vd && v.reg != vd)) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "packed f64x4 SimdFma disallowed VEX (kind={:?}, map={}, pp={}, l={}, w={}, opc={:#04x})",
+                    v.kind, v.map, v.pp, v.l, v.w, v.opc
+                ));
             }
             if *elem_ty == ElemTy::F32 && *lanes == 1 {
                 if v.kind == VexKind::Evex {
@@ -650,16 +789,21 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                     && v.kind != VexKind::Evex
                     && v.md == 3
                     && v.l == 0
-                    && v.w == 0
                     && ((v.map == 1
                         && v.pp == 1
+                        && v.w == 0
                         && v.opc == 0xEF
                         && v.reg == v.vvvv
                         && v.vvvv == v.rm)
-                        || (v.map == 1 && v.pp == 1 && v.opc == 0x6E && v.vvvv == 0 && v.rm == 11));
-                let is_vucomiss = v.kind != VexKind::Evex
+                        || (v.map == 1
+                            && v.pp == 1
+                            && matches!(v.w, 0 | 1)
+                            && v.opc == 0x6E
+                            && v.vvvv == 0
+                            && v.rm == 11));
+                let is_vucomis = v.kind != VexKind::Evex
                     && v.map == 1
-                    && v.pp == 0
+                    && matches!(v.pp, 0 | 1)
                     && v.l == 0
                     && v.w == 0
                     && v.md == 3
@@ -673,11 +817,11 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                         MachineOperand::Imm(_) => v.reg == lhs.index || v.rm == lhs.index,
                         _ => false,
                     };
-                if is_scalar_imm_helper || is_vucomiss {
+                if is_scalar_imm_helper || is_vucomis {
                     return Ok(());
                 }
                 return Err(format!(
-                    "disallowed scalar f32 VEX Cmp (map={}, pp={}, l={}, w={}, opc={:#04x})",
+                    "disallowed scalar fp VEX Cmp (map={}, pp={}, l={}, w={}, opc={:#04x})",
                     v.map, v.pp, v.l, v.w, v.opc
                 ));
             }
@@ -762,16 +906,17 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
                     || (v.map == 2
                         && v.pp == 1
                         && v.w == 0
-                        && matches!(v.opc, 0x18 | 0x58 | 0x59 | 0x78 | 0x79)
+                        && matches!(v.opc, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79)
                         && v.vvvv == 0
                         && v.rm == vd)))
                 || (v.md != 3
-                    && v.map == 2
-                    && v.pp == 1
-                    && v.w == 0
-                    && matches!(v.opc, 0x18 | 0x58 | 0x59 | 0x78 | 0x79)
                     && v.vvvv == 0
-                    && v.reg == vd);
+                    && v.reg == vd
+                    && ((v.map == 2
+                        && v.pp == 1
+                        && v.w == 0
+                        && matches!(v.opc, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79))
+                        || (v.map == 1 && v.pp == 3 && v.l == 0 && v.w == 0 && v.opc == 0x10)));
             if !ok {
                 return Err(format!(
                     "disallowed SimdBroadcastConst (map={}, pp={}, opc={:#04x}, reg={}, vvvv={}, rm={})",
@@ -782,15 +927,23 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
         }
         MachineOp::SimdBroadcast { dst, src, .. } => {
             let vd = check_vec_reg_op(*dst, "SimdBroadcast dst")?;
-            let ok = v.md == 3
+            let ok = (v.md == 3
                 && v.reg == vd
                 && v.vvvv == 0
                 && ((v.map == 1 && v.pp == 1 && v.opc == 0x6E)
                     || (v.map == 2
                         && v.pp == 1
                         && v.w == 0
-                        && matches!(v.opc, 0x18 | 0x58 | 0x59 | 0x78 | 0x79)
-                        && (v.rm == vd || (src.class == RegClass::Vec && v.rm == src.index))));
+                        && matches!(v.opc, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79)
+                        && (v.rm == vd || (src.class == RegClass::Vec && v.rm == src.index)))))
+                || (v.md != 3
+                    && v.reg == vd
+                    && v.vvvv == 0
+                    && ((v.map == 2
+                        && v.pp == 1
+                        && v.w == 0
+                        && matches!(v.opc, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79))
+                        || (v.map == 1 && v.pp == 3 && v.l == 0 && v.w == 0 && v.opc == 0x10)));
             if !ok {
                 return Err(format!(
                     "disallowed SimdBroadcast (map={}, pp={}, opc={:#04x}, reg={}, vvvv={}, rm={})",
@@ -800,112 +953,15 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             Ok(())
         }
         MachineOp::SimdShuffle { dst, lhs, rhs, .. } => {
-            if v.map == 3 && v.pp == 1 && v.w == 0 && v.opc == 0x0E {
-                return super::vex_mem::check_vpblendw_insn(*dst, *lhs, *rhs, v, slice);
-            }
-            let vd = check_vec_reg_op(*dst, "SimdShuffle dst")?;
-            let is_vpshufb = v.map == 2
-                && v.pp == 1
-                && v.w == 0
-                && v.opc == 0x00
-                && v.reg == vd
-                && lhs.class == RegClass::Vec
-                && rhs.class == RegClass::Vec
-                && v.vvvv == lhs.index
-                && v.rm == rhs.index;
-            let ok = v.md == 3
-                && (is_vpshufb
-                    || (v.map == 3 && v.pp == 1 && v.w == 1 && v.opc == 0x00 && v.vvvv == 0)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0x70 && v.vvvv == 0)
-                    || (v.map == 3 && v.pp == 1 && v.w == 0 && matches!(v.opc, 0x02 | 0x39))
-                    || (v.map == 3 && v.pp == 1 && v.w == 0 && v.opc == 0x38 && v.reg == vd)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0x73 && v.reg3 == 3));
-            if !ok {
-                return Err(format!(
-                    "disallowed SimdShuffle (map={}, pp={}, w={}, opc={:#04x})",
-                    v.map, v.pp, v.w, v.opc
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_simd_shuffle_vex(*dst, *lhs, *rhs, v, slice)
         }
         MachineOp::SimdPack { dst, lhs, rhs, .. } => {
-            let is_monoid_pack = v.md == 3
-                && v.map == 1
-                && v.pp == 1
-                && v.w == 0
-                && matches!(v.opc, 0x60 | 0x61 | 0x68 | 0x69 | 0x6C | 0xF6)
-                && dst.class == RegClass::Vec
-                && lhs.class == RegClass::Vec
-                && rhs.class == RegClass::Vec
-                && v.reg == dst.index
-                && v.vvvv == lhs.index
-                && v.rm == rhs.index;
-            let ok = is_monoid_pack
-                || (v.md == 3
-                    && ((v.map == 1
-                        && v.pp == 1
-                        && v.w == 0
-                        && matches!(v.opc, 0x63 | 0x67 | 0x70))
-                        || (v.map == 1
-                            && v.pp == 1
-                            && v.opc == 0x6E
-                            && v.vvvv == 0
-                            && v.rm == 11)
-                        || (v.map == 2
-                            && v.pp == 1
-                            && v.w == 0
-                            && matches!(v.opc, 0x2B | 0x37 | 0x59))
-                        || (v.map == 2
-                            && v.pp == 1
-                            && v.w == 0
-                            && v.vvvv == 0
-                            && matches!(v.opc, 0x33 | 0x35))
-                        || (v.map == 3 && v.pp == 1 && matches!(v.opc, 0x00 | 0x02 | 0x4C))))
-                || (v.md != 3
-                    && v.vvvv == 0
-                    && ((v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xD6)
-                        || (v.map == 1 && v.pp == 2 && v.w == 0 && v.opc == 0x7F)));
-            if !ok {
-                return Err(format!(
-                    "disallowed SimdPack (map={}, pp={}, opc={:#04x}, md={})",
-                    v.map, v.pp, v.opc, v.md
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_simd_pack_vex(*dst, *lhs, *rhs, v)
         }
         MachineOp::BarrettMulShift { dst, .. } => {
-            let _ = check_vec_reg_op(*dst, "VEX BarrettMulShift dst")?;
-            let ok = is_imm_broadcast_helper(v)
-                || (v.md == 3
-                    && v.map == 1
-                    && v.pp == 1
-                    && v.w == 0
-                    && (v.opc == 0xF4 || (v.opc == 0x73 && v.reg3 == 2)));
-            if !ok {
-                return Err(format!(
-                    "disallowed VEX BarrettMulShift (map={}, pp={}, opc={:#04x})",
-                    v.map, v.pp, v.opc
-                ));
-            }
-            Ok(())
+            super::vex_alu::check_barrett_mul_shift_vex(*dst, v)
         }
-        MachineOp::MersenneFold { dst, .. } => {
-            let _ = check_vec_reg_op(*dst, "VEX MersenneFold dst")?;
-            let ok = is_imm_broadcast_helper(v)
-                || (v.md == 3
-                    && ((v.map == 1
-                        && v.pp == 1
-                        && v.w == 0
-                        && (matches!(v.opc, 0xD4 | 0xDB) || (v.opc == 0x73 && v.reg3 == 2)))
-                        || (v.map == 2 && v.pp == 1 && v.w == 0 && v.opc == 0x29)));
-            if !ok {
-                return Err(format!(
-                    "disallowed VEX MersenneFold (map={}, pp={}, opc={:#04x})",
-                    v.map, v.pp, v.opc
-                ));
-            }
-            Ok(())
-        }
+        MachineOp::MersenneFold { dst, .. } => super::vex_alu::check_mersenne_fold_vex(*dst, v),
         _ => Err("VEX/EVEX prefix disallowed on non-SIMD MachineOp".to_owned()),
     }
 }

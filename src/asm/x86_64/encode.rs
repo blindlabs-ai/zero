@@ -3,8 +3,8 @@
 use crate::asm::backend_common::{begin_witness_block_x86, mal_bin, record_witness_insn};
 use crate::asm::isle::{LoweredFunction, SelectedClass};
 use crate::ir::{
-    BlockLoweringWitness, CmpKind, DangerSignal, ElemTy, MachineOp, MachineOperand, NodeId,
-    PhysReg, RegClass,
+    BlockLoweringWitness, DangerSignal, ElemTy, MachineOp, MachineOperand, NodeId, PhysReg,
+    RegClass,
 };
 
 /// Stack-allocated fixed-capacity buffer for a single encoded x86_64 instruction.
@@ -537,79 +537,28 @@ impl X86Builder {
         match src {
             MachineOperand::Reg(s) if s.class == RegClass::Vec => {
                 let vs = map_vec(s, self.max_vecs);
+                let l = u8::from(class == SelectedClass::VecF64x4);
                 if vd != vs {
-                    self.emit_vex_rrr(1, 0, 0, 0, 0x10, vd, 0, vs, wop, sn);
+                    self.emit_vex_rrr(1, 0, l, 0, 0x10, vd, 0, vs, wop, sn);
                 }
             }
             MachineOperand::Reg(s) if s.class == RegClass::Gpr => {
                 let w = u8::from(matches!(
                     class,
-                    SelectedClass::Scalar64 | SelectedClass::VecI64x4
+                    SelectedClass::Scalar64 | SelectedClass::VecI64x4 | SelectedClass::VecF64x4
                 ));
                 self.emit_vex_rrr(1, 1, 0, w, 0x6E, vd, 0, map_gpr(s), wop, sn);
             }
             MachineOperand::Imm(0) => self.v66(0, 0xEF, vd, vd, vd, &wop, sn),
             MachineOperand::Imm(c) => {
+                let w = u8::from(matches!(
+                    class,
+                    SelectedClass::Scalar64 | SelectedClass::VecI64x4 | SelectedClass::VecF64x4
+                ));
                 self.emit_mov_imm64(R11, c, wop.clone(), sn);
-                self.emit_vex_rrr(1, 1, 0, 0, 0x6E, vd, 0, R11, wop, sn);
+                self.emit_vex_rrr(1, 1, 0, w, 0x6E, vd, 0, R11, wop, sn);
             }
             _ => {}
-        }
-    }
-
-    pub(super) fn emit_scalar_f32_cmp(
-        &mut self,
-        kind: CmpKind,
-        dst: PhysReg,
-        lhs: PhysReg,
-        rhs: MachineOperand,
-        wop: MachineOp,
-        sn: Option<NodeId>,
-    ) {
-        let (d, vl, sc) = (map_gpr(dst), map_vec(lhs, self.max_vecs), self.max_vecs - 1);
-        let vr = match rhs {
-            MachineOperand::Reg(r) => map_vec(r, self.max_vecs),
-            MachineOperand::Imm(0) => {
-                self.v66(0, 0xEF, sc, sc, sc, &wop, sn);
-                sc
-            }
-            MachineOperand::Imm(c) => {
-                self.emit_mov_imm64(R11, c, wop.clone(), sn);
-                self.emit_vex_rrr(1, 1, 0, 0, 0x6E, sc, 0, R11, wop.clone(), sn);
-                sc
-            }
-            _ => sc,
-        };
-        let (va, vb) = match kind {
-            CmpKind::Lt | CmpKind::Le | CmpKind::Ult | CmpKind::Ule => (vr, vl),
-            _ => (vl, vr),
-        };
-        self.emit_vex_rrr(1, 0, 0, 0, 0x2E, va, 0, vb, wop.clone(), sn);
-        let setcc_movzx = |s: &mut Self, cc: u8, reg: u8| {
-            if reg >= 4 {
-                s.raw(
-                    &[rex_byte(false, 0, 0, reg), 0x0F, cc, modrm(3, 0, reg)],
-                    &wop,
-                    sn,
-                );
-            } else {
-                s.raw(&[0x0F, cc, modrm(3, 0, reg)], &wop, sn);
-            }
-            s.op_rr2(true, 0x0F, 0xB6, reg, reg, &wop, sn);
-        };
-        match kind {
-            CmpKind::Lt | CmpKind::Gt | CmpKind::Ult | CmpKind::Ugt => setcc_movzx(self, 0x97, d),
-            CmpKind::Le | CmpKind::Ge | CmpKind::Ule | CmpKind::Uge => setcc_movzx(self, 0x93, d),
-            CmpKind::Eq => {
-                setcc_movzx(self, 0x94, d);
-                setcc_movzx(self, 0x9B, R11);
-                self.op_rr(true, 0x21, R11, d, &wop, sn);
-            }
-            CmpKind::Ne => {
-                setcc_movzx(self, 0x95, d);
-                setcc_movzx(self, 0x9A, R11);
-                self.op_rr(true, 0x09, R11, d, &wop, sn);
-            }
         }
     }
 
@@ -648,62 +597,13 @@ impl X86Builder {
         }
     }
 
-    pub(super) fn emit_fma_op(
-        &mut self,
-        lf: &LoweredFunction,
-        class: SelectedClass,
-        dst: PhysReg,
-        a: PhysReg,
-        b: PhysReg,
-        c: PhysReg,
-        wop: MachineOp,
-        sn: Option<NodeId>,
-    ) {
-        let (vd, va, vb, vc) = (
-            map_vec(dst, self.max_vecs),
-            map_vec(a, self.max_vecs),
-            map_vec(b, self.max_vecs),
-            map_vec(c, self.max_vecs),
-        );
-        let is_scalar_f32 = class == SelectedClass::Scalar32;
-        let is_evex = matches!(class, SelectedClass::VecF32x16)
-            || lf.profile == crate::ir::ArchProfile::X86_64Avx512;
-        let l = u8::from(!is_scalar_f32);
-        let (eff_a, eff_b) = if vd != vc && (vd == va || vd == vb) {
-            let sc = self.max_vecs - 1;
-            if is_evex {
-                self.emit_evex_rrr(1, 0, 0, 0x10, sc, 0, vd, wop.clone(), sn);
-            } else {
-                self.emit_vex_rrr(1, 0, l, 0, 0x10, sc, 0, vd, wop.clone(), sn);
-            }
-            (
-                if vd == va { sc } else { va },
-                if vd == vb { sc } else { vb },
-            )
-        } else {
-            (va, vb)
-        };
-        if is_evex {
-            if vd != vc {
-                self.emit_evex_rrr(1, 0, 0, 0x28, vd, 0, vc, wop.clone(), sn);
-            }
-            self.emit_evex_rrr(2, 1, 0, 0xB8, vd, eff_a, eff_b, wop, sn);
-        } else {
-            if vd != vc {
-                self.emit_vex_rrr(1, 0, l, 0, 0x10, vd, 0, vc, wop.clone(), sn);
-            }
-            let opc = if is_scalar_f32 { 0xB9 } else { 0xB8 };
-            self.emit_vex_rrr(2, 1, l, 0, opc, vd, eff_a, eff_b, wop, sn);
-        }
-    }
-
-    pub(super) fn emit_ret_vals(&mut self, vals: &[PhysReg], wop: &MachineOp) {
+    pub(super) fn emit_ret_vals(&mut self, vals: &[PhysReg], is_f64: bool, wop: &MachineOp) {
         if vals.len() >= 2 && vals[0].class == RegClass::Vec && vals[1].class == RegClass::Vec {
             let (v0, v1) = (
                 map_vec(vals[0], self.max_vecs),
                 map_vec(vals[1], self.max_vecs),
             );
-            self.emit_vex_rrr(1, 0, 0, 0, 0x14, 0, v0, v1, wop.clone(), None);
+            self.emit_vex_rrr(1, u8::from(is_f64), 0, 0, 0x14, 0, v0, v1, wop.clone(), None);
         } else if vals.len() >= 2
             && vals[0].class == RegClass::Gpr
             && vals[1].class == RegClass::Gpr

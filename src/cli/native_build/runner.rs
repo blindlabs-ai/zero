@@ -1,0 +1,268 @@
+//! CLI parsing and execution for `zero build`, `zero run`, and `zero test`.
+
+use std::env;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use crate::cli::fp_contract::{
+    ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode,
+};
+
+use super::cache::cache_root_dir;
+use super::compile_waves::execute_build_plan;
+use super::plan::plan_workspace;
+use super::{NativeBuildCmd, NativeBuildKind, NativeBuildReport};
+
+/// Dispatches `zero build ...`, `zero run ...`, `zero test ...`, or bare `zero` in a Cargo project.
+#[must_use]
+pub fn try_handle_native_build(args: &[String]) -> Option<Result<ExitCode, String>> {
+    match args.get(1).map(String::as_str) {
+        Some("build") => Some(parse_and_run(NativeBuildKind::Build, &args[2..])),
+        Some("run") => Some(parse_and_run(NativeBuildKind::Run, &args[2..])),
+        Some("test") => Some(parse_and_run(NativeBuildKind::Test, &args[2..])),
+        None if Path::new("Cargo.toml").is_file() => Some(parse_and_run(NativeBuildKind::Build, &[])),
+        _ => None,
+    }
+}
+
+fn parse_and_run(kind: NativeBuildKind, tail: &[String]) -> Result<ExitCode, String> {
+    let cmd = parse_native_build_args(kind, tail)?;
+    let report = run_native_build(&cmd)?;
+    if !report.stdout_captured.is_empty() {
+        print!("{}", report.stdout_captured);
+    }
+    let label = match cmd.kind {
+        NativeBuildKind::Build => "NATIVE_BUILD",
+        NativeBuildKind::Run => "NATIVE_RUN",
+        NativeBuildKind::Test => "NATIVE_TEST",
+    };
+    println!(
+        "{label} profile={} crates={} compiled={} cached={} zero_wrapped={} bins={} tests_passed={} elapsed_ms={} fp_contract={} target_cpu={}",
+        report.profile,
+        report.total_crates,
+        report.compiled_crates,
+        report.skipped_cached,
+        report.zero_wrapped_crates,
+        report.built_binaries.len(),
+        report.tests_passed,
+        report.elapsed_ms,
+        report.fp_contract.as_cli_str(),
+        resolve_target_cpu(&cmd).unwrap_or_else(|| "portable".to_owned()),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Parses CLI arguments for `zero build`, `zero run`, and `zero test`.
+pub fn parse_native_build_args(
+    kind: NativeBuildKind,
+    tail: &[String],
+) -> Result<NativeBuildCmd, String> {
+    let mut cmd = NativeBuildCmd {
+        kind,
+        ..NativeBuildCmd::default()
+    };
+    let mut i = 0usize;
+    while i < tail.len() {
+        let a = tail[i].as_str();
+        if a == "--" {
+            cmd.passthrough_args.extend(tail[i + 1..].iter().cloned());
+            break;
+        }
+        if let Some(v) = a.strip_prefix("--manifest-path=") {
+            cmd.manifest_path = Some(v.into());
+        } else if a == "--manifest-path" {
+            let v = tail.get(i + 1).ok_or("--manifest-path requires <path>")?;
+            cmd.manifest_path = Some(v.into());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--target-dir=") {
+            cmd.target_dir = Some(v.into());
+        } else if a == "--target-dir" {
+            let v = tail.get(i + 1).ok_or("--target-dir requires <dir>")?;
+            cmd.target_dir = Some(v.into());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--bin=") {
+            cmd.bin_name = Some(v.to_owned());
+        } else if a == "--bin" {
+            let v = tail.get(i + 1).ok_or("--bin requires <name>")?;
+            cmd.bin_name = Some(v.to_owned());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--features=") {
+            push_features(&mut cmd.features, v);
+        } else if a == "--features" {
+            let v = tail.get(i + 1).ok_or("--features requires <f1,f2>")?;
+            push_features(&mut cmd.features, v);
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--fp-contract=") {
+            cmd.fp_contract = Some(FpContractMode::parse(v)?);
+        } else if a == "--fp-contract" {
+            let v = tail
+                .get(i + 1)
+                .ok_or("--fp-contract requires strict|tree-fma-bound")?;
+            cmd.fp_contract = Some(FpContractMode::parse(v)?);
+            i += 1;
+        } else if a == "--release" || a == "-r" {
+            cmd.release = true;
+        } else if a == "--dev" || a == "--debug" {
+            cmd.release = false;
+        } else if a == "--portable" {
+            cmd.portable = true;
+        } else if a == "--no-default-features" {
+            cmd.no_default_features = true;
+        } else {
+            return Err(format!("unknown flag `{a}` for native build"));
+        }
+        i += 1;
+    }
+    Ok(cmd)
+}
+
+fn push_features(dst: &mut Vec<String>, csv: &str) {
+    for part in csv.split([',', ' ']).map(str::trim) {
+        if !part.is_empty() {
+            dst.push(part.to_owned());
+        }
+    }
+}
+
+fn resolve_native_fp_contract(cmd: &NativeBuildCmd) -> Result<FpContractMode, String> {
+    if let Some(m) = cmd.fp_contract {
+        return Ok(m);
+    }
+    let env_explicit = env::var(ENV_FP_CONTRACT)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || env::var(ENV_ALLOW_FP_ASSOC)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    if env_explicit {
+        resolve_env_mode()
+    } else {
+        Ok(FpContractMode::TreeFmaBound)
+    }
+}
+
+fn resolve_target_cpu(cmd: &NativeBuildCmd) -> Option<String> {
+    if !cmd.release || cmd.portable {
+        return None;
+    }
+    if let Ok(raw) = env::var("ZERO_TARGET_CPU") {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("portable") || t.eq_ignore_ascii_case("generic") {
+            return None;
+        }
+        return Some(t.to_owned());
+    }
+    Some("native".to_owned())
+}
+
+/// Executes a Cargo-free native build, run, or test command.
+pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, String> {
+    let t0 = Instant::now();
+    let fp_contract = resolve_native_fp_contract(cmd)?;
+    let target_cpu = resolve_target_cpu(cmd);
+    let include_dev = cmd.kind == NativeBuildKind::Test;
+    let plan = plan_workspace(
+        cmd.manifest_path.as_deref(),
+        cmd.target_dir.as_deref(),
+        &cmd.features,
+        cmd.no_default_features,
+        include_dev,
+    )?;
+    let cache_dir = cache_root_dir(&plan.target_dir, cmd.release);
+    let summary = execute_build_plan(
+        &plan,
+        cmd.release,
+        target_cpu.as_deref(),
+        fp_contract,
+        cmd.bin_name.as_deref(),
+        cmd.kind == NativeBuildKind::Test,
+        &cache_dir,
+    )?;
+
+    let mut stdout_captured = String::new();
+    let mut tests_passed = 0usize;
+
+    match cmd.kind {
+        NativeBuildKind::Build => {}
+        NativeBuildKind::Run => {
+            if summary.built_binaries.is_empty() {
+                return Err("no matching binary target found to run".to_owned());
+            }
+            if summary.built_binaries.len() > 1 && cmd.bin_name.is_none() {
+                return Err(format!(
+                    "multiple binary targets found ({}); pass --bin <name>",
+                    summary.built_binaries.len()
+                ));
+            }
+            let bin = &summary.built_binaries[0];
+            let out = Command::new(bin)
+                .args(&cmd.passthrough_args)
+                .output()
+                .map_err(|e| format!("run '{}': {e}", bin.display()))?;
+            stdout_captured.push_str(&String::from_utf8_lossy(&out.stdout));
+            if !out.status.success() {
+                return Err(format!(
+                    "binary '{}' exited with {}:\n{}",
+                    bin.display(),
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        NativeBuildKind::Test => {
+            for tbin in &summary.test_binaries {
+                let out = Command::new(tbin)
+                    .args(&cmd.passthrough_args)
+                    .output()
+                    .map_err(|e| format!("run test '{}': {e}", tbin.display()))?;
+                let txt = String::from_utf8_lossy(&out.stdout);
+                stdout_captured.push_str(&txt);
+                if !out.status.success() {
+                    return Err(format!(
+                        "test binary '{}' failed ({}):\n{}\n{}",
+                        tbin.display(),
+                        out.status,
+                        txt,
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                tests_passed += count_passed_tests(&txt);
+            }
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let profile = if cmd.release { "release" } else { "debug" }.to_owned();
+    Ok(NativeBuildReport {
+        kind: cmd.kind,
+        manifest_path: plan.manifest_path,
+        target_dir: plan.target_dir,
+        profile,
+        total_crates: summary.total_crates,
+        compiled_crates: summary.compiled_crates,
+        skipped_cached: summary.skipped_cached,
+        zero_wrapped_crates: summary.zero_wrapped_crates,
+        built_binaries: summary.built_binaries,
+        test_binaries: summary.test_binaries,
+        tests_passed,
+        elapsed_ms,
+        rustc_version: summary.rustc_version,
+        fp_contract,
+        stdout_captured,
+    })
+}
+
+fn count_passed_tests(stdout: &str) -> usize {
+    let mut total = 0usize;
+    for line in stdout.lines() {
+        if line.starts_with("test result:")
+            && let Some(idx) = line.find("passed;")
+            && let Some(tok) = line[..idx].split_whitespace().last()
+            && let Ok(n) = tok.parse::<usize>()
+        {
+            total += n;
+        }
+    }
+    total
+}

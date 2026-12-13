@@ -418,7 +418,7 @@ fn eval_rvalue_with_dest(
                     && *count > 0
                     && !matches!(
                         ctx.func.nodes[val_node].op,
-                        Op::ConstInt(0) | Op::ConstF32(0)
+                        Op::ConstInt(0) | Op::ConstF32(0) | Op::ConstF64(0)
                     )
                 {
                     emit_repeat_fill_theta(
@@ -543,6 +543,10 @@ pub(super) fn eval_operand_val(
         MirOperand::ConstF32(bits) => {
             let id = ctx.op(region, ElemTy::F32, Op::ConstF32(*bits));
             Ok(MirVal::Scalar(id, ElemTy::F32))
+        }
+        MirOperand::ConstF64(bits) => {
+            let id = ctx.op(region, ElemTy::F64, Op::ConstF64(*bits));
+            Ok(MirVal::Scalar(id, ElemTy::F64))
         }
         MirOperand::ConstUnit => Ok(MirVal::Unit),
         MirOperand::ConstNone => Ok(pure_option_none(ctx.func, region, None)),

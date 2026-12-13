@@ -80,6 +80,9 @@ impl SimdOuterCtx {
             if let Op::ConstF32(b) = node.op {
                 return Some(InvariantRef::Const(i64::from(b)));
             }
+            if let Op::ConstF64(b) = node.op {
+                return Some(InvariantRef::Const(b as i64));
+            }
             if let Op::Min(a, b) | Op::Max(a, b) = node.op
                 && let (Some(ra), Some(rb)) = (
                     self.resolve_invariant(func, a),

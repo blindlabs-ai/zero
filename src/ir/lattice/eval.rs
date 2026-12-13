@@ -659,7 +659,7 @@ pub fn eval_op_domain_with_nodes(
     let d = |id: NodeId| state.domain(id);
     match op {
         Op::ConstInt(v) => ValueDomain::exact(ty.cast_i128(i128::from(*v))),
-        Op::ConstF32(_) | Op::MemInit | Op::BufPtr(_) => ty.natural_domain(),
+        Op::ConstF32(_) | Op::ConstF64(_) | Op::MemInit | Op::BufPtr(_) => ty.natural_domain(),
         Op::Alloc { .. }
         | Op::Free { .. }
         | Op::Init { .. }

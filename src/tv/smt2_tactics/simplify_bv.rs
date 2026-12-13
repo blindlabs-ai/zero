@@ -53,7 +53,46 @@ fn extract_wide_bv_lit(arg: &SExpr<'_>, hi: u16, lo: u16) -> Option<u128> {
     None
 }
 
+fn unwrap_zext_min1<'a>(node: &SExpr<'a>) -> Option<(SExpr<'a>, u16)> {
+    let SExpr::List(items) = node else {
+        return None;
+    };
+    if items.len() == 2
+        && let SExpr::List(ref op_parts) = items[0]
+        && let Some((false, k)) = parse_extend_op(op_parts)
+        && k >= 1
+    {
+        return Some((items[1].clone(), k));
+    }
+    if items.len() == 3
+        && items[0].is_atom("concat")
+        && let Some((0, k)) = parse_sexpr_bv_lit(&items[1])
+        && k >= 1
+    {
+        return Some((items[2].clone(), k));
+    }
+    None
+}
+
 impl SmtNormalizer {
+    fn is_extract_reducible(&self, node: &SExpr<'_>) -> bool {
+        if parse_sexpr_bv_lit(node).is_some() || self.lanes.parse_zero_bv_width(node).is_some() {
+            return true;
+        }
+        match node {
+            SExpr::Atom(sym) => self.lanes.get_parts(sym.as_ref()).is_some(),
+            SExpr::List(items) => match items.first() {
+                Some(SExpr::Atom(op)) => {
+                    matches!(op.as_ref(), "concat" | "bvxor" | "bvlshr")
+                }
+                Some(SExpr::List(op_parts)) => {
+                    parse_extract_op(op_parts).is_some() || parse_extend_op(op_parts).is_some()
+                }
+                _ => false,
+            },
+        }
+    }
+
     /// Strictly sound concrete-index store-to-load forwarding:
     /// - Forward `(select (store m a1 v) a2)` ONLY when `a1 == a2` syntactically.
     /// - Step past a store ONLY when BOTH `a1` and `a2` are concrete constants with `a1 != a2`.
@@ -78,6 +117,27 @@ impl SmtNormalizer {
                 _ => None,
             };
             let Some((base, a1, val)) = store_parts else {
+                match &cur {
+                    SExpr::List(items)
+                        if items.len() == 2
+                            && matches!(
+                                &items[0],
+                                SExpr::List(as_items)
+                                    if as_items.len() == 3
+                                        && as_items[0].is_atom("as")
+                                        && as_items[1].is_atom("const")
+                            ) =>
+                    {
+                        return items[1].clone();
+                    }
+                    SExpr::Atom(sym) => {
+                        if let Some(val) = self.arr_consts.get(sym.as_ref()) {
+                            return parse_single_sexpr(val)
+                                .unwrap_or_else(|| SExpr::owned(val.clone()));
+                        }
+                    }
+                    _ => {}
+                }
                 break;
             };
             let a1_str = format_sexpr(&a1);
@@ -117,6 +177,23 @@ impl SmtNormalizer {
         {
             return make_extend(true, mask_w, lo);
         }
+        if let Some(k) = self.lanes.parse_zero_bv_width(&hi)
+            && k >= 1
+            && let SExpr::List(ref lo_items) = lo
+            && lo_items.len() == 2
+            && let SExpr::List(ref op_parts) = lo_items[0]
+            && let Some((m_hi, 0)) = parse_extract_op(op_parts)
+            && let Some(m) = m_hi.checked_add(1)
+            && m < 128
+            && let Some(new_hi) = m_hi.checked_add(k)
+            && let Some((w_s, ub_s)) =
+                self.lanes
+                    .expr_ub_u128(&lo_items[1], &|n| self.infer_width(n), 0)
+            && new_hi < w_s
+            && ub_s < (1u128 << u32::from(m))
+        {
+            return self.simplify_extract(new_hi, 0, lo_items[1].clone());
+        }
         SExpr::List(vec![SExpr::lit("concat"), hi, lo])
     }
 
@@ -140,6 +217,14 @@ impl SmtNormalizer {
         }
         if self.infer_width(&arg) == Some(out_w) && lo == 0 {
             return arg;
+        }
+        if lo < 128
+            && out_w <= 128
+            && let Some((w_s, ub_s)) = self.lanes.expr_ub_u128(&arg, &|n| self.infer_width(n), 0)
+            && hi < w_s
+            && ub_s < (1u128 << u32::from(lo))
+        {
+            return SExpr::owned(bv_u128(0, out_w));
         }
         if self.uses_fp
             && hi == 31
@@ -192,6 +277,15 @@ impl SmtNormalizer {
                 if is_ones(&eb) {
                     return ea;
                 }
+            }
+            if let SExpr::List(ref inner) = arg
+                && inner.len() == 3
+                && inner[0].is_atom("bvxor")
+                && (self.is_extract_reducible(&inner[1]) || self.is_extract_reducible(&inner[2]))
+            {
+                let ea = self.simplify_extract(hi, lo, inner[1].clone());
+                let eb = self.simplify_extract(hi, lo, inner[2].clone());
+                return self.simplify_comm_bin("bvxor", ea, eb, Some(out_w));
             }
         }
         if let SExpr::List(ref inner) = arg {
@@ -280,10 +374,15 @@ impl SmtNormalizer {
         if extra == 0 {
             return arg;
         }
-        if !is_sign && let Some((val, w)) = parse_sexpr_bv_lit(&arg) {
+        if let Some((val, w)) = parse_sexpr_bv_lit(&arg) {
             let new_w = w + extra;
-            if new_w <= 128 {
-                return SExpr::owned(bv_u128(val, new_w));
+            if (1..=128).contains(&w) && new_w <= 128 {
+                let ext = if is_sign && ((val >> u32::from(w - 1)) & 1) == 1 {
+                    val | (bv_mask(new_w) ^ bv_mask(w))
+                } else {
+                    val
+                };
+                return SExpr::owned(bv_u128(ext, new_w));
             }
         }
         if let SExpr::List(ref inner) = arg
@@ -296,21 +395,63 @@ impl SmtNormalizer {
         }
         if !is_sign
             && let SExpr::List(ref inner) = arg
-            && inner.len() == 3
+            && inner.len() == 2
+            && let SExpr::List(ref op_parts) = inner[0]
+            && let Some((m_hi, 0)) = parse_extract_op(op_parts)
+            && let Some(m) = m_hi.checked_add(1)
+            && m < 128
+            && let Some(new_hi) = m_hi.checked_add(extra)
+            && let Some((w_s, ub_s)) =
+                self.lanes
+                    .expr_ub_u128(&inner[1], &|n| self.infer_width(n), 0)
+            && new_hi < w_s
+            && ub_s < (1u128 << u32::from(m))
+        {
+            return self.simplify_extract(new_hi, 0, inner[1].clone());
+        }
+        if !is_sign
+            && let SExpr::List(ref inner) = arg
+            && inner.len() >= 3
             && inner[0].is_atom("bvadd")
             && self.infer_width(&arg) == Some(8)
         {
             let iw = |n: &SExpr<'_>| self.infer_width(n);
-            let ua = self.lanes.expr_ub_u8(&inner[1], &iw);
-            let ub = self.lanes.expr_ub_u8(&inner[2], &iw);
-            let is_bvadd = |n: &SExpr<'_>| matches!(n, SExpr::List(xs) if xs.len() >= 3 && xs[0].is_atom("bvadd"));
-            if u32::from(ua) + u32::from(ub) <= 255
-                && (ua > 4 || ub > 4 || is_bvadd(&inner[1]) || is_bvadd(&inner[2]))
-            {
-                let ea = self.simplify_extend(false, extra, inner[1].clone());
-                let eb = self.simplify_extend(false, extra, inner[2].clone());
-                return self.simplify_comm_bin("bvadd", ea, eb, Some(8 + extra));
+            let sum_ub: u32 = inner[1..].iter().fold(0u32, |acc, t| {
+                acc.saturating_add(u32::from(self.lanes.expr_ub_u8(t, &iw)))
+            });
+            let allow_dist = if self.simd_bv_tactic {
+                let is_bvadd = |n: &SExpr<'_>| matches!(n, SExpr::List(xs) if xs.len() >= 3 && xs[0].is_atom("bvadd"));
+                inner.len() == 3
+                    && (self.lanes.expr_ub_u8(&inner[1], &iw) > 4
+                        || self.lanes.expr_ub_u8(&inner[2], &iw) > 4
+                        || is_bvadd(&inner[1])
+                        || is_bvadd(&inner[2]))
+            } else {
+                true
+            };
+            if sum_ub <= 255 && allow_dist {
+                let mut iter = inner[1..]
+                    .iter()
+                    .map(|t| self.simplify_extend(false, extra, t.clone()));
+                if let Some(first) = iter.next() {
+                    let mut acc = first;
+                    for ei in iter {
+                        acc = self.simplify_comm_bin("bvadd", acc, ei, Some(8 + extra));
+                    }
+                    return acc;
+                }
             }
+        }
+        if is_sign
+            && let SExpr::List(ref inner) = arg
+            && inner.len() == 3
+            && inner[0].is_atom("bvsub")
+            && let (Some((xa, ka)), Some((xb, kb))) =
+                (unwrap_zext_min1(&inner[1]), unwrap_zext_min1(&inner[2]))
+        {
+            let ea = self.simplify_extend(false, ka + extra, xa);
+            let eb = self.simplify_extend(false, kb + extra, xb);
+            return SExpr::List(vec![SExpr::lit("bvsub"), ea, eb]);
         }
         make_extend(is_sign, extra, arg)
     }

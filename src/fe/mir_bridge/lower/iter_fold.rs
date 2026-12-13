@@ -309,7 +309,9 @@ pub(super) fn try_lower_filter_or_fold(
         if iter_has_items_node(ctx.func, region, &base_iter).is_none() {
             return Ok(false);
         }
-        let zero = if sum_ty == ElemTy::F32 {
+        let zero = if sum_ty == ElemTy::F64 {
+            ctx.op(region, ElemTy::F64, Op::ConstF64(0))
+        } else if sum_ty == ElemTy::F32 {
             ctx.op(region, ElemTy::F32, Op::ConstF32(0))
         } else {
             ctx.ci(region, sum_ty, 0)

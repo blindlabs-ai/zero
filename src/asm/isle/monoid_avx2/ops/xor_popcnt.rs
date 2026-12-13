@@ -1,6 +1,6 @@
-//! AVX2 `Direct4x32` (`128B`), `1x32B` YMM tail, `16B` XMM short-slice
-//! tier (`0` `vzeroupper`), and `8B` `u64` scalar `popcnt` tail lowering for
-//! `TwoBufReduceOp::XorPopcntU8` and `TwoBufReduceOp::XorPopcntU64`.
+//! AVX2 `HarleySeal8x32` (`256B` stateless 3:2 CSA bit-compressor), `1x32B` YMM tail,
+//! `16B` XMM short-slice tier (`0` `vzeroupper`), and `8B` `u64` scalar `popcnt` tail
+//! lowering for `TwoBufReduceOp::XorPopcntU8` and `TwoBufReduceOp::XorPopcntU64`.
 
 use crate::ir::{AluKind, ArchProfile, CmpKind, ElemTy, Function, MachineOperand, PhysReg, RegMap};
 use crate::monoid::{TwoBufPostEpilogue, TwoBufReduceOp, TwoBufReduceSpec};
@@ -109,9 +109,32 @@ fn emit_popcnt_lut_setup(
     );
 }
 
+/// 5-instruction AVX2 3:2 Carry-Save Adder (`agda/ZeroHarleySealCSA.agda`):
+/// overwrites `(a, b)` with `(sum = a ^ b ^ c, carry = (a & b) | ((a ^ b) & c))`.
+fn emit_csa_inplace(
+    ctx: &mut LowerCtx,
+    blk: usize,
+    a: PhysReg,
+    b: PhysReg,
+    c: PhysReg,
+    t1: PhysReg,
+    t2: PhysReg,
+) {
+    ctx.emit_steps(
+        blk,
+        &[
+            Alu(S::VecU8x32, A::Xor, t1, a, Reg(b), E::U8),
+            Alu(S::VecU8x32, A::And, t2, a, Reg(b), E::U8),
+            Alu(S::VecU8x32, A::And, b, t1, Reg(c), E::U8),
+            Alu(S::VecU8x32, A::Xor, a, t1, Reg(c), E::U8),
+            Alu(S::VecU8x32, A::Or, b, b, Reg(t2), E::U8),
+        ],
+    );
+}
+
 /// Lowers `TwoBufReduceOp::XorPopcntU8` / `TwoBufReduceOp::XorPopcntU64` to AVX2
-/// `Direct4x32` (`128B`), `1x32B` YMM tail, `16B` XMM short-slice tier
-/// (`0` `vzeroupper`), and `8B` `u64` scalar `popcnt` tail.
+/// `HarleySeal8x32` (`256B` stateless 3:2 CSA), `1x32B` YMM tail, `16B` XMM short-slice
+/// tier (`0` `vzeroupper`), and `8B` `u64` scalar `popcnt` tail.
 pub(super) fn lower_xor_popcnt(
     func: &Function,
     map: &RegMap,
@@ -216,8 +239,8 @@ pub(super) fn lower_xor_popcnt(
     }
     ctx.mov_imm(pre_blk, r_i, spec.iv.init_val);
     let small_step = 32;
-    let big_step = if is_u8 { small_step * 4 } else { 16 };
-    let precheck_step = if is_u8 { 32 } else { 16 };
+    let big_step = if is_u8 { small_step * 8 } else { 32 };
+    let precheck_step = 32;
     let short_skip_blk = if is_u8 { xmm16_hdr } else { tail8_4x_hdr };
     emit_vec_precheck(
         &mut ctx,
@@ -236,13 +259,14 @@ pub(super) fn lower_xor_popcnt(
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
     );
-    let (vx0, vtmp, vt1, vt2) = (
+    let (vr0, vr1, vr2, vr3, vr4) = (
+        ctx.alloc_vec()?,
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
         ctx.alloc_vec()?,
     );
-    let vacc_b = ctx.alloc_vec()?;
+    let (vt1, vt2) = (ctx.alloc_vec()?, ctx.alloc_vec()?);
 
     let nibble_lut = |ctx: &mut LowerCtx, blk: usize, l: u8, vx: PhysReg, dst: PhysReg| {
         ctx.emit_steps(
@@ -271,32 +295,44 @@ pub(super) fn lower_xor_popcnt(
         );
     }
 
-    for k in 0..4i32 {
-        emit_xor_load_pair(
-            &mut ctx,
-            func,
-            vec_main_blk,
-            spec,
-            r_i,
-            k * 32,
-            is_u8,
-            vx0,
-            vtmp,
-        );
-        if k == 0 {
-            nibble_lut(&mut ctx, vec_main_blk, 1, vx0, vacc_b);
-        } else {
-            nibble_lut(&mut ctx, vec_main_blk, 1, vx0, vt1);
-            ctx.emit_steps(
-                vec_main_blk,
-                &[Alu(S::VecU8x32, A::Add, vacc_b, vacc_b, Reg(vt1), E::U8)],
-            );
-        }
-    }
+    // Stateless Harley-Seal 8x32B (256B) 3:2 CSA bit-compressor:
+    // compresses 8 XOR'd 32B vectors -> 4 weighted planes (ones_a:1, x7:1, twos:2, fours:4),
+    // halving Zen 2 FP1/FP2 vpshufb+vpsrlw pressure with max byte sum 64 <= 255.
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 0, is_u8, vr0, vt1);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 32, is_u8, vr1, vt1);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 64, is_u8, vr2, vt1);
+    emit_csa_inplace(&mut ctx, vec_main_blk, vr0, vr1, vr2, vt1, vt2);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 96, is_u8, vr2, vt1);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 128, is_u8, vr3, vt1);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 160, is_u8, vr4, vt1);
+    emit_csa_inplace(&mut ctx, vec_main_blk, vr2, vr3, vr4, vt1, vt2);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 192, is_u8, vr4, vt1);
+    emit_csa_inplace(&mut ctx, vec_main_blk, vr0, vr2, vr4, vt1, vt2);
+    emit_csa_inplace(&mut ctx, vec_main_blk, vr1, vr2, vr3, vt1, vt2);
+    emit_xor_load_pair(&mut ctx, func, vec_main_blk, spec, r_i, 224, is_u8, vr3, vt1);
+
+    nibble_lut(&mut ctx, vec_main_blk, 1, vr0, vr4);
+    nibble_lut(&mut ctx, vec_main_blk, 1, vr3, vt1);
+    ctx.emit_steps(
+        vec_main_blk,
+        &[Alu(S::VecU8x32, A::Add, vr4, vr4, Reg(vt1), E::U8)],
+    );
+    nibble_lut(&mut ctx, vec_main_blk, 1, vr1, vt1);
     ctx.emit_steps(
         vec_main_blk,
         &[
-            Pack(S::VecI64x4, OPC_VPSADBW, 1, vt1, vacc_b, vz, E::U8, E::U64),
+            Alu(S::VecU8x32, A::Add, vt1, vt1, Reg(vt1), E::U8),
+            Alu(S::VecU8x32, A::Add, vr4, vr4, Reg(vt1), E::U8),
+        ],
+    );
+    nibble_lut(&mut ctx, vec_main_blk, 1, vr2, vt1);
+    ctx.emit_steps(
+        vec_main_blk,
+        &[
+            Alu(S::VecU8x32, A::Add, vt1, vt1, Reg(vt1), E::U8),
+            Alu(S::VecU8x32, A::Add, vt1, vt1, Reg(vt1), E::U8),
+            Alu(S::VecU8x32, A::Add, vr4, vr4, Reg(vt1), E::U8),
+            Pack(S::VecI64x4, OPC_VPSADBW, 1, vt1, vr4, vz, E::U8, E::U64),
             Alu(S::VecI64x4, A::Add, vacc, vacc, Reg(vt1), E::U64),
             Alu(S::Scalar64, A::Add, r_i, r_i, Imm(big_step), E::U64),
             CmpBr(CmpKind::Ule, r_i, Reg(r_vec_end), vec_main_blk),
@@ -319,8 +355,8 @@ pub(super) fn lower_xor_popcnt(
                 ),
             ],
         );
-        emit_xor_load_pair(&mut ctx, func, v1_blk, spec, r_i, 0, is_u8, vx0, vtmp);
-        nibble_lut(&mut ctx, v1_blk, 1, vx0, vt1);
+        emit_xor_load_pair(&mut ctx, func, v1_blk, spec, r_i, 0, is_u8, vr0, vr1);
+        nibble_lut(&mut ctx, v1_blk, 1, vr0, vt1);
         ctx.emit_steps(
             v1_blk,
             &[
@@ -369,29 +405,29 @@ pub(super) fn lower_xor_popcnt(
             ctx.emit_steps(
                 xmm16_blk,
                 &[
-                    Load(S::VecU8x32, vx0, spec.buf_a, Some(r_i), 0, E::U8, 16),
-                    Alu(S::VecU8x32, A::Xor, vx0, vx0, mem_b, E::U8),
+                    Load(S::VecU8x32, vr0, spec.buf_a, Some(r_i), 0, E::U8, 16),
+                    Alu(S::VecU8x32, A::Xor, vr0, vr0, mem_b, E::U8),
                 ],
             );
         } else {
             ctx.emit_steps(
                 xmm16_blk,
                 &[
-                    Load(S::VecU8x32, vx0, spec.buf_a, Some(r_i), 0, E::U8, 16),
-                    Load(S::VecU8x32, vtmp, spec.buf_b, Some(r_i), 0, E::U8, 16),
-                    Alu(S::VecU8x32, A::Xor, vx0, vx0, Reg(vtmp), E::U8),
+                    Load(S::VecU8x32, vr0, spec.buf_a, Some(r_i), 0, E::U8, 16),
+                    Load(S::VecU8x32, vr1, spec.buf_b, Some(r_i), 0, E::U8, 16),
+                    Alu(S::VecU8x32, A::Xor, vr0, vr0, Reg(vr1), E::U8),
                 ],
             );
         }
-        nibble_lut(&mut ctx, xmm16_blk, 0, vx0, vt1);
+        nibble_lut(&mut ctx, xmm16_blk, 0, vr0, vt1);
         ctx.emit_steps(
             xmm16_blk,
             &[
-                Pack(S::VecU8x32, OPC_VPSADBW, 0, vtmp, vt1, vz, E::U8, E::U8),
-                Pack(S::VecU8x32, OPC_VPUNPCKHWD, 0, vt1, vtmp, vz, E::U8, E::U8),
+                Pack(S::VecU8x32, OPC_VPSADBW, 0, vr1, vt1, vz, E::U8, E::U8),
+                Pack(S::VecU8x32, OPC_VPUNPCKHWD, 0, vt1, vr1, vz, E::U8, E::U8),
             ],
         );
-        ctx.mov_op(xmm16_blk, S::Scalar64, r_t0, Reg(vtmp));
+        ctx.mov_op(xmm16_blk, S::Scalar64, r_t0, Reg(vr1));
         ctx.emit_steps(
             xmm16_blk,
             &[Alu(S::Scalar64, A::Add, r_acc, r_acc, Reg(r_t0), E::U64)],

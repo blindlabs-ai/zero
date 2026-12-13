@@ -22,13 +22,14 @@ pub enum ElemTy {
     U32,
     U64,
     F32,
+    F64,
     Bool,
     Ptr,
     MemToken,
 }
 
 impl ElemTy {
-    const ALL: [(Self, &'static str, u8, u8, i128, i128); 12] = [
+    const ALL: [(Self, &'static str, u8, u8, i128, i128); 13] = [
         (Self::I8, "i8", 0, 8, i8::MIN as i128, i8::MAX as i128),
         (Self::I16, "i16", 1, 16, i16::MIN as i128, i16::MAX as i128),
         (Self::I32, "i32", 2, 32, i32::MIN as i128, i32::MAX as i128),
@@ -38,6 +39,7 @@ impl ElemTy {
         (Self::U32, "u32", 2, 32, 0, u32::MAX as i128),
         (Self::U64, "u64", 3, 64, 0, u64::MAX as i128),
         (Self::F32, "f32", 2, 32, i64::MIN as i128, u64::MAX as i128),
+        (Self::F64, "f64", 3, 64, i64::MIN as i128, u64::MAX as i128),
         (Self::Bool, "bool", 0, 1, 0, 1),
         (Self::Ptr, "ptr", 3, 64, i64::MIN as i128, u64::MAX as i128),
         (Self::MemToken, "mem", 0, 0, 0, 0),
@@ -94,10 +96,10 @@ impl ElemTy {
         self.is_signed() || self.is_unsigned()
     }
 
-    /// Returns `true` for IEEE-754 `F32`.
+    /// Returns `true` for IEEE-754 `F32` and `F64`.
     #[must_use]
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F32)
+        matches!(self, Self::F32 | Self::F64)
     }
 
     /// Returns `true` for linear memory state tokens.
@@ -119,7 +121,7 @@ impl ElemTy {
             Self::I8 | Self::U8 | Self::Bool => 32,
             Self::I16 | Self::U16 => 16,
             Self::I32 | Self::U32 | Self::F32 => 8,
-            Self::I64 | Self::U64 | Self::Ptr | Self::MemToken => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Ptr | Self::MemToken => 4,
         }
     }
 
@@ -149,7 +151,7 @@ impl ElemTy {
     #[must_use]
     pub const fn natural_domain(self) -> ValueDomain {
         match self {
-            Self::F32 | Self::Ptr => ValueDomain::top(),
+            Self::F32 | Self::F64 | Self::Ptr => ValueDomain::top(),
             _ => ValueDomain::range(self.meta().4, self.meta().5),
         }
     }
@@ -165,7 +167,7 @@ impl ElemTy {
             Self::U8 => (v as u8) as i128,
             Self::U16 => (v as u16) as i128,
             Self::U32 | Self::F32 => (v as u32) as i128,
-            Self::U64 => (v as u64) as i128,
+            Self::U64 | Self::F64 => (v as u64) as i128,
             Self::Bool => {
                 if v != 0 {
                     1
@@ -314,6 +316,8 @@ pub enum Op {
     ConstInt(i64),
     /// IEEE-754 `f32` constant bits.
     ConstF32(u32),
+    /// IEEE-754 `f64` constant bits.
+    ConstF64(u64),
 
     /// Initial linear memory token at function entry.
     MemInit,
@@ -448,6 +452,7 @@ impl Op {
             Self::RegionArg { .. }
             | Self::ConstInt(_)
             | Self::ConstF32(_)
+            | Self::ConstF64(_)
             | Self::MemInit
             | Self::BufPtr(_)
             | Self::SliceLen(_) => {}
@@ -980,6 +985,7 @@ impl Function {
 
 pub mod effect_slice;
 mod eval;
+mod eval_pred;
 pub mod host_oracle;
 
 pub use effect_slice::{

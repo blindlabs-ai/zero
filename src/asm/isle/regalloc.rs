@@ -642,6 +642,7 @@ fn allocate_region_regs(
                 node.op,
                 Op::ConstInt(_)
                     | Op::ConstF32(_)
+                    | Op::ConstF64(_)
                     | Op::MemInit
                     | Op::BufPtr(_)
                     | Op::Store { .. }

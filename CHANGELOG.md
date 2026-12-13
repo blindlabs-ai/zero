@@ -1,6 +1,22 @@
 # Changelog
 
-Added release notes covering x86-64 AVX2/AVX-512 codegen updates, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+Added release notes covering Cargo-free native builds, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+
+## [0.4.26] - Cargo-Free Peak-Perf Default, Cubical Agda Extraction & Sub-Second Z3 TV
+
+### Cargo-Free Native Build Driver & Zero-Flag Peak Performance
+- **Cargo-Free Native Builds (`src/cli/native_build/`):** Added `zero build`, `zero run`, `zero test`, and bare `zero` to compile Rust workspaces directly with `rustc` without needing Cargo, while keeping `zero cargo` available for existing Cargo projects.
+- **Peak-Performance Defaults with Explicit Opt-Outs:** Defaulted native builds to `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off` and Higham-bounded `FpContractMode::TreeFmaBound` (`ceil(d/32)+5`, `FP_CONTRACT` receipt on `stderr`), with `--dev`/`--debug`, `--portable` (`ZERO_TARGET_CPU=portable`), and `--fp-contract=strict` opt-outs while keeping `zero verify`/`compile`/`cargo` fail-closed strict IEEE-754.
+- **Floating-Point Vectorization (`f64`, `f32`, `bf16`, `f16`):** Added 256-bit AVX2+FMA `f64` loops (`10.24x` over scalar on `d=2048` dot product), `bf16` and `F16C` (`vcvtph2ps`) half-precision support tested across all `65,536` 16-bit encodings, and stock `rustc` fallback for unsupported float widths.
+
+### Cubical Agda Extraction & Automated Proof/Fuzzer Sync
+- **6 `--safe` Cubical Agda Modules (`agda/`):** Added `ZeroTcbBasis.agda`, `ZeroProofFuzzer.agda`, `ZeroHarleySealCSA.agda`, `ZeroLoopTileUnivalence.agda`, `ZeroFloatTransport.agda`, and `ZeroCompileQuotient.agda` (`--cubical --safe --guardedness`, zero postulates).
+- **Live Basis Extraction & `zero agda-sync [--check]` (`src/cli/agda_sync.rs`):** Extracted the live TCB VEX table (`src/tcb/check_lowering/vex_basis_gen.rs`), `1,128 B` ISLE rule basis (`src/asm/isle/basis_gen.rs`), and a `130`-vector adversarial VEX fuzzer (`31` accepted + `99` rejected mutations in `src/cli/agda_fuzzer_gen.rs`, running in `< 10 us`) straight from Agda, pinned by SHA-256 inside `zero check-tcb --full-chain` (`9,927` LOC across `23` files in `src/tcb/`, `8/8` Lean locks + `6/6` Agda locks).
+
+### Harley-Seal `8x32` CSA & Sub-Second Compositional Z3 Binary Verification
+- **Stateless `HarleySeal8x32` (`256 B`) `3:2` CSA Bit-Compressor (`src/asm/isle/monoid_avx2/ops/xor_popcnt.rs`):** Halved `vpshufb`/`vpsrlw` and `vpsadbw`/`vpaddq` pressure per byte in `xor_popcnt_{u8,u64}` with `11` YMM registers and zero loop-carried CSA state.
+- **Faster Per-Phase and Bit-Slice Z3 Checks (`src/tv/witness_bisim/multi_phase*.rs`):** Split monolithic loop queries into smaller per-phase and bit-slice Z3 checks, cutting true cold (`ZERO_TV_CACHE=0`) compile time on Qdrant from `39,834.1 ms` (`v0.4.23`) to `2,841.5-2,867.1 ms` (`13.9x` faster; `7/7` Qdrant kernels `< 1,000 ms` Z3 time; `656-727 ms` warm cache).
+- **Cargo-Free Qdrant Benchmarks (Core 11):** Timed `zero build` (`0` flags, no `cargo` in `$PATH`) on `Qdrant v1.20.3` at `156.38 ms` for Safe (`1.0868x` vs `169.96 ms` `unsafe` AVX2+FMA) and `47.47 ms` online for Tiled (`3.5800x` vs `unsafe` AVX2+FMA, `80.97 ms` with prep) with `0`-ULP integer and byte parity.
 
 ## [0.4.23] - Public Release
 

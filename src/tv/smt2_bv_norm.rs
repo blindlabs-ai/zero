@@ -4,11 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::tv::sexpr::{
-    SExpr, bv_mask, format_sexpr, parse_bv_lit, parse_sexpr_bv_lit, parse_single_sexpr,
+    SExpr, bv_mask, format_sexpr, parse_bv_lit, parse_indexed_bv_lit, parse_sexpr_bv_lit,
+    parse_single_sexpr,
 };
 use crate::tv::smt2::{SmtBuilder, bv_u64, bv_u128, bvadd, bvxor, concat, extract, zero_extend};
 
-use super::smt2_tactics::{parse_extend_op, parse_extract_parts, simplify_not};
+use super::smt2_tactics::{parse_extend_op, parse_extract_op, parse_extract_parts, simplify_not};
 
 /// Tracks 128/256-bit `concat`/`zero_extend` lane decompositions, zero BV bindings,
 /// and `(fp.to_ieee_bv fp_sym)` aliases for `SmtNormalizer`.
@@ -23,10 +24,15 @@ pub(crate) struct BvLaneNorm {
     fp_sub_args: HashMap<String, (String, String)>,
     bv_ands: HashMap<String, (String, String)>,
     ub_u8: HashMap<String, u16>,
+    ub_u128: HashMap<String, u128>,
     vec_ub_u8: HashMap<String, Vec<(u16, u16)>>,
+    simd_bv_tactic: bool,
 }
 
 impl BvLaneNorm {
+    pub(crate) fn mark_simd_bv_tactic(&mut self) {
+        self.simd_bv_tactic = true;
+    }
     pub(crate) fn lookup_bv_and(&self, sym: &str) -> Option<(&str, &str)> {
         self.bv_ands.get(sym).map(|(a, b)| (a.as_str(), b.as_str()))
     }
@@ -145,6 +151,148 @@ impl BvLaneNorm {
         }
     }
 
+    pub(crate) fn expr_ub_u128(
+        &self,
+        node: &SExpr<'_>,
+        infer_width: &impl Fn(&SExpr<'_>) -> Option<u16>,
+        depth: u8,
+    ) -> Option<(u16, u128)> {
+        let w = infer_width(node)?;
+        if !(1..=128).contains(&w) {
+            return None;
+        }
+        let mask = bv_mask(w);
+        if let Some((v, lw)) = parse_sexpr_bv_lit(node) {
+            return (lw == w).then_some((w, v & mask));
+        }
+        if self.parse_zero_bv_width(node) == Some(w) {
+            return Some((w, 0));
+        }
+        if w == 8 {
+            let ub8 = self.expr_ub_u8(node, infer_width);
+            return Some((8, u128::from(ub8).min(255)));
+        }
+        if depth >= 64 {
+            return Some((w, mask));
+        }
+        match node {
+            SExpr::Atom(s) => Some((
+                w,
+                self.ub_u128
+                    .get(s.as_ref())
+                    .copied()
+                    .unwrap_or(mask)
+                    .min(mask),
+            )),
+            SExpr::List(items) => {
+                if let Some((v, lw)) = parse_indexed_bv_lit(items) {
+                    return (lw == w).then_some((w, v & mask));
+                }
+                if items.len() == 2
+                    && let SExpr::List(ref op_parts) = items[0]
+                {
+                    if let Some((false, extra)) = parse_extend_op(op_parts)
+                        && let Some((xw, xub)) =
+                            self.expr_ub_u128(&items[1], infer_width, depth + 1)
+                        && xw + extra == w
+                    {
+                        return Some((w, xub));
+                    }
+                    if let Some((hi, lo)) = parse_extract_op(op_parts)
+                        && hi - lo + 1 == w
+                        && let Some((xw, xub)) =
+                            self.expr_ub_u128(&items[1], infer_width, depth + 1)
+                    {
+                        if lo < 128 && xub < (1u128 << u32::from(lo)) {
+                            return Some((w, 0));
+                        }
+                        if hi + 1 == xw {
+                            return Some((w, (xub >> u32::from(lo)) & mask));
+                        }
+                        if lo == 0 && xub <= mask {
+                            return Some((w, xub));
+                        }
+                    }
+                }
+                if items.len() == 3
+                    && items[0].is_atom("concat")
+                    && let (Some((hw, hub)), Some((lw, lub))) = (
+                        self.expr_ub_u128(&items[1], infer_width, depth + 1),
+                        self.expr_ub_u128(&items[2], infer_width, depth + 1),
+                    )
+                    && hw + lw == w
+                    && lw < 128
+                {
+                    return Some((w, (hub << u32::from(lw)) | lub));
+                }
+                if items.len() >= 3 && items[0].is_atom("bvadd") {
+                    let mut sum = 0u128;
+                    let mut ok = true;
+                    for term in &items[1..] {
+                        let Some((tw, tub)) = self.expr_ub_u128(term, infer_width, depth + 1)
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if tw != w {
+                            ok = false;
+                            break;
+                        }
+                        let Some(next) = sum.checked_add(tub) else {
+                            ok = false;
+                            break;
+                        };
+                        if next > mask {
+                            ok = false;
+                            break;
+                        }
+                        sum = next;
+                    }
+                    if ok {
+                        return Some((w, sum));
+                    }
+                }
+                if items.len() == 3
+                    && items[0].is_atom("bvand")
+                    && let (Some((wa, ua)), Some((wb, ub))) = (
+                        self.expr_ub_u128(&items[1], infer_width, depth + 1),
+                        self.expr_ub_u128(&items[2], infer_width, depth + 1),
+                    )
+                    && wa == w
+                    && wb == w
+                {
+                    return Some((w, ua.min(ub)));
+                }
+                if items.len() == 3
+                    && items[0].is_atom("bvlshr")
+                    && let Some((k, kw)) = parse_sexpr_bv_lit(&items[2])
+                    && kw == w
+                    && let Some((xw, xub)) = self.expr_ub_u128(&items[1], infer_width, depth + 1)
+                    && xw == w
+                {
+                    let ub = if k >= u128::from(w) {
+                        0
+                    } else {
+                        xub >> (k as u32)
+                    };
+                    return Some((w, ub));
+                }
+                if items.len() == 4
+                    && items[0].is_atom("ite")
+                    && let (Some((wt, ut)), Some((wf, uf))) = (
+                        self.expr_ub_u128(&items[2], infer_width, depth + 1),
+                        self.expr_ub_u128(&items[3], infer_width, depth + 1),
+                    )
+                    && wt == w
+                    && wf == w
+                {
+                    return Some((w, ut.max(uf)));
+                }
+                Some((w, mask))
+            }
+        }
+    }
+
     pub(crate) fn record_bv_metadata(
         &mut self,
         name: &str,
@@ -158,6 +306,13 @@ impl BvLaneNorm {
         if bits == 8 {
             let ub = self.expr_ub_u8(&ast, infer_width);
             self.ub_u8.insert(name.to_owned(), ub);
+        }
+        if (1..=128).contains(&bits)
+            && let Some((uw, ub)) = self.expr_ub_u128(&ast, infer_width, 0)
+            && uw == bits
+            && ub < bv_mask(bits)
+        {
+            self.ub_u128.insert(name.to_owned(), ub);
         }
         if let Some(zw) = self.parse_zero_bv_width(&ast) {
             self.zero_bvs.insert(name.to_owned(), zw);
@@ -256,8 +411,13 @@ impl BvLaneNorm {
                 if part_ubs.iter().any(|&(w, ub)| w == 8 && ub < 255) {
                     self.vec_ub_u8.insert(name.to_owned(), part_ubs);
                 }
-                if parts.iter().all(|(_, s)| s.len() <= 4_096)
-                    && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= 16_384
+                let (max_part_len, max_total_len) = if self.simd_bv_tactic {
+                    (4_096usize, 16_384usize)
+                } else {
+                    (32_768usize, 131_072usize)
+                };
+                if parts.iter().all(|(_, s)| s.len() <= max_part_len)
+                    && parts.iter().map(|(_, s)| s.len()).sum::<usize>() <= max_total_len
                 {
                     self.bv_parts.insert(name.to_owned(), parts);
                 }
@@ -741,11 +901,21 @@ pub fn bv_popcnt64(b: &mut SmtBuilder, x: &str) -> String {
             let b1 = zero_extend(7, &extract(base + 1, base + 1, &s));
             let b2 = zero_extend(7, &extract(base + 2, base + 2, &s));
             let b3 = zero_extend(7, &extract(base + 3, base + 3, &s));
-            b.define_bv(tag, 8, &bvadd(&bvadd(&b0, &b1), &bvadd(&b2, &b3)))
+            let expr = bvadd(&bvadd(&b0, &b1), &bvadd(&b2, &b3));
+            if b.simd_bv_tactic {
+                b.define_bv(tag, 8, &expr)
+            } else {
+                expr
+            }
         };
         let lo = sum4(b, 0, "p8_lo");
         let hi = sum4(b, 4, "p8_hi");
-        let p8 = b.define_bv("p8_3", 8, &bvadd(&lo, &hi));
+        let p8_expr = bvadd(&lo, &hi);
+        let p8 = if b.simd_bv_tactic {
+            b.define_bv("p8_3", 8, &p8_expr)
+        } else {
+            p8_expr
+        };
         let p64 = zero_extend(56, &p8);
         acc = Some(acc.map_or(p64.clone(), |a| bvadd(&a, &p64)));
         if b.simd_bv_tactic {

@@ -1,6 +1,22 @@
-# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.23`)
+# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.26`)
 
 We benchmarked `zero` on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`), pinned to isolated Core `11` (`taskset -c 11`). We report the median of `5` interleaved unprofiled A/B rounds timed with `/usr/bin/time -v` and per-op histograms, then run a separate `997 Hz` `SIGPROF` pass (`-C force-frame-pointers=yes -C debuginfo=1`) to build interactive SVG flamegraphs.
+
+## 0. `v0.4.26` Cargo-Free Zero-Flag Benchmarks & Cold Z3 Speedup
+
+With `cargo` removed from `$PATH` and zero performance flags passed, bare `zero build` compiles unmodified safe Rust Qdrant `v1.20.3` workloads with native release flags, tree-FMA bounds, `HarleySeal8x32` (`256 B`) `3:2` CSA binary quantization, and `4x24` tiled SGEMM, verified with sub-second compositional Z3 binary checks (`7/7` kernels `< 1,000 ms` Z3 time):
+
+| Target (`4,096` docs x `d = 1536`) | True Cold Compile (`ZERO_TV_CACHE=0`) | Clean Warm-TV Compile | Core 11 Wall (ms) | Speedup vs `unsafe` AVX2 | Parity (`int` / `fp_top`) |
+|---|---:|---:|---:|---:|---|
+| Stock Qdrant `unsafe` AVX2+FMA (`cargo --release`) | `561.4 ms` | -- | `169.96 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
+| Bare Cargo-free `zero build` Safe (`0` flags, `7/7` wrapped) | `2,841.5 ms` | `726.9 ms` | **`156.38 ms`** | **`1.0868x`** | Exact match |
+| Bare Cargo-free `zero build` Tiled (`0` flags, `native`, `5/5` wrapped) | `2,801.7 ms` | -- | **`47.47 ms`** (`+prep: 80.97 ms`) | **`3.5800x`** (`+prep: 2.099x`) | Exact match (`f32=8.57, u8=15.85, bq=23.05 ms`) |
+| Cargo-free `zero build --portable` Tiled (`5/5` wrapped) | -- | `656.2 ms` | **`47.52 ms`** (`+prep: 80.56 ms`) | **`3.5763x`** (`+prep: 2.110x`) | Exact match (`f32=8.55, u8=15.91, bq=22.79 ms`) |
+
+- We cut true cold (`ZERO_TV_CACHE=0`) E2E compile time from `39,834.1 ms` (`v0.4.23`) down to `2,841.5-2,867.1 ms` (`13.9x` faster) by splitting Z3 loop checks into per-phase and bit-slice queries, with warm-cache builds finishing in `656-727 ms` (`55.9x` faster).
+- On `bench_cubical_full.py` (`zero cargo` dual-ruler), `HarleySeal8x32` cut binary quantization `bq_ms` from `23.20 ms` to `22.19 ms` (`47.12 ms` online tiled = `3.5394x` vs `166.77 ms` `unsafe` AVX2+FMA).
+
+---
 
 Added 5 whole-project benchmarks compiled with `ZERO_WRAP_ALL=1 zero cargo build --release` and verified bit-exact against stock `rustc -O3`:
 - **QR Code Batch (`qrcodegen-1.8.0`):** Cut wall time by `88.667x` (`6,487.8 ms` down to `73.2 ms`) with exact `0`-ULP output.

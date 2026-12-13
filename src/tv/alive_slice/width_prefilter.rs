@@ -233,7 +233,9 @@ fn check_func_w8_eligible(func: &Function) -> Result<(), &'static str> {
                 return Err("width-locked lowering op requires w=64");
             }
             Op::MersenneRem { k, .. } if *k > 8 => return Err("MersenneRem k > 8"),
-            Op::ConstF32(_) | Op::FSqrt(_) => return Err("float op outside QF_BV"),
+            Op::ConstF32(_) | Op::ConstF64(_) | Op::FSqrt(_) => {
+                return Err("float op outside QF_BV");
+            }
             Op::Cast { to, .. } if *to != ElemTy::Bool => {
                 return Err("width-changing cast requires w=64");
             }

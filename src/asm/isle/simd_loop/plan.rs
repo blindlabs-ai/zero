@@ -279,6 +279,11 @@ pub(super) fn collect_theta_body_dag_ext(
             d.visited.insert(nid);
             return true;
         }
+        Op::ConstF64(b) if d.elem_ty == ElemTy::F64 => {
+            d.invariants.insert(nid, InvariantRef::Const(*b as i64));
+            d.visited.insert(nid);
+            return true;
+        }
         Op::Load { buf, idx, .. } => {
             if !load_idx_ok(d, &mut shift, nid, *buf, *idx) {
                 return false;
@@ -288,8 +293,8 @@ pub(super) fn collect_theta_body_dag_ext(
             };
             let load_ok = if d.u8_load_and_minmax {
                 matches!(bdecl.elem_ty, ElemTy::U8 | ElemTy::I8)
-            } else if d.elem_ty == ElemTy::F32 {
-                bdecl.elem_ty == ElemTy::F32
+            } else if d.elem_ty.is_float() {
+                bdecl.elem_ty == d.elem_ty
             } else {
                 bdecl.elem_ty.bytes() == d.elem_ty.bytes() && !bdecl.elem_ty.is_float()
             };
@@ -391,7 +396,7 @@ pub(super) fn collect_theta_body_dag_ext(
             d.order.push(nid);
             return true;
         }
-        Op::Div(..) | Op::Fma(..) if d.elem_ty == ElemTy::F32 && node.ty == ElemTy::F32 => {}
+        Op::Div(..) | Op::Fma(..) if d.elem_ty.is_float() && node.ty == d.elem_ty => {}
         Op::BitAnd(..) | Op::BitOr(..) | Op::BitXor(..) | Op::BitNot(..) | Op::Cmp(..)
             if d.elem_ty.is_float() =>
         {

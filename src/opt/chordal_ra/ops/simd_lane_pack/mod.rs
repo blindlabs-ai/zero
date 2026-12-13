@@ -41,7 +41,10 @@ pub struct LanePackResult {
 }
 
 pub(super) fn is_scalar_ty(ty: ElemTy) -> bool {
-    !matches!(ty, ElemTy::F32 | ElemTy::Ptr | ElemTy::MemToken)
+    !matches!(
+        ty,
+        ElemTy::F32 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken
+    )
 }
 
 pub(super) fn vec_elem_ty(ty: ElemTy) -> ElemTy {

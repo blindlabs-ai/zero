@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 /// Default AVX2 tree-FMA width (`4x` unrolled `ymm` `f32x8` lanes).
@@ -182,10 +183,26 @@ pub(super) fn handle_fp_contract_entry(
         return Ok((raw_args.to_vec(), None));
     }
     let (cleaned, explicit) = strip_fp_contract_flags(raw_args)?;
-    let env_mode = resolve_env_mode()?;
-    let mode = explicit.unwrap_or(env_mode);
     let already_emitted = env::var(ENV_RECEIPT_EMITTED).ok().as_deref() == Some("1");
     let is_cargo = cleaned.get(1).map(String::as_str) == Some("cargo");
+    let bare_cargo_project =
+        cleaned.len() == 1 && explicit.is_none() && Path::new("Cargo.toml").is_file();
+    let is_native_subcmd = matches!(
+        cleaned.get(1).map(String::as_str),
+        Some("build" | "run" | "test")
+    ) || bare_cargo_project;
+    let env_explicit = env::var(ENV_FP_CONTRACT)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+        || env::var(ENV_ALLOW_FP_ASSOC)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    let mode = match explicit {
+        Some(m) => m,
+        None if env_explicit => resolve_env_mode()?,
+        None if is_native_subcmd => FpContractMode::TreeFmaBound,
+        None => FpContractMode::StrictIeee,
+    };
 
     if cleaned.len() == 1 && explicit.is_some() {
         println!("{}", format_fp_contract_receipt(mode, tcb_loc_fn()));
@@ -194,6 +211,7 @@ pub(super) fn handle_fp_contract_entry(
 
     let wants_receipt = !already_emitted
         && (explicit.is_some()
+            || (is_native_subcmd && mode == FpContractMode::TreeFmaBound)
             || (mode == FpContractMode::TreeFmaBound
                 && env::var(ENV_FP_CONTRACT)
                     .ok()
@@ -201,7 +219,7 @@ pub(super) fn handle_fp_contract_entry(
 
     if wants_receipt {
         let receipt = format_fp_contract_receipt(mode, tcb_loc_fn());
-        if is_cargo {
+        if is_cargo || is_native_subcmd {
             eprintln!("{receipt}");
         } else {
             println!("{receipt}");
@@ -214,7 +232,13 @@ pub(super) fn handle_fp_contract_entry(
         || (!mode.allows_tree_fma() && allow_val.as_deref() == Some("1"));
 
     if needs_env_sync && !already_emitted {
-        let code = spawn_with_fp_contract_env(&cleaned[1..], mode)?;
+        let build_default = ["build".to_owned()];
+        let tail: &[String] = if bare_cargo_project {
+            &build_default
+        } else {
+            &cleaned[1..]
+        };
+        let code = spawn_with_fp_contract_env(tail, mode)?;
         return Ok((cleaned, Some(code)));
     }
 

@@ -28,6 +28,7 @@ fn cast_ret(v: &str, ty: ElemTy, prim_ret: &str) -> String {
     match ty {
         ElemTy::Bool => format!("({v} & 1) != 0"),
         ElemTy::F32 => format!("f32::from_bits({v} as u32)"),
+        ElemTy::F64 => format!("f64::from_bits({v})"),
         ElemTy::U64 if clean == "usize" => format!("{v} as usize"),
         ElemTy::I64 if clean == "isize" => format!("{v} as isize"),
         _ => format!("{v} as {}", ty.rust_name()),
@@ -183,7 +184,18 @@ pub(super) fn build_bridge_ret_spec(
                 Some("#[repr(C)] struct ZeroRetF32Pair(f32, f32);"),
             )
         }
-        [ElemTy::Bool, b] if *b != ElemTy::F32 && parse_option_inner(&df.ret_ty).is_some() => {
+        [ElemTy::F64, ElemTy::F64] => {
+            if clean_ret != "(f64,f64)" {
+                return Err("return tuple mismatch: expected (f64, f64)".into());
+            }
+            (
+                " -> ZeroRetF64Pair".to_owned(),
+                format!("let _r = {call}; (_r.0, _r.1)"),
+                "(f64, f64)".to_owned(),
+                Some("#[repr(C)] struct ZeroRetF64Pair(f64, f64);"),
+            )
+        }
+        [ElemTy::Bool, b] if !b.is_float() && parse_option_inner(&df.ret_ty).is_some() => {
             let inner = parse_option_inner(&df.ret_ty).unwrap_or("");
             let prim_inner = resolve_non_char_ty(aliases, *b, inner)
                 .ok_or_else(|| format!("return Option mismatch: `{}` vs {b:?}", df.ret_ty))?;
@@ -197,7 +209,7 @@ pub(super) fn build_bridge_ret_spec(
                 Some("#[repr(C)] struct ZeroRetPair(u64, u64);"),
             )
         }
-        [a, b] if *a != ElemTy::F32 && *b != ElemTy::F32 => {
+        [a, b] if !a.is_float() && !b.is_float() => {
             let Some((r0, r1)) = parse_pair_ret(&df.ret_ty) else {
                 return Err(format!(
                     "return tuple mismatch: `{}` vs ({a:?}, {b:?})",

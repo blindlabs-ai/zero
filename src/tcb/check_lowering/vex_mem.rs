@@ -79,6 +79,7 @@ pub(super) fn check_vex_alu_mem_header(
                 (AluKind::Sub, 8) => (1, 0xFB),
                 (AluKind::Sub, 4) => (1, 0xFA),
                 (AluKind::FSub, 4) if v.l == 1 => (0, 0x5C),
+                (AluKind::FSub, 8) if v.l == 1 => (1, 0x5C),
                 _ => {
                     return Err(format!("Alu::{kind:?} disallowed with VEX memory operand"));
                 }

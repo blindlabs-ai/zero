@@ -442,7 +442,7 @@ fn parse_const_kind(ty_s: &str) -> Option<ConstKind> {
         return Some(ConstKind::RangeInclusive(ty));
     }
     match parse_mir_ty(ty_s) {
-        MirTy::Ref(_, elem, len, _) if elem != ElemTy::F32 && elem_byte_size(elem).is_some() => {
+        MirTy::Ref(_, elem, len, _) if !elem.is_float() && elem_byte_size(elem).is_some() => {
             Some(ConstKind::Table(elem, len))
         }
         MirTy::PtrTo(false, inner) => match inner.as_ref() {
@@ -762,7 +762,7 @@ fn eval_const_operand(
         MirOperand::ConstTable(elem, len, bytes) => {
             Some(ConstVal::Table(*elem, *len, bytes.clone()))
         }
-        MirOperand::ConstAlloc(alloc_id, MirTy::Ref(_, elem, len, _)) if *elem != ElemTy::F32 => {
+        MirOperand::ConstAlloc(alloc_id, MirTy::Ref(_, elem, len, _)) if !elem.is_float() => {
             let bytes = allocs.get(alloc_id)?.as_ref()?;
             let sz = elem_byte_size(*elem)?;
             let actual = (bytes.len() % sz == 0).then_some(bytes.len() / sz)?;

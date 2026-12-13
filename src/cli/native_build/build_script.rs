@@ -1,0 +1,280 @@
+//! Direct `rustc` discovery and `build.rs` compilation/directive capture.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::UNIX_EPOCH;
+
+use crate::ir::util::sha256_hex;
+
+use super::cache::{
+    BuildScriptDirectives, lookup_build_script_cache, sha256_file, store_build_script_cache,
+};
+use super::plan::{BuildPlanNode, ProfileSettings};
+
+/// Toolchain binary and metadata resolved without invoking `cargo`.
+#[derive(Clone, Debug)]
+pub struct RustcToolchain {
+    pub rustc_bin: PathBuf,
+    pub version_text: String,
+    pub version_hash: String,
+    pub host_triple: String,
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+/// Locates `rustc` from `RUSTC`, `PATH`, or `rustup which rustc` without touching `cargo`.
+pub fn resolve_rustc_toolchain(cache_dir: Option<&Path>) -> Result<RustcToolchain, String> {
+    let rustc_bin = if let Some(v) = env::var_os("RUSTC").filter(|s| !s.is_empty()) {
+        PathBuf::from(v)
+    } else if let Some(path_os) = env::var_os("PATH")
+        && let Some(found) = env::split_paths(&path_os)
+            .map(|d| d.join("rustc"))
+            .find(|p| is_executable_file(p))
+    {
+        found
+    } else {
+        let out = Command::new("rustup")
+            .args(["which", "rustc"])
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .output()
+            .map_err(|e| format!("failed to locate rustc on PATH or via rustup: {e}"))?;
+        if !out.status.success() {
+            return Err("rustc not found in PATH and `rustup which rustc` failed".to_owned());
+        }
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+    };
+
+    let canon = fs::canonicalize(&rustc_bin).unwrap_or_else(|_| rustc_bin.clone());
+    let bin_sig = fs::metadata(&canon)
+        .ok()
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{}:{ns}", canon.display(), m.len())
+        })
+        .unwrap_or_default();
+
+    let version_text = if let Some(cd) = cache_dir
+        && !bin_sig.is_empty()
+        && let Some(cached_vv) = read_vv_cache(cd, &bin_sig)
+    {
+        cached_vv
+    } else {
+        let vv = Command::new(&rustc_bin)
+            .arg("-vV")
+            .output()
+            .map_err(|e| format!("spawn `{}` -vV: {e}", rustc_bin.display()))?;
+        if !vv.status.success() {
+            return Err(format!(
+                "`{}` -vV failed: {}",
+                rustc_bin.display(),
+                String::from_utf8_lossy(&vv.stderr)
+            ));
+        }
+        let txt = String::from_utf8_lossy(&vv.stdout).trim().to_owned();
+        if let Some(cd) = cache_dir
+            && !bin_sig.is_empty()
+        {
+            let _ = write_vv_cache(cd, &bin_sig, &txt);
+        }
+        txt
+    };
+    let version_hash = sha256_hex(version_text.as_bytes());
+    let host_triple = version_text
+        .lines()
+        .find_map(|l| l.strip_prefix("host:").map(|r| r.trim().to_owned()))
+        .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_owned());
+    Ok(RustcToolchain {
+        rustc_bin,
+        version_text,
+        version_hash,
+        host_triple,
+    })
+}
+
+fn read_vv_cache(cache_dir: &Path, bin_sig: &str) -> Option<String> {
+    let raw = fs::read_to_string(cache_dir.join(".rustc_vv.cache")).ok()?;
+    let (sig, rest) = raw.split_once("\n---\n")?;
+    (sig == bin_sig).then(|| rest.to_owned())
+}
+
+fn write_vv_cache(cache_dir: &Path, bin_sig: &str, vv: &str) -> Result<(), String> {
+    fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
+    fs::write(
+        cache_dir.join(".rustc_vv.cache"),
+        format!("{bin_sig}\n---\n{vv}"),
+    )
+    .map_err(|e| format!("write vv cache: {e}"))
+}
+
+pub(super) fn opt_profile_tag(release: bool, prof: &ProfileSettings) -> String {
+    if release {
+        let ol = prof.opt_level.as_deref().unwrap_or("3");
+        let ov = prof.overflow_checks.unwrap_or(false);
+        format!("release:opt={ol}:ovf={ov}")
+    } else {
+        let ol = prof.opt_level.as_deref().unwrap_or("0");
+        let ov = prof.overflow_checks.unwrap_or(true);
+        format!("debug:opt={ol}:ovf={ov}")
+    }
+}
+
+pub(super) fn crate_pkg_envs(
+    node: &BuildPlanNode,
+    tc: &RustcToolchain,
+    release: bool,
+    dirs: Option<&BuildScriptDirectives>,
+) -> Vec<(String, String)> {
+    let mut envs = vec![
+        ("CARGO_PKG_NAME".to_owned(), node.name.clone()),
+        ("CARGO_PKG_VERSION".to_owned(), node.version.clone()),
+        ("CARGO_CRATE_NAME".to_owned(), node.name.replace('-', "_")),
+        (
+            "CARGO_MANIFEST_DIR".to_owned(),
+            node.crate_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "CARGO_MANIFEST_PATH".to_owned(),
+            node.crate_dir
+                .join("Cargo.toml")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("HOST".to_owned(), tc.host_triple.clone()),
+        ("TARGET".to_owned(), tc.host_triple.clone()),
+        (
+            "PROFILE".to_owned(),
+            if release { "release" } else { "debug" }.to_owned(),
+        ),
+        (
+            "RUSTC".to_owned(),
+            tc.rustc_bin.to_string_lossy().into_owned(),
+        ),
+    ];
+    for f in &node.active_features {
+        let key = format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_"));
+        envs.push((key, "1".to_owned()));
+    }
+    if let Some(d) = dirs {
+        if !d.out_dir.as_os_str().is_empty() {
+            envs.push((
+                "OUT_DIR".to_owned(),
+                d.out_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        for (k, v) in &d.envs {
+            envs.push((k.clone(), v.clone()));
+        }
+    }
+    envs
+}
+
+/// Compiles and executes `build.rs` when present (with cache reuse), capturing directives.
+pub(super) fn ensure_build_script(
+    node: &BuildPlanNode,
+    tc: &RustcToolchain,
+    profile_dir: &Path,
+    cache_dir: &Path,
+    release: bool,
+    prof_tag: &str,
+) -> Result<BuildScriptDirectives, String> {
+    let Some(bs_path) = &node.build_script else {
+        return Ok(BuildScriptDirectives::default());
+    };
+    let bs_sha = sha256_file(bs_path)?;
+    let bs_key = sha256_hex(
+        format!(
+            "{bs_sha}:{}:{prof_tag}:{}",
+            tc.version_hash,
+            node.active_features.join(",")
+        )
+        .as_bytes(),
+    );
+    if let Some(hit) = lookup_build_script_cache(cache_dir, &node.id, &bs_key) {
+        return Ok(hit);
+    }
+
+    let safe_id = node.id.replace('@', "_").replace('-', "_");
+    let build_root = profile_dir.join("build").join(&safe_id);
+    let out_dir = build_root.join("out");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir OUT_DIR: {e}"))?;
+    let bs_bin = build_root.join("build_script_build");
+
+    let comp = Command::new(&tc.rustc_bin)
+        .args([
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--edition",
+            &node.edition,
+            "-o",
+        ])
+        .arg(&bs_bin)
+        .arg(bs_path)
+        .output()
+        .map_err(|e| format!("compile build.rs for {}: {e}", node.id))?;
+    if !comp.status.success() {
+        return Err(format!(
+            "build.rs compile failed for {}:\n{}",
+            node.id,
+            String::from_utf8_lossy(&comp.stderr)
+        ));
+    }
+
+    let mut envs = crate_pkg_envs(node, tc, release, None);
+    envs.push(("OUT_DIR".to_owned(), out_dir.to_string_lossy().into_owned()));
+    envs.push((
+        "OPT_LEVEL".to_owned(),
+        if release { "3" } else { "0" }.to_owned(),
+    ));
+    let run = Command::new(&bs_bin)
+        .current_dir(&node.crate_dir)
+        .envs(envs)
+        .output()
+        .map_err(|e| format!("run build.rs for {}: {e}", node.id))?;
+    if !run.status.success() {
+        return Err(format!(
+            "build.rs execution failed for {}:\n{}",
+            node.id,
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+
+    let mut dirs = BuildScriptDirectives {
+        out_dir,
+        ..BuildScriptDirectives::default()
+    };
+    for line in String::from_utf8_lossy(&run.stdout).lines() {
+        let Some(cmd) = line
+            .strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"))
+        else {
+            continue;
+        };
+        if let Some(v) = cmd.strip_prefix("rustc-cfg=") {
+            dirs.cfgs.push(v.trim().to_owned());
+        } else if let Some(v) = cmd.strip_prefix("rustc-link-lib=") {
+            dirs.link_libs.push(v.trim().to_owned());
+        } else if let Some(v) = cmd.strip_prefix("rustc-link-search=") {
+            dirs.link_search.push(v.trim().to_owned());
+        } else if let Some(v) = cmd.strip_prefix("rustc-env=")
+            && let Some((ek, ev)) = v.split_once('=')
+        {
+            dirs.envs.push((ek.trim().to_owned(), ev.trim().to_owned()));
+        }
+    }
+    dirs.recompute_digest();
+    store_build_script_cache(cache_dir, &node.id, &bs_key, &dirs)?;
+    Ok(dirs)
+}

@@ -5,6 +5,8 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use crate::cli::archive::{emit_unix_ar_archive, verify_unix_ar_archive};
 use crate::fe::mir_bridge::parse_mir_crate_text;
@@ -19,10 +21,11 @@ use super::bridge_emit::{
 use super::depinfo::rewrite_dep_info;
 use super::discover::discover_crate_tree;
 use super::splice::{BodySplice, write_shadow_tree};
+use super::tv_cache::TvReceiptCache;
 use super::wrap_compile::{compile_with_spill_rollback, match_discovered_fn, write_manifest};
 use super::{bridge_emit, profit};
 
-pub(super) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
+pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
     let cname = inv.crate_name.as_deref().ok_or("missing crate-name")?;
     let input_rs = inv.input_rs.as_deref().ok_or("missing input rs")?;
     let out_dir = inv
@@ -76,8 +79,8 @@ pub(super) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>
         entry: 0,
     };
 
-    let mut kernels = Vec::new();
     let mut seen_df = BTreeMap::new();
+    let mut work_items: Vec<(usize, usize, String)> = Vec::new();
     let trace = profit::trace_enabled();
     for (fid, mname) in mir_names.iter().enumerate() {
         let Some(df_idx) = match_discovered_fn(&tree, mname, &orig_mod.functions[fid]) else {
@@ -97,26 +100,96 @@ pub(super) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>
             }
             continue;
         }
-        match compile_with_spill_rollback(
-            &tree,
-            &orig_mod,
-            fid,
-            df_idx,
-            &tree.fns[df_idx],
-            &crate_hash16,
-            &out_dir,
-        ) {
-            Ok(Some(compiled)) => {
-                seen_df.insert(df_idx, ());
-                kernels.push(compiled);
-            }
-            Ok(None) => {}
-            Err(e) if trace => {
-                eprintln!("zero-wrap: skipped {mname}: {e}");
-            }
-            Err(_) => {}
-        }
+        seen_df.insert(df_idx, ());
+        work_items.push((fid, df_idx, mname.clone()));
     }
+
+    // Parallel compilation & Z3 TV (verified schedule-invariant in agda/ZeroCompileQuotient.agda).
+    let tv_cache = TvReceiptCache::for_out_dir(&out_dir);
+    let max_threads = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(6)
+        .min(work_items.len().max(1));
+    let next_idx = AtomicUsize::new(0);
+    let mut ordered_results: Vec<(usize, Option<super::wrap_compile::CompiledKernel>)> =
+        if max_threads <= 1 {
+            work_items
+                .iter()
+                .enumerate()
+                .map(|(ord, (fid, df_idx, mname))| {
+                    let res = match compile_with_spill_rollback(
+                        &tree,
+                        &orig_mod,
+                        *fid,
+                        *df_idx,
+                        &tree.fns[*df_idx],
+                        &crate_hash16,
+                        &tv_cache,
+                    ) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            if trace {
+                                eprintln!("zero-wrap: skipped {mname}: {e}");
+                            }
+                            None
+                        }
+                    };
+                    (ord, res)
+                })
+                .collect()
+        } else {
+            let tree_ref = &tree;
+            let mod_ref = &orig_mod;
+            let hash_ref = crate_hash16.as_str();
+            let cache_ref = &tv_cache;
+            let work_ref = &work_items;
+            let next_ref = &next_idx;
+            thread::scope(|s| {
+                let handles: Vec<_> = (0..max_threads)
+                    .map(|_| {
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let ord = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if ord >= work_ref.len() {
+                                    break;
+                                }
+                                let (fid, df_idx, ref mname) = work_ref[ord];
+                                let res = match compile_with_spill_rollback(
+                                    tree_ref,
+                                    mod_ref,
+                                    fid,
+                                    df_idx,
+                                    &tree_ref.fns[df_idx],
+                                    hash_ref,
+                                    cache_ref,
+                                ) {
+                                    Ok(opt) => opt,
+                                    Err(e) => {
+                                        if trace {
+                                            eprintln!("zero-wrap: skipped {mname}: {e}");
+                                        }
+                                        None
+                                    }
+                                };
+                                local.push((ord, res));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(work_items.len());
+                for h in handles {
+                    if let Ok(chunk) = h.join() {
+                        merged.extend(chunk);
+                    }
+                }
+                merged
+            })
+        };
+    ordered_results.sort_by_key(|(ord, _)| *ord);
+    let kernels: Vec<_> = ordered_results.into_iter().filter_map(|(_, k)| k).collect();
 
     if kernels.is_empty() {
         return Ok(None);

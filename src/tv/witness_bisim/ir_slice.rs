@@ -153,6 +153,7 @@ fn remap_node_op(
         }
         Op::ConstInt(c) => Op::ConstInt(*c),
         Op::ConstF32(b) => Op::ConstF32(*b),
+        Op::ConstF64(b) => Op::ConstF64(*b),
         Op::MemInit => Op::MemInit,
         Op::BufPtr(b) => Op::BufPtr(*b),
         Op::SliceLen(b) => Op::SliceLen(*b),

@@ -8,7 +8,9 @@ mod scratch_frame {
     use crate::ir as zero_ir;
 }
 mod vex;
+pub use vex::check_vex_basis_probe;
 mod vex_alu;
+mod vex_basis_gen;
 mod vex_group;
 mod vex_mem;
 

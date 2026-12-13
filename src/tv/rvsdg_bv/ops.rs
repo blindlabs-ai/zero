@@ -57,6 +57,7 @@ impl<'a> EncodeCtx<'a> {
         match &node.op {
             Op::ConstInt(c) => Ok(bv_i64(*c, 64)),
             Op::ConstF32(bits) => Ok(bv_u64(u64::from(*bits), 64)),
+            Op::ConstF64(bits) => Ok(bv_u64(*bits, 64)),
             Op::FSqrt(_) => Err(TvError::UnsupportedIr(format!(
                 "floating-point op at node {nid} is outside QF_BV"
             ))),

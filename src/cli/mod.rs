@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agda_fuzzer_gen;
+pub mod agda_sync;
 pub mod archive;
 mod audit_fmt;
 pub mod bench_h2h;
@@ -16,6 +18,7 @@ pub mod fp_contract;
 pub mod h2h_soma;
 pub mod h2h_zipf;
 pub mod harvest_bench;
+pub mod native_build;
 pub mod offload_tier;
 pub mod replay_bench;
 pub mod scorecard;
