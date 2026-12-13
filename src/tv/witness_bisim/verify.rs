@@ -285,13 +285,35 @@ pub(super) fn run_negated_check(
 ) -> Result<TvVerdict, TvError> {
     b.assert(neg_prop);
     let body = crate::tv::smt2_prune::prune_and_ackermannize(&b.render_body(timeout_ms));
-    let cmd = if uses_fp {
-        "(check-sat-using (then simplify solve-eqs smt))\n".to_owned()
+    let body_has_fp = uses_fp && (body.contains("(_ FloatingPoint") || body.contains("(fp."));
+    let eff_body = if uses_fp && !body_has_fp {
+        let bv_logic =
+            if body.contains("Array") || body.contains("(select ") || body.contains("(store ") {
+                "(set-logic QF_ABV)"
+            } else {
+                "(set-logic QF_BV)"
+            };
+        Cow::Owned(body.replacen("(set-logic ALL)", bv_logic, 1).replacen(
+            "(set-logic QF_BVFP)",
+            bv_logic,
+            1,
+        ))
     } else {
-        check_sat_cmd_for_body(&body, false)
+        Cow::Borrowed(body.as_str())
     };
-    let raw = format!("{body}\n{cmd}");
-    let script = if uses_fp {
+    let cmd = if body_has_fp {
+        if body.len() <= 8_192 {
+            "(check-sat-using (or-else (try-for (then simplify solve-eqs ackermannize_bv fpa2bv aig bit-blast (if is-propositional sat smt)) 150) (then simplify solve-eqs smt)))\n".to_owned()
+        } else {
+            "(check-sat-using (then simplify solve-eqs smt))\n".to_owned()
+        }
+    } else if uses_fp && eff_body.len() <= 2_500 {
+        "(check-sat)\n".to_owned()
+    } else {
+        check_sat_cmd_for_body(&eff_body, false)
+    };
+    let raw = format!("{eff_body}\n{cmd}");
+    let script = if body_has_fp {
         upgrade_fp_logic(&raw)
     } else {
         Cow::Borrowed(raw.as_str())

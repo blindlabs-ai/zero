@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ir_slice::{locate_theta_context, slice_function_for_region};
 use super::multi_phase_cfg::{DecodedCfg, exec_dag_topo_with_delta};
+use super::multi_phase_delta::try_verify_phase_factored;
 use super::multi_phase_inv::{
     build_phase_cut, check_gamma_base_ret_arms, check_phase_state_inv, check_ret_arms_match,
     step_ir_n,
@@ -212,94 +213,111 @@ pub(super) fn verify_multi_phase_theta(
 
     // Queries 1..=m: Inductive Loop Step + Inter-Phase Exit Transitions for each phase P_k
     for (pk, phase) in cfg.phases.iter().enumerate() {
-        let mut b_step = SmtBuilder::new();
-        let (cut_st, cut_ir) = build_phase_cut(&mut b_step, &format!("p{pk}"), &plan, pk, false)?;
-        let exit_set: BTreeSet<usize> = phase.exit_pcs.iter().copied().collect();
-        let mut step_stops = exit_set;
-        step_stops.insert(phase.header_pc);
-        let step_dag = exec_dag_topo_with_delta(
-            &mut b_step,
-            ir,
-            text,
-            w.code_len,
-            cfg,
-            phase.header_pc,
-            cut_st,
-            &step_stops,
-            Some(phase.header_pc),
-            None,
-            &format!("s{pk}"),
+        let factored = try_verify_phase_factored(
+            ir, text, w, cfg, &plan, pk, sess, timeout_ms, total_ms, max_ms,
         )?;
-        let stride_u = usize::try_from(plan.phase_strides[pk]).unwrap_or(usize::MAX);
-        let (next_idx, next_accs, next_mems, last_cont) =
-            step_ir_n(&mut b_step, &plan, &cut_ir, stride_u, &format!("si{pk}"))?;
-        let ir_cont_true = last_cont
-            .map(|c| bvne(&c, &bv_u64(0, 64)))
-            .unwrap_or_else(|| "true".to_owned());
-
-        let back_arms = step_dag.stopped.get(&phase.header_pc).ok_or_else(|| {
-            TvError::LoweringStructure(format!("phase {pk} missing back-edge arms"))
-        })?;
-        let mut step_checks = Vec::new();
-        if !step_dag.trap_conds.is_empty() {
-            step_checks.push(smt_not(&smt_or(&step_dag.trap_conds)));
-        }
-        for (ai, (cond, st, _)) in back_arms.iter().enumerate() {
-            let inv = check_phase_state_inv(
+        if let Some(receipt) = factored {
+            if receipt.verdict != TvVerdict::ProvenEquivalent {
+                return Ok(receipt);
+            }
+        } else {
+            let mut b_step = SmtBuilder::new();
+            if !ir
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, crate::ir::Op::Popcnt(_)))
+            {
+                b_step.enable_simd_bv_tactic();
+            }
+            let (cut_st, cut_ir) =
+                build_phase_cut(&mut b_step, &format!("p{pk}"), &plan, pk, false)?;
+            let exit_set: BTreeSet<usize> = phase.exit_pcs.iter().copied().collect();
+            let mut step_stops = exit_set;
+            step_stops.insert(phase.header_pc);
+            let step_dag = exec_dag_topo_with_delta(
                 &mut b_step,
-                st,
-                &plan,
-                pk,
-                &next_idx,
-                &next_accs,
-                &cut_ir.r_lim,
-                &next_mems,
-                &cut_ir.lens,
-                false,
-                &format!("sb{pk}_{ai}"),
+                ir,
+                text,
+                w.code_len,
+                cfg,
+                phase.header_pc,
+                cut_st,
+                &step_stops,
+                Some(phase.header_pc),
+                None,
+                &format!("s{pk}"),
             )?;
-            step_checks.push(smt_ite(
-                cond,
-                &smt_and(&[ir_cont_true.clone(), inv]),
-                "true",
-            ));
-        }
-        for &epc in &phase.exit_pcs {
-            if let Some(arms) = step_dag.stopped.get(&epc) {
-                for (ai, (cond, st, _)) in arms.iter().enumerate() {
-                    let inv = check_phase_state_inv(
-                        &mut b_step,
-                        st,
-                        &plan,
-                        pk,
-                        &next_idx,
-                        &next_accs,
-                        &cut_ir.r_lim,
-                        &next_mems,
-                        &cut_ir.lens,
-                        true,
-                        &format!("sx{pk}_{epc}_{ai}"),
-                    )?;
-                    step_checks.push(smt_ite(cond, &inv, "true"));
+            let stride_u = usize::try_from(plan.phase_strides[pk]).unwrap_or(usize::MAX);
+            let (next_idx, next_accs, next_mems, last_cont) =
+                step_ir_n(&mut b_step, &plan, &cut_ir, stride_u, &format!("si{pk}"))?;
+            let ir_cont_true = last_cont
+                .map(|c| bvne(&c, &bv_u64(0, 64)))
+                .unwrap_or_else(|| "true".to_owned());
+
+            let back_arms = step_dag.stopped.get(&phase.header_pc).ok_or_else(|| {
+                TvError::LoweringStructure(format!("phase {pk} missing back-edge arms"))
+            })?;
+            let mut step_checks = Vec::new();
+            if !step_dag.trap_conds.is_empty() {
+                step_checks.push(smt_not(&smt_or(&step_dag.trap_conds)));
+            }
+            for (ai, (cond, st, _)) in back_arms.iter().enumerate() {
+                let inv = check_phase_state_inv(
+                    &mut b_step,
+                    st,
+                    &plan,
+                    pk,
+                    &next_idx,
+                    &next_accs,
+                    &cut_ir.r_lim,
+                    &next_mems,
+                    &cut_ir.lens,
+                    false,
+                    &format!("sb{pk}_{ai}"),
+                )?;
+                step_checks.push(smt_ite(
+                    cond,
+                    &smt_and(&[ir_cont_true.clone(), inv]),
+                    "true",
+                ));
+            }
+            for &epc in &phase.exit_pcs {
+                if let Some(arms) = step_dag.stopped.get(&epc) {
+                    for (ai, (cond, st, _)) in arms.iter().enumerate() {
+                        let inv = check_phase_state_inv(
+                            &mut b_step,
+                            st,
+                            &plan,
+                            pk,
+                            &next_idx,
+                            &next_accs,
+                            &cut_ir.r_lim,
+                            &next_mems,
+                            &cut_ir.lens,
+                            true,
+                            &format!("sx{pk}_{epc}_{ai}"),
+                        )?;
+                        step_checks.push(smt_ite(cond, &inv, "true"));
+                    }
                 }
             }
-        }
-        let v_step = run_negated_check(
-            sess,
-            &mut b_step,
-            &smt_not(&smt_and(&step_checks)),
-            timeout_ms,
-            false,
-            total_ms,
-            max_ms,
-        )?;
-        if v_step != TvVerdict::ProvenEquivalent {
-            return Ok(WitnessBisimReceipt {
-                verified_steps: w.steps.len(),
-                total_z3_ms: *total_ms,
-                max_step_ms: *max_ms,
-                verdict: v_step,
-            });
+            let v_step = run_negated_check(
+                sess,
+                &mut b_step,
+                &smt_not(&smt_and(&step_checks)),
+                timeout_ms,
+                false,
+                total_ms,
+                max_ms,
+            )?;
+            if v_step != TvVerdict::ProvenEquivalent {
+                return Ok(WitnessBisimReceipt {
+                    verified_steps: w.steps.len(),
+                    total_z3_ms: *total_ms,
+                    max_step_ms: *max_ms,
+                    verdict: v_step,
+                });
+            }
         }
 
         // Inter-phase exit transitions from each epc -> {H_j | j > k} U {Ret}

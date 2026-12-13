@@ -37,7 +37,7 @@ pub(super) fn step_vex_int(
             let val = LocalVal::sym(b.define_bv(
                 &format!("{tag}_x"),
                 64,
-                &zext_to_64(&extract_w(&st.ymms[usize::from(src)], bits), bits),
+                &zext_to_64(&extract(bits - 1, 0, &st.ymms[usize::from(src)]), bits),
             ));
             return write_scalar_rm(b, st, ir, rm, val, bytes, tag);
         }

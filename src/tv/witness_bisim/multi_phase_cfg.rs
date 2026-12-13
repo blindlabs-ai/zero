@@ -26,12 +26,14 @@ pub(super) struct LoopPhaseCfg {
     pub live_in_gprs: u16,
     pub live_in_ymms: u16,
     pub written_ymms: u16,
+    pub scalar_ymms: u16,
 }
 
 pub(super) struct DecodedCfg {
     pub insns: BTreeMap<usize, DecodedInsn>,
     pub topo_rank: BTreeMap<usize, usize>,
     pub phases: Vec<LoopPhaseCfg>,
+    pub written_gprs_any_phase: u16,
     pub written_ymms_any_loop: u16,
     pub has_cold_back_jump: bool,
 }
@@ -454,9 +456,19 @@ fn analyze_phase(
     let mut exit_set = BTreeSet::new();
     let mut back_srcs = Vec::new();
     let mut written_ymms = 0u16;
+    let mut scalar_mov_ymms = 0u16;
+    let mut packed_ymms = 0u16;
     for &pc in scc_pcs {
-        let (_, _, dy, _) = insn_def_use(&insns[&pc].op, false);
+        let (_, _, dy, uy) = insn_def_use(&insns[&pc].op, false);
         written_ymms |= dy;
+        match insns[&pc].op {
+            X86Op::VexMovGprToXmm { .. } | X86Op::VexMovXmmToGpr { .. } => {
+                scalar_mov_ymms |= dy | uy;
+            }
+            _ => {
+                packed_ymms |= dy | uy;
+            }
+        }
         for &s in &succs[&pc] {
             if !scc_pcs.contains(&s) {
                 exit_set.insert(s);
@@ -550,6 +562,7 @@ fn analyze_phase(
         live_in_gprs: live_in_gprs & !bit(RSP),
         live_in_ymms,
         written_ymms,
+        scalar_ymms: scalar_mov_ymms & !packed_ymms,
     })
 }
 
@@ -683,6 +696,33 @@ pub(super) fn build_decoded_cfg(
         phases.push(p);
     }
 
+    let bfs_headers = |adj: &BTreeMap<usize, Vec<usize>>| -> BTreeSet<usize> {
+        let mut seen = BTreeSet::new();
+        let mut q = VecDeque::new();
+        for p in &phases {
+            if seen.insert(p.header_pc) {
+                q.push_back(p.header_pc);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            if let Some(nbrs) = adj.get(&u) {
+                for &v in nbrs {
+                    if seen.insert(v) {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+        seen
+    };
+    let reach_from_header = bfs_headers(&succs);
+    let can_reach_header = bfs_headers(&preds);
+    let mut written_gprs_any_phase = 0u16;
+    for pc in reach_from_header.intersection(&can_reach_header) {
+        let (dg, _, _, _) = insn_def_use(&insns[pc].op, ret_uses_ymm);
+        written_gprs_any_phase |= dg;
+    }
+
     let mut has_cold_back_jump = false;
     for (&u, nbrs) in &succs {
         let in_loop = scc_info.iter().any(|(_, s)| s.contains(&u));
@@ -699,6 +739,7 @@ pub(super) fn build_decoded_cfg(
         insns,
         topo_rank,
         phases,
+        written_gprs_any_phase,
         written_ymms_any_loop,
         has_cold_back_jump,
     })

@@ -24,6 +24,17 @@ pub(super) fn build_phase_cut(
     pk: usize,
     is_exit: bool,
 ) -> Result<(LocalState, PhaseIrCut), TvError> {
+    build_phase_cut_opt(b, tag, plan, pk, is_exit, true)
+}
+
+pub(super) fn build_phase_cut_opt(
+    b: &mut SmtBuilder,
+    tag: &str,
+    plan: &MultiPhasePlan<'_>,
+    pk: usize,
+    is_exit: bool,
+    constrain_accs: bool,
+) -> Result<(LocalState, PhaseIrCut), TvError> {
     let phase = &plan.cfg.phases[pk];
     let shift = plan.phase_shifts[pk];
     let stride = plan.phase_strides[pk];
@@ -33,10 +44,14 @@ pub(super) fn build_phase_cut(
     b.assert_value_domain(&idx, plan.shape.lim_ty, plan.shape.lim_ty.natural_domain());
     let mut accs = Vec::with_capacity(plan.shape.acc_slots.len());
     for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
-        let ty = plan.cp.carry_slots[si].elem_ty;
-        let s = b.declare_bv(&format!("{tag}_acc{ai}"), 64);
-        b.assert_value_domain(&s, ty, ty.natural_domain());
-        accs.push(s);
+        if constrain_accs {
+            let ty = plan.cp.carry_slots[si].elem_ty;
+            let s = b.declare_bv(&format!("{tag}_acc{ai}"), 64);
+            b.assert_value_domain(&s, ty, ty.natural_domain());
+            accs.push(s);
+        } else {
+            accs.push(bv_u64(0, 64));
+        }
     }
     let r_lim = b.declare_bv(&format!("{tag}_lim"), 64);
     if plan.shape.signed_cmp {
@@ -86,7 +101,9 @@ pub(super) fn build_phase_cut(
         regs[usize::from(cr)] = LocalVal::imm(b, &format!("{tag}_cr{cr}"), cv);
     }
     for (&cy, cv) in &plan.const_ymms {
-        ymms[usize::from(cy)] = cv.clone();
+        if (phase.live_in_ymms & (1 << cy)) != 0 {
+            ymms[usize::from(cy)] = cv.clone();
+        }
     }
 
     let hw_ri = regs[usize::from(phase.r_i_hw)].bv.clone();
@@ -151,11 +168,21 @@ pub(super) fn build_phase_cut(
         }
     }
 
-    for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
-        let ty = plan.cp.carry_slots[si].elem_ty;
-        let (ref gprs, ref y_regs) = plan.phase_accs[pk].slot_regs[ai];
-        let hw_acc = eval_hw_acc(b, &st, gprs, y_regs, ty, &format!("{tag}_ha{ai}"));
-        b.assert(&val_eq_for_ty(&hw_acc, &accs[ai], ty));
+    if constrain_accs {
+        for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
+            let ty = plan.cp.carry_slots[si].elem_ty;
+            let (ref gprs, ref y_regs) = plan.phase_accs[pk].slot_regs[ai];
+            let hw_acc = eval_hw_acc(
+                b,
+                &st,
+                gprs,
+                y_regs,
+                plan.phase_accs[pk].scalar_ymm_mask,
+                ty,
+                &format!("{tag}_ha{ai}"),
+            );
+            b.assert(&val_eq_for_ty(&hw_acc, &accs[ai], ty));
+        }
     }
 
     let mut lim_extras = Vec::new();
@@ -218,6 +245,32 @@ pub(super) fn check_phase_state_inv(
     is_exit: bool,
     tag: &str,
 ) -> Result<String, TvError> {
+    let view = PhaseIrCut {
+        idx: ir_idx.to_owned(),
+        accs: ir_accs.to_vec(),
+        r_lim: ir_r_lim.to_owned(),
+        mems: ir_mems.to_vec(),
+        lens: ir_lens.to_vec(),
+        lim_extras: Vec::new(),
+    };
+    check_phase_state_inv_opt(b, st, plan, pk, &view, is_exit, true, tag)
+}
+
+pub(super) fn check_phase_state_inv_opt(
+    b: &mut SmtBuilder,
+    st: &LocalState,
+    plan: &MultiPhasePlan<'_>,
+    pk: usize,
+    ir_cut: &PhaseIrCut,
+    is_exit: bool,
+    check_accs: bool,
+    tag: &str,
+) -> Result<String, TvError> {
+    let ir_idx = &ir_cut.idx;
+    let ir_accs = &ir_cut.accs;
+    let ir_r_lim = &ir_cut.r_lim;
+    let ir_mems = &ir_cut.mems;
+    let ir_lens = &ir_cut.lens;
     let phase = &plan.cfg.phases[pk];
     let shift = plan.phase_shifts[pk];
     let stride = plan.phase_strides[pk];
@@ -274,11 +327,21 @@ pub(super) fn check_phase_state_inv(
     } else {
         c.push(bvule(&bv_u64(stride, 64), &bvsub(ir_r_lim, ir_idx)));
     }
-    for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
-        let ty = plan.cp.carry_slots[si].elem_ty;
-        let (ref gprs, ref y_regs) = plan.phase_accs[pk].slot_regs[ai];
-        let hw_acc = eval_hw_acc(b, st, gprs, y_regs, ty, &format!("{tag}_ca{ai}"));
-        c.push(val_eq_for_ty(&hw_acc, &ir_accs[ai], ty));
+    if check_accs {
+        for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
+            let ty = plan.cp.carry_slots[si].elem_ty;
+            let (ref gprs, ref y_regs) = plan.phase_accs[pk].slot_regs[ai];
+            let hw_acc = eval_hw_acc(
+                b,
+                st,
+                gprs,
+                y_regs,
+                plan.phase_accs[pk].scalar_ymm_mask,
+                ty,
+                &format!("{tag}_ca{ai}"),
+            );
+            c.push(val_eq_for_ty(&hw_acc, &ir_accs[ai], ty));
+        }
     }
     for &(bi, pr) in &plan.buf_ptr_regs {
         let base = 0x0040_1000u64 + (bi as u64) * 0x10000u64;
@@ -291,7 +354,9 @@ pub(super) fn check_phase_state_inv(
         c.push(bveq(&st.regs[usize::from(cr)].bv, &bv_u64(cv, 64)));
     }
     for (&cy, cv) in &plan.const_ymms {
-        c.push(bveq(&st.ymms[usize::from(cy)], cv));
+        if (phase.live_in_ymms & (1 << cy)) != 0 {
+            c.push(bveq(&st.ymms[usize::from(cy)], cv));
+        }
     }
     for (bi, m) in ir_mems.iter().enumerate() {
         if st.mems[bi] != *m {
