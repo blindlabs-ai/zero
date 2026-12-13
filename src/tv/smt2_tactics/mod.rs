@@ -10,7 +10,7 @@ mod simplify_bv;
 mod tactic_cmd;
 
 pub(crate) use normalize::{
-    parse_extend_op, parse_extend_parts, parse_extract_parts, simplify_not,
+    parse_extend_op, parse_extend_parts, parse_extract_op, parse_extract_parts, simplify_not,
 };
 pub(crate) use tactic_cmd::check_sat_tactic_cmd;
 
@@ -30,6 +30,7 @@ pub(crate) struct SmtNormalizer {
     bool_cse: HashMap<String, String>,
     arr_cse: HashMap<String, String>,
     arr_stores: HashMap<String, (String, String, String)>,
+    arr_consts: HashMap<String, String>,
     sign_masks: HashMap<String, (String, u16)>,
     lanes: BvLaneNorm,
     seen_assertions: HashSet<String>,
