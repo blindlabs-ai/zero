@@ -100,7 +100,7 @@ pub(super) fn clamp_shift_u8(sh: i64, bits: u8) -> u8 {
 
 pub(super) fn comm_op_tag(op: &Op) -> (u8, u16) {
     match op {
-        Op::ConstInt(_) | Op::ConstF32(_) => (4, 0),
+        Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_) => (4, 0),
         Op::RegionArg { index, .. } => (3, *index as u16),
         Op::Load { buf, .. } => (2, u16::from(*buf)),
         Op::Shl(..) => (1, 1),

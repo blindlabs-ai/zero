@@ -356,13 +356,14 @@ impl X86Builder {
                     let total = usize::from(*vec_lanes) * usize::from(elem_ty.bytes());
                     if matches!(instr.class, SelectedClass::VecF32x16)
                         || (*elem_ty == ElemTy::F32 && matches!(total, 4 | 16 | 32))
+                        || (*elem_ty == ElemTy::F64 && matches!(total, 8 | 16 | 32))
                         || total == 4
                     {
-                        self.emit_f32_vec_mem(
+                        self.emit_fp_vec_mem(
                             0x10,
                             vd,
                             mem,
-                            (instr.class, lf.profile, total),
+                            (instr.class, lf.profile, *elem_ty, total),
                             wop,
                             sn,
                         );
@@ -416,13 +417,14 @@ impl X86Builder {
                     let total = usize::from(*vec_lanes) * usize::from(elem_ty.bytes());
                     if matches!(instr.class, SelectedClass::VecF32x16)
                         || (*elem_ty == ElemTy::F32 && matches!(total, 4 | 16 | 32))
+                        || (*elem_ty == ElemTy::F64 && matches!(total, 8 | 16 | 32))
                         || total == 4
                     {
-                        self.emit_f32_vec_mem(
+                        self.emit_fp_vec_mem(
                             0x11,
                             vs,
                             mem,
-                            (instr.class, lf.profile, total),
+                            (instr.class, lf.profile, *elem_ty, total),
                             wop,
                             sn,
                         );
@@ -534,6 +536,7 @@ impl X86Builder {
                 dst,
                 lhs,
                 rhs,
+                elem_ty,
                 ..
             } => {
                 if dst.class == RegClass::Vec {
@@ -549,7 +552,7 @@ impl X86Builder {
                         sn,
                     )?;
                 } else if lhs.class == RegClass::Vec {
-                    self.emit_scalar_f32_cmp(*kind, *dst, *lhs, *rhs, wop, sn);
+                    self.emit_scalar_fp_cmp(*elem_ty, *kind, *dst, *lhs, *rhs, wop, sn);
                 } else {
                     self.emit_scalar_cmp(*kind, *dst, *lhs, *rhs, wop, sn);
                 }
@@ -613,22 +616,14 @@ impl X86Builder {
                     self.op_rr2(true, 0x0F, 0x45, d, t, &wop, sn);
                 }
             }
-            LoweredOp::Cast { dst, src, to, .. }
-                if src.class == RegClass::Vec && dst.class == RegClass::Gpr =>
-            {
-                let w = u8::from(matches!(to, ElemTy::I64 | ElemTy::U64));
-                self.emit_vex_rrr(
-                    1,
-                    1,
-                    0,
-                    w,
-                    0x7E,
-                    map_vec(*src, self.max_vecs),
-                    0,
-                    map_gpr(*dst),
-                    wop,
-                    sn,
-                );
+            LoweredOp::Cast {
+                dst,
+                src,
+                from,
+                to,
+                signed,
+            } if src.class == RegClass::Vec || dst.class == RegClass::Vec => {
+                self.emit_fp_cast(*dst, *src, *from, *to, *signed, wop, sn)?;
             }
             LoweredOp::Cast {
                 dst, src, from, to, ..
@@ -653,7 +648,7 @@ impl X86Builder {
                 }
             }
             LoweredOp::Fma { dst, a, b, c } => {
-                self.emit_fma_op(lf, instr.class, *dst, *a, *b, *c, wop, sn);
+                self.emit_fp_fma_op(lf, instr.class, *dst, *a, *b, *c, wop, sn);
             }
             LoweredOp::BarrettDiv {
                 dst,
@@ -685,37 +680,42 @@ impl X86Builder {
                     ElemTy::I16 | ElemTy::U16 => 0x79,
                     ElemTy::I64 | ElemTy::U64 => 0x59,
                     ElemTy::F32 => 0x18,
+                    ElemTy::F64 => 0x19,
                     _ => 0x58,
                 };
-                let w = u8::from(matches!(elem_ty, ElemTy::I64 | ElemTy::U64));
+                let w = u8::from(matches!(elem_ty, ElemTy::I64 | ElemTy::U64 | ElemTy::F64));
                 match *src {
                     MachineOperand::Imm(0) => self.v66(l, 0xEF, vd, vd, vd, &wop, sn),
                     MachineOperand::Imm(c) => {
                         self.emit_mov_imm64(R11, c, wop.clone(), sn);
                         self.emit_vex_rrr(1, 1, 0, w, 0x6E, vd, 0, R11, wop.clone(), sn);
-                        self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        if l == 1 || *elem_ty != ElemTy::F64 {
+                            self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        }
                     }
                     MachineOperand::Mem {
                         buf, index, disp, ..
                     } => {
                         let (br, sc) = self.resolve_buf_base_and_scale(lf, buf, *elem_ty)?;
-                        self.emit_vex_mem(
-                            [2, 1, l, 0],
-                            b_opc,
-                            vd,
-                            (br, index.map(|ir| (map_gpr(ir), sc)), disp),
-                            wop,
-                            sn,
-                        );
+                        let mem = (br, index.map(|ir| (map_gpr(ir), sc)), disp);
+                        if l == 0 && *elem_ty == ElemTy::F64 {
+                            self.emit_vex_mem([1, 3, 0, 0], 0x10, vd, mem, wop, sn);
+                        } else {
+                            self.emit_vex_mem([2, 1, l, 0], b_opc, vd, mem, wop, sn);
+                        }
                     }
                     MachineOperand::Reg(s) => {
                         self.emit_vex_rrr(1, 1, 0, w, 0x6E, vd, 0, map_gpr(s), wop.clone(), sn);
-                        self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        if l == 1 || *elem_ty != ElemTy::F64 {
+                            self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        }
                     }
                     MachineOperand::StackSlot(slot) => {
                         self.emit_spill_slot(0x8B, R11, slot, &wop, sn);
                         self.emit_vex_rrr(1, 1, 0, w, 0x6E, vd, 0, R11, wop.clone(), sn);
-                        self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        if l == 1 || *elem_ty != ElemTy::F64 {
+                            self.v38(l, b_opc, vd, 0, vd, &wop, sn);
+                        }
                     }
                 }
             }
@@ -838,7 +838,7 @@ impl X86Builder {
             }
             LoweredOp::Jump { target_block } => self.emit_jmp_rel32(*target_block, wop, sn),
             LoweredOp::Ret { vals } => {
-                self.emit_ret_vals(vals, &wop);
+                self.emit_ret_vals(vals, lf.return_tys.first() == Some(&ElemTy::F64), &wop);
                 if emit_epilogue && Self::uses_aligned_scratch_frame(lf) {
                     self.emit_aligned_scratch_epilogue(lf, callee_used);
                 } else {
@@ -925,34 +925,5 @@ impl X86Builder {
         }
         update_u8_gprs(u8_gprs, &instr.op);
         Ok(())
-    }
-
-    fn emit_f32_vec_mem(
-        &mut self,
-        opc: u8,
-        vreg: u8,
-        mem: (u8, Option<(u8, u8)>, i32),
-        spec: (SelectedClass, crate::ir::ArchProfile, usize),
-        wop: MachineOp,
-        sn: Option<NodeId>,
-    ) {
-        let (class, profile, total_bytes) = spec;
-        let is_evex = matches!(class, SelectedClass::VecF32x16)
-            || vreg >= 16
-            || profile == crate::ir::ArchProfile::X86_64Avx512;
-        let (pp, ll) = if matches!(class, SelectedClass::VecF32x16) {
-            (0, 2)
-        } else if total_bytes == 32 {
-            (0, 1)
-        } else if total_bytes == 16 {
-            (0, 0)
-        } else {
-            (2, 0)
-        };
-        if is_evex {
-            self.emit_evex_mem([1, pp, ll, 0], opc, vreg, mem, wop, sn);
-        } else {
-            self.emit_vex_mem([1, pp, ll, 0], opc, vreg, mem, wop, sn);
-        }
     }
 }

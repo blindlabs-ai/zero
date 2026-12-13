@@ -436,27 +436,44 @@ impl X86Builder {
                 src: PhysReg::gpr(gpr_i),
                 elem_ty: ElemTy::I64,
             };
-            let vec_st = |disp| MachineOp::Store {
+            let vec_st = |disp, elem_ty| MachineOp::Store {
                 buf: 0,
                 idx: MachineOperand::Imm(disp),
                 src: PhysReg::vec(0),
-                elem_ty: ElemTy::F32,
+                elem_ty,
             };
-            if lf.return_tys.first() == Some(&ElemTy::F32) {
-                self.emit_vex_mem([1, 2, 0, 0], 0x11, 0, (R11, None, 0), vec_st(0), None);
-                if lf.return_tys.get(1) == Some(&ElemTy::F32) {
-                    self.vpshufd(0, 0, 0, 1, &MachineOp::NopMarker, None);
-                    self.emit_vex_mem([1, 2, 0, 0], 0x11, 0, (R11, None, 8), vec_st(8), None);
-                    (slot, 16)
-                } else if lf.return_tys.len() >= 2 {
-                    self.emit_raw_insn(
-                        &[rex_byte(true, RAX, 0, R11), 0x89, modrm(1, RAX, R11), 8],
-                        st_op(8, 0),
+            let first = lf.return_tys.first().copied();
+            let second = lf.return_tys.get(1).copied();
+            if matches!(first, Some(ElemTy::F32 | ElemTy::F64)) {
+                let f0 = first.unwrap_or(ElemTy::F32);
+                if f0 == ElemTy::F64 && second == Some(ElemTy::F64) {
+                    self.emit_vex_mem(
+                        [1, 1, 0, 0],
+                        0x11,
+                        0,
+                        (R11, None, 0),
+                        vec_st(0, ElemTy::F64),
                         None,
                     );
                     (slot, 16)
                 } else {
-                    (slot, 8)
+                    let pp0 = if f0 == ElemTy::F64 { 3 } else { 2 };
+                    self.emit_vex_mem([1, pp0, 0, 0], 0x11, 0, (R11, None, 0), vec_st(0, f0), None);
+                    if let Some(f1 @ (ElemTy::F32 | ElemTy::F64)) = second {
+                        self.vpshufd(0, 0, 0, if f0 == ElemTy::F64 { 0xEE } else { 1 }, &MachineOp::NopMarker, None);
+                        let pp1 = if f1 == ElemTy::F64 { 3 } else { 2 };
+                        self.emit_vex_mem([1, pp1, 0, 0], 0x11, 0, (R11, None, 8), vec_st(8, f1), None);
+                        (slot, 16)
+                    } else if lf.return_tys.len() >= 2 {
+                        self.emit_raw_insn(
+                            &[rex_byte(true, RAX, 0, R11), 0x89, modrm(1, RAX, R11), 8],
+                            st_op(8, 0),
+                            None,
+                        );
+                        (slot, 16)
+                    } else {
+                        (slot, 8)
+                    }
                 }
             } else {
                 self.emit_raw_insn(
@@ -464,8 +481,9 @@ impl X86Builder {
                     st_op(0, 0),
                     None,
                 );
-                if lf.return_tys.get(1) == Some(&ElemTy::F32) {
-                    self.emit_vex_mem([1, 2, 0, 0], 0x11, 0, (R11, None, 8), vec_st(8), None);
+                if let Some(f1 @ (ElemTy::F32 | ElemTy::F64)) = second {
+                    let pp1 = if f1 == ElemTy::F64 { 3 } else { 2 };
+                    self.emit_vex_mem([1, pp1, 0, 0], 0x11, 0, (R11, None, 8), vec_st(8, f1), None);
                     (slot, 16)
                 } else if lf.return_tys.len() >= 2 {
                     self.emit_raw_insn(

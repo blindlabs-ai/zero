@@ -176,6 +176,7 @@ impl<'a> GeneralLowerCtx<'a> {
         match self.func.nodes[node].op {
             Op::ConstInt(c) => Ok(MachineOperand::Imm(self.func.nodes[node].ty.cast_i64(c))),
             Op::ConstF32(b) => Ok(MachineOperand::Imm(i64::from(b))),
+            Op::ConstF64(b) => Ok(MachineOperand::Imm(b as i64)),
             Op::SliceLen(buf) if !self.map.assignments.contains_key(&node) => {
                 if let Some(len) = self.func.bufs.get(usize::from(buf)).and_then(|b| {
                     b.known_len()
@@ -185,9 +186,16 @@ impl<'a> GeneralLowerCtx<'a> {
                 }
                 Ok(MachineOperand::Reg(self.reg_of(node)?))
             }
-            Op::Cast { val, to, .. } if !self.map.assignments.contains_key(&node) => {
+            Op::Cast { val, to, signed } if !self.map.assignments.contains_key(&node) => {
                 match self.operand_of(val)? {
-                    MachineOperand::Imm(c) => Ok(MachineOperand::Imm(to.cast_i64(c))),
+                    MachineOperand::Imm(c) => Ok(MachineOperand::Imm(
+                        super::lower::const_cast_i64(
+                            self.func.nodes[val].ty,
+                            to,
+                            signed,
+                            c,
+                        ),
+                    )),
                     _ => Ok(MachineOperand::Reg(self.reg_of(node)?)),
                 }
             }

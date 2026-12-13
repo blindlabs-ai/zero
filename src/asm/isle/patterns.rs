@@ -15,6 +15,7 @@ pub enum SelectedClass {
     VecI64x4,
     VecF32x8,
     VecF32x16,
+    VecF64x4,
 }
 
 impl SelectedClass {
@@ -22,7 +23,7 @@ impl SelectedClass {
         match self {
             Self::Scalar32 => (32, 1),
             Self::Scalar64 => (64, 1),
-            Self::VecI64x4 => (64, 4),
+            Self::VecI64x4 | Self::VecF64x4 => (64, 4),
             Self::VecI32x8 | Self::VecF32x8 => (32, 8),
             Self::VecI16x16 | Self::VecF32x16 => (16, 16),
             Self::VecU8x32 => (8, 32),

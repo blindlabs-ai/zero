@@ -37,6 +37,7 @@ impl X86Builder {
             (ElemTy::I8, ElemTy::I16 | ElemTy::U16) => (0x20, u8::from(lanes > 8)),
             (ElemTy::U8, ElemTy::I16 | ElemTy::U16) => (0x30, u8::from(lanes > 8)),
             (ElemTy::U16, ElemTy::I32 | ElemTy::U32) => (0x33, u8::from(lanes > 4)),
+            (ElemTy::U16, ElemTy::F32) => (0x13, u8::from(lanes > 4)),
             (ElemTy::U32, ElemTy::I64 | ElemTy::U64) => (0x35, u8::from(lanes > 2)),
             _ => {
                 return Err(mal_bin(format!(

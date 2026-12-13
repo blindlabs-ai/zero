@@ -11,6 +11,40 @@ use super::super::consts::BOOL_CAST_PROBE_DEPTH;
 use super::super::spc_const::{is_proven_bool, is_proven_zero_ext_bits};
 use super::super::types::GeneralLowerCtx;
 
+pub(in crate::asm::isle) fn const_cast_i64(from: ElemTy, to: ElemTy, signed: bool, c: i64) -> i64 {
+    if from.is_int() && to == ElemTy::F32 {
+        if from == ElemTy::U32 && !signed {
+            to.cast_i64(c)
+        } else {
+            let iv = from.cast_i128(i128::from(c));
+            let f = if signed {
+                (iv as i64) as f32
+            } else {
+                (iv as u64) as f32
+            };
+            i64::from(f.to_bits())
+        }
+    } else if from.is_int() && to == ElemTy::F64 {
+        if from == ElemTy::U64 && !signed {
+            to.cast_i64(c)
+        } else {
+            let iv = from.cast_i128(i128::from(c));
+            let f = if signed {
+                (iv as i64) as f64
+            } else {
+                (iv as u64) as f64
+            };
+            f.to_bits() as i64
+        }
+    } else if from == ElemTy::F32 && to == ElemTy::F64 {
+        (f32::from_bits(c as u32) as f64).to_bits() as i64
+    } else if from == ElemTy::F64 && to == ElemTy::F32 {
+        i64::from((f64::from_bits(c as u64) as f32).to_bits())
+    } else {
+        to.cast_i64(c)
+    }
+}
+
 impl<'a> GeneralLowerCtx<'a> {
     pub(super) fn lower_cast(
         &mut self,
@@ -42,8 +76,8 @@ impl<'a> GeneralLowerCtx<'a> {
                 sc
             }
             MachineOperand::Imm(c) => {
-                let ins =
-                    LoweredInstr::mov(class, dst, MachineOperand::Imm(to.cast_i64(c)), Some(nid));
+                let cv = const_cast_i64(self.func.nodes[val].ty, to, signed, c);
+                let ins = LoweredInstr::mov(class, dst, MachineOperand::Imm(cv), Some(nid));
                 return self.emit_dst(cur_block, nid, dst, spill, ins);
             }
             MachineOperand::Mem { .. } => dst,

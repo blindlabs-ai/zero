@@ -180,7 +180,7 @@ impl<'a> GeneralLowerCtx<'a> {
         }
         let (raw_ak, mut a, mut b) =
             op_to_alu(&self.func.nodes[nid].op).expect("matched binary alu");
-        let ak = if ty == ElemTy::F32 {
+        let ak = if ty.is_float() {
             match raw_ak {
                 AluKind::Add => AluKind::FAdd,
                 AluKind::Sub => AluKind::FSub,
@@ -396,6 +396,24 @@ impl<'a> GeneralLowerCtx<'a> {
                     lhs: src,
                     rhs: MachineOperand::Imm(i64::from(0x8000_0000u32)),
                     width_bits: 32,
+                },
+            )
+        } else if ty == ElemTy::F64 && uk == UnaryKind::Neg {
+            LoweredInstr::new(
+                LoweredOp::Unary {
+                    op: uk,
+                    dst,
+                    src,
+                    elem_ty: ty,
+                },
+                class,
+                Some(nid),
+                MachineOp::Alu {
+                    kind: AluKind::Xor,
+                    dst,
+                    lhs: src,
+                    rhs: MachineOperand::Imm(0x8000_0000_0000_0000u64 as i64),
+                    width_bits: 64,
                 },
             )
         } else {

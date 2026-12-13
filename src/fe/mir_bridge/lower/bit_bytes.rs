@@ -452,7 +452,11 @@ pub(super) fn lower_cast_or_transmute_rvalue(
         || (from.is_float() && to.is_float()))
     {
         return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
-    } else if from == ElemTy::U32 && to == ElemTy::F32 {
+    } else if from == ElemTy::U64 && to.is_float() {
+        return Err(FrontendError::new(format!(
+            "unsupported unsigned cast `{from:?}->{to:?}`: fail-closed"
+        )));
+    } else if matches!(from, ElemTy::U8 | ElemTy::U16 | ElemTy::U32) && to.is_float() {
         a = ctx.op(
             region,
             ElemTy::I64,
@@ -463,6 +467,17 @@ pub(super) fn lower_cast_or_transmute_rvalue(
             },
         );
         from = ElemTy::I64;
+    } else if matches!(from, ElemTy::I8 | ElemTy::I16) && to.is_float() {
+        a = ctx.op(
+            region,
+            ElemTy::I32,
+            Op::Cast {
+                val: a,
+                to: ElemTy::I32,
+                signed: true,
+            },
+        );
+        from = ElemTy::I32;
     }
     let id = ctx.op(
         region,

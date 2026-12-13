@@ -10,4 +10,5 @@ pub(super) mod types;
 mod zerod_coalesce;
 pub(super) mod zerod_state;
 
+pub(super) use ops::const_cast_i64;
 pub(super) use types::{GeneralLowerCtx, class_for_elem};
