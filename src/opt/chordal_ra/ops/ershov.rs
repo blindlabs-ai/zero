@@ -39,7 +39,12 @@ pub fn compute_region_ershov_numbers(func: &Function, region: RegionId) -> Vec<u
         let op = &func.nodes[nid].op;
         if matches!(
             op,
-            Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_) | Op::SliceLen(_) | Op::MemInit
+            Op::ConstInt(_)
+                | Op::ConstF32(_)
+                | Op::ConstF64(_)
+                | Op::BufPtr(_)
+                | Op::SliceLen(_)
+                | Op::MemInit
         ) {
             ershov[nid] = 0;
             continue;
@@ -59,7 +64,7 @@ pub fn compute_region_ershov_numbers(func: &Function, region: RegionId) -> Vec<u
                 ershov[dep]
             } else if matches!(
                 func.nodes[dep].op,
-                Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_)
+                Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_) | Op::BufPtr(_)
             ) {
                 0
             } else {
@@ -671,7 +676,7 @@ fn sink_pure_offsets_with_budget(
         }
         let is_zero_cost_const = matches!(
             func.nodes[off_id].op,
-            Op::ConstInt(_) | Op::ConstF32(_) | Op::SliceLen(_)
+            Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_) | Op::SliceLen(_)
         );
         if is_zero_cost_const && has_host_effect {
             continue;

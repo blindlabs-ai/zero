@@ -872,8 +872,15 @@ fn check_isa_signature(tag: &str, obj: &CompiledX86, op: TwoBufReduceOp) {
         TwoBufReduceOp::XorPopcntU64 | TwoBufReduceOp::XorPopcntU8 => {
             assert!(has_popcnt, "{tag}: missing popcnt (F3 ... 0F B8)");
         }
-        TwoBufReduceOp::F32FmaDot | TwoBufReduceOp::F32L2Sq => {
-            assert!(has_vfmadd231ps, "{tag}: missing vfmadd231ps (0xB8)");
+        TwoBufReduceOp::F32FmaDot
+        | TwoBufReduceOp::F32L2Sq
+        | TwoBufReduceOp::F64FmaDot
+        | TwoBufReduceOp::F64L2Sq
+        | TwoBufReduceOp::Bf16FmaDot
+        | TwoBufReduceOp::Bf16L2Sq
+        | TwoBufReduceOp::F16FmaDot
+        | TwoBufReduceOp::F16L2Sq => {
+            assert!(has_vfmadd231ps, "{tag}: missing vfmadd231ps/pd (0xB8)");
         }
     }
 }

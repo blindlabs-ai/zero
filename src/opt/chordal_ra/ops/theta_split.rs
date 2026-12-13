@@ -65,6 +65,7 @@ fn is_split_candidate(
             | Op::SliceLen(_)
             | Op::ConstInt(_)
             | Op::ConstF32(_)
+            | Op::ConstF64(_)
             | Op::MemInit
             | Op::Broadcast { .. }
             | Op::Shuffle { .. }

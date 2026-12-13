@@ -212,7 +212,7 @@ pub(super) fn reorder_blocks(ctx: &mut LowerCtx, order: &[usize]) {
     }
 }
 
-fn emit_f32_hreduce(
+pub(super) fn emit_f32_hreduce(
     ctx: &mut LowerCtx,
     blk: usize,
     x_acc: PhysReg,

@@ -441,7 +441,12 @@ struct CheckCtx<'a> {
 fn is_remat_const_like(func: &Function, nid: NodeId) -> bool {
     matches!(
         func.nodes[nid].op,
-        Op::ConstInt(_) | Op::ConstF32(_) | Op::BufPtr(_) | Op::SliceLen(_) | Op::Cast { .. }
+        Op::ConstInt(_)
+            | Op::ConstF32(_)
+            | Op::ConstF64(_)
+            | Op::BufPtr(_)
+            | Op::SliceLen(_)
+            | Op::Cast { .. }
     )
 }
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionKind,
+    ArchProfile, DangerSignal, Function, NodeId, Op, PhysReg, RegClass, RegMap, RegionKind,
 };
 
 use super::super::consts::{
@@ -51,7 +51,7 @@ fn node_reg_class_depth(func: &Function, nid: NodeId, depth: u8) -> Option<RegCl
     if node.ty.is_mem_token() {
         return None;
     }
-    if node.ty == ElemTy::F32
+    if node.ty.is_float()
         || matches!(
             node.op,
             Op::Broadcast { .. } | Op::Shuffle { .. } | Op::NarrowPack { .. }
@@ -509,7 +509,7 @@ pub(crate) fn setup_abi_and_pools(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::ValueDomain;
+    use crate::ir::{ElemTy, ValueDomain};
 
     #[test]
     fn abi_invariant_i1_popped_scratch_gpr_gamma_only_vs_theta_alloc_host() {

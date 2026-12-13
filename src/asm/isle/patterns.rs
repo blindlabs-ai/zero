@@ -663,6 +663,10 @@ impl LoweredInstr {
                     UnaryKind::Neg if elem_ty == ElemTy::F32 => {
                         (AluKind::Xor, MachineOperand::Imm(i64::from(0x8000_0000u32)))
                     }
+                    UnaryKind::Neg if elem_ty == ElemTy::F64 => (
+                        AluKind::Xor,
+                        MachineOperand::Imm(0x8000_0000_0000_0000u64 as i64),
+                    ),
                     _ => (AluKind::Sub, MachineOperand::Imm(0)),
                 };
                 MachineOp::Alu {
@@ -684,7 +688,11 @@ impl LoweredInstr {
                 a,
                 b,
                 c,
-                elem_ty: ElemTy::F32,
+                elem_ty: if matches!(class, SelectedClass::Scalar64 | SelectedClass::VecF64x4) {
+                    ElemTy::F64
+                } else {
+                    ElemTy::F32
+                },
                 lanes: class.lanes(),
             },
             &LoweredOp::SimdMulI64Lo32 { dst, lhs, rhs, .. } => MachineOp::Alu {

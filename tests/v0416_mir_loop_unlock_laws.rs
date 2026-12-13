@@ -10,9 +10,7 @@ mod rng;
 use exec::run_live_elf_exec;
 use rng::splitmix64;
 use zero::asm::{ExecSpec, compile_x86_64_exec, compile_x86_64_object, select_function};
-use zero::fe::{
-    compile_source_via_rustc_mir, compile_source_via_rustc_mir_permissive, parse_mir_module,
-};
+use zero::fe::{compile_source_via_rustc_mir, parse_mir_module};
 use zero::ir::host_effect::MIR_OPAQUE_MISSING_RET;
 use zero::ir::{ArchProfile, ElemTy, Function, Op};
 use zero::opt::prove_and_optimize;
@@ -157,27 +155,56 @@ pub fn f32_transmute_u32(x: f32, y: f32) -> u32 {
     );
     assert_ne!(t0, t1);
 
-    // Counterfactual negative: float-to-int / int-to-float / float-to-float / Gpr->Vec remain fail-closed.
+    // Counterfactual negative: float-to-int / non-transmute u64->f64 / float-to-float / Gpr->Vec remain fail-closed,
+    // while signed i64 as f32 lowers cleanly to ElemTy::F32 via vcvtsi2ss.
     let f2i_src = "pub fn bad_f32_as_i64(x: f32) -> i64 { x as i64 }";
     let f2i_err = compile_source_via_rustc_mir("bad_f32_i64", f2i_src)
         .expect_err("FloatToInt cast must fail closed");
     assert!(!f2i_err.to_string().is_empty());
 
-    let i2f_src = "pub fn bad_i64_as_f32(x: i64) -> f32 { x as f32 }";
-    let i2f_err = compile_source_via_rustc_mir("bad_i64_f32", i2f_src)
-        .expect_err("IntToFloat cast must fail closed");
-    assert!(!i2f_err.to_string().is_empty());
+    let u64_f64_src = "pub fn bad_u64_as_f64(x: u64) -> f64 { x as f64 }";
+    let u64_f64_err = compile_source_via_rustc_mir("bad_u64_f64", u64_f64_src)
+        .expect_err("non-transmute u64 as f64 cast must fail closed");
+    assert!(!u64_f64_err.to_string().is_empty());
 
-    let from_bits_src = "pub fn bad_from_bits(x: u32) -> f32 { f32::from_bits(x) }";
-    let fb_err = compile_source_via_rustc_mir("bad_from_bits", from_bits_src)
-        .expect_err("f32::from_bits (Gpr -> Vec) must fail closed");
-    assert!(!fb_err.to_string().is_empty());
+    let i2f_src = "pub fn ok_i64_as_f32(x: i64) -> f32 { x as f32 }";
+    let i2f_mod = compile_source_via_rustc_mir("ok_i64_f32", i2f_src)
+        .expect("signed i64 as f32 must lower cleanly to ElemTy::F32");
+    assert_eq!(
+        i2f_mod.functions[i2f_mod.entry].return_tys,
+        vec![ElemTy::F32]
+    );
+
+    let from_bits_src = "pub fn ok_from_bits(x: u32) -> f32 { f32::from_bits(x) }";
+    let fb_mod = compile_source_via_rustc_mir("ok_from_bits", from_bits_src)
+        .expect("f32::from_bits (U32 -> F32 vmovd bitcast) must lower cleanly in v0.4.24");
+    assert_eq!(fb_mod.functions[fb_mod.entry].return_tys, vec![ElemTy::F32]);
+
+    let u32_transmute_src =
+        "pub fn ok_u32_to_f32(x: u32) -> f32 { unsafe { core::mem::transmute(x) } }";
+    let ut_mod = compile_source_via_rustc_mir("ok_u32_to_f32", u32_transmute_src)
+        .expect("U32 -> F32 transmute must lower cleanly in v0.4.24");
+    assert_eq!(ut_mod.functions[ut_mod.entry].return_tys, vec![ElemTy::F32]);
 
     let bad_transmute_src =
-        "pub fn bad_u32_to_f32(x: u32) -> f32 { unsafe { core::mem::transmute(x) } }";
-    let bt_err = compile_source_via_rustc_mir("bad_u32_to_f32", bad_transmute_src)
-        .expect_err("Int -> F32 transmute (Gpr -> Vec) must fail closed");
+        "pub fn bad_u64_to_f32(x: u64) -> f32 { unsafe { core::mem::transmute(x) } }";
+    let bt_err = compile_source_via_rustc_mir("bad_u64_to_f32", bad_transmute_src)
+        .expect_err("mismatched-width U64 -> F32 transmute must fail closed");
     assert!(!bt_err.to_string().is_empty());
+
+    let bool_f32_mir = r#"
+fn bad_bool_f32(_1: bool) -> f32 {
+    let mut _0: f32;
+    bb0: {
+        _0 = copy _1 as f32 (IntToFloat);
+        return;
+    }
+}
+"#;
+    assert!(
+        parse_mir_module(bool_f32_mir).is_err(),
+        "Bool -> F32 IntToFloat cast must fail closed"
+    );
 
     let f2f_mir = r#"
 fn bad_f2f(_1: f32) -> f32 {
@@ -198,21 +225,43 @@ pub fn f64_fma_probe(a: f64, b: f64, c: f64) -> f64 {
     a.mul_add(b, c)
 }
 "#;
-    assert!(
-        compile_source_via_rustc_mir("f64_fma_strict", fma_src).is_err(),
-        "f64::mul_add must fail closed in strict MIR mode"
-    );
-    let perm = compile_source_via_rustc_mir_permissive("f64_fma_perm", fma_src)
-        .expect("permissive lowering for f64 probe");
-    let f = &perm.functions[perm.entry];
+    let m = compile_source_via_rustc_mir("f64_fma_strict", fma_src)
+        .expect("f64::mul_add must lower cleanly in v0.4.24");
+    let f = &m.functions[m.entry];
     let f32_nodes = f.nodes.iter().filter(|n| n.ty == ElemTy::F32).count();
-    let fma_nodes = f
+    let f64_fma_nodes = f
         .nodes
         .iter()
-        .filter(|n| matches!(n.op, Op::Fma(_, _, _)))
+        .filter(|n| n.ty == ElemTy::F64 && matches!(n.op, Op::Fma(_, _, _)))
+        .count();
+    let non_f64_fma_nodes = f
+        .nodes
+        .iter()
+        .filter(|n| n.ty != ElemTy::F64 && matches!(n.op, Op::Fma(_, _, _)))
         .count();
     assert_eq!(f32_nodes, 0, "f64::mul_add must never create F32 nodes");
-    assert_eq!(fma_nodes, 0, "f64::mul_add must never lower to F32 Fma");
+    assert_eq!(
+        non_f64_fma_nodes, 0,
+        "f64::mul_add must never lower to non-F64 Fma"
+    );
+    assert!(
+        f64_fma_nodes >= 1,
+        "f64::mul_add must lower to at least one ElemTy::F64 Op::Fma node"
+    );
+
+    let f128_mir = r#"
+fn bad_f128(_1: f128) -> f128 {
+    let mut _0: f128;
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+"#;
+    assert!(
+        parse_mir_module(f128_mir).is_err(),
+        "f128 must fail closed in MIR parser"
+    );
 }
 
 #[test]
