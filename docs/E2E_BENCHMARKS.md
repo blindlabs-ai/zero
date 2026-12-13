@@ -16,6 +16,8 @@ With `cargo` removed from `$PATH` and zero performance flags passed, bare `zero 
 - We audited six top GitHub Rust repositories (`ripgrep`, `alacritty`, `tauri`, `meilisearch`, `typst`, `uv`) before and after adding System V AMD64 `HostBarrier` ABI (`XMM` + stack args), dead-arg parallel-move pruning, and exact unsigned `u64` to `f32`/`f64` conversion: `HostBarrier` rejections dropped from `82` to `0`, parallel-move duplicate-destination errors dropped from `31` to `4`, unsigned float cast errors dropped from `9` to `1`, and TCB-compiled functions rose from `4,196` to `4,285` (`+89` real functions, `+0` TCB LOC).
 - On `1x1` streaming queries (each query scanning `24 MiB` of `f32` vectors across DDR4 above the `16 MiB` Zen 2 L3 cache), bare `zero build` reaches `158.43 ms` (`1.0942x` vs Qdrant `unsafe` AVX2+FMA and `4.06x` vs safe `rustc`) at single-core DDR4 bandwidth (`~26.9 GiB/s`). Batching queries in the same pure-safe Rust code lets `zero` reuse loaded database vectors in L1/L2 cache for `3.6235x` online / `3.5097x` one-shot cold speedup without transposing the database.
 
+![zero v0.4.28 vs rustc -O3: End-to-End Program Speedup and Compilation Time](../assets/charts/e2e_zero_vs_rustc.svg)
+
 ---
 
 Added 5 whole-project benchmarks compiled with `ZERO_WRAP_ALL=1 zero cargo build --release` and verified bit-exact against stock `rustc -O3`:
