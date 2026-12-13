@@ -129,7 +129,7 @@ fn list_zero_wrap_syms(bin_path: &Path) -> Vec<String> {
     assert!(out.status.success(), "nm failed on {}", bin_path.display());
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter(|l| l.contains("__zero_wrap_"))
+        .filter(|l| l.contains("__zero_kernel_"))
         .map(str::to_owned)
         .collect()
 }

@@ -1,0 +1,21 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="172" viewBox="0 0 1280 172">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">Qdrant v1.20.3 Batched Search -- Bare zero build Q*DB^T (0 flags, 0 unsafe)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=47.84ms online (3.624x) / 49.40ms cold (3.510x vs unsafe AVX2) (total=75 samples @ 997 Hz; blue = [zero AVX2] compiled ELF64 kernel, 0 __zw_cold trampolines) (total=75 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (75 samples, 100.00%)</title><rect x="10.0" y="118.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="131.0" fill="#111">all</text></g>
+<g><title>__GI___libc_free (2 samples, 2.67%)</title><rect x="10.0" y="100.0" width="33.1" height="17" fill="rgb(247,117,54)" rx="1"/><text x="13.0" y="113.0" fill="#111">__..</text></g>
+<g><title>__GI___munmap (2 samples, 2.67%)</title><rect x="10.0" y="82.0" width="33.1" height="17" fill="rgb(205,152,23)" rx="1"/><text x="13.0" y="95.0" fill="#111">__..</text></g>
+<g><title>_dl_tunable_set_mutex_spin_count (1 samples, 1.33%)</title><rect x="43.6" y="100.0" width="16.3" height="17" fill="rgb(254,128,43)" rx="1"/></g>
+<g><title>e2e_qdrant_zero_nt::main (1 samples, 1.33%)</title><rect x="43.6" y="82.0" width="16.3" height="17" fill="rgb(219,164,34)" rx="1"/></g>
+<g><title>e2e_qdrant_zero_nt::main (50 samples, 66.67%)</title><rect x="60.4" y="100.0" width="839.5" height="17" fill="rgb(219,164,34)" rx="1"/><text x="63.4" y="113.0" fill="#111">e2e_qdrant_zero_nt::main</text></g>
+<g><title>[zero AVX2] dot_similarity_bytes_i32 (8 samples, 10.67%)</title><rect x="60.4" y="82.0" width="133.9" height="17" fill="rgb(34,158,217)" rx="1"/><text x="63.4" y="95.0" fill="#111">[zero AVX2] dot_s..</text></g>
+<g><title>[zero AVX2] dot_similarity_f32 (1 samples, 1.33%)</title><rect x="194.8" y="82.0" width="16.3" height="17" fill="rgb(34,158,217)" rx="1"/></g>
+<g><title>[zero AVX2] score_f32_batch_nt_48x4096x1536 (8 samples, 10.67%)</title><rect x="211.6" y="82.0" width="133.9" height="17" fill="rgb(34,158,217)" rx="1"/><text x="214.6" y="95.0" fill="#111">[zero AVX2] score..</text></g>
+<g><title>[zero AVX2] xor_popcnt_u64 (13 samples, 17.33%)</title><rect x="346.0" y="82.0" width="217.9" height="17" fill="rgb(34,158,217)" rx="1"/><text x="349.0" y="95.0" fill="#111">[zero AVX2] xor_popcnt_u64</text></g>
+<g><title>[zero AVX2] xor_popcnt_u8 (10 samples, 13.33%)</title><rect x="564.4" y="82.0" width="167.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="567.4" y="95.0" fill="#111">[zero AVX2] xor_popcnt..</text></g>
+<g><title>main (22 samples, 29.33%)</title><rect x="900.4" y="100.0" width="369.1" height="17" fill="rgb(224,153,45)" rx="1"/><text x="903.4" y="113.0" fill="#111">main</text></g>
+<g><title>_dl_tunable_set_mutex_spin_count (22 samples, 29.33%)</title><rect x="900.4" y="82.0" width="369.1" height="17" fill="rgb(254,128,43)" rx="1"/><text x="903.4" y="95.0" fill="#111">_dl_tunable_set_mutex_spin_count</text></g>
+<g><title>e2e_qdrant_zero_nt::main (22 samples, 29.33%)</title><rect x="900.4" y="64.0" width="369.1" height="17" fill="rgb(219,164,34)" rx="1"/><text x="903.4" y="77.0" fill="#111">e2e_qdrant_zero_nt::main</text></g>
+</svg>

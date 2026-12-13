@@ -2,6 +2,19 @@
 
 Added release notes covering Cargo-free native builds, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.28] - Zero Wrapper Trampolines, Full-Stack Flamegraphs & Top-10 Rust Scaling
+
+### Direct `#[cold] extern "C"` Dispatch & Full-Stack Flamegraphs
+- **Removed `__zw_cold` Wrapper Trampolines (`src/cli/cargo_wrap/bridge_emit.rs`):** Moved `#[cold]` directly onto `extern "C"` declarations in the bridge crate and inline emitters, removing `100%` of `__zw_cold` jump stubs while keeping `0` short-path register spills (`v0422_w12a` + `v0423_w13a`).
+- **Renamed Compiled Kernel Symbols (`src/cli/cargo_wrap/wrap_compile.rs`):** Renamed emitted ELF64 symbols from `__zero_wrap_*` to `__zero_kernel_*` and refreshed full-stack `997 Hz` SVG flamegraphs (including `assets/flamegraphs/qdrant_zero_nt.svg` at `75` samples vs `208` samples for Qdrant `unsafe` AVX2+FMA and `1,122` for safe `rustc`).
+- **Updated Zen 2 Core 11 Medians (`0` Flags, `0` `unsafe`):** Qdrant batched search reached `47.84 ms` online (`3.6235x`) and `49.40 ms` one-shot cold (`3.5097x` vs `173.36 ms` Qdrant `unsafe` AVX2+FMA), Qdrant `1x1` reached `158.43 ms` (`1.0942x`), `qrcodegen-1.8.0` reached `72.09 ms` (`90.0x`), and `ureq-proto-0.7.2` reached `61.89 ms` (`4.82x`).
+
+### Top-10 GitHub Rust Scaling & 8th `--safe` Cubical Agda Module
+- **Full System V AMD64 `HostBarrier` ABI (`src/asm/x86_64/host_call.rs`):** Added `XMM` float arguments (`0..8`), `Vec` return values (`xmm0`), and stack-passed GPR arguments (`6..12`, `16`-byte aligned), cutting `HostBarrier` rejections across six top Rust repositories (`ripgrep`, `alacritty`, `tauri`, `meilisearch`, `typst`, `uv`) from `82` to `0` (`+0` TCB LOC).
+- **Parallel-Move Dead-Slot Pruning & Sibling-Clique Coloring (`src/asm/isle/lower/`, `src/opt/chordal_ra/`):** Skipped unused `Gamma`/`Theta` region arguments during parallel moves and added interference edges among active sibling `Project` outputs, cutting duplicate-destination parallel-move errors across those six repositories from `31` to `4`.
+- **Exact Unsigned `u64 -> f32/f64` & Float-Cast Safety (`src/asm/x86_64/fp_ext.rs`, `src/fe/mir_bridge/`, `src/asm/isle/lower/zerod_coalesce.rs`):** Added bit-exact IEEE-754 unsigned `u64` to `f32`/`f64` conversion using sticky-bit half-shifting, fixed `zerod_coalesce` float-cast recoloring, added a fail-closed GPR float-cast guard in `scalar.rs`, and tightened `multi_phase_probe.rs` so early-exit `BytePredScan` loops (`qrcodegen::is_alphanumeric`) verify `UNSAT` via `verify_function_bisim`.
+- **8th `--safe` Agda Module (`agda/ZeroSysvAbiSubspace.agda`):** Added `ZeroSysvAbiSubspace.agda` (`--cubical --safe --guardedness`, zero postulates) and `tests/v0428_zero_trampoline_top10_abi_laws.rs`, SHA-256 pinned in `zero check-tcb --full-chain` (`8/8` Agda locks, `8/8` Lean locks) and `zero agda-sync --check`.
+
 ## [0.4.27] - Row-Major `Q * DB^T` Batched SGEMM & Multi-Target Agda Checks
 
 ### Row-Major `Q * DB^T` (`NT`) Batched SGEMM (`+0` TCB LOC)

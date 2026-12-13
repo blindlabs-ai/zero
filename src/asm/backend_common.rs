@@ -195,7 +195,7 @@ type LowerObjectWithPoolFn<T> =
     fn(&LoweredFunction) -> Result<(Vec<u8>, Vec<BlockLoweringWitness>, usize, T), DangerSignal>;
 
 fn kernel_symbol_name(raw_name: &str) -> String {
-    if raw_name.starts_with("__zero_wrap_")
+    if (raw_name.starts_with("__zero_kernel_") || raw_name.starts_with("__zero_wrap_"))
         && raw_name.len() <= 128
         && raw_name
             .bytes()

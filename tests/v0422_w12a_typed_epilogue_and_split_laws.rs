@@ -123,9 +123,10 @@ fn law1_typed_post_epilogue_kind_and_counterfactual_knockout() {
         emit_hybrid_body(Some("__zw_b"), 2, &scalar_f32_spec, scalar_f32_body, false)
             .expect("sf32");
     assert!(
-        scalar_f32_safe.contains("#[cold] #[inline(never)] fn __zw_cold")
+        !scalar_f32_safe.contains("__zw_cold")
+            && scalar_f32_safe.contains("extern crate __zw_b as __zw; __zw::call_2(b)")
             && scalar_f32_safe.contains("if __zw_n == 0 { return 0.0f32; }"),
-        "LightScalarCast must keep __zw_cold AND zero_d0: {scalar_f32_safe}"
+        "LightScalarCast must dispatch directly with zero __zw_cold trampoline AND zero_d0: {scalar_f32_safe}"
     );
 
     let cos_spec = make_cos3_spec("cos_u8", 35);
@@ -143,40 +144,45 @@ fn law1_typed_post_epilogue_kind_and_counterfactual_knockout() {
     let opt_unsafe = emit_hybrid_body(None, 0, &opt_spec, opt_body, false).expect("ounsafe");
     let cos_safe = emit_hybrid_body(Some("__zw_b"), 1, &cos_spec, cos_body, false).expect("csafe");
     let cos_unsafe = emit_hybrid_body(None, 1, &cos_spec, cos_body, false).expect("cunsafe");
+    let opt_rlib = bridge_rlib_source(&[&opt_spec]);
+    let cos_rlib = bridge_rlib_source(&[&cos_spec]);
 
     assert!(
-        opt_safe.contains("#[cold] #[inline(never)] fn __zw_cold"),
-        "Option<usize> LightSentinelWrap must keep __zw_cold ShrinkWrapping: {opt_safe}"
+        !opt_safe.contains("__zw_cold")
+            && opt_safe.contains("extern crate __zw_b as __zw; __zw::call_0(b)")
+            && opt_rlib.contains("#[cold]\n    fn __zw_crlf_scan"),
+        "Option<usize> LightSentinelWrap must place #[cold] on extern C without __zw_cold trampoline: {opt_safe}\n{opt_rlib}"
     );
     assert!(
         !opt_safe.contains("if __zw_n == 0"),
         "Option<usize> must keep zero_d0 = false: {opt_safe}"
     );
     assert!(
-        opt_unsafe.contains("#[cold] #[inline(never)] fn __zw_fast"),
-        "Option<usize> unsafe path must keep __zw_fast ShrinkWrapping: {opt_unsafe}"
+        !opt_unsafe.contains("__zw_fast") && opt_unsafe.contains("unsafe extern \"C\" { #[cold] "),
+        "Option<usize> unsafe path must place #[cold] on extern C without __zw_fast trampoline: {opt_unsafe}"
     );
     assert!(
         !cos_safe.contains("__zw_cold")
             && !cos_safe.contains("#[cold]")
+            && !cos_rlib.contains("#[cold]")
             && cos_safe.contains("if __zw_n == 0 { return 0.0f32; }")
             && cos_safe.contains("extern crate __zw_b as __zw; __zw::call_1(a, b)"),
-        "ZeroCos3 HeavyFloatPost must inline directly with zero_d0: {cos_safe}"
+        "ZeroCos3 HeavyFloatPost must inline directly with zero_d0 and no #[cold]: {cos_safe}"
     );
     assert!(
         !cos_unsafe.contains("__zw_fast") && !cos_unsafe.contains("#[cold]"),
-        "ZeroCos3 unsafe path must inline directly without __zw_fast: {cos_unsafe}"
+        "ZeroCos3 unsafe path must inline directly without __zw_fast or #[cold]: {cos_unsafe}"
     );
 
     assert_ne!(
-        opt_safe.contains("__zw_cold"),
-        cos_safe.contains("__zw_cold"),
-        "negative control: Option<usize> vs ZeroCos3 safe __zw_cold"
+        opt_rlib.contains("#[cold]"),
+        cos_rlib.contains("#[cold]"),
+        "negative control: Option<usize> vs ZeroCos3 bridge #[cold] extern C"
     );
     assert_ne!(
-        opt_unsafe.contains("__zw_fast"),
-        cos_unsafe.contains("__zw_fast"),
-        "negative control: Option<usize> vs ZeroCos3 unsafe __zw_fast"
+        opt_unsafe.contains("#[cold]"),
+        cos_unsafe.contains("#[cold]"),
+        "negative control: Option<usize> vs ZeroCos3 unsafe #[cold] extern C"
     );
     assert_ne!(
         opt_safe.contains("if __zw_n == 0"),
@@ -373,14 +379,9 @@ fn main() {
         .expect("nm");
     let nm_txt = String::from_utf8_lossy(&nm.stdout);
     let cold_syms: Vec<&str> = nm_txt.lines().filter(|l| l.contains("__zw_cold")).collect();
-    assert_eq!(
-        cold_syms.len(),
-        1,
-        "only probe_crlf (LightSentinelWrap) should keep __zw_cold:\n{nm_txt}"
-    );
     assert!(
-        cold_syms[0].contains("probe_crlf"),
-        "expected __zw_cold inside probe_crlf, got: {cold_syms:?}"
+        cold_syms.is_empty(),
+        "zero-trampoline #[cold] extern C must emit ZERO __zw_cold wrapper symbols, got: {cold_syms:?}"
     );
 
     let obj = Command::new("objdump")

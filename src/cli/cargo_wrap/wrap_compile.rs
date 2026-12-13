@@ -155,7 +155,7 @@ fn compile_one_kernel(
     let key = format!("{crate_hash16}:{}", df.qualified_mir_name);
     let fn_hash8 = &sha256_hex(key.as_bytes())[..8];
     let sym_name = format!(
-        "__zero_wrap_{fn_hash8}_{}",
+        "__zero_kernel_{fn_hash8}_{}",
         sanitize_sym_fragment(&df.fn_name)
     );
     cur_fn.name = sym_name.clone();

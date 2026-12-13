@@ -258,25 +258,36 @@ impl X86Builder {
         wop: MachineOp,
         sn: Option<NodeId>,
     ) -> Result<(), DangerSignal> {
-        if args.len() > X86_ABI_ARGS.len() {
-            return Err(mal_bin(format!(
-                "HostBarrier arg count {} exceeds SysV 6-register limit",
-                args.len()
-            )));
-        }
-        let mut arg_moves = Vec::with_capacity(args.len());
-        for (idx, &arg) in args.iter().enumerate() {
-            if arg.class != RegClass::Gpr {
-                return Err(mal_bin(format!(
-                    "HostBarrier arg {idx} must be RegClass::Gpr"
-                )));
+        let mut gpr_reg_moves: Vec<(u8, u8)> = Vec::new();
+        let mut gpr_stack_srcs: Vec<u8> = Vec::new();
+        let mut vec_reg_moves: Vec<(u8, u8)> = Vec::new();
+        for &arg in args {
+            match arg.class {
+                RegClass::Gpr => {
+                    let hw = map_gpr(arg);
+                    if gpr_reg_moves.len() < X86_ABI_ARGS.len() {
+                        gpr_reg_moves.push((X86_ABI_ARGS[gpr_reg_moves.len()], hw));
+                    } else {
+                        gpr_stack_srcs.push(hw);
+                    }
+                }
+                RegClass::Vec => {
+                    if vec_reg_moves.len() >= 8 {
+                        return Err(mal_bin(format!(
+                            "HostBarrier vec arg count {} exceeds SysV 8-XMM limit",
+                            vec_reg_moves.len() + 1
+                        )));
+                    }
+                    let hw = super::encode::map_vec(arg, self.max_vecs);
+                    vec_reg_moves.push((vec_reg_moves.len() as u8, hw));
+                }
             }
-            arg_moves.push((X86_ABI_ARGS[idx], map_gpr(arg)));
         }
-        if let Some(dst_pr) = dst
-            && dst_pr.class != RegClass::Gpr
-        {
-            return Err(mal_bin("HostBarrier dst must be RegClass::Gpr"));
+        if gpr_stack_srcs.len() > 6 {
+            return Err(mal_bin(format!(
+                "HostBarrier stack GPR arg count {} exceeds 6-slot limit",
+                gpr_stack_srcs.len()
+            )));
         }
         let disp32 = crate::ir::util::checked_host_table_disp32(usize::from(op_tag))?;
         let stub_wop = MachineOp::HostBarrier {
@@ -290,7 +301,22 @@ impl X86Builder {
             (SAVE_UNALIGNED_IMM32, RESTORE_UNALIGNED_IMM32)
         };
         self.emit_call_placeholder(save_imm, stub_wop.clone());
-        self.emit_parallel_gpr_moves(&arg_moves, wop.clone(), sn);
+        let stack_pad = !gpr_stack_srcs.len().is_multiple_of(2);
+        let stack_bytes = (gpr_stack_srcs.len() + usize::from(stack_pad)) * 8;
+        if stack_pad {
+            self.raw(&[0x48, 0x83, 0xEC, 0x08], &wop, sn);
+        }
+        for &hw in gpr_stack_srcs.iter().rev() {
+            if hw >= 8 {
+                self.raw(&[REX_B, 0x50 + (hw & 7)], &wop, sn);
+            } else {
+                self.raw(&[0x50 + (hw & 7)], &wop, sn);
+            }
+        }
+        self.emit_parallel_gpr_moves(&gpr_reg_moves, wop.clone(), sn);
+        if !vec_reg_moves.is_empty() {
+            self.emit_parallel_vec_moves(&vec_reg_moves, sn);
+        }
         if self.used_ymm {
             self.noop(&VZEROUPPER_BYTES);
             self.used_ymm = false;
@@ -298,14 +324,27 @@ impl X86Builder {
         let mut call = HostTableReg::R15.call_prefix().to_vec();
         call.extend_from_slice(&disp32.to_le_bytes());
         self.raw(&call, &wop, sn);
+        if stack_bytes > 0 {
+            self.raw(&[0x48, 0x83, 0xC4, stack_bytes as u8], &wop, sn);
+        }
         if let Some(dst_pr) = dst {
-            let d = map_gpr(dst_pr);
-            if let Some(pos) = CALLER_SAVED_GPRS.iter().position(|&r| r == d) {
-                let disp = ((CALLER_SAVED_GPRS.len() - 1 - pos) * 8) as i32;
-                let store = Self::encode_mem(&[], &[0x89], RAX, RSP, None, disp, true);
-                self.emit_raw_insn(&store, wop, sn);
-            } else {
-                self.emit_mov_rr(d, RAX, wop, sn);
+            match dst_pr.class {
+                RegClass::Gpr => {
+                    let d = map_gpr(dst_pr);
+                    if let Some(pos) = CALLER_SAVED_GPRS.iter().position(|&r| r == d) {
+                        let disp = ((CALLER_SAVED_GPRS.len() - 1 - pos) * 8) as i32;
+                        let store = Self::encode_mem(&[], &[0x89], RAX, RSP, None, disp, true);
+                        self.emit_raw_insn(&store, wop, sn);
+                    } else {
+                        self.emit_mov_rr(d, RAX, wop, sn);
+                    }
+                }
+                RegClass::Vec => {
+                    let vd = super::encode::map_vec(dst_pr, self.max_vecs);
+                    if vd != 0 {
+                        self.emit_vex_rrr(1, 0, 0, 0, 0x10, vd, 0, 0, wop, sn);
+                    }
+                }
             }
         }
         self.emit_call_placeholder(restore_imm, stub_wop);

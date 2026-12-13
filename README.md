@@ -1,8 +1,8 @@
-# `zero` (`v0.4.27`) - Cargo-Free Rust-to-AVX2 Compiler with Cubical Agda, Lean 4, and Z3 Checks
+# `zero` (`v0.4.28`) - Cargo-Free Rust-to-AVX2 Compiler with Cubical Agda, Lean 4, and Z3 Checks
 
 `zero` is a pure-Rust (`#![forbid(unsafe_code)]`) compiler that builds Rust workspaces directly with `rustc`, turns hot Rust loops into x86-64 AVX2+FMA3 and AVX-512 machine code, and checks every generated binary with Agda, Lean 4, and Z3 before linking.
 
-Run `zero build`, `zero run`, `zero test`, bare `zero`, or `zero cargo build --release` in any Rust project with no Cargo binary required, no `build.rs` scripts, and no source edits. Default builds enable `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off`, bounded tree-FMA reductions, and row-major batched SGEMM, with `--dev`, `--portable`, and `--fp-contract=strict` flags when you want debug, portable, or strict IEEE-754 output. Matching hot loops compile straight to `ELF64` object files (`src/asm/`), pass a 9,927-line checker (`src/tcb/`, 23 files) backed by 10 Lean `4.36.0` specs (`lean/`) and 7 `--safe` Agda `2.8.0` modules (`agda/`) with extracted VEX and `1,128 B` ISLE tables, and clear Z3 `4.15.x` byte checks (`src/tv/`) before linking. When a loop is outside our supported subset or fails a check, `zero` hands it back to stock `rustc` so the build still finishes cleanly.
+Run `zero build`, `zero run`, `zero test`, bare `zero`, or `zero cargo build --release` in any Rust project with no Cargo binary required, no `build.rs` scripts, and no source edits. Default builds enable `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off`, bounded tree-FMA reductions, row-major batched SGEMM, and direct `#[cold] extern "C"` dispatch with zero wrapper trampolines, with `--dev`, `--portable`, and `--fp-contract=strict` flags when you want debug, portable, or strict IEEE-754 output. Matching hot loops compile straight to `ELF64` object files (`src/asm/`), pass a 9,927-line checker (`src/tcb/`, 23 files) backed by 10 Lean `4.36.0` specs (`lean/`) and 8 `--safe` Agda `2.8.0` modules (`agda/`) with extracted VEX and `1,128 B` ISLE tables, and clear Z3 `4.15.x` byte checks (`src/tv/`) before linking. When a loop is outside our supported subset or fails a check, `zero` hands it back to stock `rustc` so the build still finishes cleanly.
 
 ---
 
@@ -22,10 +22,10 @@ cargo build --release --bin zero-cli
 # 3. Explicit opt-outs (dev profile, portable CPU target, strict IEEE-754 order)
 ./target/release/zero-cli build --dev --portable --fp-contract=strict
 
-# 4. Sync and verify all 7 Cubical Agda modules + 130-vector adversarial VEX fuzzer
+# 4. Sync and verify all 8 Cubical Agda modules + 130-vector adversarial VEX fuzzer
 ./target/release/zero-cli agda-sync --check
 
-# 5. Run full TCB checks: 8/8 Lean locks, 7/7 Agda locks, 5/5 ELF checks, dudect timing
+# 5. Run full TCB checks: 8/8 Lean locks, 8/8 Agda locks, 5/5 ELF checks, dudect timing
 taskset -c 11 ./target/release/zero-cli check-tcb --full-chain --format md
 
 # 6. Legacy Cargo drop-in wrapper (0 source edits, strict 0-ULP default)
@@ -37,23 +37,24 @@ taskset -c 11 ./target/release/zero-cli check-tcb --full-chain --format md
 
 ---
 
-## Zen 2 Hardware Benchmarks (`v0.4.27`)
+## Zen 2 Hardware Benchmarks (`v0.4.28`)
 
-All benchmarks below ran on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`) pinned to isolated Core `11` (`taskset -c 11`), with zero GOT-indirect calls (`5`-byte direct `rel32` + Full RELRO `BIND_NOW`) and zero hot-loop register spills.
+All benchmarks below ran on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`) pinned to isolated Core `11` (`taskset -c 11`), with direct `#[cold] extern "C"` tail calls (`0` `__zw_cold` wrapper trampolines, `5`-byte direct `rel32`, Full RELRO `BIND_NOW`) and zero hot-loop register spills.
 
 ### 1. Default `zero build` (`0` Flags, `0` `unsafe`) vs Stock Qdrant `v1.20.3` `unsafe` AVX2+FMA
 
-We stripped `cargo` from `$PATH` and compiled unmodified safe Rust (`#![forbid(unsafe_code)]`) Qdrant `v1.20.3` workloads using bare `zero build` with zero flags. We enable `-C target-cpu=native`, tree-FMA, `HarleySeal8x32` `3:2` CSA, and row-major `4x24` batched SGEMM by default without copying or transposing Qdrant's `[4096, 1536]` buffer. We report 5-round interleaved Core 11 medians alongside true cold (`ZERO_TV_CACHE=0`) and warm-TV compile times:
+We stripped `cargo` from `$PATH` and compiled unmodified safe Rust (`#![forbid(unsafe_code)]`) Qdrant `v1.20.3` workloads using bare `zero build` with zero flags. We enable `-C target-cpu=native`, tree-FMA, `HarleySeal8x32` `3:2` CSA, direct `#[cold] extern "C"` calls (`0` wrapper trampolines), and row-major `4x24` batched SGEMM by default without copying or transposing Qdrant's `[4096, 1536]` buffer. We report 5-round interleaved Core 11 medians alongside true cold (`ZERO_TV_CACHE=0`) and warm-TV compile times:
 
 | Target (`4,096` docs x `d = 1536`, `0` `unsafe` in `zero`) | Cold Compile (`ZERO_TV_CACHE=0`) | Warm-TV Compile | Core 11 Wall (ms) | Speedup vs `unsafe` AVX2 | Parity (`int` / `fp_top`) |
 |---|---:|---:|---:|---:|---|
-| **Stock Qdrant `unsafe` AVX2+FMA** (`cargo --release`) | `561.4 ms` | -- | `172.43 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
-| **`zero build` Batched Search** (`0` flags, zero-transpose `Q * DB^T`) | `2,745.0 ms` | `716.6 ms` | **`48.23 ms`** (`49.79 ms` cold `+1.58 ms` norms) | **`3.5748x`** (**`3.4631x`** one-shot cold) | Exact match (`f32=8.65, u8=16.31, bq=22.96 ms`, `40.3 MiB` RSS) |
-| **`zero build` 1-by-1 Query Loop** (`0` flags, DDR4-bound `1x1`) | `2,777.3 ms` | `726.9 ms` | **`159.37 ms`** | **`1.0820x`** (`4.06x` vs safe `rustc`) | Exact match (`0`-ULP int/byte) |
+| **Stock Qdrant `unsafe` AVX2+FMA** (`cargo --release`) | `561.4 ms` | -- | `173.36 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
+| **`zero build` Batched Search** (`0` flags, zero-transpose `Q * DB^T`) | `2,745.0 ms` | `716.6 ms` | **`47.84 ms`** (`49.40 ms` cold `+1.55 ms` norms) | **`3.6235x`** (**`3.5097x`** one-shot cold) | Exact match (`f32=8.55, u8=16.14, bq=23.21 ms`, `40.3 MiB` RSS) |
+| **`zero build` 1-by-1 Query Loop** (`0` flags, DDR4-bound `1x1`) | `2,777.3 ms` | `726.9 ms` | **`158.43 ms`** | **`1.0942x`** (`4.06x` vs safe `rustc`) | Exact match (`0`-ULP int/byte) |
 
-- **Row-Major Batched SGEMM (`NT`, `+0` TCB LOC):** Added row-major B loading to the `4x24` AVX2, `6x16` AVX2, and `8x32` AVX-512 SGEMM loops with zero new TCB opcodes so `zero` packs database rows directly from Qdrant's `[4096, 1536]` buffer and matches transposed `NN` output at `0`-ULP. Removing the `33.5 ms` transpose copy and `24 MiB` buffer lifted one-shot cold Qdrant speedup from `2.10x` to **`3.4631x`** (`49.79 ms` total including `1.58 ms` doc norms, `3.5748x` online at `48.23 ms`) at `40,260 KiB` Peak RSS. Added `agda/ZeroHardwareSubspace.agda` (`7/7` `--safe` Agda modules) and multi-target tests checking zero-spill lowering across `11` x86-64 CPUs (`VEX` and `512`-bit `EVEX`), `AArch64` NEON, and `WASM32` SIMD128.
-- **Faster Cold Z3 Checks:** Splitting loop queries by phase and bit-slice cut true cold (`ZERO_TV_CACHE=0`) compile time on Qdrant from `39,834.1 ms` in `v0.4.23` down to `2,745-2,777 ms` (`14.3x` faster), with all Qdrant kernels checking in under `1,000 ms` of Z3 time and warm-cache builds finishing in `716-727 ms` (`55x` faster).
-- **Harley-Seal `8x32` (`256 B`) `3:2` CSA & Full Float Coverage (`f64`, `f32`, `bf16`, `f16`):** Halved `vpshufb`/`vpsrlw` and `vpsadbw`/`vpaddq` pressure in `xor_popcnt_{u8,u64}` with zero loop-carried CSA state, alongside native `VecF64x4` `256`-bit `f64` AVX2+FMA (`10.24x` over scalar at `d = 2048`), `bf16`, and `F16C` (`vcvtph2ps`) `f16` kernels checked across all `65,536` 16-bit patterns with clean `rustc` fallback for `f128`.
+- **Direct `extern "C"` Calls & Updated Flamegraphs:** Moving `#[cold]` onto `extern "C"` declarations removes `__zw_cold` jump stubs while keeping zero stack spills on short slices, and compiled ELF64 symbols now use the `__zero_kernel_*` prefix. Full-stack `997 Hz` flamegraphs below place `[zero AVX2]` kernels directly under `main` (`75` samples on batched Qdrant vs `208` samples on Qdrant `unsafe` AVX2+FMA and `1,122` on safe `rustc`).
+- **Row-Major Batched SGEMM (`NT`, `+0` TCB LOC):** Added row-major B loading to the `4x24` AVX2, `6x16` AVX2, and `8x32` AVX-512 SGEMM loops with zero new TCB opcodes so `zero` packs database rows directly from Qdrant's `[4096, 1536]` buffer and matches transposed `NN` output at `0`-ULP. Removing the `33.5 ms` transpose copy and `24 MiB` buffer lifted one-shot cold Qdrant speedup from `2.10x` to **`3.5097x`** (`49.40 ms` total including `1.55 ms` doc norms, `3.6235x` online at `47.84 ms`) at `40,268 KiB` Peak RSS.
+- **Broader Rust Crate Support & Bug Findings:** We ran `zero` on `48,287` functions (`1.63M` lines of Rust) across `ripgrep`, `alacritty`, `tauri`, `meilisearch`, `typst`, `uv`, `deno`, `rustdesk`, and `zed`. Adding full System V AMD64 `HostBarrier` calling conventions (`GPR[0..6]`, stack arguments, `XMM[0..8]`, `Vec` returns), dead-arg parallel-move pruning, unsigned `u64` to `f32`/`f64` conversion, and `agda/ZeroSysvAbiSubspace.agda` dropped `HostBarrier` rejections from `82` to `0`, cut duplicate-destination register errors from `31` to `4`, and compiled `+89` more functions across six repos (`4,196` to `4,285`) while finding reproducible div-by-zero and integer-overflow bugs in `rustdesk` and `alacritty`.
+- **Faster Cold Z3 Checks & Full Float Coverage:** Splitting loop queries by phase and bit-slice cut true cold (`ZERO_TV_CACHE=0`) compile time on Qdrant from `39,834.1 ms` in `v0.4.23` down to `2,745-2,777 ms` (`14.3x` faster), with early-exit `BytePredScan` TV restored (`qrcodegen` at `72.09 ms` = `90.0x` vs `rustc -O3`, `ureq-proto` at `61.89 ms` = `4.82x`). Native `f64`, `f32`, `bf16`, `f16` (F16C), and unsigned `u64->f32/f64` conversions all run bit-exact on Zen 2.
 
 ### 2. Whole-Project Benchmarks Across 5 Real Rust Domains (5 Metrics + Flamegraphs)
 
@@ -73,13 +74,13 @@ We timed 5 interleaved unprofiled rounds on Core 11 using `/usr/bin/time -v` and
 | **XML + Demangle** (`xml` + `binfarce`) | Stock `rustc -O3` | `328.5` | `1.000x` | `321.3 / 331.8 / 337.7` | `3,312.4 ops/s` (`180.6 MiB/s`) | `4,920` | `580,808 / 429,520` | `99%` (`0.33/0.00`) | [SVG](assets/flamegraphs/xml_demangle_rustc.svg) |
 | **XML + Demangle** (`xml` + `binfarce`) | **`zero` (`0`-ULP)** | **`307.9`** | **`1.067x`** | **`291.9 / 300.2 / 306.7`** | **`3,533.2 ops/s`** (`192.6 MiB/s`) | `5,012` | **`580,616`** `/ 429,840` | `100%` (`0.30/0.00`) | [SVG](assets/flamegraphs/xml_demangle_zero.svg) |
 
+![Qdrant Stock unsafe AVX2+FMA Flamegraph](assets/flamegraphs/qdrant_unsafe_avx2.svg)
+
+![Qdrant zero Batched Q*DB^T Flamegraph](assets/flamegraphs/qdrant_zero_nt.svg)
+
 ![ureq-proto HTTP/1.1 Stock rustc Flamegraph](assets/flamegraphs/ureq_http_rustc.svg)
 
 ![ureq-proto HTTP/1.1 zero Flamegraph](assets/flamegraphs/ureq_http_zero.svg)
-
-![Qdrant Safe rustc Flamegraph](assets/flamegraphs/qdrant_safe_rustc.svg)
-
-![Qdrant zero Safe Rust Flamegraph](assets/flamegraphs/qdrant_zero_safe.svg)
 
 ### 3. Qdrant `v1.20.3` 3-Way Kernel Benchmarks (`d = 1536`, 9 Rounds) & SGEMM
 
@@ -105,7 +106,7 @@ On verbatim safe Qdrant `v1.20.3` kernels at `d = 1536`, `zero` beats Qdrant's h
 |---|---|---|
 | **Cargo-Free & Cargo Builds** | Native `zero build`/`run`/`test` DAG driver (`src/cli/native_build/`) plus legacy `zero cargo` (`RUSTC_WRAPPER`) | Not a full `rustc` replacement; generics, async state machines, proc-macros, and trait-heavy code compile untouched via `rustc`. |
 | **Short Slices (`len < 32`)** | Break-even dispatch cutoff (`DispatchCost`, `ZeroPhiMasterSpec.lean`) | Source-level Rust bridging still costs about 1 cycle on `len = 1..8` (`charset` `0.9455x`, `xml-no-std` `0.9790x`, Qdrant `dot_bytes_i32 d=1` `0.902x`). Removing that last cycle requires hooking directly inside `rustc`/LLVM MIR. |
-| **TCB, Lean `4.36.0` & Cubical Agda `2.8.0`** | `9,927` LOC across `23` files (`src/tcb/`), `10` standalone Lean specs (`8` SHA-256 locked), `7` `--safe` Cubical Agda modules (`7` SHA-256 locked) covering 13 hardware targets plus extracted VEX (`vex_basis_gen.rs`), `1,128 B` ISLE basis (`basis_gen.rs`), and `130`-vector adversarial fuzzer (`agda_fuzzer_gen.rs`) | Core checker modules beyond the extracted VEX/ISLE tables are verified against Lean specs via tests rather than full code extraction from Lean. |
+| **TCB, Lean `4.36.0` & Cubical Agda `2.8.0`** | `9,927` LOC across `23` files (`src/tcb/`), `10` standalone Lean specs (`8` SHA-256 locked), `8` `--safe` Cubical Agda modules (`8` SHA-256 locked) covering 13 hardware targets, System V ABI, plus extracted VEX (`vex_basis_gen.rs`), `1,128 B` ISLE basis (`basis_gen.rs`), and `130`-vector adversarial fuzzer (`agda_fuzzer_gen.rs`) | Core checker modules beyond the extracted VEX/ISLE tables are verified against Lean specs via tests rather than full code extraction from Lean. |
 | **Machine Code Checks** | Phase-split Z3 `4.15.x` `QF_BV`/`QF_ABV`/`QF_FP` binary checks decoding `x86_64`, `0xC5`/`0xC4` VEX, and `0x62` EVEX bytes (`7/7` Qdrant `< 1,000 ms`, `5/5` live ELF checks) | `AArch64` and `WASM32` emitters are verified through `src/tcb/` and ISA/WASM checks rather than Z3 byte decoding; `ZeroQdrantFpSpec.lean` models Higham FMA rounding bounds rather than bit-level machine-code FMA rounding. |
 | **Memory, Timing & Hardware** | Bounds, initialization, and alias checks plus `dudect` Welch `|t| < 4.5` constant-time probes | Assumes caller honors `&mut` non-aliasing and covers architectural UB and timing checks, not speculative execution (`Spectre` v1/v4). Physical benchmarks are from Linux `x86_64` AMD Zen 2 (`AVX2+FMA+BMI2`); `AVX-512` is checked via TCB, Z3, and our ISA test suite. |
 

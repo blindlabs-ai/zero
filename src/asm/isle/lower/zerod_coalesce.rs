@@ -710,7 +710,7 @@ impl<'a> ZeroDState<'a> {
                             }
                         }
                     }
-                    Op::Cast { val, .. } => {
+                    Op::Cast { val, to, .. } if !to.is_float() => {
                         if let Some(vr) = self.resolve_gpr(*val)
                             && self.try_recolor_group(&[nid], vr)
                         {

@@ -50,7 +50,7 @@ impl<'a> GeneralLowerCtx<'a> {
         entry_blk: usize,
         inputs: &[NodeId],
     ) -> Result<(), DangerSignal> {
-        let in_pairs = self.collect_arg_pairs(&self.func.regions[br].arguments, inputs, false)?;
+        let in_pairs = self.collect_arg_pairs(&self.func.regions[br].arguments, inputs, true)?;
         let entry_mask = self.region_live_masks[br].0;
         self.emit_parallel_arg_moves(entry_blk, entry_mask, &in_pairs)
     }
