@@ -84,6 +84,9 @@ const USAGE: &str = "Usage:\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
  zero cargo [--fp-contract=strict|tree-fma-bound] <build|run|test|bench> [args...]\n  \
+ zero build [--release] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=strict|tree-fma-bound] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
+ zero run [--release] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=strict|tree-fma-bound] [--bin <name>] [-- <args...>]\n  \
+ zero test [--release] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=strict|tree-fma-bound] [-- <test_args...>]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
  zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
@@ -760,6 +763,12 @@ pub(super) fn main_entry() -> ExitCode {
     if let Some(res) = super::cargo_wrap::try_handle_cargo_wrap(&args) {
         return res.unwrap_or_else(|e| {
             eprintln!("cargo-wrap failed: {e}");
+            ExitCode::from(1)
+        });
+    }
+    if let Some(res) = super::native_build::try_handle_native_build(&args) {
+        return res.unwrap_or_else(|e| {
+            eprintln!("native-build failed: {e}");
             ExitCode::from(1)
         });
     }

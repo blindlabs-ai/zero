@@ -25,7 +25,7 @@ use super::tv_cache::TvReceiptCache;
 use super::wrap_compile::{compile_with_spill_rollback, match_discovered_fn, write_manifest};
 use super::{bridge_emit, profit};
 
-pub(super) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
+pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
     let cname = inv.crate_name.as_deref().ok_or("missing crate-name")?;
     let input_rs = inv.input_rs.as_deref().ok_or("missing input rs")?;
     let out_dir = inv
