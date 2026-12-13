@@ -64,9 +64,13 @@ pub fn resolve_rustc_toolchain(cache_dir: Option<&Path>) -> Result<RustcToolchai
         })
         .unwrap_or_default();
 
-    let version_text = if let Some(cd) = cache_dir
-        && !bin_sig.is_empty()
-        && let Some(cached_vv) = read_vv_cache(cd, &bin_sig)
+    let global_vv_dir = env::var_os("XDG_CACHE_HOME")
+        .map(|d| PathBuf::from(d).join("zero"))
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("zero")));
+    let version_text = if !bin_sig.is_empty()
+        && let Some(cached_vv) = cache_dir
+            .and_then(|cd| read_vv_cache(cd, &bin_sig))
+            .or_else(|| global_vv_dir.as_deref().and_then(|gd| read_vv_cache(gd, &bin_sig)))
     {
         cached_vv
     } else {
@@ -82,10 +86,13 @@ pub fn resolve_rustc_toolchain(cache_dir: Option<&Path>) -> Result<RustcToolchai
             ));
         }
         let txt = String::from_utf8_lossy(&vv.stdout).trim().to_owned();
-        if let Some(cd) = cache_dir
-            && !bin_sig.is_empty()
-        {
-            let _ = write_vv_cache(cd, &bin_sig, &txt);
+        if !bin_sig.is_empty() {
+            if let Some(cd) = cache_dir {
+                let _ = write_vv_cache(cd, &bin_sig, &txt);
+            }
+            if let Some(gd) = global_vv_dir.as_deref() {
+                let _ = write_vv_cache(gd, &bin_sig, &txt);
+            }
         }
         txt
     };

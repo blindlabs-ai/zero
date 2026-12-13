@@ -5,6 +5,7 @@
 pub mod build_script;
 pub mod cache;
 pub mod compile;
+mod compile_tests;
 pub mod compile_waves;
 pub mod plan;
 mod plan_local;

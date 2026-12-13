@@ -1,4 +1,4 @@
-# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.28`)
+# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.29`)
 
 We benchmarked `zero` on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`), pinned to isolated Core `11` (`taskset -c 11`). We report the median of `5` interleaved unprofiled A/B rounds timed with `/usr/bin/time -v` and per-op histograms, then run a separate `997 Hz` `SIGPROF` pass (`-C force-frame-pointers=yes -C debuginfo=1`) with frame-pointer unwinding to build interactive SVG flamegraphs showing `[zero AVX2]` kernels directly under `main` (`0` `__zw_cold` trampolines).
 
@@ -8,15 +8,15 @@ With `cargo` removed from `$PATH` and zero performance flags passed, bare `zero 
 
 | Target (`4,096` docs x `d = 1536`, `0` `unsafe` in `zero`) | Cold Compile (`ZERO_TV_CACHE=0`) | Warm-TV Compile | Core 11 Wall (ms) | Speedup vs `unsafe` AVX2 | Parity (`int` / `fp_top`) |
 |---|---:|---:|---:|---:|---|
-| Stock Qdrant `unsafe` AVX2+FMA (`cargo --release`) | `561.4 ms` | -- | `173.36 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
-| Bare `zero build` Batched Search (`0` flags, zero-transpose `Q * DB^T`, `5/5` kernels) | `2,745.0 ms` | `716.6 ms` | **`47.84 ms`** (`49.40 ms` cold `+1.55 ms` norms) | **`3.6235x`** (**`3.5097x`** one-shot cold) | Exact match (`f32=8.55, u8=16.14, bq=23.21 ms`, `40,268 KiB` RSS) |
-| Bare `zero build` 1-by-1 Query Loop (`0` flags, DDR4-bound `1x1`, `7/7` kernels) | `2,777.3 ms` | `726.9 ms` | **`158.43 ms`** | **`1.0942x`** | Exact match (`0`-ULP int/byte) |
+| Stock Qdrant `unsafe` AVX2+FMA (`cargo --release`) | `566.9 ms` | -- | `173.36 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
+| Bare `zero build` Batched Search (`0` flags, zero-transpose `Q * DB^T`, `5/5` kernels) | `2,745.0 ms` | **`504.4 ms`** (`1.12x` faster than `cargo`) | **`47.84 ms`** (`49.40 ms` cold `+1.55 ms` norms) | **`3.6235x`** (**`3.5097x`** one-shot cold) | Exact match (`f32=8.55, u8=16.14, bq=23.21 ms`, `40,268 KiB` RSS) |
+| Bare `zero build` 1-by-1 Query Loop (`0` flags, DDR4-bound `1x1`, `7/7` kernels) | `2,777.3 ms` | **`565.1 ms`** | **`158.43 ms`** | **`1.0942x`** | Exact match (`0`-ULP int/byte) |
 
 - We removed `__zw_cold` jump trampolines across all kernels (`__zw_cold = 0` in `nm`), cutting Qdrant batched wall time to **`47.84 ms`** online (`3.6235x`) and **`49.40 ms`** one-shot cold (`3.5097x`, `1.55 ms` doc norms, `40,268 KiB` Peak RSS), `qrcodegen-1.8.0` to **`72.09 ms`** (`90.0x` vs `rustc -O3`, `70` samples), and `ureq-proto-0.7.2` to **`61.89 ms`** (`4.82x`, `61` samples).
 - We audited six top GitHub Rust repositories (`ripgrep`, `alacritty`, `tauri`, `meilisearch`, `typst`, `uv`) before and after adding System V AMD64 `HostBarrier` ABI (`XMM` + stack args), dead-arg parallel-move pruning, and exact unsigned `u64` to `f32`/`f64` conversion: `HostBarrier` rejections dropped from `82` to `0`, parallel-move duplicate-destination errors dropped from `31` to `4`, unsigned float cast errors dropped from `9` to `1`, and TCB-compiled functions rose from `4,196` to `4,285` (`+89` real functions, `+0` TCB LOC).
 - On `1x1` streaming queries (each query scanning `24 MiB` of `f32` vectors across DDR4 above the `16 MiB` Zen 2 L3 cache), bare `zero build` reaches `158.43 ms` (`1.0942x` vs Qdrant `unsafe` AVX2+FMA and `4.06x` vs safe `rustc`) at single-core DDR4 bandwidth (`~26.9 GiB/s`). Batching queries in the same pure-safe Rust code lets `zero` reuse loaded database vectors in L1/L2 cache for `3.6235x` online / `3.5097x` one-shot cold speedup without transposing the database.
 
-![zero v0.4.28 vs rustc -O3: End-to-End Program Speedup and Compilation Time](../assets/charts/e2e_zero_vs_rustc.svg)
+![zero v0.4.29 vs rustc -O3: End-to-End Program Speedup and Compilation Time](../assets/charts/e2e_zero_vs_rustc.svg)
 
 ---
 

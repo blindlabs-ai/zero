@@ -160,8 +160,21 @@ fn verify_elab_with_alive_slice(before: &Function, after: &Function) -> Result<b
         }
         cfg.max_unroll = required_unroll;
     }
+    if crate::cli::cargo_wrap::tv_cache::lookup_alive_slice_cache(before, after, cfg.max_unroll)
+        == Some(true)
+    {
+        return Ok(true);
+    }
     match verify_pass_boundary(before, after, &cfg) {
-        Ok(SliceOutcome::ProvenEquivalent { .. }) => Ok(true),
+        Ok(SliceOutcome::ProvenEquivalent { .. }) => {
+            crate::cli::cargo_wrap::tv_cache::store_alive_slice_cache(
+                before,
+                after,
+                cfg.max_unroll,
+                true,
+            );
+            Ok(true)
+        }
         Ok(SliceOutcome::Counterexample {
             slice,
             stage,

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="476" viewBox="0 0 1160 476" role="img" aria-label="zero v0.4.28 vs rustc E2E program speedup and compilation time">
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="476" viewBox="0 0 1160 476" role="img" aria-label="zero v0.4.29 vs rustc E2E program speedup and compilation time">
   <defs>
     <style>
       .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
@@ -27,8 +27,8 @@
   <rect class="bg" x="1" y="1" width="1158" height="474" rx="10" />
 
   <!-- Header -->
-  <text class="title" x="24" y="34">zero v0.4.28 vs rustc -O3: End-to-End Program Speedup &amp; Compilation Time</text>
-  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, Core 11) | Bare zero build (0 flags, 0 unsafe in zero, cargo removed from $PATH) | Exact / Higham-bounded parity</text>
+  <text class="title" x="24" y="34">zero v0.4.29 vs rustc -O3: End-to-End Program Speedup &amp; Compilation Time</text>
+  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, Core 11) | Pipelined Cargo-free zero build (0 flags, 0 unsafe in zero) | Exact / Higham-bounded parity</text>
 
   <!-- Legend -->
   <rect class="bar-ref" x="780" y="21" width="14" height="10" rx="2" />
@@ -55,12 +55,14 @@
   <line class="axis" x1="232" y1="378" x2="536" y2="378" />
   <line class="grid" x1="716.0" y1="112" x2="716.0" y2="378" />
   <text class="tick" x="716.0" y="394" text-anchor="middle">0</text>
-  <line class="grid" x1="820.0" y1="112" x2="820.0" y2="378" />
-  <text class="tick" x="820.0" y="394" text-anchor="middle">2000</text>
-  <line class="grid" x1="924.0" y1="112" x2="924.0" y2="378" />
-  <text class="tick" x="924.0" y="394" text-anchor="middle">4000</text>
-  <line class="grid" x1="1028.0" y1="112" x2="1028.0" y2="378" />
-  <text class="tick" x="1028.0" y="394" text-anchor="middle">6000</text>
+  <line class="grid" x1="796.5" y1="112" x2="796.5" y2="378" />
+  <text class="tick" x="796.5" y="394" text-anchor="middle">1000</text>
+  <line class="grid" x1="877.0" y1="112" x2="877.0" y2="378" />
+  <text class="tick" x="877.0" y="394" text-anchor="middle">2000</text>
+  <line class="grid" x1="957.4" y1="112" x2="957.4" y2="378" />
+  <text class="tick" x="957.4" y="394" text-anchor="middle">3000</text>
+  <line class="grid" x1="1037.9" y1="112" x2="1037.9" y2="378" />
+  <text class="tick" x="1037.9" y="394" text-anchor="middle">4000</text>
   <line class="axis" x1="716" y1="378" x2="1054" y2="378" />
   <text class="lbl" x="24" y="140">qrcodegen-1.8.0</text>
   <text class="sub" x="24" y="156">QR batch (vs rustc -O3)</text>
@@ -70,12 +72,12 @@
   <text class="val-z" x="324.9" y="158">72.09 ms</text>
   <rect class="badge-bg" x="614" y="134" width="62" height="22" rx="11" />
   <text class="badge-txt" x="645" y="149" text-anchor="middle">90.0x</text>
-  <rect class="bar-ref" x="716" y="126" width="46.4" height="16" rx="3" />
-  <text class="val" x="768.4" y="138">891.5 ms</text>
-  <rect class="bar-zero-cmp" x="716" y="146" width="57.5" height="16" rx="3" />
-  <text class="val-z" x="779.5" y="158">1,106.0 ms</text>
+  <rect class="bar-ref" x="716" y="126" width="66.2" height="16" rx="3" />
+  <text class="val" x="788.2" y="138">822.4 ms</text>
+  <rect class="bar-zero-cmp" x="716" y="146" width="81.2" height="16" rx="3" />
+  <text class="val-z" x="803.2" y="158">1,009.6 ms</text>
   <rect class="delta-bg" x="1066" y="134" width="64" height="22" rx="11" />
-  <text class="delta-txt" x="1098" y="149" text-anchor="middle">+215 ms</text>
+  <text class="delta-txt" x="1098" y="149" text-anchor="middle">+187 ms</text>
   <line stroke="#eaeef2" stroke-width="1" x1="20" y1="178" x2="1140" y2="178" />
   <text class="lbl" x="24" y="204">ureq-proto-0.7.2</text>
   <text class="sub" x="24" y="220">HTTP/1.1 framing (vs rustc -O3)</text>
@@ -85,12 +87,12 @@
   <text class="val-z" x="318.2" y="222">61.89 ms</text>
   <rect class="badge-bg" x="614" y="198" width="62" height="22" rx="11" />
   <text class="badge-txt" x="645" y="213" text-anchor="middle">4.82x</text>
-  <rect class="bar-ref" x="716" y="190" width="166.2" height="16" rx="3" />
-  <text class="val" x="888.2" y="202">3,196.2 ms</text>
-  <rect class="bar-zero-cmp" x="716" y="210" width="308.9" height="16" rx="3" />
-  <text class="val-in" x="1018.9" y="222" text-anchor="end">5,939.5 ms</text>
+  <rect class="bar-ref" x="716" y="190" width="247.6" height="16" rx="3" />
+  <text class="val" x="969.6" y="202">3,076.2 ms</text>
+  <rect class="bar-zero-cmp" x="716" y="210" width="299.1" height="16" rx="3" />
+  <text class="val-in" x="1009.1" y="222" text-anchor="end">3,716.9 ms</text>
   <rect class="delta-bg" x="1066" y="198" width="64" height="22" rx="11" />
-  <text class="delta-txt" x="1098" y="213" text-anchor="middle">+2.74 s</text>
+  <text class="delta-txt" x="1098" y="213" text-anchor="middle">+641 ms</text>
   <line stroke="#eaeef2" stroke-width="1" x1="20" y1="242" x2="1140" y2="242" />
   <text class="lbl" x="24" y="268">Qdrant v1.20.3 (1x1)</text>
   <text class="sub" x="24" y="284">Safe Rust (vs safe rustc -O3)</text>
@@ -100,12 +102,12 @@
   <text class="val-z" x="359.6" y="286">158.4 ms</text>
   <rect class="badge-bg" x="614" y="262" width="62" height="22" rx="11" />
   <text class="badge-txt" x="645" y="277" text-anchor="middle">3.99x</text>
-  <rect class="bar-ref" x="716" y="254" width="25.5" height="16" rx="3" />
-  <text class="val" x="747.5" y="266">490.9 ms</text>
-  <rect class="bar-zero-cmp" x="716" y="274" width="37.9" height="16" rx="3" />
-  <text class="val-z" x="759.9" y="286">729.2 ms</text>
+  <rect class="bar-ref" x="716" y="254" width="39.1" height="16" rx="3" />
+  <text class="val" x="761.1" y="266">485.6 ms</text>
+  <rect class="bar-zero-cmp" x="716" y="274" width="45.5" height="16" rx="3" />
+  <text class="val-z" x="767.5" y="286">565.1 ms</text>
   <rect class="delta-bg" x="1066" y="262" width="64" height="22" rx="11" />
-  <text class="delta-txt" x="1098" y="277" text-anchor="middle">+238 ms</text>
+  <text class="delta-txt" x="1098" y="277" text-anchor="middle">+80 ms</text>
   <line stroke="#eaeef2" stroke-width="1" x1="20" y1="306" x2="1140" y2="306" />
   <text class="lbl" x="24" y="332">Qdrant v1.20.3 (Batched)</text>
   <text class="sub" x="24" y="348">Safe Rust (vs unsafe AVX2+FMA)</text>
@@ -115,14 +117,14 @@
   <text class="val-z" x="306.9" y="350">47.84 ms</text>
   <rect class="badge-bg" x="614" y="326" width="62" height="22" rx="11" />
   <text class="badge-txt" x="645" y="341" text-anchor="middle">3.62x</text>
-  <rect class="bar-ref" x="716" y="318" width="30.0" height="16" rx="3" />
-  <text class="val" x="752.0" y="330">576.7 ms</text>
-  <rect class="bar-zero-cmp" x="716" y="338" width="35.5" height="16" rx="3" />
-  <text class="val-z" x="757.5" y="350">682.2 ms</text>
-  <rect class="delta-bg" x="1066" y="326" width="64" height="22" rx="11" />
-  <text class="delta-txt" x="1098" y="341" text-anchor="middle">+106 ms</text>
+  <rect class="bar-ref" x="716" y="318" width="45.6" height="16" rx="3" />
+  <text class="val" x="767.6" y="330">566.9 ms</text>
+  <rect class="bar-zero-cmp" x="716" y="338" width="40.6" height="16" rx="3" />
+  <text class="val-z" x="762.6" y="350">504.4 ms</text>
+  <rect class="badge-bg" x="1066" y="326" width="64" height="22" rx="11" />
+  <text class="badge-txt" x="1098" y="341" text-anchor="middle">1.12x</text>
 
   <!-- Footer Notes -->
-  <text class="foot" x="24" y="430">Compile times: 3-round medians for clean target dirs (warm Z3 TV cache; true cold ZERO_TV_CACHE=0 adds ~2.0 s once on Qdrant, cached across builds).</text>
+  <text class="foot" x="24" y="430">Clean target 3-round medians (pipelined .rmeta + stub MIR + warm Z3 TV cache; Qdrant Batched compiles 1.12x faster than cargo --release at 504.4 ms vs 566.9 ms).</text>
   <text class="foot" x="24" y="450">Qdrant Batched vs safe rustc -O3 (631.8 ms -&gt; 47.84 ms) = 13.21x; vs Qdrant unsafe AVX2+FMA (173.36 ms -&gt; 47.84 ms) = 3.62x. Repo: github.com/blindlabs-ai/zero</text>
 </svg>

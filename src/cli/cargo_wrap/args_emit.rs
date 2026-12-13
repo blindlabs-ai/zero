@@ -78,12 +78,15 @@ pub fn build_mir_emit_args(inv: &RustcInvocation, mir_out: &Path) -> Vec<String>
     while i < inv.raw_args.len() {
         let a = inv.raw_args[i].as_str();
         if let Some((k, _)) = split_eq_flag(a)
-            && matches!(k, "--emit" | "--out-dir")
+            && matches!(k, "--emit" | "--out-dir" | "--error-format" | "--json")
         {
             i += 1;
             continue;
         }
-        if matches!(a, "--emit" | "--out-dir" | "-o") {
+        if matches!(
+            a,
+            "--emit" | "--out-dir" | "-o" | "--error-format" | "--json"
+        ) {
             i += 2;
             continue;
         }

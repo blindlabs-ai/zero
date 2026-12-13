@@ -127,6 +127,7 @@ fn apply_profile_kv(p: &mut ProfileSettings, k: &str, v: &str) {
     match k {
         "opt-level" => p.opt_level = Some(unquote_toml(v)),
         "lto" => p.lto = Some(unquote_toml(v)),
+        "codegen-units" => p.codegen_units = unquote_toml(v).parse::<u32>().ok(),
         "overflow-checks" => p.overflow_checks = Some(v == "true"),
         "debug-assertions" => p.debug_assertions = Some(v == "true"),
         _ => {}

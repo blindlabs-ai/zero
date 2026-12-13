@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use crate::cli::fp_contract::{
-    ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode,
+    ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode, set_scoped_fp_contract,
 };
 
 use super::cache::cache_root_dir;
@@ -170,6 +170,7 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         include_dev,
     )?;
     let cache_dir = cache_root_dir(&plan.target_dir, cmd.release);
+    let _fp_guard = set_scoped_fp_contract(fp_contract);
     let summary = execute_build_plan(
         &plan,
         cmd.release,

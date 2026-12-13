@@ -2,6 +2,13 @@
 
 Added release notes covering Cargo-free native builds, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.29] - Pipelined `.rmeta` Native Builds, Isolated-Stub MIR & Faster Clean Compilation
+
+- **Pipelined Ready-Queue Kahn DAG Scheduler (`src/cli/native_build/compile_waves.rs`, `compile_tests.rs`, `compile.rs`):** Replaced lockstep wave barriers with a `Mutex`/`Condvar` ready-queue scheduler streaming `rustc --emit=metadata,link --error-format=json --json=artifacts` so downstream library builds and binary MIR passes overlap upstream LLVM codegen immediately on `.rmeta` emission.
+- **Zero Child Forks, `-C embed-bitcode=no` & Global `rustc -vV` Cache (`src/cli/fp_contract.rs`, `src/cli/native_build/`):** Added a safe `#![forbid(unsafe_code)]` scoped `AtomicU8` `FpContractGuard` so `zero build` runs wrapping in-process without forking child `zero-cli` processes, enabled `-C embed-bitcode=no` when LTO is disabled, respected `[profile.release] codegen-units`, and cached `rustc -vV` globally by toolchain binary signature.
+- **Isolated-Stub MIR, `alive_slice` Receipt Cache & Filtered MIR Lowering (`src/cli/cargo_wrap/stub_mir.rs`, `tv_cache.rs`, `src/fe/mir_bridge/mod.rs`):** Added zero-dependency isolated-stub MIR extraction (`stub_mir.rs`) with automatic fallback to full-crate MIR, cached verified `alive_slice` UNSAT receipts in `tv_cache.rs` (bypassed when `ZERO_TV_CACHE=0`), and skipped lowering `main`, closures, and derive trait impls during crate MIR ingestion.
+- **Measured Clean Compile Speedups (3-Round Medians, Clean Target Dir):** Qdrant Batched clean `zero build` dropped to `504.4 ms` (`1.12x` faster than `cargo --release` at `566.9 ms` while running `3.62x` faster than Qdrant `unsafe` AVX2+FMA), `Qdrant 1x1` dropped to `565.1 ms` (`-22.5%`), `ureq-proto-0.7.2` dropped from `5,939.5 ms` to `3,716.9 ms` (`-37.4%`), and `qrcodegen-1.8.0` dropped to `1,009.6 ms` (`90.0x` runtime).
+
 ## [0.4.28] - Zero Wrapper Trampolines, Full-Stack Flamegraphs & Top-10 Rust Scaling
 
 ### Direct `#[cold] extern "C"` Dispatch & Full-Stack Flamegraphs

@@ -48,6 +48,7 @@ pub struct DepEdge {
 pub struct ProfileSettings {
     pub opt_level: Option<String>,
     pub lto: Option<String>,
+    pub codegen_units: Option<u32>,
     pub overflow_checks: Option<bool>,
     pub debug_assertions: Option<bool>,
 }

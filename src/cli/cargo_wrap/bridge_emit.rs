@@ -350,7 +350,7 @@ pub fn compile_bridge_rlib(
     let lib = format!("static:+bundle=zero_wrap_{lib_hash16}");
     let mut cmd = Command::new(rustc_bin);
     cmd.args(["--crate-type=rlib", "--edition", edition]);
-    cmd.args(["--crate-name", &cn, "-Copt-level=3"]);
+    cmd.args(["--crate-name", &cn, "-Copt-level=1", "-Cembed-bitcode=no"]);
     cmd.args(["-Crelro-level=partial", "-Awarnings"]);
     cmd.args(["-L", &nat, "-l", &lib, "-o"]);
     let out = cmd

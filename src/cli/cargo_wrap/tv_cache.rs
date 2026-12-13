@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::cli::{CertifiedArtifact, CertifiedFunctionBundle};
+use crate::ir::Function;
 use crate::ir::util::sha256_hex;
 
 /// Cached fail-closed TV receipt proven for a canonical `(IR, code_bytes, TCB)` key.
@@ -178,4 +179,87 @@ fn parse_receipt(txt: &str) -> Option<CachedTvReceipt> {
         byte_tv_domain: domain,
         witness_z3_ms,
     })
+}
+
+fn tv_cache_global_dir() -> Option<PathBuf> {
+    if matches!(env::var("ZERO_TV_CACHE").as_deref(), Ok("0" | "off")) {
+        return None;
+    }
+    let root = env::var_os("ZERO_TV_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("XDG_CACHE_HOME").map(|d| PathBuf::from(d).join("zero").join("tv_cache"))
+        })
+        .or_else(|| {
+            env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("zero").join("tv_cache"))
+        })?;
+    fs::create_dir_all(&root).ok().map(|()| root)
+}
+
+fn push_ir_fingerprint(payload: &mut Vec<u8>, ir: &Function) {
+    payload.extend_from_slice(format!("{:?}", ir.params).as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(format!("{:?}", ir.return_tys).as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(format!("{:?}", ir.bufs).as_bytes());
+    payload.push(0);
+    for n in &ir.nodes {
+        payload.extend_from_slice(format!("{}:{:?}:{:?};", n.region, n.ty, n.op).as_bytes());
+    }
+    payload.push(0);
+    for r in &ir.regions {
+        payload.extend_from_slice(
+            format!("{:?}:{:?}:{:?};", r.kind, r.arguments, r.results).as_bytes(),
+        );
+    }
+    payload.push(0);
+}
+
+fn alive_slice_cache_key(before: &Function, after: &Function, max_unroll: usize) -> String {
+    let mut payload = Vec::with_capacity(512);
+    payload.extend_from_slice(b"ZERO_ALIVE_SLICE_V1\0");
+    payload.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(crate::tcb::ZERO_AXIOMS_SHA256.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(crate::tcb::ZERO_TCB_SPEC_SHA256.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(max_unroll.to_string().as_bytes());
+    payload.push(0);
+    push_ir_fingerprint(&mut payload, before);
+    push_ir_fingerprint(&mut payload, after);
+    sha256_hex(&payload)
+}
+
+/// Returns `Some(true)` if a verified fail-closed `alive_slice` UNSAT receipt exists on disk.
+pub(crate) fn lookup_alive_slice_cache(
+    before: &Function,
+    after: &Function,
+    max_unroll: usize,
+) -> Option<bool> {
+    let dir = tv_cache_global_dir()?;
+    let key = alive_slice_cache_key(before, after, max_unroll);
+    let txt = fs::read_to_string(dir.join(format!("alive_{key}.tv"))).ok()?;
+    (txt.trim() == "ZERO_ALIVE_SLICE_RECEIPT_V1\nproven=true").then_some(true)
+}
+
+/// Persists a verified fail-closed `alive_slice` UNSAT receipt (never caches failures).
+pub(crate) fn store_alive_slice_cache(
+    before: &Function,
+    after: &Function,
+    max_unroll: usize,
+    proven: bool,
+) {
+    if !proven {
+        return;
+    }
+    let Some(dir) = tv_cache_global_dir() else {
+        return;
+    };
+    let key = alive_slice_cache_key(before, after, max_unroll);
+    let final_path = dir.join(format!("alive_{key}.tv"));
+    let tmp_path = dir.join(format!("alive_{key}.{}.tmp", std::process::id()));
+    if fs::write(&tmp_path, "ZERO_ALIVE_SLICE_RECEIPT_V1\nproven=true\n").is_ok() {
+        let _ = fs::rename(&tmp_path, &final_path);
+    }
 }

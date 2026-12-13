@@ -6,6 +6,41 @@
 use std::env;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static SCOPED_FP_CONTRACT: AtomicU8 = AtomicU8::new(0);
+
+/// RAII guard restoring the process-local scoped FP contract mode on drop.
+pub struct FpContractGuard {
+    prev: u8,
+}
+
+impl Drop for FpContractGuard {
+    fn drop(&mut self) {
+        SCOPED_FP_CONTRACT.store(self.prev, Ordering::Release);
+    }
+}
+
+/// Installs an in-process scoped FP contract mode without mutating process env vars.
+#[must_use]
+pub fn set_scoped_fp_contract(mode: FpContractMode) -> FpContractGuard {
+    let enc = match mode {
+        FpContractMode::StrictIeee => 1,
+        FpContractMode::TreeFmaBound => 2,
+    };
+    let prev = SCOPED_FP_CONTRACT.swap(enc, Ordering::AcqRel);
+    FpContractGuard { prev }
+}
+
+/// Returns the active in-process scoped FP contract override, if installed.
+#[must_use]
+pub fn active_scoped_fp_contract() -> Option<FpContractMode> {
+    match SCOPED_FP_CONTRACT.load(Ordering::Acquire) {
+        1 => Some(FpContractMode::StrictIeee),
+        2 => Some(FpContractMode::TreeFmaBound),
+        _ => None,
+    }
+}
 
 /// Default AVX2 tree-FMA width (`4x` unrolled `ymm` `f32x8` lanes).
 pub const TREE_FMA_WIDTH: usize = 32;
@@ -90,8 +125,11 @@ pub const fn tree_fma_depth(d: usize) -> usize {
     if d == 0 { 5 } else { (d + 31) / 32 + 5 }
 }
 
-/// Resolves the active contract mode from `ZERO_FP_CONTRACT` or `ZERO_ALLOW_FP_ASSOC`.
+/// Resolves the active contract mode from an active scoped override, `ZERO_FP_CONTRACT`, or `ZERO_ALLOW_FP_ASSOC`.
 pub fn resolve_env_mode() -> Result<FpContractMode, String> {
+    if let Some(m) = active_scoped_fp_contract() {
+        return Ok(m);
+    }
     if let Ok(val) = env::var(ENV_FP_CONTRACT)
         && !val.trim().is_empty()
     {

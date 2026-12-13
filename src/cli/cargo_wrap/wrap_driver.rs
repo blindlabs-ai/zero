@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -25,7 +26,122 @@ use super::tv_cache::TvReceiptCache;
 use super::wrap_compile::{compile_with_spill_rollback, match_discovered_fn, write_manifest};
 use super::{bridge_emit, profit};
 
+/// Optional native-build hooks for in-process pipelining (`rmeta` notification and link barrier).
+#[derive(Default)]
+pub(crate) struct WrapPipelineHooks<'a> {
+    pub(crate) extra_envs: &'a [(String, String)],
+    pub(crate) mir_extern_overrides: &'a [(String, PathBuf)],
+    pub(crate) before_shadow_link: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
+    pub(crate) on_rmeta: Option<&'a (dyn Fn(PathBuf) + Sync)>,
+}
+
+/// Extracts `"artifact":"..."` from a rustc `--json=artifacts` metadata line.
+pub(crate) fn parse_rustc_rmeta_artifact(line: &str) -> Option<PathBuf> {
+    if !line.contains("\"$message_type\":\"artifact\"") || !line.contains("\"emit\":\"metadata\"") {
+        return None;
+    }
+    let key = "\"artifact\":\"";
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let mut path = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            break;
+        }
+        if c == '\\' {
+            if let Some(esc) = chars.next() {
+                path.push(esc);
+            }
+        } else {
+            path.push(c);
+        }
+    }
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Runs `rustc` streaming JSON stderr lines so `on_rmeta` fires immediately on `.rmeta` emission.
+pub(crate) fn run_rustc_streamed(
+    rustc_bin: &Path,
+    args: &[String],
+    envs: &[(String, String)],
+    on_rmeta: Option<&(dyn Fn(PathBuf) + Sync)>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(rustc_bin);
+    cmd.args(args).envs(envs.iter().cloned());
+    if let Some(cb) = on_rmeta {
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn rustc: {e}"))?;
+        let mut diag = String::new();
+        let mut emitted = false;
+        if let Some(stderr) = child.stderr.take() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !emitted
+                    && let Some(p) = parse_rustc_rmeta_artifact(&line)
+                {
+                    emitted = true;
+                    cb(p);
+                } else if !line.contains("\"$message_type\":\"artifact\"") {
+                    if !diag.is_empty() {
+                        diag.push('\n');
+                    }
+                    diag.push_str(&line);
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| format!("wait rustc: {e}"))?;
+        if !status.success() {
+            return Err(format!("rustc exited with {status}:\n{diag}"));
+        }
+        Ok(())
+    } else {
+        let out = cmd.output().map_err(|e| format!("spawn rustc: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "rustc exited with {}:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn has_candidate_kernel_body(tree: &super::discover::CrateTree) -> bool {
+    tree.fns
+        .iter()
+        .any(|f| super::stub_mir::is_candidate_loop_fn(tree, f))
+}
+
+fn apply_mir_extern_overrides(mir_args: &mut [String], overrides: &[(String, PathBuf)]) {
+    if overrides.is_empty() {
+        return;
+    }
+    let mut i = 0usize;
+    while i + 1 < mir_args.len() {
+        if mir_args[i] == "--extern"
+            && let Some((alias, _)) = mir_args[i + 1].split_once('=')
+            && let Some((_, meta_path)) = overrides.iter().find(|(a, _)| a == alias)
+        {
+            mir_args[i + 1] = format!("{alias}={}", meta_path.display());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
 pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
+    wrap_and_compile_with_hooks(inv, &WrapPipelineHooks::default())
+}
+
+pub(crate) fn wrap_and_compile_with_hooks(
+    inv: &RustcInvocation,
+    hooks: &WrapPipelineHooks<'_>,
+) -> Result<Option<ExitCode>, String> {
     let cname = inv.crate_name.as_deref().ok_or("missing crate-name")?;
     let input_rs = inv.input_rs.as_deref().ok_or("missing input rs")?;
     let out_dir = inv
@@ -44,29 +160,41 @@ pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>
         inv.crate_types.join(",")
     );
     let crate_hash16 = sha256_hex(key_str.as_bytes())[..16].to_owned();
-    let shadow_dir = out_dir.join(format!("zero_wrap_{cname}_{crate_hash16}"));
-    fs::create_dir_all(&shadow_dir).map_err(|e| format!("mkdir shadow_dir: {e}"))?;
 
     let tree = discover_crate_tree(input_rs)?;
-    if tree.fns.iter().all(|f| !f.eligible) {
+    if tree.fns.iter().all(|f| !f.eligible)
+        || (!profit::wrap_all_enabled() && !has_candidate_kernel_body(&tree))
+    {
         return Ok(None);
     }
 
-    let mir_path = shadow_dir.join(format!("{cname}.mir"));
-    let mir_args = build_mir_emit_args(inv, &mir_path);
-    let mir_out = Command::new(&inv.rustc_bin)
-        .args(&mir_args)
-        .output()
-        .map_err(|e| format!("spawn rustc --emit=mir: {e}"))?;
-    if !mir_out.status.success() {
-        return Err(format!(
-            "rustc --emit=mir failed: {}",
-            String::from_utf8_lossy(&mir_out.stderr)
-        ));
-    }
-    let mir_text = fs::read_to_string(&mir_path)
-        .map_err(|e| format!("read MIR {}: {e}", mir_path.display()))?;
-    let lowered_pairs = parse_mir_crate_text(&mir_text).map_err(|e| format!("MIR parse: {e}"))?;
+    let shadow_dir = out_dir.join(format!("zero_wrap_{cname}_{crate_hash16}"));
+    fs::create_dir_all(&shadow_dir).map_err(|e| format!("mkdir shadow_dir: {e}"))?;
+
+    let (lowered_pairs, stub_name_map) = if !profit::wrap_all_enabled()
+        && let Some(fast) = super::stub_mir::try_isolated_stub_mir(inv, &tree, &shadow_dir)
+    {
+        (fast.0, Some(fast.1))
+    } else {
+        let mir_path = shadow_dir.join(format!("{cname}.mir"));
+        let mut mir_args = build_mir_emit_args(inv, &mir_path);
+        apply_mir_extern_overrides(&mut mir_args, hooks.mir_extern_overrides);
+        let mir_out = Command::new(&inv.rustc_bin)
+            .args(&mir_args)
+            .envs(hooks.extra_envs.iter().cloned())
+            .output()
+            .map_err(|e| format!("spawn rustc --emit=mir: {e}"))?;
+        if !mir_out.status.success() {
+            return Err(format!(
+                "rustc --emit=mir failed: {}",
+                String::from_utf8_lossy(&mir_out.stderr)
+            ));
+        }
+        let mir_text = fs::read_to_string(&mir_path)
+            .map_err(|e| format!("read MIR {}: {e}", mir_path.display()))?;
+        let pairs = parse_mir_crate_text(&mir_text).map_err(|e| format!("MIR parse: {e}"))?;
+        (pairs, None)
+    };
     let mut rvsdg_fns = Vec::with_capacity(lowered_pairs.len());
     let mut mir_names = Vec::with_capacity(lowered_pairs.len());
     for (mn, f) in lowered_pairs {
@@ -83,7 +211,12 @@ pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>
     let mut work_items: Vec<(usize, usize, String)> = Vec::new();
     let trace = profit::trace_enabled();
     for (fid, mname) in mir_names.iter().enumerate() {
-        let Some(df_idx) = match_discovered_fn(&tree, mname, &orig_mod.functions[fid]) else {
+        let df_opt = if let Some(ref sm) = stub_name_map {
+            sm.get(mname).copied()
+        } else {
+            match_discovered_fn(&tree, mname, &orig_mod.functions[fid])
+        };
+        let Some(df_idx) = df_opt else {
             if trace {
                 eprintln!("zero-wrap: skip {mname} (unmatched_fn)");
             }
@@ -267,13 +400,16 @@ pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>
         bridge_rlib.as_deref(),
         !forbid_unsafe,
     );
-    let status = Command::new(&inv.rustc_bin)
-        .args(&shadow_args)
-        .status()
-        .map_err(|e| format!("spawn shadow rustc: {e}"))?;
-    if !status.success() {
-        return Err(format!("shadow rustc exited with {}", status));
+    if let Some(wait_fn) = hooks.before_shadow_link {
+        wait_fn()?;
     }
+    run_rustc_streamed(
+        &inv.rustc_bin,
+        &shadow_args,
+        hooks.extra_envs,
+        hooks.on_rmeta,
+    )
+    .map_err(|e| format!("shadow {e}"))?;
 
     if let Some(dep_path) = inv.dep_info_path()
         && let Ok(zero_exe) = env::current_exe()

@@ -3,14 +3,15 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use crate::audit::dep_graph::DepOrigin;
 use crate::cli::cargo_wrap::args::RustcInvocation;
-use crate::cli::cargo_wrap::wrap_driver::wrap_and_compile;
-use crate::cli::fp_contract::{
-    ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode,
+use crate::cli::cargo_wrap::profit;
+use crate::cli::cargo_wrap::wrap_driver::{
+    WrapPipelineHooks, run_rustc_streamed, wrap_and_compile_with_hooks,
 };
+use crate::cli::fp_contract::FpContractMode;
 
 use super::build_script::{RustcToolchain, crate_pkg_envs};
 use super::cache::{
@@ -24,8 +25,18 @@ use super::plan::{BuildPlan, BuildPlanNode, ProfileSettings};
 pub struct BuiltTarget {
     pub artifact_path: PathBuf,
     pub artifact_sha256: String,
+    pub cache_key: String,
     pub cached: bool,
     pub zero_wrapped: bool,
+}
+
+/// One upstream dependency passed to `rustc --extern`.
+#[derive(Clone, Debug)]
+pub(super) struct DepExtern {
+    pub alias: String,
+    pub link_path: PathBuf,
+    pub meta_path: PathBuf,
+    pub cache_key: String,
 }
 
 pub(super) struct BuildCtx<'a> {
@@ -50,23 +61,41 @@ pub(super) struct TargetSpec<'a> {
     pub out_bin_path: Option<&'a Path>,
 }
 
+/// Optional pipelining callbacks for `compile_one_target`.
+#[derive(Default)]
+pub(super) struct CompileCallbacks<'a> {
+    /// Fired immediately when an `rlib` target finishes `.rmeta` emission (`(rmeta, rlib, key)`).
+    pub on_rmeta: Option<&'a (dyn Fn(PathBuf, PathBuf, String) + Sync)>,
+    /// Fired right before final `rustc` link for targets that started MIR early against `.rmeta`.
+    pub before_link: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
+}
+
+fn lto_enabled(prof: &ProfileSettings) -> bool {
+    matches!(
+        prof.lto.as_deref(),
+        Some("true" | "fat" | "thin" | "yes" | "on")
+    )
+}
+
 pub(super) fn compile_one_target(
     node: &BuildPlanNode,
     spec: &TargetSpec<'_>,
-    deps: &[(String, BuiltTarget)],
+    deps: &[DepExtern],
     bs_dirs: &BuildScriptDirectives,
     ctx: &BuildCtx<'_>,
+    cbs: &CompileCallbacks<'_>,
 ) -> Result<BuiltTarget, String> {
     let extra = (!spec.input_rs.starts_with(node.crate_dir.join("src"))).then_some(spec.input_rs);
     let src_sha = hash_crate_source_tree(&node.crate_dir, extra)?;
-    let mut sorted_deps: Vec<&(String, BuiltTarget)> = deps.iter().collect();
+    let mut sorted_deps: Vec<&DepExtern> = deps.iter().collect();
     sorted_deps.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.artifact_path.cmp(&b.1.artifact_path))
+        a.alias
+            .cmp(&b.alias)
+            .then_with(|| a.link_path.cmp(&b.link_path))
     });
     let dep_hashes = sorted_deps
         .iter()
-        .map(|(a, b)| (a.clone(), b.artifact_sha256.clone()))
+        .map(|d| (d.alias.clone(), d.cache_key.clone()))
         .collect();
     let key_inputs = CacheKeyInputs {
         target_tag: spec.target_tag.to_owned(),
@@ -81,15 +110,24 @@ pub(super) fn compile_one_target(
     };
     let cache_key = key_inputs.compute_key();
     if let Some(hit) = lookup_cached(ctx.cache_dir, &node.id, spec.target_tag, &cache_key) {
+        if let Some(cb) = cbs.on_rmeta {
+            cb(
+                hit.artifact_path.clone(),
+                hit.artifact_path.clone(),
+                cache_key.clone(),
+            );
+        }
         return Ok(BuiltTarget {
             artifact_path: hit.artifact_path,
             artifact_sha256: hit.artifact_sha256,
+            cache_key,
             cached: true,
             zero_wrapped: hit.zero_wrapped,
         });
     }
 
     let h8 = &cache_key[..8];
+    let pipeline_rmeta = spec.crate_type == "rlib" && cbs.on_rmeta.is_some();
     let mut args = vec![
         "--crate-name".to_owned(),
         spec.crate_name.to_owned(),
@@ -101,14 +139,22 @@ pub(super) fn compile_one_target(
     } else {
         args.extend(["--crate-type".to_owned(), spec.crate_type.to_owned()]);
     }
+    if pipeline_rmeta {
+        args.extend([
+            "--emit=metadata,link".to_owned(),
+            "--error-format=json".to_owned(),
+            "--json=artifacts".to_owned(),
+        ]);
+    }
     if ctx.release {
         let ol = ctx.prof.opt_level.as_deref().unwrap_or("3");
-        args.extend([
-            "-C".to_owned(),
-            format!("opt-level={ol}"),
-            "-C".to_owned(),
-            "codegen-units=1".to_owned(),
-        ]);
+        args.extend(["-C".to_owned(), format!("opt-level={ol}")]);
+        if let Some(cgu) = ctx.prof.codegen_units {
+            args.extend(["-C".to_owned(), format!("codegen-units={cgu}")]);
+        }
+        if !lto_enabled(ctx.prof) {
+            args.extend(["-C".to_owned(), "embed-bitcode=no".to_owned()]);
+        }
         if let Some(cpu) = ctx.target_cpu {
             args.extend(["-C".to_owned(), format!("target-cpu={cpu}")]);
         }
@@ -152,10 +198,20 @@ pub(super) fn compile_one_target(
         "-L".to_owned(),
         format!("dependency={}", ctx.deps_dir.display()),
     ]);
-    for (alias, bt) in &sorted_deps {
+    let use_meta_externs = spec.crate_type == "rlib" && !spec.is_test;
+    let mut mir_overrides = Vec::new();
+    for d in &sorted_deps {
+        let chosen = if use_meta_externs {
+            &d.meta_path
+        } else {
+            if d.meta_path != d.link_path {
+                mir_overrides.push((d.alias.clone(), d.meta_path.clone()));
+            }
+            &d.link_path
+        };
         args.extend([
             "--extern".to_owned(),
-            format!("{alias}={}", bt.artifact_path.display()),
+            format!("{}={}", d.alias, chosen.display()),
         ]);
     }
     for f in &node.active_features {
@@ -173,14 +229,33 @@ pub(super) fn compile_one_target(
     args.push(spec.input_rs.to_string_lossy().into_owned());
 
     let envs = crate_pkg_envs(node, ctx.tc, ctx.release, Some(bs_dirs));
-    let zero_wrapped = invoke_rustc_or_zero(spec, &args, &envs, bs_dirs, ctx)?;
+    let out_for_cb = out_path.clone();
+    let key_for_cb = cache_key.clone();
+    let rmeta_notifier = |rmeta_path: PathBuf| {
+        if let Some(cb) = cbs.on_rmeta {
+            cb(rmeta_path, out_for_cb.clone(), key_for_cb.clone());
+        }
+    };
+    let on_rmeta_ref: Option<&(dyn Fn(PathBuf) + Sync)> =
+        pipeline_rmeta.then_some(&rmeta_notifier as &(dyn Fn(PathBuf) + Sync));
+
+    let zero_wrapped = invoke_rustc_or_zero(
+        node,
+        spec,
+        &args,
+        &envs,
+        &mir_overrides,
+        cbs.before_link,
+        on_rmeta_ref,
+        ctx,
+    )?;
     let art_sha = sha256_file(&out_path)?;
     store_cached(
         ctx.cache_dir,
         &node.id,
         spec.target_tag,
         &CachedArtifact {
-            key: cache_key,
+            key: cache_key.clone(),
             artifact_path: out_path.clone(),
             artifact_sha256: art_sha.clone(),
             zero_wrapped,
@@ -189,29 +264,40 @@ pub(super) fn compile_one_target(
     Ok(BuiltTarget {
         artifact_path: out_path,
         artifact_sha256: art_sha,
+        cache_key,
         cached: false,
         zero_wrapped,
     })
 }
 
 fn invoke_rustc_or_zero(
+    node: &BuildPlanNode,
     spec: &TargetSpec<'_>,
     args: &[String],
     envs: &[(String, String)],
-    bs_dirs: &BuildScriptDirectives,
+    mir_overrides: &[(String, PathBuf)],
+    before_link: Option<&(dyn Fn() -> Result<(), String> + Sync)>,
+    on_rmeta: Option<&(dyn Fn(PathBuf) + Sync)>,
     ctx: &BuildCtx<'_>,
 ) -> Result<bool, String> {
-    let allow_wrap = spec.crate_type != "proc-macro" && env::var("ZERO_WRAP").as_deref() != Ok("0");
+    let allow_wrap = spec.crate_type != "proc-macro"
+        && env::var("ZERO_WRAP").as_deref() != Ok("0")
+        && (node.origin != DepOrigin::RegistryCached || profit::wrap_all_enabled());
     let mut zero_wrapped = false;
-    let env_fp_matches = resolve_env_mode().is_ok_and(|m| m == ctx.fp_contract);
 
-    if allow_wrap && env_fp_matches && bs_dirs.envs.is_empty() && bs_dirs.out_dir.as_os_str().is_empty() {
+    if allow_wrap {
         let mut wrap_argv = Vec::with_capacity(args.len() + 2);
         wrap_argv.push("zero".to_owned());
         wrap_argv.push(ctx.tc.rustc_bin.to_string_lossy().into_owned());
         wrap_argv.extend(args.iter().cloned());
         if let Some(inv) = RustcInvocation::parse(&wrap_argv) {
-            match wrap_and_compile(&inv) {
+            let hooks = WrapPipelineHooks {
+                extra_envs: envs,
+                mir_extern_overrides: mir_overrides,
+                before_shadow_link: before_link,
+                on_rmeta,
+            };
+            match wrap_and_compile_with_hooks(&inv, &hooks) {
                 Ok(Some(code)) if code == ExitCode::SUCCESS => zero_wrapped = true,
                 Ok(Some(code)) => return Err(format!("zero wrap driver exited with {:?}", code)),
                 Ok(None) => {}
@@ -219,75 +305,19 @@ fn invoke_rustc_or_zero(
                 Err(_) => {}
             }
         }
-    } else if allow_wrap
-        && let Ok(exe) = env::current_exe()
-        && exe
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n == "zero" || n == "zero-cli")
-    {
-        let st = Command::new(&exe)
-            .arg(&ctx.tc.rustc_bin)
-            .args(args)
-            .env("ZERO_WRAP", "1")
-            .env("CARGO_PRIMARY_PACKAGE", "1")
-            .env(ENV_FP_CONTRACT, ctx.fp_contract.as_cli_str())
-            .env(
-                ENV_ALLOW_FP_ASSOC,
-                if ctx.fp_contract.allows_tree_fma() {
-                    "1"
-                } else {
-                    "0"
-                },
-            )
-            .envs(envs.iter().cloned())
-            .output()
-            .map_err(|e| format!("spawn zero wrapper: {e}"))?;
-        if st.status.success() {
-            let out_dir = spec
-                .out_bin_path
-                .and_then(|p| p.parent())
-                .unwrap_or(ctx.deps_dir);
-            return Ok(has_zero_wrap_archive(out_dir, spec.crate_name));
-        }
     }
 
     if !zero_wrapped {
-        let out = Command::new(&ctx.tc.rustc_bin)
-            .args(args)
-            .envs(envs.iter().cloned())
-            .output()
-            .map_err(|e| format!("spawn rustc for {}: {e}", spec.crate_name))?;
-        if !out.status.success() {
-            return Err(format!(
-                "rustc failed for {} ({}):\n{}",
-                spec.crate_name,
-                spec.input_rs.display(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        if let Some(wait_fn) = before_link {
+            wait_fn()?;
         }
+        run_rustc_streamed(&ctx.tc.rustc_bin, args, envs, on_rmeta).map_err(|e| {
+            format!(
+                "rustc failed for {} ({}):\n{e}",
+                spec.crate_name,
+                spec.input_rs.display()
+            )
+        })?;
     }
     Ok(zero_wrapped)
-}
-
-fn has_zero_wrap_archive(out_dir: &Path, crate_name: &str) -> bool {
-    let prefix = format!("zero_wrap_{crate_name}_");
-    let Ok(rd) = fs::read_dir(out_dir) else {
-        return false;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.is_dir()
-            && p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with(&prefix))
-            && let Ok(sub) = fs::read_dir(&p)
-            && sub
-                .flatten()
-                .any(|f| f.path().extension().is_some_and(|e| e == "a"))
-        {
-            return true;
-        }
-    }
-    false
 }
