@@ -98,24 +98,8 @@ impl SgemmArch {
     }
 }
 
-fn unwrap_bcast1(func: &Function, mut nid: NodeId) -> NodeId {
-    for _ in 0..8 {
-        match func.nodes[nid].op {
-            Op::Broadcast { val, lanes: 1 } => nid = val,
-            Op::Cast { val, .. } if matches!(func.nodes[val].op, Op::Broadcast { lanes: 1, .. }) => {
-                if let Op::Broadcast { val: inner, .. } = func.nodes[val].op {
-                    nid = inner;
-                }
-            }
-            _ => break,
-        }
-    }
-    nid
-}
-
 fn unwrap_inv_cast(func: &Function, mut nid: NodeId) -> NodeId {
     for _ in 0..12 {
-        nid = unwrap_bcast1(func, nid);
         match func.nodes[nid].op {
             Op::Cast { val, .. } => nid = val,
             Op::RegionArg { region, index } => {
@@ -186,45 +170,6 @@ fn canonicalize_sgemm_strides(func: &Function) -> Function {
     let mut f = func.clone();
     let orig_len = f.nodes.len();
     for nid in 0..orig_len {
-        let op = f.nodes[nid].op.clone();
-        f.nodes[nid].op = match op {
-            Op::Add(a, b) => Op::Add(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
-            Op::Sub(a, b) => Op::Sub(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
-            Op::Mul(a, b) => Op::Mul(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
-            Op::Shl(a, b) => Op::Shl(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
-            Op::Cmp(ck, a, b) => Op::Cmp(ck, unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
-            Op::Load { mem, buf, idx } => Op::Load {
-                mem,
-                buf,
-                idx: unwrap_bcast1(&f, idx),
-            },
-            Op::Store { mem, buf, idx, val } => Op::Store {
-                mem,
-                buf,
-                idx: unwrap_bcast1(&f, idx),
-                val: unwrap_bcast1(&f, val),
-            },
-            Op::Theta {
-                inputs,
-                body,
-                output_tys,
-            } => Op::Theta {
-                inputs: inputs.into_iter().map(|x| unwrap_bcast1(&f, x)).collect(),
-                body,
-                output_tys,
-            },
-            other => other,
-        };
-    }
-    for r in 0..f.regions.len() {
-        let res: Vec<NodeId> = f.regions[r]
-            .results
-            .iter()
-            .map(|&x| unwrap_bcast1(&f, x))
-            .collect();
-        f.regions[r].results = res;
-    }
-    for nid in 0..orig_len {
         let (reg, op) = (f.nodes[nid].region, f.nodes[nid].op.clone());
         let Op::Add(a, b) = op else {
             continue;
@@ -248,6 +193,13 @@ fn canonicalize_sgemm_strides(func: &Function) -> Function {
     f
 }
 
+pub(in crate::asm::isle) fn detect_sgemm_or_canon(func: &Function) -> Option<SgemmSpec> {
+    detect_sgemm(func).or_else(|| {
+        let canon = canonicalize_sgemm_strides(func);
+        detect_sgemm(&canon)
+    })
+}
+
 pub(in crate::asm::isle) fn validate_sgemm_entry(
     func: &Function,
     safety: Option<&SafetyWitness>,
@@ -261,10 +213,7 @@ pub(in crate::asm::isle) fn validate_sgemm_entry(
     {
         return None;
     }
-    let spec = detect_sgemm(func).or_else(|| {
-        let canon = canonicalize_sgemm_strides(func);
-        detect_sgemm(&canon)
-    })?;
+    let spec = detect_sgemm_or_canon(func)?;
     if !sw.regions.contains_key(&spec.root_region)
         || !sw.regions.contains_key(&spec.k_body)
         || spec.c_buf == spec.a_buf

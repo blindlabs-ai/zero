@@ -529,6 +529,8 @@ fn law5_g1_g4_guards_and_dual_honest_reporting_contract() {
             dudect_constant_time_pass: true,
             lean_locks_verified: 8,
             all_6_lean_locks_ok: true,
+            agda_locks_verified: 4,
+            all_4_agda_locks_ok: true,
             workspace_unlocked_clones: 0,
             pass: true,
         },
