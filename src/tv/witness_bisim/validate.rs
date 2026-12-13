@@ -305,7 +305,18 @@ fn validate_cutpoints(
                 )));
             }
             if !slot.elem_ty.is_mem_token() && matches!(slot.loc, WitnessLoc::Imm(_)) {
-                return Err(TvError::LoweringStructure(format!("slot {j} has Imm loc")));
+                let has_vec_or_multi_hdr = w.blocks.iter().filter(|b| b.is_loop_header).count() > 1
+                    || decoded_blocks.values().flatten().any(|(_, d)| {
+                        matches!(
+                            d.op,
+                            X86Op::VexLoad { .. }
+                                | X86Op::VexVecAlu { .. }
+                                | X86Op::VexPsadbw { .. }
+                        )
+                    });
+                if !has_vec_or_multi_hdr {
+                    return Err(TvError::LoweringStructure(format!("slot {j} has Imm loc")));
+                }
             }
         }
         let hdr = blk_map

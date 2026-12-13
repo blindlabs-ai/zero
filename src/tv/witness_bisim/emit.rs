@@ -448,18 +448,41 @@ fn emit_inner(
             .and_then(|sid| blocks.iter().find(|b| b.block_id == sid))
             .or_else(|| blocks[hpos..].iter().find(|b| b.region_id == node.region))
             .ok_or_else(|| TvError::LoweringStructure(format!("Theta {} missing exit", node.id)))?;
+        let is_int_acc_theta = ir.bufs.iter().all(|b| !b.elem_ty.is_float())
+            && breg
+                .arguments
+                .iter()
+                .filter(|&&aid| !ir.nodes[aid].ty.is_mem_token())
+                .count()
+                >= 2;
+        let is_multi_phase = is_int_acc_theta
+            && super::multi_phase_cfg::build_decoded_cfg(
+                text,
+                code_len,
+                0,
+                ir.return_tys.iter().any(|t| matches!(t, ElemTy::F32)),
+            )
+            .is_ok_and(|cfg| {
+                cfg.phases.len() > 1
+                    || cfg.has_cold_back_jump
+                    || (cfg.phases.len() == 1
+                        && (cfg.phases[0].header_pc != blocks[hpos].pc_start
+                            || cfg.phases[0].live_in_ymms != 0))
+            });
         let mut carry_slots = Vec::with_capacity(inputs.len());
         for (slot_idx, (&init_node, &arg_node)) in inputs.iter().zip(&breg.arguments).enumerate() {
             let elem_ty = ir.nodes[arg_node].ty;
             let loc = if elem_ty.is_mem_token() {
                 WitnessLoc::Imm(0)
+            } else if let Some(&l) = node_locs.get(&arg_node) {
+                l
+            } else if is_multi_phase {
+                WitnessLoc::Imm(0)
             } else {
-                node_locs.get(&arg_node).copied().ok_or_else(|| {
-                    TvError::LoweringStructure(format!(
-                        "Theta {} arg {} missing loc",
-                        node.id, arg_node
-                    ))
-                })?
+                return Err(TvError::LoweringStructure(format!(
+                    "Theta {} arg {} missing loc",
+                    node.id, arg_node
+                )));
             };
             carry_slots.push(WitnessCarrySlot {
                 slot_idx,

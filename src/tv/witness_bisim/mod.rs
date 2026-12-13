@@ -2,6 +2,10 @@
 
 pub mod emit;
 mod ir_slice;
+mod multi_phase;
+mod multi_phase_cfg;
+mod multi_phase_inv;
+mod multi_phase_probe;
 pub mod schema;
 pub mod step;
 mod step_alu;

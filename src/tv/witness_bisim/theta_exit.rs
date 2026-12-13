@@ -7,6 +7,7 @@ use crate::tv::rvsdg_bv::{SharedBvInputs, encode_function_bv};
 use crate::tv::smt2::{SmtBuilder, TvError, Z3Session, bveq, smt_and, smt_ite, smt_not, smt_or};
 
 use super::ir_slice::{ThetaContext, slice_function_for_region};
+use super::multi_phase_cfg::{DecodedCfg, exec_dag_topo};
 use super::schema::{WitnessBisimReceipt, WitnessLoc, WitnessLoopCutpoint};
 use super::step_mem::LocalState;
 use super::theta_gamma::{CutSpec, CutState, build_cut_state};
@@ -27,51 +28,22 @@ pub(super) struct ThetaExitCtx<'a> {
     pub(super) inv_outer_locs: &'a [(NodeId, ElemTy, ValueDomain, WitnessLoc)],
     pub(super) const_regs: &'a [(u8, u64)],
     pub(super) skip_st_opt: &'a Option<(String, LocalState)>,
+    pub(super) cfg: Option<&'a DecodedCfg>,
 }
 
-/// Verifies that symbolic execution from `exit_pc` to `Ret` matches the post-loop IR slice.
-pub(super) fn verify_theta_exit(
-    ec: &ThetaExitCtx<'_>,
-    sess: &mut Z3Session,
-    timeout_ms: u32,
-    uses_fp: bool,
-    total_ms: &mut u64,
-    max_ms: &mut u64,
-) -> Result<WitnessBisimReceipt, TvError> {
-    let ir = ec.ir;
-    let cp = ec.cp;
+/// Builds the post-Theta IR slice and `SharedBvInputs` from exit cutpoint symbols.
+pub(super) fn build_theta_post_fn(
+    ir: &Function,
+    cp: &WitnessLoopCutpoint,
+    ctx: &ThetaContext,
+    inv_outer_locs: &[(NodeId, ElemTy, ValueDomain, WitnessLoc)],
+    exit_slots: &[String],
+    exit_mems: Vec<String>,
+    exit_lens: Vec<String>,
+    exit_outer: &[String],
+    b_exit: &mut SmtBuilder,
+) -> Result<(Function, SharedBvInputs), TvError> {
     let root_nodes = &ir.regions[ir.root_region].nodes;
-    let exit_const_regs: Vec<(u8, u64)> = match ec.skip_st_opt {
-        Some((_, skip_st)) => ec
-            .const_regs
-            .iter()
-            .copied()
-            .filter(|&(r, c)| skip_st.regs[usize::from(r)].concrete == Some(c))
-            .collect(),
-        None => ec.const_regs.to_vec(),
-    };
-    let mut b_exit = SmtBuilder::new();
-    if uses_fp {
-        b_exit.mark_uses_fp();
-    }
-    let exit_spec = CutSpec {
-        ir,
-        cp,
-        rsp_off: ec.rsp_off,
-        stack_keys: ec.stack_keys,
-        buf_ptr_regs: ec.buf_ptr_regs,
-        buf_len_locs: ec.buf_len_locs,
-        inv_outer_locs: ec.inv_outer_locs,
-        const_regs: &exit_const_regs,
-    };
-    let CutState {
-        st: exit_st,
-        slot_syms: exit_slots,
-        mems: exit_mems,
-        lens: exit_lens,
-        outer_syms: exit_outer,
-        ..
-    } = build_cut_state(&mut b_exit, "post", &exit_spec)?;
     let mut exit_extra = Vec::new();
     let mut exit_scalars: Vec<String> = Vec::new();
     let mut root_s_i = 0usize;
@@ -80,8 +52,7 @@ pub(super) fn verify_theta_exit(
         let is_buf =
             ir.params.get(idx).and_then(|p| p.buf).is_some() || ir.nodes[arg_id].ty.is_mem_token();
         if !is_buf {
-            let sym = ec
-                .inv_outer_locs
+            let sym = inv_outer_locs
                 .iter()
                 .position(|&(oid, _, _, _)| oid == arg_id)
                 .map_or_else(
@@ -92,18 +63,18 @@ pub(super) fn verify_theta_exit(
             root_s_i += 1;
         }
     }
-    for (k, &(oid, ty, dom, _)) in ec.inv_outer_locs.iter().enumerate() {
+    for (k, &(oid, ty, dom, _)) in inv_outer_locs.iter().enumerate() {
         if !root_args.contains(&oid) && !ty.is_mem_token() {
             exit_extra.push((oid, ty, dom));
             exit_scalars.push(exit_outer[k].clone());
         }
     }
     let mut post_nodes = Vec::new();
-    for &nid in &root_nodes[ec.ctx.anchor_pos + 1..] {
+    for &nid in &root_nodes[ctx.anchor_pos + 1..] {
         if let Op::Project { owner, index } = ir.nodes[nid].op
-            && owner == ec.ctx.owner_node
+            && owner == ctx.owner_node
         {
-            let slot_idx = if let Some(gw) = &ec.ctx.gamma_wrap {
+            let slot_idx = if let Some(gw) = &ctx.gamma_wrap {
                 match ir.nodes[ir.regions[gw.br_run].results[index]].op {
                     Op::Project {
                         owner: to,
@@ -136,18 +107,89 @@ pub(super) fn verify_theta_exit(
         initial_mems: exit_mems,
         host_effects: BTreeMap::new(),
     };
-    let exit_ir = encode_function_bv(&mut b_exit, &exit_fn, "post_ir", &exit_inputs)?;
-    let exit_dag = exec_dag_to_stops(
-        &mut b_exit,
+    Ok((exit_fn, exit_inputs))
+}
+
+/// Verifies that symbolic execution from `exit_pc` to `Ret` matches the post-loop IR slice.
+pub(super) fn verify_theta_exit(
+    ec: &ThetaExitCtx<'_>,
+    sess: &mut Z3Session,
+    timeout_ms: u32,
+    uses_fp: bool,
+    total_ms: &mut u64,
+    max_ms: &mut u64,
+) -> Result<WitnessBisimReceipt, TvError> {
+    let ir = ec.ir;
+    let cp = ec.cp;
+    let exit_const_regs: Vec<(u8, u64)> = match ec.skip_st_opt {
+        Some((_, skip_st)) => ec
+            .const_regs
+            .iter()
+            .copied()
+            .filter(|&(r, c)| skip_st.regs[usize::from(r)].concrete == Some(c))
+            .collect(),
+        None => ec.const_regs.to_vec(),
+    };
+    let mut b_exit = SmtBuilder::new();
+    if uses_fp {
+        b_exit.mark_uses_fp();
+    }
+    let exit_spec = CutSpec {
         ir,
-        ec.text,
-        ec.code_len,
-        ec.exit_pc,
-        exit_st,
-        &BTreeSet::new(),
-        None,
-        "post_hw",
+        cp,
+        rsp_off: ec.rsp_off,
+        stack_keys: ec.stack_keys,
+        buf_ptr_regs: ec.buf_ptr_regs,
+        buf_len_locs: ec.buf_len_locs,
+        inv_outer_locs: ec.inv_outer_locs,
+        const_regs: &exit_const_regs,
+    };
+    let CutState {
+        st: exit_st,
+        slot_syms: exit_slots,
+        mems: exit_mems,
+        lens: exit_lens,
+        outer_syms: exit_outer,
+        ..
+    } = build_cut_state(&mut b_exit, "post", &exit_spec)?;
+    let (exit_fn, exit_inputs) = build_theta_post_fn(
+        ir,
+        cp,
+        ec.ctx,
+        ec.inv_outer_locs,
+        &exit_slots,
+        exit_mems,
+        exit_lens,
+        &exit_outer,
+        &mut b_exit,
     )?;
+    let exit_ir = encode_function_bv(&mut b_exit, &exit_fn, "post_ir", &exit_inputs)?;
+    let exit_dag = if let Some(cfg) = ec.cfg {
+        exec_dag_topo(
+            &mut b_exit,
+            ir,
+            ec.text,
+            ec.code_len,
+            cfg,
+            ec.exit_pc,
+            exit_st,
+            &BTreeSet::new(),
+            None,
+            "post_hw",
+        )?
+    } else {
+        exec_dag_to_stops(
+            &mut b_exit,
+            ir,
+            ec.text,
+            ec.code_len,
+            ec.exit_pc,
+            exit_st,
+            &BTreeSet::new(),
+            None,
+            "post_hw",
+        )?
+    };
     if exit_dag.ret_arms.is_empty() {
         return Err(TvError::LoweringStructure(
             "Theta exit reached no Ret".to_owned(),

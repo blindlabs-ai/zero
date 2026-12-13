@@ -10,6 +10,8 @@ use crate::tv::smt2::{
 };
 
 use super::ir_slice::{ThetaContext, locate_theta_context, slice_function_for_region};
+use super::multi_phase::verify_multi_phase_theta;
+use super::multi_phase_cfg::build_decoded_cfg;
 use super::schema::{
     UntrustedWitness, WitnessBisimReceipt, WitnessBlockSpan, WitnessLoc, WitnessLoopCutpoint,
 };
@@ -37,6 +39,17 @@ pub(super) fn verify_single_theta(
     total_ms: &mut u64,
     max_ms: &mut u64,
 ) -> Result<WitnessBisimReceipt, TvError> {
+    let ret_uses_ymm = ir.return_tys.iter().any(|t| matches!(t, ElemTy::F32));
+    if let Ok(cfg) = build_decoded_cfg(text, w.code_len, w.entry_pc, ret_uses_ymm)
+        && (cfg.phases.len() > 1
+            || cfg.has_cold_back_jump
+            || (cfg.phases.len() == 1
+                && (cfg.phases[0].header_pc != cp.header_pc || cfg.phases[0].live_in_ymms != 0)))
+    {
+        return verify_multi_phase_theta(
+            ir, text, w, cp, &cfg, sess, timeout_ms, uses_fp, total_ms, max_ms,
+        );
+    }
     let root_nodes = &ir.regions[ir.root_region].nodes;
     let ctx: ThetaContext = locate_theta_context(ir, cp.theta_node)?;
     let exit_pc = blk_map[&cp.exit_block_id].pc_start;
@@ -396,6 +409,7 @@ pub(super) fn verify_single_theta(
             inv_outer_locs: &exit_outer_locs,
             const_regs: &const_regs,
             skip_st_opt: &skip_st_opt,
+            cfg: None,
         },
         sess,
         timeout_ms,
