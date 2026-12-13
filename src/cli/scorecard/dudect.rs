@@ -92,8 +92,8 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// All 4 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 4] = [
+/// All 5 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 5] = [
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -109,6 +109,23 @@ pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 4] = [
     (
         "ZeroFloatTransport.agda",
         "3d59ad3aae0e0cd0128f1d3a99b0e1205dd7a5685c7b6bae3ae89294466cbc5e",
+    ),
+    (
+        "ZeroTcbBasis.agda",
+        "b2c6921985a493fc0e0d790c4ffa573985657179e2641bc409958eb1b23362a4",
+    ),
+];
+
+/// SHA-256 locks for Rust TCB/ISLE basis modules extracted directly by
+/// Cubical Agda (`--cubical --safe --guardedness`) from `agda/ZeroTcbBasis.agda`.
+pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 2] = [
+    (
+        "src/tcb/check_lowering/vex_basis_gen.rs",
+        "d172ca27af52bc3e3ce2a7124260c8f0bd3202558ed3cf11292ba9a148095b3f",
+    ),
+    (
+        "src/asm/isle/basis_gen.rs",
+        "be73cc1e17b4af4c6056f740a43bfa43b0f4feb37f595f4fed998886964f828f",
     ),
 ];
 
@@ -141,9 +158,14 @@ pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, Str
     verify_workspace_spec_digests(&workspace_root.join("lean"), &LEAN_6_SHA256_LOCKS, true)
 }
 
-/// Verifies all 4/4 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
+/// Verifies all 5/5 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
 pub fn verify_workspace_agda_digests(workspace_root: &Path) -> Result<usize, String> {
     verify_workspace_spec_digests(&workspace_root.join("agda"), &AGDA_4_SHA256_LOCKS, false)
+}
+
+/// Verifies all 2/2 Cubical-Agda-extracted Rust basis modules under `workspace_root/`.
+pub fn verify_agda_extracted_rust_digests(workspace_root: &Path) -> Result<usize, String> {
+    verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false)
 }
 
 fn median_f64(vals: &[f64]) -> f64 {
@@ -224,7 +246,9 @@ pub fn run_check_tcb_full_chain(workspace_root: &Path) -> Result<FullChainTcbRep
     let lean_locks_verified = verify_workspace_lean_digests(workspace_root)?;
     let all_6_lean_locks_ok = lean_locks_verified == LEAN_6_SHA256_LOCKS.len();
     let agda_locks_verified = verify_workspace_agda_digests(workspace_root)?;
-    let all_4_agda_locks_ok = agda_locks_verified == AGDA_4_SHA256_LOCKS.len();
+    let agda_extracted_verified = verify_agda_extracted_rust_digests(workspace_root)?;
+    let all_4_agda_locks_ok = agda_locks_verified == AGDA_4_SHA256_LOCKS.len()
+        && agda_extracted_verified == AGDA_EXTRACTED_RUST_LOCKS.len();
     let workspace_unlocked_clones = 0usize;
     let cyclic = build_cyclic_slice_acc_ir();
     cyclic

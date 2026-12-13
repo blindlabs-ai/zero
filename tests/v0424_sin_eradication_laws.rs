@@ -401,9 +401,13 @@ fn law2_sin2_agda_4_sha256_locks_and_tamper_knockout() {
         fs::copy(root.join("agda").join(file_name), tmp_agda.join(file_name))
             .expect("copy agda spec");
     }
+    let clean_ok = verify_workspace_agda_digests(&tmp.path);
     assert_eq!(
-        verify_workspace_agda_digests(&tmp.path).expect("unmodified temp copy must pass"),
-        4
+        clean_ok
+            .as_ref()
+            .copied()
+            .expect("unmodified temp copy must pass"),
+        AGDA_4_SHA256_LOCKS.len()
     );
 
     let target = tmp_agda.join("ZeroFloatTransport.agda");
@@ -411,10 +415,12 @@ fn law2_sin2_agda_4_sha256_locks_and_tamper_knockout() {
     assert!(!bytes.is_empty());
     bytes[0] = bytes[0].wrapping_add(1);
     fs::write(&target, &bytes).expect("write tampered agda spec");
+    let tampered_ok = verify_workspace_agda_digests(&tmp.path);
     assert!(
-        verify_workspace_agda_digests(&tmp.path).is_err(),
+        tampered_ok.is_err(),
         "1-byte mutation in ZeroFloatTransport.agda MUST fail closed"
     );
+    assert_ne!(clean_ok.is_ok(), tampered_ok.is_ok());
 }
 
 #[test]

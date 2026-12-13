@@ -159,7 +159,7 @@ fn passing_v031_scorecard_fixture() -> ZeroScorecard {
             dudect_constant_time_pass: true,
             lean_locks_verified: 8,
             all_6_lean_locks_ok: true,
-            agda_locks_verified: 4,
+            agda_locks_verified: zero::cli::scorecard::AGDA_4_SHA256_LOCKS.len(),
             all_4_agda_locks_ok: true,
             workspace_unlocked_clones: 0,
             pass: true,

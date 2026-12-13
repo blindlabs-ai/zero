@@ -39,48 +39,7 @@ pub struct VecBasisRule {
     pub commutes: bool,
 }
 
-const fn r(n: &'static str, k: VecBasisKind, p: IslePattern, c: bool) -> VecBasisRule {
-    VecBasisRule {
-        name: n,
-        kind: k,
-        cost_pattern: p,
-        commutes: c,
-    }
-}
-
-use AluKind::{Abs, Add, And, Shl, Sub};
-use IslePattern as IP;
-use VecBasisKind::*;
-
-pub const VEC_BASIS_RULES: &[VecBasisRule] = &[
-    r("vec_broadcast_arg", BroadcastArg, IP::Broadcast, false),
-    r("vec_broadcast_const", BroadcastConst, IP::Broadcast, false),
-    r("vec_broadcast_mem", BroadcastMem, IP::Broadcast, false),
-    r("vec_load_contiguous", LoadContiguous, IP::Load, false),
-    r("vec_load_extend", LoadExtend, IP::LoadNarrowExtend, false),
-    r(
-        "vec_load_reverse_shuffle",
-        LoadReverseShuffle,
-        IP::Shuffle,
-        false,
-    ),
-    r("vec_strip_and_255", StripAnd255, IP::Alu(And), true),
-    r("vec_fold_max_neg_abs", FoldMaxNegAbs, IP::Alu(Abs), true),
-    r("vec_fold_sub_sign_cmp", FoldSubSignCmp, IP::Cmp, false),
-    r("vec_fold_xor_blend", FoldXorBlend, IP::Select, true),
-    r("vec_alu_shift_imm", AluShiftImm, IP::Alu(Shl), false),
-    r("vec_alu_binary", AluBinary, IP::Alu(Add), true),
-    r("vec_unary_abs", UnaryAbs, IP::Alu(Abs), false),
-    r("vec_unary_neg", UnaryNeg, IP::Alu(Sub), false),
-    r("vec_cmp_xor_zero_eq", CmpXorZeroEq, IP::Cmp, true),
-    r("vec_cmp_ult_one_eq", CmpUltOneEq, IP::Cmp, false),
-    r("vec_cmp_mask", CmpMask, IP::Cmp, false),
-    r("vec_cmp_bool", CmpBool, IP::Cmp, false),
-    r("vec_select_mask", SelectMask, IP::Select, false),
-    r("vec_cast_identity", CastIdentity, IP::Cast, false),
-    r("vec_mersenne_rem", MersenneRem, IP::MersenneRem, false),
-    r("vec_barrett_div", BarrettDiv, IP::BarrettDiv, false),
-];
+pub use super::basis_gen::VEC_BASIS_RULES;
 
 #[must_use]
 pub const fn rule_basis_bytes() -> usize {

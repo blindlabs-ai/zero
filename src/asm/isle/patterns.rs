@@ -130,91 +130,12 @@ pub struct IsleRule {
     pub action: RuleAction,
 }
 
-const fn ir(
-    name: &'static str,
-    pattern: IslePattern,
-    domain_guard: DomainGuard,
-    arch_guard: ArchGuard,
-    priority: u8,
-    action: RuleAction,
-) -> IsleRule {
-    IsleRule {
-        name,
-        pattern,
-        domain_guard,
-        arch_guard,
-        priority,
-        action,
-    }
-}
+pub use super::basis_gen::ISLE_RULES;
 
-use AluKind::{Abs, Add, Shl, Shr, Sub};
 use ArchGuard::{Any as AA, Avx2Plus as V2, Avx512 as V5};
 use DomainGuard::{
     Any as DA, Discharged as Dis, FitsI16 as I16, FitsI32 as I32, FitsU8 as U8, NonNeg,
 };
-use IslePattern as IP;
-use RuleAction::{
-    ElideChecked as Elide, EmitScalar as Sc, EmitStrengthReduced as Sr, EmitTrap as Trap,
-    EmitVecF32x16 as VF16, EmitVecI16x16 as VI16, EmitVecI32x8 as VI32, EmitVecI64x4 as VI64,
-    EmitVecU8x32 as VU8, LowerStructured as St,
-};
-
-pub const ISLE_RULES: &[IsleRule] = &[
-    ir("avx512_f32x16_fma", IP::Fma, DA, V5, 100, VF16),
-    ir(
-        "avx2_u8x32_load_extend_i16",
-        IP::LoadNarrowExtend,
-        U8,
-        V2,
-        95,
-        VI16,
-    ),
-    ir("avx2_i16x16_pack_u8", IP::StoreNarrowPack, U8, V2, 95, VI16),
-    ir("avx2_u8x32_add", IP::Alu(Add), U8, V2, 92, VU8),
-    ir("avx2_u8x32_sub", IP::Alu(Sub), U8, V2, 92, VU8),
-    ir("avx2_i16x16_abs", IP::Alu(Abs), I16, V2, 90, VI16),
-    ir("avx2_i16x16_sub", IP::Alu(Sub), I16, V2, 90, VI16),
-    ir("avx2_i16x16_add", IP::Alu(Add), I16, V2, 90, VI16),
-    ir("avx2_i16x16_shl", IP::Alu(Shl), I16, V2, 90, VI16),
-    ir("avx2_i16x16_shr", IP::Alu(Shr), I16, V2, 90, VI16),
-    ir("avx2_i16x16_cmp", IP::Cmp, I16, V2, 90, VI16),
-    ir("avx2_i16x16_select_blend", IP::Select, I16, V2, 90, VI16),
-    ir("avx2_i32x8_abs", IP::Alu(Abs), I32, V2, 85, VI32),
-    ir("avx2_i32x8_blend", IP::Select, I32, V2, 85, VI32),
-    ir("avx2_i64x4_add", IP::Alu(Add), DA, V2, 80, VI64),
-    ir("barrett_mul_shift", IP::BarrettDiv, DA, AA, 95, Sr),
-    ir("mersenne_fold_rem", IP::MersenneRem, NonNeg, AA, 95, Sr),
-    ir(
-        "bounds_check_elide",
-        IP::BoundsCheckElide,
-        Dis,
-        AA,
-        98,
-        Elide,
-    ),
-    ir("bounds_check_trap", IP::BoundsCheckTrap, DA, AA, 50, Trap),
-    ir("safety_assert_elide", IP::SafetyElide, Dis, AA, 98, Elide),
-    ir(
-        "theta_vectorized_map",
-        IP::ThetaVectorized,
-        DA,
-        V2,
-        92,
-        VI16,
-    ),
-    ir("theta_cyclic_loop", IP::ThetaLoop, DA, AA, 70, St),
-    ir(
-        "gamma_branchless_select",
-        IP::GammaBranchless,
-        DA,
-        AA,
-        75,
-        St,
-    ),
-    ir("gamma_structured_cfg", IP::GammaStructured, DA, AA, 60, St),
-    ir("scalar_fallback", IP::Const, DA, AA, 10, Sc),
-];
 
 pub(super) fn rule_matches(
     rule: &IsleRule,

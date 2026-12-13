@@ -1,6 +1,7 @@
 //! Declarative mini-ISLE typed instruction selector for `zero-asm`.
 
 mod basis;
+mod basis_gen;
 mod batch_0d1d;
 mod batch_0d1d_cfg;
 mod batch_0d1d_cyclic;

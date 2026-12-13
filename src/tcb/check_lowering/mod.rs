@@ -9,6 +9,7 @@ mod scratch_frame {
 }
 mod vex;
 mod vex_alu;
+mod vex_basis_gen;
 mod vex_group;
 mod vex_mem;
 

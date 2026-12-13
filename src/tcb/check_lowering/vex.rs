@@ -1,6 +1,29 @@
 use crate::ir::{ElemTy, MachineOp, MachineOperand, PhysReg, RegClass};
 
 use super::vex_alu::check_alu_vex;
+use super::vex_basis_gen::{
+    FP_CARRIER_PACKED_F32, FP_CARRIER_PACKED_F64, FP_CARRIER_SCALAR_F32, FP_CARRIER_SCALAR_F64,
+    VEX_BASIS_RULES, VexBasisClass,
+};
+
+pub(super) fn matches_agda_vex_rule(cls: VexBasisClass, v: VexInsn, vd: u8) -> bool {
+    let kbit = if v.kind == VexKind::Evex { 2u8 } else { 1u8 };
+    VEX_BASIS_RULES.iter().any(|r| {
+        r.cls == cls
+            && r.map == v.map
+            && ((r.pp_mask >> v.pp) & 1) == 1
+            && ((r.l_mask >> v.l) & 1) == 1
+            && r.w == v.w
+            && r.opc == v.opc
+            && (r.kind_mask & kbit) != 0
+            && match r.rm_mode {
+                0 => true,
+                1 => v.rm == 11,
+                2 => v.rm == vd,
+                _ => false,
+            }
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VexKind {
@@ -284,19 +307,23 @@ pub(super) fn is_evex_fp(v: VexInsn, opc: u8) -> bool {
 }
 
 pub(super) fn is_scalar_f32_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 2 && v.l == 0 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_SCALAR_F32;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_packed_f32x8_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 0 && v.l == 1 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_PACKED_F32;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_scalar_f64_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 3 && v.l == 0 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_SCALAR_F64;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_packed_f64x4_vex(v: VexInsn, opc: u8) -> bool {
-    v.kind != VexKind::Evex && v.map == 1 && v.pp == 1 && v.l == 1 && v.w == 0 && v.opc == opc
+    let (pp, l, _) = FP_CARRIER_PACKED_F64;
+    v.kind != VexKind::Evex && v.map == 1 && v.pp == pp && v.l == l && v.w == 0 && v.opc == opc
 }
 
 pub(super) fn is_vmovd_r11(v: VexInsn) -> bool {
@@ -322,22 +349,13 @@ pub(super) fn is_vmovq_r11(v: VexInsn) -> bool {
 }
 
 pub(super) fn is_packed_f32x8_fma_insn(v: VexInsn) -> bool {
-    v.map == 2
-        && v.pp == 1
-        && v.w == 0
-        && v.md == 3
-        && ((v.kind == VexKind::Vex3 && v.l == 1 && matches!(v.opc, 0x98 | 0xA8 | 0xB8))
-            || (v.kind == VexKind::Evex && v.opc == 0xB8))
+    v.md == 3
+        && matches!(v.kind, VexKind::Vex3 | VexKind::Evex)
+        && matches_agda_vex_rule(VexBasisClass::FmaF32Packed, v, 0)
 }
 
 pub(super) fn is_scalar_f32_fma_insn(v: VexInsn) -> bool {
-    v.kind != VexKind::Evex
-        && v.map == 2
-        && v.pp == 1
-        && v.l == 0
-        && v.w == 0
-        && v.md == 3
-        && matches!(v.opc, 0x99 | 0xA9 | 0xB9)
+    v.md == 3 && matches_agda_vex_rule(VexBasisClass::FmaF32Scalar, v, 0)
 }
 
 pub(super) fn is_scalar_f32_fma(slice: &[u8]) -> bool {
@@ -345,23 +363,11 @@ pub(super) fn is_scalar_f32_fma(slice: &[u8]) -> bool {
 }
 
 pub(super) fn is_packed_f64x4_fma_insn(v: VexInsn) -> bool {
-    v.kind == VexKind::Vex3
-        && v.map == 2
-        && v.pp == 1
-        && v.l == 1
-        && v.w == 1
-        && v.md == 3
-        && matches!(v.opc, 0x98 | 0xA8 | 0xB8)
+    v.md == 3 && v.kind == VexKind::Vex3 && matches_agda_vex_rule(VexBasisClass::FmaF64Packed, v, 0)
 }
 
 pub(super) fn is_scalar_f64_fma_insn(v: VexInsn) -> bool {
-    v.kind != VexKind::Evex
-        && v.map == 2
-        && v.pp == 1
-        && v.l == 0
-        && v.w == 1
-        && v.md == 3
-        && matches!(v.opc, 0x99 | 0xA9 | 0xB9)
+    v.md == 3 && matches_agda_vex_rule(VexBasisClass::FmaF64Scalar, v, 0)
 }
 
 pub(super) fn is_scalar_f64_fma(slice: &[u8]) -> bool {
@@ -528,20 +534,8 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             let vd = check_vec_reg_op(*dst, "VEX Load dst")?;
             let ok = v.vvvv == 0
                 && v.reg == vd
-                && v.w == 0
-                && ((v.md != 3
-                    && ((v.map == 1 && matches!(v.pp, 0..=3) && v.opc == 0x10)
-                        || (v.map == 1 && v.pp == 2 && matches!(v.opc, 0x6F | 0x7E))
-                        || (v.map == 2
-                            && v.pp == 1
-                            && matches!(
-                                v.opc,
-                                0x13 | 0x18 | 0x20 | 0x30 | 0x33 | 0x35 | 0x58 | 0x59 | 0x78 | 0x79
-                            ))))
-                    || (v.md == 3
-                        && v.l == 0
-                        && ((v.map == 1 && v.pp == 1 && v.opc == 0x6E && v.rm == 11)
-                            || (v.map == 2 && v.pp == 1 && v.opc == 0x13 && v.rm == vd))));
+                && ((v.md != 3 && matches_agda_vex_rule(VexBasisClass::LoadMem, v, vd))
+                    || (v.md == 3 && matches_agda_vex_rule(VexBasisClass::LoadReg, v, vd)));
             if !ok {
                 return Err(format!(
                     "disallowed VEX Load (map={}, pp={}, w={}, opc={:#04x}, md={}, reg={}, vvvv={})",
@@ -555,9 +549,7 @@ pub(super) fn check_vex_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String>
             let ok = v.md != 3
                 && v.vvvv == 0
                 && v.reg == vs
-                && ((v.map == 1 && matches!(v.pp, 0..=3) && v.w == 0 && v.opc == 0x11)
-                    || (v.map == 1 && v.pp == 1 && v.w == 0 && v.opc == 0xD6)
-                    || (v.map == 1 && v.pp == 2 && v.w == 0 && v.opc == 0x7F));
+                && matches_agda_vex_rule(VexBasisClass::StoreMem, v, vs);
             if !ok {
                 return Err(format!(
                     "disallowed VEX Store (map={}, pp={}, w={}, opc={:#04x}, md={}, reg={}, vvvv={})",
