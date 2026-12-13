@@ -19,7 +19,7 @@ pub use check_rewrites::{
 pub use check_safety::check_safety;
 
 use crate::ir::{
-    AluKind, BufAccess, DangerSignal, ElemTy, EquivWitness, MachineOp, Op, ProofTier, RewriteTrace,
+    AluKind, BufAccess, DangerSignal, EquivWitness, MachineOp, Op, ProofTier, RewriteTrace,
     RvsdgModule, SafetyWitness, TrustBoundary,
 };
 
@@ -54,7 +54,12 @@ fn scan_module_effects_and_floats(module: &RvsdgModule) -> (usize, bool) {
             if matches!(n.op, Op::HostEffect { .. }) {
                 host_effects += 1;
             }
-            if n.ty.is_float() || matches!(n.op, Op::ConstF32(_) | Op::ConstF64(_) | Op::Fma(..) | Op::FSqrt(_)) {
+            if n.ty.is_float()
+                || matches!(
+                    n.op,
+                    Op::ConstF32(_) | Op::ConstF64(_) | Op::Fma(..) | Op::FSqrt(_)
+                )
+            {
                 has_float = true;
             }
         }
@@ -90,12 +95,12 @@ fn derive_proof_tier(
                 | MachineOp::Store { elem_ty, .. }
                 | MachineOp::SpillStore { elem_ty, .. }
                 | MachineOp::SpillLoad { elem_ty, .. }
-                    if *elem_ty == ElemTy::F32 =>
+                    if elem_ty.is_float() =>
                 {
                     float_ops_present = true;
                 }
                 MachineOp::SimdPack { src_ty, dst_ty, .. }
-                    if *src_ty == ElemTy::F32 || *dst_ty == ElemTy::F32 =>
+                    if src_ty.is_float() || dst_ty.is_float() =>
                 {
                     float_ops_present = true;
                 }

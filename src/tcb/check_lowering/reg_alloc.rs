@@ -279,8 +279,7 @@ fn has_live_reg(
         && (!matches!(
             func.nodes[nid].op,
             Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_)
-        )
-            || emitted_nodes.contains(&nid))
+        ) || emitted_nodes.contains(&nid))
 }
 
 fn insert_live<K: Ord + Copy>(
