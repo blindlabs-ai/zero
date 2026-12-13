@@ -1,17 +1,21 @@
-//! Wave-parallel Kahn DAG execution and root bin/test target compilation.
+//! Pipelined ready-queue Kahn DAG execution (`.rmeta` overlap) and root bin/test builds.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use crate::cli::fp_contract::FpContractMode;
 
 use super::build_script::{ensure_build_script, opt_profile_tag, resolve_rustc_toolchain};
-use super::compile::{BuildCtx, BuiltTarget, TargetSpec, compile_one_target};
+use super::compile::{
+    BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
+};
+use super::compile_tests::{build_root_tests, record_counts, sorted_deps};
 use super::plan::BuildPlan;
 
-/// Output of executing all waves and targets for a build plan.
+/// Output of executing all DAG crates and root targets for a build plan.
 #[derive(Clone, Debug)]
 pub struct BuildExecSummary {
     pub total_crates: usize,
@@ -23,7 +27,150 @@ pub struct BuildExecSummary {
     pub rustc_version: String,
 }
 
-/// Compiles all DAG waves, plus root binaries or test harnesses as requested.
+#[derive(Clone)]
+enum LibState {
+    Pending,
+    Running,
+    MetaReady {
+        rmeta_path: PathBuf,
+        rlib_path: PathBuf,
+        cache_key: String,
+    },
+    Done(Option<BuiltTarget>),
+}
+
+impl LibState {
+    fn is_meta_or_done(&self) -> bool {
+        matches!(self, Self::MetaReady { .. } | Self::Done(_))
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    fn to_dep_extern(&self, alias: &str) -> Option<DepExtern> {
+        match self {
+            Self::MetaReady {
+                rmeta_path,
+                rlib_path,
+                cache_key,
+            } => Some(DepExtern {
+                alias: alias.to_owned(),
+                link_path: rlib_path.clone(),
+                meta_path: rmeta_path.clone(),
+                cache_key: cache_key.clone(),
+            }),
+            Self::Done(Some(bt)) => Some(DepExtern {
+                alias: alias.to_owned(),
+                link_path: bt.artifact_path.clone(),
+                meta_path: bt.artifact_path.clone(),
+                cache_key: bt.cache_key.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+struct RootBinTask {
+    root_id: String,
+    bin_name: String,
+    bin_path: PathBuf,
+    dep_specs: Vec<(String, String)>,
+}
+
+enum BinState {
+    Pending,
+    Running,
+    Done(BuiltTarget),
+}
+
+struct DagSched {
+    libs: BTreeMap<String, LibState>,
+    lib_order: Vec<String>,
+    bins: Vec<BinState>,
+    active_bins: usize,
+    first_err: Option<String>,
+}
+
+impl DagSched {
+    fn all_done(&self) -> bool {
+        self.libs.values().all(LibState::is_done)
+            && self.bins.iter().all(|b| matches!(b, BinState::Done(_)))
+    }
+
+    fn pending_libs(&self) -> usize {
+        self.libs.values().filter(|s| matches!(s, LibState::Pending)).count()
+    }
+}
+
+enum NextWork {
+    Lib(String, Vec<DepExtern>),
+    Bin(usize, Vec<DepExtern>),
+    Wait,
+    Exit,
+}
+
+fn pop_next_work(
+    st: &mut DagSched,
+    plan: &BuildPlan,
+    bin_tasks: &[RootBinTask],
+    max_workers: usize,
+) -> NextWork {
+    if st.first_err.is_some() || st.all_done() {
+        return NextWork::Exit;
+    }
+    for id in &st.lib_order {
+        if !matches!(st.libs.get(id), Some(LibState::Pending)) {
+            continue;
+        }
+        let Some(node) = plan.nodes.get(id) else {
+            continue;
+        };
+        let need_done = node.lib.as_ref().is_some_and(|l| l.proc_macro);
+        let ready = node.deps.iter().all(|e| {
+            st.libs.get(&e.node_id).is_none_or(|ls| {
+                if need_done { ls.is_done() } else { ls.is_meta_or_done() }
+            })
+        });
+        if ready {
+            let deps = sorted_deps(
+                node.deps
+                    .iter()
+                    .filter_map(|e| st.libs.get(&e.node_id).and_then(|s| s.to_dep_extern(&e.alias)))
+                    .collect(),
+            );
+            st.libs.insert(id.clone(), LibState::Running);
+            return NextWork::Lib(id.clone(), deps);
+        }
+    }
+    let allow_bin = st.pending_libs() == 0 || max_workers <= 1 || st.active_bins + 1 < max_workers;
+    if allow_bin {
+        for (idx, bt) in bin_tasks.iter().enumerate() {
+            if !matches!(st.bins.get(idx), Some(BinState::Pending)) {
+                continue;
+            }
+            let ready = bt.dep_specs.iter().all(|(_, nid)| {
+                st.libs.get(nid).is_none_or(|ls| {
+                    if max_workers <= 1 { ls.is_done() } else { ls.is_meta_or_done() }
+                })
+            });
+            if ready {
+                let deps = sorted_deps(
+                    bt.dep_specs
+                        .iter()
+                        .filter_map(|(a, nid)| st.libs.get(nid).and_then(|s| s.to_dep_extern(a)))
+                        .collect(),
+                );
+                st.bins[idx] = BinState::Running;
+                st.active_bins += 1;
+                return NextWork::Bin(idx, deps);
+            }
+        }
+    }
+    NextWork::Wait
+}
+
+/// Compiles all DAG crates with `.rmeta` pipelining, plus root binaries or test harnesses.
 pub fn execute_build_plan(
     plan: &BuildPlan,
     release: bool,
@@ -38,11 +185,7 @@ pub fn execute_build_plan(
     let profile_dir = plan.target_dir.join("zero-native").join(prof_name);
     let deps_dir = profile_dir.join("deps");
     fs::create_dir_all(&deps_dir).map_err(|e| format!("mkdir deps_dir: {e}"))?;
-    let prof = if release {
-        &plan.release_profile
-    } else {
-        &plan.dev_profile
-    };
+    let prof = if release { &plan.release_profile } else { &plan.dev_profile };
     let cpu_tag = target_cpu.unwrap_or("portable");
     let prof_tag = format!("{}:cpu={cpu_tag}", opt_profile_tag(release, prof));
     let ctx = BuildCtx {
@@ -58,221 +201,150 @@ pub fn execute_build_plan(
         fp_contract,
     };
 
-    let mut built_libs: BTreeMap<String, BuiltTarget> = BTreeMap::new();
-    let (mut compiled_crates, mut skipped_cached, mut zero_wrapped_crates) =
-        (0usize, 0usize, 0usize);
-
+    let (mut lib_states, mut lib_order) = (BTreeMap::new(), Vec::new());
     for wave in &plan.waves {
-        let wave_results: Vec<Result<(String, Option<BuiltTarget>), String>> = if wave.len() <= 1 {
-            wave.iter()
-                .map(|id| compile_wave_node(id, &built_libs, &ctx))
-                .collect()
-        } else {
-            let libs_ref = &built_libs;
-            let ctx_ref = &ctx;
-            thread::scope(|s| {
-                let hs: Vec<_> = wave
-                    .iter()
-                    .map(|id| s.spawn(move || compile_wave_node(id, libs_ref, ctx_ref)))
-                    .collect();
-                hs.into_iter()
-                    .map(|h| h.join().map_err(|_| "worker thread panicked".to_owned())?)
-                    .collect()
-            })
-        };
-        for res in wave_results {
-            if let (id, Some(bt)) = res? {
-                record_counts(
-                    &bt,
-                    &mut compiled_crates,
-                    &mut skipped_cached,
-                    &mut zero_wrapped_crates,
-                );
-                built_libs.insert(id, bt);
+        for id in wave {
+            let has_lib = plan.nodes.get(id).is_some_and(|n| n.lib.is_some());
+            lib_states.insert(
+                id.clone(),
+                if has_lib { LibState::Pending } else { LibState::Done(None) },
+            );
+            if has_lib {
+                lib_order.push(id.clone());
             }
         }
     }
 
-    let (mut built_binaries, mut test_binaries) = (Vec::new(), Vec::new());
-    for root_id in &plan.root_ids {
-        let Some(node) = plan.nodes.get(root_id) else {
-            continue;
-        };
-        let bs_dirs = ensure_build_script(
-            node,
-            ctx.tc,
-            ctx.profile_dir,
-            ctx.cache_dir,
-            ctx.release,
-            ctx.prof_tag,
-        )?;
-        let mut ext_deps: Vec<(String, BuiltTarget)> = node
-            .deps
-            .iter()
-            .filter_map(|e| {
-                built_libs
-                    .get(&e.node_id)
-                    .map(|bt| (e.alias.clone(), bt.clone()))
-            })
-            .collect();
-        ext_deps.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.artifact_path.cmp(&b.1.artifact_path))
-        });
-        let mut all_deps = ext_deps.clone();
-        if let Some(lib) = &node.lib
-            && let Some(self_bt) = built_libs.get(root_id)
-        {
-            all_deps.push((lib.name.clone(), self_bt.clone()));
-            all_deps.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.artifact_path.cmp(&b.1.artifact_path))
-            });
-        }
-
-        if build_tests {
+    let mut bin_tasks = Vec::new();
+    if !build_tests {
+        for root_id in &plan.root_ids {
+            let Some(node) = plan.nodes.get(root_id) else {
+                continue;
+            };
+            let mut dep_specs: Vec<(String, String)> =
+                node.deps.iter().map(|e| (e.alias.clone(), e.node_id.clone())).collect();
             if let Some(lib) = &node.lib {
-                let out = deps_dir.join(format!("test_unit_{}", lib.name));
-                let spec = TargetSpec {
-                    crate_name: &lib.name,
-                    crate_type: "bin",
-                    input_rs: &lib.path,
-                    is_test: true,
-                    target_tag: &format!("test_lib:{}", lib.name),
-                    out_bin_path: Some(&out),
-                };
-                let bt = compile_one_target(node, &spec, &ext_deps, &bs_dirs, &ctx)?;
-                record_counts(
-                    &bt,
-                    &mut compiled_crates,
-                    &mut skipped_cached,
-                    &mut zero_wrapped_crates,
-                );
-                test_binaries.push(bt.artifact_path);
+                dep_specs.push((lib.name.clone(), root_id.clone()));
             }
-            for b in &node.bins {
-                let cn = b.name.replace('-', "_");
-                let out = deps_dir.join(format!("test_bin_{cn}"));
-                let spec = TargetSpec {
-                    crate_name: &cn,
-                    crate_type: "bin",
-                    input_rs: &b.path,
-                    is_test: true,
-                    target_tag: &format!("test_bin:{}", b.name),
-                    out_bin_path: Some(&out),
-                };
-                let bt = compile_one_target(node, &spec, &all_deps, &bs_dirs, &ctx)?;
-                record_counts(
-                    &bt,
-                    &mut compiled_crates,
-                    &mut skipped_cached,
-                    &mut zero_wrapped_crates,
-                );
-                test_binaries.push(bt.artifact_path);
-            }
-            for it in &node.integration_tests {
-                let cn = it.name.replace('-', "_");
-                let out = deps_dir.join(format!("test_int_{cn}"));
-                let spec = TargetSpec {
-                    crate_name: &cn,
-                    crate_type: "bin",
-                    input_rs: &it.path,
-                    is_test: true,
-                    target_tag: &format!("test_int:{cn}"),
-                    out_bin_path: Some(&out),
-                };
-                let bt = compile_one_target(node, &spec, &all_deps, &bs_dirs, &ctx)?;
-                record_counts(
-                    &bt,
-                    &mut compiled_crates,
-                    &mut skipped_cached,
-                    &mut zero_wrapped_crates,
-                );
-                test_binaries.push(bt.artifact_path);
-            }
-        } else {
             for b in &node.bins {
                 if bin_filter.is_some_and(|w| b.name != w) {
                     continue;
                 }
-                let cn = b.name.replace('-', "_");
-                let out = profile_dir.join(&b.name);
-                let spec = TargetSpec {
-                    crate_name: &cn,
-                    crate_type: "bin",
-                    input_rs: &b.path,
-                    is_test: false,
-                    target_tag: &format!("bin:{}", b.name),
-                    out_bin_path: Some(&out),
-                };
-                let bt = compile_one_target(node, &spec, &all_deps, &bs_dirs, &ctx)?;
-                record_counts(
-                    &bt,
-                    &mut compiled_crates,
-                    &mut skipped_cached,
-                    &mut zero_wrapped_crates,
-                );
-                built_binaries.push(bt.artifact_path);
+                bin_tasks.push(RootBinTask {
+                    root_id: root_id.clone(),
+                    bin_name: b.name.clone(),
+                    bin_path: b.path.clone(),
+                    dep_specs: dep_specs.clone(),
+                });
             }
         }
     }
 
+    let bin_states: Vec<BinState> = (0..bin_tasks.len()).map(|_| BinState::Pending).collect();
+    let total_tasks = lib_order.len() + bin_tasks.len();
+    let avail = thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4);
+    let workers = avail.max(2).min(16).min(total_tasks.max(1));
+    let sched = (
+        Mutex::new(DagSched {
+            libs: lib_states,
+            lib_order,
+            bins: bin_states,
+            active_bins: 0,
+            first_err: None,
+        }),
+        Condvar::new(),
+    );
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            let (sched_ref, ctx_ref, bins_ref) = (&sched, &ctx, &bin_tasks);
+            s.spawn(move || loop {
+                let work = {
+                    let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        match pop_next_work(&mut g, ctx_ref.plan, bins_ref, workers) {
+                            NextWork::Wait => {
+                                g = sched_ref.1.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            other => break other,
+                        }
+                    }
+                };
+                match work {
+                    NextWork::Exit | NextWork::Wait => break,
+                    NextWork::Lib(id, deps) => {
+                        let res = compile_lib_pipelined(&id, &deps, ctx_ref, sched_ref);
+                        let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match res {
+                            Ok(bt) => {
+                                g.libs.insert(id, LibState::Done(Some(bt)));
+                            }
+                            Err(e) if g.first_err.is_none() => g.first_err = Some(e),
+                            Err(_) => {}
+                        }
+                        sched_ref.1.notify_all();
+                    }
+                    NextWork::Bin(idx, deps) => {
+                        let res = compile_root_bin_pipelined(&bins_ref[idx], &deps, ctx_ref, sched_ref);
+                        let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.active_bins = g.active_bins.saturating_sub(1);
+                        match res {
+                            Ok(bt) => g.bins[idx] = BinState::Done(bt),
+                            Err(e) if g.first_err.is_none() => g.first_err = Some(e),
+                            Err(_) => {}
+                        }
+                        sched_ref.1.notify_all();
+                    }
+                }
+            });
+        }
+    });
+
+    let final_st = sched.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(err) = final_st.first_err {
+        return Err(err);
+    }
+
+    let (mut compiled, mut cached, mut wrapped) = (0, 0, 0);
+    let mut built_libs = BTreeMap::new();
+    for (id, ls) in final_st.libs {
+        if let LibState::Done(Some(bt)) = ls {
+            record_counts(&bt, &mut compiled, &mut cached, &mut wrapped);
+            built_libs.insert(id, bt);
+        }
+    }
+    let mut built_binaries = Vec::new();
+    for bs in final_st.bins {
+        if let BinState::Done(bt) = bs {
+            record_counts(&bt, &mut compiled, &mut cached, &mut wrapped);
+            built_binaries.push(bt.artifact_path);
+        }
+    }
+    let mut test_binaries = Vec::new();
+    if build_tests {
+        let counts = (&mut compiled, &mut cached, &mut wrapped);
+        build_root_tests(plan, &built_libs, &deps_dir, &ctx, counts, &mut test_binaries)?;
+    }
     Ok(BuildExecSummary {
         total_crates: plan.nodes.len(),
-        compiled_crates,
-        skipped_cached,
-        zero_wrapped_crates,
+        compiled_crates: compiled,
+        skipped_cached: cached,
+        zero_wrapped_crates: wrapped,
         built_binaries,
         test_binaries,
         rustc_version: tc.version_text,
     })
 }
 
-fn record_counts(bt: &BuiltTarget, compiled: &mut usize, cached: &mut usize, wrapped: &mut usize) {
-    if bt.cached {
-        *cached += 1;
-    } else {
-        *compiled += 1;
-    }
-    if bt.zero_wrapped {
-        *wrapped += 1;
-    }
-}
-
-fn compile_wave_node(
+fn compile_lib_pipelined(
     id: &str,
-    built_libs: &BTreeMap<String, BuiltTarget>,
+    deps: &[DepExtern],
     ctx: &BuildCtx<'_>,
-) -> Result<(String, Option<BuiltTarget>), String> {
-    let node = ctx
-        .plan
-        .nodes
-        .get(id)
-        .ok_or_else(|| format!("missing DAG node `{id}`"))?;
-    let Some(lib) = &node.lib else {
-        return Ok((id.to_owned(), None));
-    };
-    let bs_dirs = ensure_build_script(
-        node,
-        ctx.tc,
-        ctx.profile_dir,
-        ctx.cache_dir,
-        ctx.release,
-        ctx.prof_tag,
-    )?;
-    let mut deps: Vec<(String, BuiltTarget)> = node
-        .deps
-        .iter()
-        .filter_map(|e| {
-            built_libs
-                .get(&e.node_id)
-                .map(|bt| (e.alias.clone(), bt.clone()))
-        })
-        .collect();
-    deps.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.artifact_path.cmp(&b.1.artifact_path))
-    });
+    sched: &(Mutex<DagSched>, Condvar),
+) -> Result<BuiltTarget, String> {
+    let node = ctx.plan.nodes.get(id).ok_or_else(|| format!("missing DAG node `{id}`"))?;
+    let lib = node.lib.as_ref().ok_or_else(|| format!("missing lib target on `{id}`"))?;
+    let bs_dirs = ensure_build_script(node, ctx.tc, ctx.profile_dir, ctx.cache_dir, ctx.release, ctx.prof_tag)?;
     let ct = if lib.proc_macro { "proc-macro" } else { "rlib" };
     let tag = format!("lib:{}", lib.name);
     let spec = TargetSpec {
@@ -283,6 +355,52 @@ fn compile_wave_node(
         target_tag: &tag,
         out_bin_path: None,
     };
-    let target = compile_one_target(node, &spec, &deps, &bs_dirs, ctx)?;
-    Ok((id.to_owned(), Some(target)))
+    let id_owned = id.to_owned();
+    let on_rmeta_cb = |rmeta_path: PathBuf, rlib_path: PathBuf, cache_key: String| {
+        let mut g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(g.libs.get(&id_owned), Some(LibState::Running)) {
+            g.libs.insert(id_owned.clone(), LibState::MetaReady { rmeta_path, rlib_path, cache_key });
+            sched.1.notify_all();
+        }
+    };
+    let cbs = CompileCallbacks {
+        on_rmeta: (!lib.proc_macro).then_some(&on_rmeta_cb as &(dyn Fn(PathBuf, PathBuf, String) + Sync)),
+        before_link: None,
+    };
+    compile_one_target(node, &spec, deps, &bs_dirs, ctx, &cbs)
+}
+
+fn compile_root_bin_pipelined(
+    task: &RootBinTask,
+    deps: &[DepExtern],
+    ctx: &BuildCtx<'_>,
+    sched: &(Mutex<DagSched>, Condvar),
+) -> Result<BuiltTarget, String> {
+    let node = ctx.plan.nodes.get(&task.root_id).ok_or_else(|| format!("missing root node `{}`", task.root_id))?;
+    let bs_dirs = ensure_build_script(node, ctx.tc, ctx.profile_dir, ctx.cache_dir, ctx.release, ctx.prof_tag)?;
+    let cn = task.bin_name.replace('-', "_");
+    let out = ctx.profile_dir.join(&task.bin_name);
+    let tag = format!("bin:{}", task.bin_name);
+    let spec = TargetSpec {
+        crate_name: &cn,
+        crate_type: "bin",
+        input_rs: &task.bin_path,
+        is_test: false,
+        target_tag: &tag,
+        out_bin_path: Some(&out),
+    };
+    let wait_rlibs = || -> Result<(), String> {
+        let mut g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(err) = &g.first_err {
+                return Err(err.clone());
+            }
+            if task.dep_specs.iter().all(|(_, nid)| g.libs.get(nid).is_none_or(LibState::is_done)) {
+                return Ok(());
+            }
+            g = sched.1.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    };
+    let cbs = CompileCallbacks { on_rmeta: None, before_link: Some(&wait_rlibs) };
+    compile_one_target(node, &spec, deps, &bs_dirs, ctx, &cbs)
 }

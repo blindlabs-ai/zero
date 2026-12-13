@@ -142,6 +142,32 @@ pub fn parse_mir_module_permissive_with_source(
     parse_mir_module_impl(mir_text, rs_src, true)
 }
 
+fn skip_unwrappable_crate_mir_fn(name: &str) -> bool {
+    if name == "main" || name.contains("::{closure#") || name.contains("::{promoted#") {
+        return true;
+    }
+    if name.starts_with("<impl at ") {
+        let tail = name.rsplit("::").next().unwrap_or("");
+        if matches!(
+            tail,
+            "clone"
+                | "clone_from"
+                | "eq"
+                | "ne"
+                | "assert_receiver_is_total_eq"
+                | "partial_cmp"
+                | "cmp"
+                | "fmt"
+                | "hash"
+                | "default"
+                | "drop"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse_mir_crate_text(mir_text: &str) -> Result<Vec<(String, Function)>, FrontendError> {
     let mir_fns = parse::parse_all_mir_functions(mir_text, true)?;
     if mir_fns.is_empty() {
@@ -152,6 +178,9 @@ pub fn parse_mir_crate_text(mir_text: &str) -> Result<Vec<(String, Function)>, F
     let diag = std::env::var("ZERO_WRAP_DIAG").as_deref() == Ok("1");
     let lower_one = |idx: usize| -> Option<(String, Function)> {
         let mf = &mir_fns[idx];
+        if skip_unwrappable_crate_mir_fn(&mf.name) {
+            return None;
+        }
         let f = match lower::lower_mir_function(mf, &mir_fns, &fn_index, None, true) {
             Ok(f) => f,
             Err(e) => {

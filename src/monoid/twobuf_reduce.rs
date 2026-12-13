@@ -22,9 +22,12 @@ use super::types::{
     BoundsOracle, IvSpec, ThetaLoc, TwoBufPostEpilogue, TwoBufReduceOp, TwoBufReduceSpec,
 };
 
-/// Returns `true` iff `ZERO_ALLOW_FP_ASSOC=1` is set in the process environment.
+/// Returns `true` iff bounded tree-FMA float associativity is active via scoped mode or `ZERO_ALLOW_FP_ASSOC=1`.
 #[must_use]
 pub fn allow_fp_assoc_env() -> bool {
+    if let Some(m) = crate::cli::fp_contract::active_scoped_fp_contract() {
+        return m.allows_tree_fma();
+    }
     std::env::var("ZERO_ALLOW_FP_ASSOC").ok().as_deref() == Some("1")
 }
 

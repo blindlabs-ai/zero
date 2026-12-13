@@ -175,7 +175,7 @@ pub(super) fn split_eq_flag(a: &str) -> Option<(&str, &str)> {
     let (k, v) = a.split_once('=')?;
     match k {
         "--crate-name" | "--crate-type" | "--emit" | "--out-dir" | "--edition" | "--forbid"
-        | "--deny" => Some((k, v)),
+        | "--deny" | "--error-format" | "--json" => Some((k, v)),
         _ => None,
     }
 }
@@ -236,10 +236,13 @@ pub fn is_rustc_wrapper_call(args: &[String]) -> bool {
             .any(|a| a == "--crate-name" || a == "-vV" || a == "--emit")
 }
 
-/// Returns `true` when `ZERO_ALLOW_FP_ASSOC=1` or `ZERO_FP_CONTRACT=tree-fma-bound`
+/// Returns `true` when scoped contract, `ZERO_ALLOW_FP_ASSOC=1`, or `ZERO_FP_CONTRACT=tree-fma-bound`
 /// opts into bounded tree-FMA float vectorization.
 #[must_use]
 pub fn allow_fp_assoc_enabled() -> bool {
+    if let Some(m) = crate::cli::fp_contract::active_scoped_fp_contract() {
+        return m.allows_tree_fma();
+    }
     env::var("ZERO_ALLOW_FP_ASSOC").ok().as_deref() == Some("1")
         || env::var("ZERO_FP_CONTRACT").ok().as_deref() == Some("tree-fma-bound")
 }
