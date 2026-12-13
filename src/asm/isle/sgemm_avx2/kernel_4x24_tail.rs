@@ -16,15 +16,29 @@ pub(super) fn emit_pack_b(
 ) -> Option<()> {
     let k_body = core.spec.k_body;
     let n_op = core.dim_op(core.spec.n_dim)?;
+    let k_op = core.dim_op(core.spec.k_dim)?;
+    let b_nt = core.spec.b_transposed;
     let (b_buf, b_node) = (core.spec.b_buf, core.spec.b_load_node);
-    let (r_j, r_kk, r_k, r_po, r_b) = (core.r_j, core.r_kk, core.r_k, core.r_pack_off, core.r_a0);
+    let (r_j, r_kk, r_k, r_po, r_b, r_tmp) = (
+        core.r_j,
+        core.r_kk,
+        core.r_k,
+        core.r_pack_off,
+        core.r_a0,
+        core.r_tmp,
+    );
+    let nr_cols = usize::from(nrv) * 8;
     let row_bytes = i32::from(nrv) * 32;
     let k8_bytes = i64::from(row_bytes) * 8;
     let p_bytes = core
         .panel_limit_override
         .unwrap_or(core.kc_limit * i64::from(row_bytes));
     let (pk8_lim, pk1_lim) = (p_bytes - k8_bytes + 1, p_bytes - i64::from(row_bytes) + 1);
-    let cn_stride = core.const_n_stride(8, nrv);
+    let cn_stride = if b_nt {
+        None
+    } else {
+        core.const_n_stride(8, nrv)
+    };
     let skip_k1 = use_k8 && core.is_k8_exact();
     let fast_k8 = if use_k8 {
         core.const_k8_pack_limit(nrv)
@@ -43,8 +57,13 @@ pub(super) fn emit_pack_b(
     if reset_po {
         core.alu_r(entry_blk, AluKind::Xor, r_po, r_po, r_po);
     }
-    core.alu(entry_blk, AluKind::Mul, r_b, r_kk, n_op);
-    core.alu_r(entry_blk, AluKind::Add, r_b, r_b, r_j);
+    if b_nt {
+        core.alu(entry_blk, AluKind::Mul, r_b, r_j, k_op);
+        core.alu_r(entry_blk, AluKind::Add, r_b, r_b, r_kk);
+    } else {
+        core.alu(entry_blk, AluKind::Mul, r_b, r_kk, n_op);
+        core.alu_r(entry_blk, AluKind::Add, r_b, r_b, r_j);
+    }
     core.prefetch(entry_blk, (b_buf, Some(r_b), 0), b_node);
 
     let copy_row = |c: &mut SgemmCore<'_>, blk: usize, b_disp: i32, s_disp: i32| {
@@ -59,8 +78,22 @@ pub(super) fn emit_pack_b(
     };
 
     let emit_k1 = |c: &mut SgemmCore<'_>, blk: usize, dec_k: bool| {
-        copy_row(c, blk, 0, 0);
-        c.alu(blk, AluKind::Add, r_b, r_b, n_op);
+        if b_nt {
+            c.mov(blk, r_tmp, MachineOperand::Reg(r_b));
+            let v0 = PhysReg::vec(12);
+            for col in 0..nr_cols {
+                c.f32_ld(blk, v0, (b_buf, r_b, 0), 1, b_node);
+                c.f32_st(blk, (SCRATCH_BUF, r_po, (col as i32) * 4), v0, 1, b_node);
+                if col + 1 < nr_cols {
+                    c.alu(blk, AluKind::Add, r_b, r_b, k_op);
+                }
+            }
+            c.alu_i(blk, AluKind::Add, r_tmp, r_tmp, 1);
+            c.mov(blk, r_b, MachineOperand::Reg(r_tmp));
+        } else {
+            copy_row(c, blk, 0, 0);
+            c.alu(blk, AluKind::Add, r_b, r_b, n_op);
+        }
         c.alu_i(blk, AluKind::Add, r_po, r_po, i64::from(row_bytes));
         if dec_k {
             c.alu_i(blk, AluKind::Sub, r_k, r_k, 1);
@@ -68,7 +101,40 @@ pub(super) fn emit_pack_b(
     };
 
     let emit_k8 = |c: &mut SgemmCore<'_>, blk: usize, dec_k: bool| -> Option<()> {
-        if let Some(sb) = cn_stride {
+        if b_nt {
+            let vs = [
+                PhysReg::vec(12),
+                PhysReg::vec(13),
+                PhysReg::vec(14),
+                PhysReg::vec(15),
+            ];
+            c.mov(blk, r_tmp, MachineOperand::Reg(r_b));
+            for col in 0..nr_cols {
+                if (col & 3) == 0 {
+                    c.prefetch(blk, (b_buf, Some(r_b), 64), b_node);
+                }
+                let col_off = (col as i32) * 4;
+                for half in [0i32, 4] {
+                    for u in 0i32..4 {
+                        c.f32_ld(blk, vs[u as usize], (b_buf, r_b, (half + u) * 4), 1, b_node);
+                    }
+                    for u in 0i32..4 {
+                        c.f32_st(
+                            blk,
+                            (SCRATCH_BUF, r_po, (half + u) * row_bytes + col_off),
+                            vs[u as usize],
+                            1,
+                            b_node,
+                        );
+                    }
+                }
+                if col + 1 < nr_cols {
+                    c.alu(blk, AluKind::Add, r_b, r_b, k_op);
+                }
+            }
+            c.alu_i(blk, AluKind::Add, r_tmp, r_tmp, 8);
+            c.mov(blk, r_b, MachineOperand::Reg(r_tmp));
+        } else if let Some(sb) = cn_stride {
             if let Some(pf) = sb.checked_mul(16) {
                 c.prefetch(blk, (b_buf, Some(r_b), pf), b_node);
                 if nrv == 3

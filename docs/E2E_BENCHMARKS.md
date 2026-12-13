@@ -1,20 +1,20 @@
-# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.26`)
+# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.27`)
 
 We benchmarked `zero` on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`), pinned to isolated Core `11` (`taskset -c 11`). We report the median of `5` interleaved unprofiled A/B rounds timed with `/usr/bin/time -v` and per-op histograms, then run a separate `997 Hz` `SIGPROF` pass (`-C force-frame-pointers=yes -C debuginfo=1`) to build interactive SVG flamegraphs.
 
-## 0. `v0.4.26` Cargo-Free Zero-Flag Benchmarks & Cold Z3 Speedup
+## 0. `v0.4.27` Default `zero build` (`0` Flags, `0` `unsafe`) & Zero-Transpose `Q * DB^T` Qdrant Speedup
 
-With `cargo` removed from `$PATH` and zero performance flags passed, bare `zero build` compiles unmodified safe Rust Qdrant `v1.20.3` workloads with native release flags, tree-FMA bounds, `HarleySeal8x32` (`256 B`) `3:2` CSA binary quantization, and `4x24` tiled SGEMM, verified with sub-second compositional Z3 binary checks (`7/7` kernels `< 1,000 ms` Z3 time):
+With `cargo` removed from `$PATH` and zero performance flags passed, bare `zero build` compiles unmodified safe Rust Qdrant `v1.20.3` workloads with native release flags, tree-FMA bounds, `HarleySeal8x32` (`256 B`) `3:2` CSA binary quantization, and row-major `4x24` batched SGEMM directly over Qdrant's `[4096, 1536]` buffer, checked with sub-second Z3 binary queries (`< 1,000 ms` Z3 time):
 
-| Target (`4,096` docs x `d = 1536`) | True Cold Compile (`ZERO_TV_CACHE=0`) | Clean Warm-TV Compile | Core 11 Wall (ms) | Speedup vs `unsafe` AVX2 | Parity (`int` / `fp_top`) |
+| Target (`4,096` docs x `d = 1536`, `0` `unsafe` in `zero`) | Cold Compile (`ZERO_TV_CACHE=0`) | Warm-TV Compile | Core 11 Wall (ms) | Speedup vs `unsafe` AVX2 | Parity (`int` / `fp_top`) |
 |---|---:|---:|---:|---:|---|
-| Stock Qdrant `unsafe` AVX2+FMA (`cargo --release`) | `561.4 ms` | -- | `169.96 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
-| Bare Cargo-free `zero build` Safe (`0` flags, `7/7` wrapped) | `2,841.5 ms` | `726.9 ms` | **`156.38 ms`** | **`1.0868x`** | Exact match |
-| Bare Cargo-free `zero build` Tiled (`0` flags, `native`, `5/5` wrapped) | `2,801.7 ms` | -- | **`47.47 ms`** (`+prep: 80.97 ms`) | **`3.5800x`** (`+prep: 2.099x`) | Exact match (`f32=8.57, u8=15.85, bq=23.05 ms`) |
-| Cargo-free `zero build --portable` Tiled (`5/5` wrapped) | -- | `656.2 ms` | **`47.52 ms`** (`+prep: 80.56 ms`) | **`3.5763x`** (`+prep: 2.110x`) | Exact match (`f32=8.55, u8=15.91, bq=22.79 ms`) |
+| Stock Qdrant `unsafe` AVX2+FMA (`cargo --release`) | `561.4 ms` | -- | `172.43 ms` | `1.0000x` | ref (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`) |
+| Bare `zero build` Batched Search (`0` flags, zero-transpose `Q * DB^T`, `5/5` wrapped) | `2,745.0 ms` | `716.6 ms` | **`48.23 ms`** (`49.79 ms` cold `+1.58 ms` norms) | **`3.5748x`** (**`3.4631x`** one-shot cold) | Exact match (`f32=8.65, u8=16.31, bq=22.96 ms`, `40,260 KiB` RSS) |
+| Bare `zero build` 1-by-1 Query Loop (`0` flags, DDR4-bound `1x1`, `7/7` wrapped) | `2,777.3 ms` | `726.9 ms` | **`159.37 ms`** | **`1.0820x`** | Exact match (`0`-ULP int/byte) |
 
-- We cut true cold (`ZERO_TV_CACHE=0`) E2E compile time from `39,834.1 ms` (`v0.4.23`) down to `2,841.5-2,867.1 ms` (`13.9x` faster) by splitting Z3 loop checks into per-phase and bit-slice queries, with warm-cache builds finishing in `656-727 ms` (`55.9x` faster).
-- On `bench_cubical_full.py` (`zero cargo` dual-ruler), `HarleySeal8x32` cut binary quantization `bq_ms` from `23.20 ms` to `22.19 ms` (`47.12 ms` online tiled = `3.5394x` vs `166.77 ms` `unsafe` AVX2+FMA).
+- We removed the `33.5 ms` matrix-transpose prep step and `24 MiB` duplicate buffer by packing `Q * DB^T` (`NT`) tiles on the fly from Qdrant's untransposed `f32_db`, lifting one-shot cold Qdrant speedup from `2.10x` (`80.97 ms`) to **`3.4631x`** (`49.79 ms` including `1.58 ms` doc norms) and matching stock Qdrant's `40 MiB` Peak RSS (`40,260 KiB`) with `0`-ULP exact parity (`int_hash=03b4a76e37b0bd93`, `fp_top_hash=1e04bd4104fb64ba`).
+- We cut true cold (`ZERO_TV_CACHE=0`) E2E compile time from `39,834.1 ms` (`v0.4.23`) down to `2,745-2,777 ms` (`14.3x` faster) by splitting Z3 loop checks into per-phase and bit-slice queries, with warm-cache builds finishing in `716-727 ms` (`55x` faster).
+- On `1x1` streaming queries (each query scanning `24 MiB` of `f32` vectors across DDR4 above the `16 MiB` Zen 2 L3 cache), bare `zero build` reaches `159.37 ms` (`1.0820x` vs Qdrant `unsafe` AVX2+FMA and `4.06x` vs safe `rustc`) at single-core DDR4 bandwidth (`~26.9 GiB/s`). Batching queries in the same pure-safe Rust code lets `zero` reuse loaded database vectors in L1/L2 cache for `3.5748x` online / `3.4631x` one-shot cold speedup without transposing the database.
 
 ---
 

@@ -15,10 +15,10 @@ Run these checks locally before opening a PR:
 cargo fmt --all -- --check
 RUSTFLAGS="-D warnings" cargo check --all-targets
 
-# Verify 6/6 Cubical Agda modules, 3/3 extracted Rust files, and 130-vector VEX fuzzer
+# Verify 7/7 Cubical Agda modules, 3/3 extracted Rust files, and 130-vector VEX fuzzer
 cargo run --release --bin zero-cli -- agda-sync --check
 
-# Verify 8/8 Lean locks, 6/6 Agda locks, 5/5 live ELF checks, and constant-time probes
+# Verify 8/8 Lean locks, 7/7 Agda locks, 5/5 live ELF checks, and constant-time probes
 cargo run --release --bin zero-cli -- check-tcb --full-chain --format md
 
 # Run release test suites

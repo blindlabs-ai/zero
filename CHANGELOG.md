@@ -1,6 +1,17 @@
 # Changelog
 
-Added release notes covering Cargo-free native builds, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+Added release notes covering Cargo-free native builds, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+
+## [0.4.27] - Row-Major `Q * DB^T` Batched SGEMM & Multi-Target Agda Checks
+
+### Row-Major `Q * DB^T` (`NT`) Batched SGEMM (`+0` TCB LOC)
+- **Row-Major `NT` Pattern Matching (`src/asm/isle/sgemm_detect/`):** Split `sgemm_detect.rs` into three files (`mod.rs`, `matchers.rs`, `ir_build.rs`) and added row-major B indexing (`j * K + k`) matching alongside `NN` (`k * N + j`), including `rustc` MIR hoisted stride expressions.
+- **On-the-Fly Row Packing in SGEMM Loops (`src/asm/isle/sgemm_avx2/`, `src/asm/isle/sgemm_common/`):** Added row-major B loading (`vmovss` `k8`/`k1` packing and unit-stride residual tails) to the `4x24` AVX2, `6x16` AVX2, and `8x32` AVX-512 EVEX SGEMM loops with zero new TCB opcodes (`src/tcb/` unchanged at `9,927` LOC) and `0`-ULP exact output matching against transposed `NN`.
+- **One-Shot Cold Qdrant Speedup (`3.46x` Cold / `3.57x` Online, `0` Flags, `0` `unsafe`):** Removed the `33.5 ms` matrix-transpose copy and `24 MiB` extra buffer on Qdrant `v1.20.3` batched search (`4,096 x 1,536`), running in `48.23 ms` online (`3.5748x` vs `172.43 ms` Qdrant `unsafe` AVX2+FMA) and `49.79 ms` one-shot cold (`3.4631x` including `1.58 ms` doc norms, `40,260 KiB` Peak RSS) with exact checksums (`03b4a76e37b0bd93` / `1e04bd4104fb64ba`).
+
+### Multi-Target Cubical Agda Specs & Verification
+- **7th `--safe` Agda Module (`agda/ZeroHardwareSubspace.agda`):** Added `ZeroHardwareSubspace.agda` (`--cubical --safe --guardedness`, zero postulates) checking `NN`/`NT` layout matching and register counts for `11` Zen/Xeon x86-64 CPUs, `AArch64` NEON, and `WASM32` SIMD128, SHA-256 pinned in `zero check-tcb --full-chain` (`7/7` Agda locks, `8/8` Lean locks) and `zero agda-sync --check`.
+- **Multi-Target Test Suite (`tests/v0427_hardware_subspace_nt_laws.rs`):** Added Zen 2 live `ET_EXEC` `0`-ULP tests matching row-major `NT` against transposed `NN` across Goto, tail, `6x16`, and `rustc` MIR inputs, plus zero-spill TCB checks across `11` x86-64 CPUs (`VEX` + `512`-bit `EVEX`), `AArch64` (`EM_AARCH64`), and `WASM32`.
 
 ## [0.4.26] - Cargo-Free Peak-Perf Default, Cubical Agda Extraction & Sub-Second Z3 TV
 
