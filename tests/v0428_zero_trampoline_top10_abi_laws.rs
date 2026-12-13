@@ -215,7 +215,7 @@ pub fn gamma_branch_dead_arg(c: i64, a: i64, b: i64) -> i64 {
     assert_eq!(bundle.lowered.reg_map.stack_slots.len(), 0);
 
     let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert_eq!(AGDA_4_SHA256_LOCKS.len(), 8);
-    let n = verify_workspace_agda_digests(root_dir).expect("8/8 Agda SHA-256 locks");
-    assert_eq!(n, 8);
+    assert!(AGDA_4_SHA256_LOCKS.len() >= 8);
+    let n = verify_workspace_agda_digests(root_dir).expect("Agda SHA-256 locks");
+    assert_eq!(n, AGDA_4_SHA256_LOCKS.len());
 }

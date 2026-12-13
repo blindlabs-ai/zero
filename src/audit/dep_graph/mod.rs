@@ -79,13 +79,34 @@ impl DepStatus {
     }
 }
 
-/// Dependency entry parsed from `[dependencies]`.
+/// Dependency entry parsed from `[dependencies]`, `[dev-dependencies]`,
+/// `[build-dependencies]`, `[target.'cfg(...)'.*]`, or `[workspace.dependencies]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CargoDepSpec {
     pub name: String,
     pub package: Option<String>,
     pub path: Option<String>,
     pub optional: bool,
+    pub default_features: bool,
+    pub features: Vec<String>,
+    pub target_cfg: Option<String>,
+    pub workspace: bool,
+}
+
+impl CargoDepSpec {
+    #[must_use]
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            package: None,
+            path: None,
+            optional: false,
+            default_features: true,
+            features: Vec::new(),
+            target_cfg: None,
+            workspace: false,
+        }
+    }
 }
 
 /// Minimal pure-Rust representation of `Cargo.toml`.
@@ -97,6 +118,11 @@ pub struct CargoManifest {
     pub workspace_version: Option<String>,
     pub workspace_members: Vec<String>,
     pub deps: Vec<CargoDepSpec>,
+    pub dev_deps: Vec<CargoDepSpec>,
+    pub build_deps: Vec<CargoDepSpec>,
+    pub workspace_deps: BTreeMap<String, CargoDepSpec>,
+    pub workspace_rust_lints: BTreeMap<String, String>,
+    pub lints_workspace: bool,
     pub features: BTreeMap<String, Vec<String>>,
 }
 
@@ -272,6 +298,16 @@ pub fn resolve_dep_graph(
     target: &Path,
     opts: &DepAuditOptions,
 ) -> Result<(Vec<DepCrateNode>, Vec<String>), String> {
+    resolve_dep_graph_for_packages(target, opts, &[])
+}
+
+/// Resolves the reachable dependency DAG for `target`, optionally restricted to
+/// specific workspace package names (`-p <pkg>`).
+pub fn resolve_dep_graph_for_packages(
+    target: &Path,
+    opts: &DepAuditOptions,
+    selected_packages: &[String],
+) -> Result<(Vec<DepCrateNode>, Vec<String>), String> {
     let root_dir = if target.is_file() {
         target.parent().unwrap_or(target).to_path_buf()
     } else {
@@ -282,7 +318,9 @@ pub fn resolve_dep_graph(
         .map_err(|e| format!("read '{}': {e}", manifest_path.display()))?;
     let root_manifest = parse_cargo_toml(&manifest_raw);
     let mut workspace_version = root_manifest.workspace_version.clone();
-    if workspace_version.is_none() {
+    let mut ws_root_dir = root_dir.clone();
+    let mut ws_deps = root_manifest.workspace_deps.clone();
+    if root_manifest.workspace_members.is_empty() {
         let mut ws_dir = root_dir.parent();
         for _ in 0..8usize {
             let Some(d) = ws_dir else {
@@ -292,11 +330,14 @@ pub fn resolve_dep_graph(
             if cand.is_file() {
                 if let Ok(raw) = fs::read_to_string(&cand) {
                     let parsed = parse_cargo_toml(&raw);
-                    if parsed.workspace_version.is_some() {
-                        workspace_version = parsed.workspace_version;
-                        break;
-                    }
-                    if !parsed.workspace_members.is_empty() {
+                    if !parsed.workspace_members.is_empty() || parsed.workspace_version.is_some() {
+                        ws_root_dir = d.to_path_buf();
+                        if workspace_version.is_none() {
+                            workspace_version = parsed.workspace_version;
+                        }
+                        if ws_deps.is_empty() {
+                            ws_deps = parsed.workspace_deps;
+                        }
                         break;
                     }
                 }
@@ -423,20 +464,47 @@ pub fn resolve_dep_graph(
     });
 
     let mut root_dirs = Vec::new();
+    let mut cand_members = Vec::new();
     if root_manifest.package_name.is_some() {
-        root_dirs.push(root_dir.clone());
-    } else if !root_manifest.workspace_members.is_empty() {
-        for mem in &root_manifest.workspace_members {
-            let md = root_dir.join(mem);
-            if md.join("Cargo.toml").is_file() {
-                root_dirs.push(md);
-            }
+        cand_members.push(root_dir.clone());
+    }
+    for mem in &root_manifest.workspace_members {
+        let md = root_dir.join(mem);
+        if md.join("Cargo.toml").is_file() {
+            cand_members.push(md);
         }
-    } else {
+    }
+    if cand_members.is_empty() {
         return Err(format!(
             "'{}' has neither [package] nor [workspace] members",
             manifest_path.display()
         ));
+    }
+    if selected_packages.is_empty() {
+        root_dirs = cand_members;
+    } else {
+        let want: BTreeSet<&str> = selected_packages.iter().map(String::as_str).collect();
+        let mut found = BTreeSet::new();
+        for md in cand_members {
+            let mp = md.join("Cargo.toml");
+            if let Ok(raw) = fs::read_to_string(&mp) {
+                let pm = parse_cargo_toml(&raw);
+                if let Some(pn) = pm.package_name.as_deref()
+                    && want.contains(pn)
+                {
+                    found.insert(pn.to_owned());
+                    root_dirs.push(md);
+                }
+            }
+        }
+        for req in &want {
+            if !found.contains(*req) {
+                return Err(format!(
+                    "package '{req}' not found in workspace '{}'",
+                    manifest_path.display()
+                ));
+            }
+        }
     }
 
     let mut nodes: BTreeMap<String, DepCrateNode> = BTreeMap::new();
@@ -541,8 +609,22 @@ pub fn resolve_dep_graph(
         }
 
         let mut dep_ids = Vec::new();
-        for dep in &m.deps {
-            let pkg_nm = dep.package.as_deref().unwrap_or(dep.name.as_str());
+        let mut all_local_deps: Vec<(&CargoDepSpec, bool)> = m
+            .deps
+            .iter()
+            .chain(m.build_deps.iter())
+            .map(|d| (d, false))
+            .collect();
+        if opts.include_dev_deps && origin == DepOrigin::Root {
+            all_local_deps.extend(m.dev_deps.iter().map(|d| (d, true)));
+        }
+        for (dep, is_dev) in all_local_deps {
+            let ws_base = dep.workspace.then(|| ws_deps.get(&dep.name)).flatten();
+            let pkg_nm = dep
+                .package
+                .as_deref()
+                .or_else(|| ws_base.and_then(|w| w.package.as_deref()))
+                .unwrap_or(dep.name.as_str());
             if pkg_nm == name {
                 continue;
             }
@@ -551,8 +633,17 @@ pub fn resolve_dep_graph(
                     continue;
                 }
             }
-            if let Some(rel) = &dep.path {
-                let dep_dir = crate_dir.join(rel);
+            let path_info = dep
+                .path
+                .as_deref()
+                .map(|r| (crate_dir.as_path(), r))
+                .or_else(|| {
+                    ws_base
+                        .and_then(|w| w.path.as_deref())
+                        .map(|r| (ws_root_dir.as_path(), r))
+                });
+            if let Some((base_dir, rel)) = path_info {
+                let dep_dir = base_dir.join(rel);
                 let dm_path = dep_dir.join("Cargo.toml");
                 if !dm_path.is_file() {
                     return Err(format!(
@@ -566,7 +657,7 @@ pub fn resolve_dep_graph(
                 let dn = dm.package_name.clone().unwrap_or_else(|| pkg_nm.to_owned());
                 let dv = resolve_package_version(&dm, workspace_version.as_deref());
                 let did = format!("{dn}@{dv}");
-                if did != id {
+                if !is_dev && did != id {
                     dep_ids.push(did);
                 }
                 path_queue.push((dep_dir, DepOrigin::WorkspacePath));
@@ -579,6 +670,10 @@ pub fn resolve_dep_graph(
                 .map_or(&default_spec, Vec::as_slice);
             for (vh, sh) in specs {
                 let Some(lp) = resolve_lock_pkg(pkg_nm, vh.as_deref(), sh.as_deref())? else {
+                    // Target-specific deps for another OS/arch may be absent from Cargo.lock.
+                    if dep.target_cfg.is_some() {
+                        continue;
+                    }
                     return Err(format!(
                         "stale Cargo.lock '{}': active dependency '{pkg_nm}' of '{name}' missing",
                         lock_path.display()
@@ -586,7 +681,9 @@ pub fn resolve_dep_graph(
                 };
                 let did = format!("{}@{}", lp.name, lp.version);
                 if did != id {
-                    dep_ids.push(did);
+                    if !is_dev {
+                        dep_ids.push(did);
+                    }
                     lock_queue.push((lp.name.clone(), lp.version.clone(), lp.source.clone()));
                 }
             }

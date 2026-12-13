@@ -5,14 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audit::dep_graph::{
-    DepAuditOptions, DepCrateNode, DepOrigin, parse_cargo_lock, parse_cargo_toml, resolve_dep_graph,
+    DepAuditOptions, DepCrateNode, DepOrigin, parse_cargo_lock, parse_cargo_toml,
+    resolve_dep_graph_for_packages,
 };
 
+use super::cfg_eval::HostCfg;
 use super::plan_local::{
-    collect_features, crate_dir_from_node, find_upward, find_workspace_info,
-    resolve_local_graph_without_lock,
+    crate_dir_from_node, find_upward, find_workspace_info, resolve_local_graph_without_lock,
 };
 use super::plan_targets::{discover_targets, scan_manifest_extras};
+use super::unify::{UnifyCrateInput, unify_workspace_graph};
 
 /// Library target metadata for a crate node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub struct ProfileSettings {
     pub codegen_units: Option<u32>,
     pub overflow_checks: Option<bool>,
     pub debug_assertions: Option<bool>,
+    pub panic: Option<String>,
+    pub strip: Option<String>,
 }
 
 /// Fully planned crate node ready for wave-parallel compilation.
@@ -67,6 +71,9 @@ pub struct BuildPlanNode {
     pub integration_tests: Vec<IntTestTarget>,
     pub build_script: Option<PathBuf>,
     pub deps: Vec<DepEdge>,
+    pub dev_deps: Vec<DepEdge>,
+    pub build_deps: Vec<DepEdge>,
+    pub rust_lints: BTreeMap<String, String>,
     pub active_features: Vec<String>,
     pub is_root: bool,
     pub level: usize,
@@ -92,6 +99,29 @@ pub fn plan_workspace(
     features: &[String],
     no_default_features: bool,
     include_dev_deps: bool,
+) -> Result<BuildPlan, String> {
+    let default_host = HostCfg::from_triple_fallback("x86_64-unknown-linux-gnu");
+    plan_workspace_for_host(
+        manifest_opt,
+        target_dir_opt,
+        &[],
+        features,
+        no_default_features,
+        include_dev_deps,
+        &default_host,
+    )
+}
+
+/// Builds a deterministic wave-partitioned DAG plan with host `cfg(...)`
+/// evaluation, Knaster-Tarski feature/edge unification, and `-p` package filtering.
+pub fn plan_workspace_for_host(
+    manifest_opt: Option<&Path>,
+    target_dir_opt: Option<&Path>,
+    selected_packages: &[String],
+    features: &[String],
+    no_default_features: bool,
+    include_dev_deps: bool,
+    host_cfg: &HostCfg,
 ) -> Result<BuildPlan, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("resolve cwd: {e}"))?;
     let raw_manifest = match manifest_opt {
@@ -121,6 +151,23 @@ pub fn plan_workspace(
         },
     );
 
+    let mut release_profile = ProfileSettings::default();
+    let mut dev_profile = ProfileSettings::default();
+    let mut ws_deps = BTreeMap::new();
+    let mut ws_rust_lints = BTreeMap::new();
+    if let Ok(ws_raw) = fs::read_to_string(workspace_root.join("Cargo.toml")) {
+        let ws_m = parse_cargo_toml(&ws_raw);
+        let ws_ex = scan_manifest_extras(&ws_raw);
+        ws_deps = ws_m.workspace_deps;
+        ws_rust_lints = ws_m.workspace_rust_lints;
+        if ws_ex.release_prof != ProfileSettings::default() {
+            release_profile = ws_ex.release_prof;
+        }
+        if ws_ex.dev_prof != ProfileSettings::default() {
+            dev_profile = ws_ex.dev_prof;
+        }
+    }
+
     let lock_opt = find_upward(root_dir, "Cargo.lock");
     let (dep_nodes, topo_order) = if lock_opt.is_some() {
         let opts = DepAuditOptions {
@@ -129,7 +176,7 @@ pub fn plan_workspace(
             include_dev_deps,
             audit_external: false,
         };
-        resolve_dep_graph(&manifest_path, &opts)?
+        resolve_dep_graph_for_packages(&manifest_path, &opts, selected_packages)?
     } else {
         resolve_local_graph_without_lock(&manifest_path, ws_ver.as_deref(), include_dev_deps)?
     };
@@ -146,18 +193,19 @@ pub fn plan_workspace(
                 .collect()
         })
         .unwrap_or_default();
+    let want_pkgs: BTreeSet<&str> = selected_packages.iter().map(String::as_str).collect();
     let by_id: BTreeMap<String, DepCrateNode> = dep_nodes
         .iter()
         .map(|n| (n.id.clone(), n.clone()))
         .collect();
     let _ = parse_cargo_lock;
-    let mut nodes: BTreeMap<String, BuildPlanNode> = BTreeMap::new();
-    let mut propagated_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut root_ids = Vec::new();
-    let mut release_profile = ProfileSettings::default();
-    let mut dev_profile = ProfileSettings::default();
 
-    for id in topo_order.iter().rev() {
+    let mut unify_inputs: BTreeMap<String, UnifyCrateInput> = BTreeMap::new();
+    let mut extras_map = BTreeMap::new();
+    let mut dir_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut root_ids = Vec::new();
+
+    for id in &topo_order {
         let Some(dn) = by_id.get(id) else {
             continue;
         };
@@ -168,75 +216,74 @@ pub fn plan_workspace(
         let ex = scan_manifest_extras(&m_raw);
         let is_ws_member = root_ws_members
             .contains(&fs::canonicalize(&crate_dir).unwrap_or_else(|_| crate_dir.clone()));
-        let is_root = dn.origin == DepOrigin::Root || is_ws_member;
+        let is_root_base = dn.origin == DepOrigin::Root || is_ws_member;
+        let is_root = if want_pkgs.is_empty() {
+            is_root_base
+        } else {
+            is_root_base && want_pkgs.contains(dn.name.as_str())
+        };
         if is_root {
             root_ids.push(id.clone());
-            if ex.release_prof.opt_level.is_some()
-                || ex.release_prof.overflow_checks.is_some()
-                || ex.release_prof.lto.is_some()
-            {
+            if ex.release_prof != ProfileSettings::default() {
                 release_profile = ex.release_prof.clone();
             }
-            if ex.dev_prof.opt_level.is_some() {
+            if ex.dev_prof != ProfileSettings::default() {
                 dev_profile = ex.dev_prof.clone();
             }
         }
-        let seeds = if is_root {
-            features.to_vec()
-        } else {
-            propagated_feats.get(id).cloned().unwrap_or_default()
+        unify_inputs.insert(
+            id.clone(),
+            UnifyCrateInput {
+                id: id.clone(),
+                name: dn.name.clone(),
+                manifest: m,
+                lock_dep_ids: dn.deps.clone(),
+                is_root,
+            },
+        );
+        extras_map.insert(id.clone(), ex);
+        dir_map.insert(id.clone(), crate_dir);
+    }
+
+    let unified = unify_workspace_graph(
+        &unify_inputs,
+        &ws_deps,
+        &root_ids,
+        features,
+        no_default_features,
+        include_dev_deps,
+        host_cfg,
+    );
+
+    let mut nodes: BTreeMap<String, BuildPlanNode> = BTreeMap::new();
+    for id in &topo_order {
+        if !unified.reachable.contains(id) {
+            continue;
+        }
+        let Some(dn) = by_id.get(id) else {
+            continue;
         };
-        let inc_def = if is_root { !no_default_features } else { true };
-        let (active_features, dep_f) = collect_features(&m, &seeds, inc_def);
-
-        let mut deps = Vec::new();
-        for dep_spec in &m.deps {
-            let pkg_nm = dep_spec
-                .package
-                .as_deref()
-                .unwrap_or(dep_spec.name.as_str());
-            let alias = dep_spec.name.replace('-', "_");
-            if let Some(target_id) = dn
-                .deps
-                .iter()
-                .find(|did| by_id.get(*did).is_some_and(|child| child.name == pkg_nm))
-            {
-                if let Some(extra) = dep_f.get(&alias) {
-                    propagated_feats
-                        .entry(target_id.clone())
-                        .or_default()
-                        .extend(extra.iter().cloned());
-                }
-                deps.push(DepEdge {
-                    alias,
-                    node_id: target_id.clone(),
-                });
-            }
-        }
-        if is_root && include_dev_deps {
-            for ds in &ex.dev_deps {
-                let pkg_nm = ds.package.as_deref().unwrap_or(ds.name.as_str());
-                let alias = ds.name.replace('-', "_");
-                if let Some(target_id) = dn
-                    .deps
-                    .iter()
-                    .find(|did| by_id.get(*did).is_some_and(|child| child.name == pkg_nm))
-                {
-                    deps.push(DepEdge {
-                        alias,
-                        node_id: target_id.clone(),
-                    });
-                }
-            }
-        }
-
+        let Some(ui) = unify_inputs.get(id) else {
+            continue;
+        };
+        let Some(ex) = extras_map.get(id) else {
+            continue;
+        };
+        let Some(crate_dir) = dir_map.get(id).cloned() else {
+            continue;
+        };
         let edition = if ex.edition_ws {
             ws_ed.clone().unwrap_or_else(|| "2021".to_owned())
         } else {
-            ex.edition.clone().unwrap_or_else(|| "2021".to_owned())
+            ex.edition.clone().unwrap_or_else(|| "2015".to_owned())
         };
         let (lib, bins, integration_tests, build_script) =
-            discover_targets(&crate_dir, &dn.name, &ex);
+            discover_targets(&crate_dir, &dn.name, ex);
+        let rust_lints = if ui.manifest.lints_workspace {
+            ws_rust_lints.clone()
+        } else {
+            BTreeMap::new()
+        };
         nodes.insert(
             id.clone(),
             BuildPlanNode {
@@ -250,22 +297,34 @@ pub fn plan_workspace(
                 bins,
                 integration_tests,
                 build_script,
-                deps,
-                active_features,
-                is_root,
+                deps: unified.active_deps.get(id).cloned().unwrap_or_default(),
+                dev_deps: unified.active_dev_deps.get(id).cloned().unwrap_or_default(),
+                build_deps: unified
+                    .active_build_deps
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+                rust_lints,
+                active_features: unified.active_features.get(id).cloned().unwrap_or_default(),
+                is_root: ui.is_root,
                 level: 0,
             },
         );
     }
 
+    let reachable_order: Vec<String> = topo_order
+        .into_iter()
+        .filter(|id| nodes.contains_key(id))
+        .collect();
     let mut level_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut max_lvl = 0usize;
-    for id in &topo_order {
+    for id in &reachable_order {
         let lvl = nodes
             .get(id)
             .map(|n| {
                 n.deps
                     .iter()
+                    .chain(n.build_deps.iter())
                     .filter_map(|e| level_map.get(&e.node_id))
                     .map(|l| l + 1)
                     .max()
@@ -281,7 +340,7 @@ pub fn plan_workspace(
         }
     }
     let mut waves = vec![Vec::new(); max_lvl + 1];
-    for id in &topo_order {
+    for id in &reachable_order {
         if let Some(&lvl) = level_map.get(id) {
             waves[lvl].push(id.clone());
         }

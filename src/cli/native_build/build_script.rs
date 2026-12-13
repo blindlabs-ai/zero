@@ -12,6 +12,8 @@ use crate::ir::util::sha256_hex;
 use super::cache::{
     BuildScriptDirectives, lookup_build_script_cache, sha256_file, store_build_script_cache,
 };
+use super::cfg_eval::HostCfg;
+use super::compile::DepExtern;
 use super::plan::{BuildPlanNode, ProfileSettings};
 
 /// Toolchain binary and metadata resolved without invoking `cargo`.
@@ -21,6 +23,7 @@ pub struct RustcToolchain {
     pub version_text: String,
     pub version_hash: String,
     pub host_triple: String,
+    pub host_cfg: HostCfg,
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -101,27 +104,66 @@ pub fn resolve_rustc_toolchain(cache_dir: Option<&Path>) -> Result<RustcToolchai
         .lines()
         .find_map(|l| l.strip_prefix("host:").map(|r| r.trim().to_owned()))
         .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_owned());
+    let cfg_text = if !bin_sig.is_empty()
+        && let Some(cached_cfg) = cache_dir
+            .and_then(|cd| read_named_cache(cd, ".rustc_cfg.cache", &bin_sig))
+            .or_else(|| {
+                global_vv_dir
+                    .as_deref()
+                    .and_then(|gd| read_named_cache(gd, ".rustc_cfg.cache", &bin_sig))
+            })
+    {
+        cached_cfg
+    } else {
+        let cfg_out = Command::new(&rustc_bin)
+            .args(["--print", "cfg"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if !bin_sig.is_empty() && !cfg_out.is_empty() {
+            if let Some(cd) = cache_dir {
+                let _ = write_named_cache(cd, ".rustc_cfg.cache", &bin_sig, &cfg_out);
+            }
+            if let Some(gd) = global_vv_dir.as_deref() {
+                let _ = write_named_cache(gd, ".rustc_cfg.cache", &bin_sig, &cfg_out);
+            }
+        }
+        cfg_out
+    };
+    let host_cfg = if cfg_text.trim().is_empty() {
+        HostCfg::from_triple_fallback(&host_triple)
+    } else {
+        HostCfg::from_rustc_cfg_text(&cfg_text, &host_triple)
+    };
     Ok(RustcToolchain {
         rustc_bin,
         version_text,
         version_hash,
         host_triple,
+        host_cfg,
     })
 }
 
-fn read_vv_cache(cache_dir: &Path, bin_sig: &str) -> Option<String> {
-    let raw = fs::read_to_string(cache_dir.join(".rustc_vv.cache")).ok()?;
+fn read_named_cache(cache_dir: &Path, file: &str, bin_sig: &str) -> Option<String> {
+    let raw = fs::read_to_string(cache_dir.join(file)).ok()?;
     let (sig, rest) = raw.split_once("\n---\n")?;
     (sig == bin_sig).then(|| rest.to_owned())
 }
 
-fn write_vv_cache(cache_dir: &Path, bin_sig: &str, vv: &str) -> Result<(), String> {
+fn write_named_cache(cache_dir: &Path, file: &str, bin_sig: &str, body: &str) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
-    fs::write(
-        cache_dir.join(".rustc_vv.cache"),
-        format!("{bin_sig}\n---\n{vv}"),
-    )
-    .map_err(|e| format!("write vv cache: {e}"))
+    fs::write(cache_dir.join(file), format!("{bin_sig}\n---\n{body}"))
+        .map_err(|e| format!("write {file}: {e}"))
+}
+
+fn read_vv_cache(cache_dir: &Path, bin_sig: &str) -> Option<String> {
+    read_named_cache(cache_dir, ".rustc_vv.cache", bin_sig)
+}
+
+fn write_vv_cache(cache_dir: &Path, bin_sig: &str, vv: &str) -> Result<(), String> {
+    write_named_cache(cache_dir, ".rustc_vv.cache", bin_sig, vv)
 }
 
 pub(super) fn opt_profile_tag(release: bool, prof: &ProfileSettings) -> String {
@@ -168,6 +210,25 @@ pub(super) fn crate_pkg_envs(
             tc.rustc_bin.to_string_lossy().into_owned(),
         ),
     ];
+    let (ver_main, ver_pre) = node
+        .version
+        .split_once('-')
+        .map_or((node.version.as_str(), ""), |(a, b)| (a, b));
+    let mut vp = ver_main.split('.');
+    envs.push((
+        "CARGO_PKG_VERSION_MAJOR".to_owned(),
+        vp.next().unwrap_or("0").to_owned(),
+    ));
+    envs.push((
+        "CARGO_PKG_VERSION_MINOR".to_owned(),
+        vp.next().unwrap_or("0").to_owned(),
+    ));
+    envs.push((
+        "CARGO_PKG_VERSION_PATCH".to_owned(),
+        vp.next().unwrap_or("0").to_owned(),
+    ));
+    envs.push(("CARGO_PKG_VERSION_PRE".to_owned(), ver_pre.to_owned()));
+    envs.extend(tc.host_cfg.to_cargo_cfg_envs());
     for f in &node.active_features {
         let key = format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_"));
         envs.push((key, "1".to_owned()));
@@ -189,6 +250,8 @@ pub(super) fn crate_pkg_envs(
 /// Compiles and executes `build.rs` when present (with cache reuse), capturing directives.
 pub(super) fn ensure_build_script(
     node: &BuildPlanNode,
+    build_deps: &[DepExtern],
+    deps_dir: &Path,
     tc: &RustcToolchain,
     profile_dir: &Path,
     cache_dir: &Path,
@@ -199,9 +262,14 @@ pub(super) fn ensure_build_script(
         return Ok(BuildScriptDirectives::default());
     };
     let bs_sha = sha256_file(bs_path)?;
+    let bdep_sig: String = build_deps
+        .iter()
+        .map(|d| format!("{}={}", d.alias, d.cache_key))
+        .collect::<Vec<_>>()
+        .join(",");
     let bs_key = sha256_hex(
         format!(
-            "{bs_sha}:{}:{prof_tag}:{}",
+            "{bs_sha}:{}:{prof_tag}:{}:{bdep_sig}",
             tc.version_hash,
             node.active_features.join(",")
         )
@@ -217,18 +285,27 @@ pub(super) fn ensure_build_script(
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir OUT_DIR: {e}"))?;
     let bs_bin = build_root.join("build_script_build");
 
-    let comp = Command::new(&tc.rustc_bin)
-        .args([
-            "--crate-name",
-            "build_script_build",
-            "--crate-type",
-            "bin",
-            "--edition",
-            &node.edition,
-            "-o",
-        ])
-        .arg(&bs_bin)
-        .arg(bs_path)
+    let mut comp_cmd = Command::new(&tc.rustc_bin);
+    comp_cmd.args([
+        "--crate-name",
+        "build_script_build",
+        "--crate-type",
+        "bin",
+        "--edition",
+        &node.edition,
+        "--cap-lints",
+        "allow",
+        "-L",
+    ]);
+    comp_cmd.arg(format!("dependency={}", deps_dir.display()));
+    for bd in build_deps {
+        comp_cmd.args(["--extern", &format!("{}={}", bd.alias, bd.link_path.display())]);
+    }
+    for f in &node.active_features {
+        comp_cmd.args(["--cfg", &format!("feature=\"{f}\"")]);
+    }
+    comp_cmd.arg("-o").arg(&bs_bin).arg(bs_path);
+    let comp = comp_cmd
         .output()
         .map_err(|e| format!("compile build.rs for {}: {e}", node.id))?;
     if !comp.status.success() {

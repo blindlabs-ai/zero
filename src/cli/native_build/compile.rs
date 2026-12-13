@@ -169,6 +169,27 @@ pub(super) fn compile_one_target(
     }
     if node.origin == DepOrigin::RegistryCached {
         args.extend(["--cap-lints".to_owned(), "allow".to_owned()]);
+    } else if !node.rust_lints.is_empty() {
+        for (lint, level) in &node.rust_lints {
+            let flag = match level.as_str() {
+                "forbid" => "-F",
+                "deny" => "-D",
+                "warn" => "-W",
+                "allow" => "-A",
+                _ => continue,
+            };
+            args.extend([flag.to_owned(), lint.clone()]);
+        }
+    }
+    if ctx.release
+        && !spec.is_test
+        && spec.crate_type == "bin"
+        && let Some(st) = ctx.prof.strip.as_deref()
+        && st != "none"
+        && st != "false"
+    {
+        let sv = if st == "true" { "symbols" } else { st };
+        args.extend(["-C".to_owned(), format!("strip={sv}")]);
     }
 
     let out_path = if let Some(bp) = spec.out_bin_path {
@@ -180,6 +201,8 @@ pub(super) fn compile_one_target(
     } else {
         fs::create_dir_all(ctx.deps_dir).map_err(|e| format!("mkdir deps_dir: {e}"))?;
         args.extend([
+            "-C".to_owned(),
+            format!("metadata={h8}"),
             "-C".to_owned(),
             format!("extra-filename=-{h8}"),
             "--out-dir".to_owned(),

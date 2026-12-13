@@ -4,6 +4,7 @@
 
 pub mod build_script;
 pub mod cache;
+pub mod cfg_eval;
 pub mod compile;
 mod compile_tests;
 pub mod compile_waves;
@@ -11,6 +12,7 @@ pub mod plan;
 mod plan_local;
 mod plan_targets;
 pub mod runner;
+pub mod unify;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +43,10 @@ pub struct NativeBuildCmd {
     pub portable: bool,
     pub fp_contract: Option<FpContractMode>,
     pub bin_name: Option<String>,
+    pub packages: Vec<String>,
+    pub lib_only: bool,
+    pub locked: bool,
+    pub test_filter: Option<String>,
     pub features: Vec<String>,
     pub no_default_features: bool,
     pub passthrough_args: Vec<String>,
@@ -56,6 +62,10 @@ impl Default for NativeBuildCmd {
             portable: false,
             fp_contract: None,
             bin_name: None,
+            packages: Vec::new(),
+            lib_only: false,
+            locked: false,
+            test_filter: None,
             features: Vec::new(),
             no_default_features: false,
             passthrough_args: Vec::new(),

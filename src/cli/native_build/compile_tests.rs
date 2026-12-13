@@ -9,6 +9,99 @@ use super::compile::{
 };
 use super::plan::BuildPlan;
 
+#[derive(Clone)]
+pub(super) enum LibState {
+    Pending,
+    Running,
+    MetaReady {
+        rmeta_path: PathBuf,
+        rlib_path: PathBuf,
+        cache_key: String,
+    },
+    Done(Option<BuiltTarget>),
+}
+
+impl LibState {
+    pub(super) fn is_meta_or_done(&self) -> bool {
+        matches!(self, Self::MetaReady { .. } | Self::Done(_))
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
+
+    pub(super) fn to_dep_extern(&self, alias: &str) -> Option<DepExtern> {
+        match self {
+            Self::MetaReady {
+                rmeta_path,
+                rlib_path,
+                cache_key,
+            } => Some(DepExtern {
+                alias: alias.to_owned(),
+                link_path: rlib_path.clone(),
+                meta_path: rmeta_path.clone(),
+                cache_key: cache_key.clone(),
+            }),
+            Self::Done(Some(bt)) => Some(DepExtern {
+                alias: alias.to_owned(),
+                link_path: bt.artifact_path.clone(),
+                meta_path: bt.artifact_path.clone(),
+                cache_key: bt.cache_key.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct RootBinTask {
+    pub(super) root_id: String,
+    pub(super) bin_name: String,
+    pub(super) bin_path: PathBuf,
+    pub(super) dep_specs: Vec<(String, String)>,
+}
+
+pub(super) fn collect_root_bin_tasks(
+    plan: &BuildPlan,
+    bin_filter: Option<&str>,
+    build_tests: bool,
+) -> Vec<RootBinTask> {
+    let mut bin_tasks = Vec::new();
+    if build_tests {
+        return bin_tasks;
+    }
+    for root_id in &plan.root_ids {
+        let Some(node) = plan.nodes.get(root_id) else {
+            continue;
+        };
+        let mut dep_specs: Vec<(String, String)> = node
+            .deps
+            .iter()
+            .map(|e| (e.alias.clone(), e.node_id.clone()))
+            .collect();
+        if let Some(lib) = &node.lib {
+            dep_specs.push((lib.name.clone(), root_id.clone()));
+        }
+        for b in &node.bins {
+            if bin_filter.is_some_and(|w| b.name != w) {
+                continue;
+            }
+            bin_tasks.push(RootBinTask {
+                root_id: root_id.clone(),
+                bin_name: b.name.clone(),
+                bin_path: b.path.clone(),
+                dep_specs: dep_specs.clone(),
+            });
+        }
+    }
+    bin_tasks
+}
+
+pub(super) fn dep_is_proc_macro(plan: &BuildPlan, id: &str) -> bool {
+    plan.nodes
+        .get(id)
+        .is_some_and(|n| n.lib.as_ref().is_some_and(|l| l.proc_macro))
+}
+
 pub(super) fn sorted_deps(mut deps: Vec<DepExtern>) -> Vec<DepExtern> {
     deps.sort_by(|a, b| {
         a.alias
@@ -39,6 +132,7 @@ pub(super) fn build_root_tests(
     built_libs: &BTreeMap<String, BuiltTarget>,
     deps_dir: &Path,
     ctx: &BuildCtx<'_>,
+    lib_only: bool,
     counts: (&mut usize, &mut usize, &mut usize),
     test_binaries: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
@@ -48,18 +142,38 @@ pub(super) fn build_root_tests(
         let Some(node) = plan.nodes.get(root_id) else {
             continue;
         };
+        let bdeps = sorted_deps(
+            node.build_deps
+                .iter()
+                .filter_map(|e| {
+                    built_libs.get(&e.node_id).map(|bt| DepExtern {
+                        alias: e.alias.clone(),
+                        link_path: bt.artifact_path.clone(),
+                        meta_path: bt.artifact_path.clone(),
+                        cache_key: bt.cache_key.clone(),
+                    })
+                })
+                .collect(),
+        );
         let bs_dirs = ensure_build_script(
             node,
+            &bdeps,
+            deps_dir,
             ctx.tc,
             ctx.profile_dir,
             ctx.cache_dir,
             ctx.release,
             ctx.prof_tag,
         )?;
+        let mut seen_aliases = std::collections::BTreeSet::new();
         let ext_deps = sorted_deps(
             node.deps
                 .iter()
+                .chain(node.dev_deps.iter())
                 .filter_map(|e| {
+                    if !seen_aliases.insert((e.alias.clone(), e.node_id.clone())) {
+                        return None;
+                    }
                     built_libs.get(&e.node_id).map(|bt| DepExtern {
                         alias: e.alias.clone(),
                         link_path: bt.artifact_path.clone(),
@@ -105,25 +219,27 @@ pub(super) fn build_root_tests(
                 &ext_deps,
             )?;
         }
-        for b in &node.bins {
-            let cn = b.name.replace('-', "_");
-            run_one(
-                &cn,
-                &b.path,
-                format!("test_bin:{}", b.name),
-                deps_dir.join(format!("test_bin_{cn}")),
-                &all_deps,
-            )?;
-        }
-        for it in &node.integration_tests {
-            let cn = it.name.replace('-', "_");
-            run_one(
-                &cn,
-                &it.path,
-                format!("test_int:{cn}"),
-                deps_dir.join(format!("test_int_{cn}")),
-                &all_deps,
-            )?;
+        if !lib_only {
+            for b in &node.bins {
+                let cn = b.name.replace('-', "_");
+                run_one(
+                    &cn,
+                    &b.path,
+                    format!("test_bin:{}", b.name),
+                    deps_dir.join(format!("test_bin_{cn}")),
+                    &all_deps,
+                )?;
+            }
+            for it in &node.integration_tests {
+                let cn = it.name.replace('-', "_");
+                run_one(
+                    &cn,
+                    &it.path,
+                    format!("test_int:{cn}"),
+                    deps_dir.join(format!("test_int_{cn}")),
+                    &all_deps,
+                )?;
+            }
         }
     }
     Ok(())

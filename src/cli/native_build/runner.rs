@@ -9,9 +9,10 @@ use crate::cli::fp_contract::{
     ENV_ALLOW_FP_ASSOC, ENV_FP_CONTRACT, FpContractMode, resolve_env_mode, set_scoped_fp_contract,
 };
 
+use super::build_script::resolve_rustc_toolchain;
 use super::cache::cache_root_dir;
 use super::compile_waves::execute_build_plan;
-use super::plan::plan_workspace;
+use super::plan::plan_workspace_for_host;
 use super::{NativeBuildCmd, NativeBuildKind, NativeBuildReport};
 
 /// Dispatches `zero build ...`, `zero run ...`, `zero test ...`, or bare `zero` in a Cargo project.
@@ -101,6 +102,16 @@ pub fn parse_native_build_args(
                 .ok_or("--fp-contract requires strict|tree-fma-bound")?;
             cmd.fp_contract = Some(FpContractMode::parse(v)?);
             i += 1;
+        } else if let Some(v) = a.strip_prefix("--package=") {
+            cmd.packages.push(v.to_owned());
+        } else if a == "-p" || a == "--package" {
+            let v = tail.get(i + 1).ok_or("-p/--package requires <name>")?;
+            cmd.packages.push(v.to_owned());
+            i += 1;
+        } else if a == "--lib" {
+            cmd.lib_only = true;
+        } else if a == "--locked" {
+            cmd.locked = true;
         } else if a == "--release" || a == "-r" {
             cmd.release = true;
         } else if a == "--dev" || a == "--debug" {
@@ -109,6 +120,11 @@ pub fn parse_native_build_args(
             cmd.portable = true;
         } else if a == "--no-default-features" {
             cmd.no_default_features = true;
+        } else if !a.starts_with('-')
+            && kind == NativeBuildKind::Test
+            && cmd.test_filter.is_none()
+        {
+            cmd.test_filter = Some(a.to_owned());
         } else {
             return Err(format!("unknown flag `{a}` for native build"));
         }
@@ -162,22 +178,27 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
     let fp_contract = resolve_native_fp_contract(cmd)?;
     let target_cpu = resolve_target_cpu(cmd);
     let include_dev = cmd.kind == NativeBuildKind::Test;
-    let plan = plan_workspace(
+    let tc = resolve_rustc_toolchain(None)?;
+    let plan = plan_workspace_for_host(
         cmd.manifest_path.as_deref(),
         cmd.target_dir.as_deref(),
+        &cmd.packages,
         &cmd.features,
         cmd.no_default_features,
         include_dev,
+        &tc.host_cfg,
     )?;
     let cache_dir = cache_root_dir(&plan.target_dir, cmd.release);
     let _fp_guard = set_scoped_fp_contract(fp_contract);
     let summary = execute_build_plan(
         &plan,
+        &tc,
         cmd.release,
         target_cpu.as_deref(),
         fp_contract,
         cmd.bin_name.as_deref(),
         cmd.kind == NativeBuildKind::Test,
+        cmd.lib_only,
         &cache_dir,
     )?;
 
@@ -213,8 +234,12 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         }
         NativeBuildKind::Test => {
             for tbin in &summary.test_binaries {
-                let out = Command::new(tbin)
-                    .args(&cmd.passthrough_args)
+                let mut tcmd = Command::new(tbin);
+                if let Some(flt) = &cmd.test_filter {
+                    tcmd.arg(flt);
+                }
+                tcmd.args(&cmd.passthrough_args);
+                let out = tcmd
                     .output()
                     .map_err(|e| format!("run test '{}': {e}", tbin.display()))?;
                 let txt = String::from_utf8_lossy(&out.stdout);

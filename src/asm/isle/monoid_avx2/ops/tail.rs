@@ -652,6 +652,15 @@ impl EarlyScanScaffold {
     }
 
     pub(super) fn emit_scan_cfg_edges(&mut self, init_iv: i64, extra_step_regs: &[PhysReg]) {
+        self.emit_scan_cfg_edges_with_step(init_iv, extra_step_regs, 32);
+    }
+
+    pub(super) fn emit_scan_cfg_edges_with_step(
+        &mut self,
+        init_iv: i64,
+        extra_step_regs: &[PhysReg],
+        vec_step: i64,
+    ) {
         emit_vec_precheck(
             &mut self.ctx,
             self.pre_blk,
@@ -664,7 +673,7 @@ impl EarlyScanScaffold {
         );
         self.ctx
             .cbr_i(self.vec_blk, CmpKind::Ne, self.r_mask, 0, self.found_vec);
-        for (blk, step) in [(self.vec_blk, 32i64), (self.tail_step, 1i64)] {
+        for (blk, step) in [(self.vec_blk, vec_step), (self.tail_step, 1i64)] {
             self.ctx
                 .alu_i(blk, S::Scalar64, A::Add, [self.r_i, self.r_i], step, E::U64);
             for &r_extra in extra_step_regs {
