@@ -16,6 +16,7 @@ pub mod fp_contract;
 pub mod h2h_soma;
 pub mod h2h_zipf;
 pub mod harvest_bench;
+pub mod native_build;
 pub mod offload_tier;
 pub mod replay_bench;
 pub mod scorecard;
