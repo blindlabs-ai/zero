@@ -334,19 +334,35 @@ pub enum TwoBufReduceOp {
     XorPopcntU8,
     F32FmaDot,
     F32L2Sq,
+    F64FmaDot,
+    F64L2Sq,
+    Bf16FmaDot,
+    Bf16L2Sq,
+    F16FmaDot,
+    F16L2Sq,
 }
 
 impl TwoBufReduceOp {
     /// Returns `true` iff this variant requires `ZERO_ALLOW_FP_ASSOC=1`.
     #[must_use]
     pub const fn is_fp_assoc(self) -> bool {
-        matches!(self, Self::F32FmaDot | Self::F32L2Sq)
+        matches!(
+            self,
+            Self::F32FmaDot
+                | Self::F32L2Sq
+                | Self::F64FmaDot
+                | Self::F64L2Sq
+                | Self::Bf16FmaDot
+                | Self::Bf16L2Sq
+                | Self::F16FmaDot
+                | Self::F16L2Sq
+        )
     }
 
     /// Stable tag string for diagnostics and plan signatures.
     #[must_use]
     pub const fn tag(self) -> &'static str {
-        const TAGS: [&str; 7] = [
+        const TAGS: [&str; 13] = [
             "widen_mul_u8_i32",
             "sub_sq_u8_i32",
             "cosine3_u8_i32",
@@ -354,6 +370,12 @@ impl TwoBufReduceOp {
             "xor_popcnt_u8",
             "f32_fma_dot",
             "f32_l2_sq",
+            "f64_fma_dot",
+            "f64_l2_sq",
+            "bf16_fma_dot",
+            "bf16_l2_sq",
+            "f16_fma_dot",
+            "f16_l2_sq",
         ];
         TAGS[self as usize]
     }
@@ -371,6 +393,8 @@ pub enum TwoBufPostEpilogue {
     IdentityU64,
     IdentityF32,
     NegF32,
+    IdentityF64,
+    NegF64,
 }
 
 impl TwoBufPostEpilogue {
@@ -419,11 +443,23 @@ impl TwoBufReduceSpec {
             TwoBufReduceOp::XorPopcntU64 | TwoBufReduceOp::XorPopcntU8 => {
                 matches!(self.epilogue, TwoBufPostEpilogue::IdentityU64)
             }
-            TwoBufReduceOp::F32FmaDot | TwoBufReduceOp::F32L2Sq => {
+            TwoBufReduceOp::F32FmaDot
+            | TwoBufReduceOp::F32L2Sq
+            | TwoBufReduceOp::Bf16FmaDot
+            | TwoBufReduceOp::Bf16L2Sq
+            | TwoBufReduceOp::F16FmaDot
+            | TwoBufReduceOp::F16L2Sq => {
                 self.allow_fp_assoc
                     && matches!(
                         self.epilogue,
                         TwoBufPostEpilogue::IdentityF32 | TwoBufPostEpilogue::NegF32
+                    )
+            }
+            TwoBufReduceOp::F64FmaDot | TwoBufReduceOp::F64L2Sq => {
+                self.allow_fp_assoc
+                    && matches!(
+                        self.epilogue,
+                        TwoBufPostEpilogue::IdentityF64 | TwoBufPostEpilogue::NegF64
                     )
             }
         }

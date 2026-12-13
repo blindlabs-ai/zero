@@ -775,7 +775,7 @@ impl<'a> ZeroDState<'a> {
 
 fn is_unhoisted_const_node(func: &Function, nid: NodeId, const_vals: &[Option<i64>]) -> bool {
     let node = &func.nodes[nid];
-    matches!(node.op, Op::ConstInt(_) | Op::ConstF32(_))
+    matches!(node.op, Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_))
         || (const_vals[nid].is_some()
             && (matches!(
                 node.op,
@@ -831,6 +831,7 @@ fn host_effect_needs_two_scratches(
                     .or_else(|| match node.op {
                         Op::ConstInt(c) => Some(node.ty.cast_i64(c)),
                         Op::ConstF32(b) => Some(i64::from(b)),
+                        Op::ConstF64(b) => Some(b as i64),
                         Op::SliceLen(buf) => func
                             .bufs
                             .get(usize::from(buf))

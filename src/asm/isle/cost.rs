@@ -243,9 +243,9 @@ pub const fn zen2_op_cost(class: SelectedClass, pattern: IslePattern) -> Zen2Cos
         (_, IP::LoadNarrowExtend) => zc(1, 10, 1, 12),
         (_, IP::StoreNarrowPack) => zc(2, 15, 1, 18),
         (_, IP::Shuffle) => zc(2, 10, 1, 0),
-        (SC::VecF32x8, IP::Fma) => zc(4, 5, 1, 0),
+        (SC::VecF32x8 | SC::VecF64x4, IP::Fma) => zc(4, 5, 1, 0),
         (SC::VecF32x16, IP::Fma) => zc(4, 5, 2, 0),
-        (SC::VecF32x8, IP::Alu(AluKind::Div | AluKind::FDiv)) => zc(11, 45, 1, 0),
+        (SC::VecF32x8 | SC::VecF64x4, IP::Alu(AluKind::Div | AluKind::FDiv)) => zc(11, 45, 1, 0),
         (SC::VecF32x16, IP::Alu(AluKind::Div | AluKind::FDiv)) => zc(11, 45, 2, 0),
         (_, IP::Select) => zc(1, 8, 1, 0),
         (_, IP::BarrettDiv) => zc(7, 20, 2, 0),
@@ -496,6 +496,9 @@ fn count_broadcast_consts(func: &Function, body_nodes: &[NodeId]) -> u32 {
                 Op::ConstF32(f) => {
                     f32s.insert(f);
                 }
+                Op::ConstF64(f) => {
+                    ints.insert(f as i64);
+                }
                 _ => {}
             }
         }
@@ -509,6 +512,7 @@ fn count_broadcast_consts(func: &Function, body_nodes: &[NodeId]) -> u32 {
             Op::Load { .. }
             | Op::ConstInt(_)
             | Op::ConstF32(_)
+            | Op::ConstF64(_)
             | Op::MemInit
             | Op::Theta { .. }
             | Op::Gamma { .. } => {}
@@ -613,7 +617,11 @@ fn accum_ports(
             }
             Op::Shuffle { .. } | Op::Broadcast { .. } if is_vec => p.shuf += 1,
             Op::NarrowPack { .. } if is_vec => p.shuf += 2,
-            Op::ConstInt(_) | Op::ConstF32(_) | Op::MemInit | Op::Cast { .. } => {}
+            Op::ConstInt(_)
+            | Op::ConstF32(_)
+            | Op::ConstF64(_)
+            | Op::MemInit
+            | Op::Cast { .. } => {}
             _ => p.alu += 1,
         }
     }

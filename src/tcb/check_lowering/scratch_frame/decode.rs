@@ -252,8 +252,15 @@ pub(super) fn decode_mem_access(slice: &[u8]) -> Result<DecodedMemOp, String> {
             (ab, disp)
         } else {
             let ab = match (v.map, v.pp, v.opc) {
-                (2, 1, 0x18) | (1, 2, 0x10) => 4,
-                (2, 1, 0x19) | (1, 3, 0x10) | (1, 2, 0x7E) => 8,
+                (2, 1, 0x18) | (1, 2, 0x10 | 0x11) => 4,
+                (2, 1, 0x19) | (1, 3, 0x10 | 0x11) | (1, 2, 0x7E) => 8,
+                (2, 1, 0x13) => {
+                    if v.l == 1 {
+                        16
+                    } else {
+                        8
+                    }
+                }
                 _ if v.l == 1 => 32,
                 _ => 16,
             };

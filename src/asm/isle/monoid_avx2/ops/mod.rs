@@ -21,6 +21,7 @@ mod scan_lut;
 mod tail;
 mod twobuf_reduce;
 mod twobuf_reduce_aux;
+mod twobuf_reduce_fp;
 mod twobuf_scan;
 mod u8_lane_sum;
 mod write_once_latch;

@@ -15,6 +15,7 @@ pub enum SelectedClass {
     VecI64x4,
     VecF32x8,
     VecF32x16,
+    VecF64x4,
 }
 
 impl SelectedClass {
@@ -22,7 +23,7 @@ impl SelectedClass {
         match self {
             Self::Scalar32 => (32, 1),
             Self::Scalar64 => (64, 1),
-            Self::VecI64x4 => (64, 4),
+            Self::VecI64x4 | Self::VecF64x4 => (64, 4),
             Self::VecI32x8 | Self::VecF32x8 => (32, 8),
             Self::VecI16x16 | Self::VecF32x16 => (16, 16),
             Self::VecU8x32 => (8, 32),
@@ -662,6 +663,10 @@ impl LoweredInstr {
                     UnaryKind::Neg if elem_ty == ElemTy::F32 => {
                         (AluKind::Xor, MachineOperand::Imm(i64::from(0x8000_0000u32)))
                     }
+                    UnaryKind::Neg if elem_ty == ElemTy::F64 => (
+                        AluKind::Xor,
+                        MachineOperand::Imm(0x8000_0000_0000_0000u64 as i64),
+                    ),
                     _ => (AluKind::Sub, MachineOperand::Imm(0)),
                 };
                 MachineOp::Alu {
@@ -683,7 +688,11 @@ impl LoweredInstr {
                 a,
                 b,
                 c,
-                elem_ty: ElemTy::F32,
+                elem_ty: if matches!(class, SelectedClass::Scalar64 | SelectedClass::VecF64x4) {
+                    ElemTy::F64
+                } else {
+                    ElemTy::F32
+                },
                 lanes: class.lanes(),
             },
             &LoweredOp::SimdMulI64Lo32 { dst, lhs, rhs, .. } => MachineOp::Alu {

@@ -365,6 +365,7 @@ pub(crate) fn try_remap_op_ids(
         Op::RegionArg { .. }
         | Op::ConstInt(_)
         | Op::ConstF32(_)
+        | Op::ConstF64(_)
         | Op::MemInit
         | Op::BufPtr(_)
         | Op::SliceLen(_) => {}

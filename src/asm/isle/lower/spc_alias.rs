@@ -171,6 +171,7 @@ pub(super) fn node_writes_gpr(node: &Node) -> bool {
             Op::RegionArg { .. }
                 | Op::ConstInt(_)
                 | Op::ConstF32(_)
+                | Op::ConstF64(_)
                 | Op::MemInit
                 | Op::BufPtr(_)
                 | Op::Alloc { .. }
@@ -578,7 +579,10 @@ fn collect_theta_back_moves_for_map(
             && !map.assignments.contains_key(&next_node)
             && !map.hoisted_consts.iter().any(|&(h, _, _)| h == next_node);
         if is_const
-            || matches!(func.nodes[next_node].op, Op::ConstInt(_) | Op::ConstF32(_))
+            || matches!(
+                func.nodes[next_node].op,
+                Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_)
+            )
                 && !map.hoisted_consts.iter().any(|&(h, _, _)| h == next_node)
                 && !map.assignments.contains_key(&next_node)
         {

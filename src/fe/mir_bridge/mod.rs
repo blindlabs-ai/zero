@@ -287,6 +287,7 @@ pub(super) enum MirOperand {
     Move(MirPlace),
     ConstInt(i64, ElemTy),
     ConstF32(u32),
+    ConstF64(u64),
     ConstUnit,
     ConstNone,
     ConstRange(i64, i64, ElemTy),

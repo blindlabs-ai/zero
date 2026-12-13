@@ -785,6 +785,7 @@ pub fn remap_op_struct(
         }),
         Op::ConstInt(x) => Some(Op::ConstInt(*x)),
         Op::ConstF32(x) => Some(Op::ConstF32(*x)),
+        Op::ConstF64(x) => Some(Op::ConstF64(*x)),
         Op::MemInit => Some(Op::MemInit),
         Op::BufPtr(buf) => Some(Op::BufPtr(b(*buf)?)),
         Op::SliceLen(buf) => Some(Op::SliceLen(b(*buf)?)),

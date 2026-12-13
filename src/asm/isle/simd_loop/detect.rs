@@ -221,6 +221,7 @@ pub(super) fn empty_branch_const_val(
         let c = match func.nodes[er].op {
             Op::ConstInt(c) => c,
             Op::ConstF32(b) => i64::from(b),
+            Op::ConstF64(b) => b as i64,
             _ => return None,
         };
         if empty_val.is_some() {
@@ -967,6 +968,7 @@ fn analyze_theta(
 
     let (class, ymm_lanes) = match elem_ty {
         ElemTy::I64 | ElemTy::U64 => (SelectedClass::VecI64x4, 4usize),
+        ElemTy::F64 => (SelectedClass::VecF64x4, 4usize),
         ElemTy::I32 | ElemTy::U32 => (SelectedClass::VecI32x8, 8usize),
         ElemTy::F32 => (SelectedClass::VecF32x8, 8usize),
         ElemTy::I16 | ElemTy::U16 => (SelectedClass::VecI16x16, 16usize),

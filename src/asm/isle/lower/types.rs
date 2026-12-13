@@ -109,6 +109,7 @@ impl<'a> GeneralLowerCtx<'a> {
                 Op::RegionArg { .. }
                     | Op::ConstInt(_)
                     | Op::ConstF32(_)
+                    | Op::ConstF64(_)
                     | Op::MemInit
                     | Op::BufPtr(_)
                     | Op::Alloc { .. }

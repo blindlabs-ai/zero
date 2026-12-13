@@ -2,7 +2,7 @@ use crate::ir::{AluKind, MachineOperand, PhysReg};
 
 use super::vex::{
     VexInsn, VexKind, check_vec_reg_op, is_evex_fp, is_imm_broadcast_helper, is_packed_f32x8_vex,
-    is_scalar_f32_vex, is_vmovd_r11,
+    is_packed_f64x4_vex, is_scalar_f32_vex, is_scalar_f64_vex, is_vmovd_r11, is_vmovq_r11,
 };
 
 fn vex_int(v: VexInsn, map: u8) -> bool {
@@ -40,13 +40,16 @@ fn is_fp_alu_match(kind: AluKind, v: VexInsn) -> bool {
         kind,
         AluKind::FAdd | AluKind::FSub | AluKind::FMul | AluKind::FDiv | AluKind::Min | AluKind::Max
     );
-    is_evex_fp(v, opc) || is_packed_f32x8_vex(v, opc) || (allow_scalar && is_scalar_f32_vex(v, opc))
+    is_evex_fp(v, opc)
+        || is_packed_f32x8_vex(v, opc)
+        || is_packed_f64x4_vex(v, opc)
+        || (allow_scalar && (is_scalar_f32_vex(v, opc) || is_scalar_f64_vex(v, opc)))
 }
 
 fn is_fp_bitop(v: VexInsn, opc: u8) -> bool {
     v.kind != VexKind::Evex
         && v.map == 1
-        && v.pp == 0
+        && matches!(v.pp, 0 | 1)
         && matches!(v.l, 0 | 1)
         && v.w == 0
         && v.opc == opc
@@ -60,8 +63,12 @@ fn is_unary_xor_helper(v: VexInsn, vd: Option<u8>, vl: Option<u8>) -> bool {
             || (matches!(v.opc, 0xF8..=0xFB) && reg_ok)
             || (vd.is_none() && (v.opc == 0x70 || (v.opc == 0x72 && v.reg3 == 4)))))
         || (vex_int(v, 2) && matches!(v.opc, 0x1C..=0x1E) && reg_ok && op_ok)
-        || ((is_evex_fp(v, 0x51) || is_packed_f32x8_vex(v, 0x51)) && reg_ok && op_ok)
-        || (is_scalar_f32_vex(v, 0x51) && reg_ok && vl.is_none_or(|l| v.vvvv == l && v.rm == l))
+        || ((is_evex_fp(v, 0x51) || is_packed_f32x8_vex(v, 0x51) || is_packed_f64x4_vex(v, 0x51))
+            && reg_ok
+            && op_ok)
+        || ((is_scalar_f32_vex(v, 0x51) || is_scalar_f64_vex(v, 0x51))
+            && reg_ok
+            && vl.is_none_or(|l| v.vvvv == l && v.rm == l))
 }
 
 pub(super) fn matches_alu_group_primary(
@@ -76,8 +83,13 @@ pub(super) fn matches_alu_group_primary(
         decoded.iter().any(|m| {
             m.reg == rm
                 && (is_vmovd_r11(*m)
-                    || (vex_int(*m, 2) && matches!(m.opc, 0x18 | 0x58) && m.vvvv == 0)
-                    || (vex_int(*m, 1) && m.opc == 0x6E && m.vvvv == 0))
+                    || is_vmovq_r11(*m)
+                    || (vex_int(*m, 2) && matches!(m.opc, 0x18 | 0x19 | 0x58) && m.vvvv == 0)
+                    || (m.kind != VexKind::Evex
+                        && m.map == 1
+                        && m.pp == 1
+                        && m.opc == 0x6E
+                        && m.vvvv == 0))
         })
     };
     if is_fp_alu_match(kind, v) && v.reg == vd {
@@ -91,9 +103,10 @@ pub(super) fn matches_alu_group_primary(
         AluKind::Or => vex_int(v, 1) && v.opc == 0xEB && v.reg == vd,
         AluKind::Xor => {
             let unary_slot = *rhs == MachineOperand::Reg(lhs);
-            let f32_neg = *rhs == MachineOperand::Imm(i64::from(0x8000_0000u32));
+            let fp_neg = *rhs == MachineOperand::Imm(i64::from(0x8000_0000u32))
+                || *rhs == MachineOperand::Imm(0x8000_0000_0000_0000u64 as i64);
             (vex_int(v, 1) && v.opc == 0xEF && v.reg == vd)
-                || (f32_neg && is_fp_bitop(v, 0x57) && v.reg == vd && has_imm_setup(v.rm))
+                || (fp_neg && is_fp_bitop(v, 0x57) && v.reg == vd && has_imm_setup(v.rm))
                 || (unary_slot && is_unary_xor_helper(v, Some(vd), None))
         }
         AluKind::Shl => vex_int(v, 1) && matches!(v.opc, 0x71..=0x73) && v.reg3 == 6,
@@ -234,7 +247,21 @@ pub(super) fn check_alu_vex(
             }
             if *rhs == MachineOperand::Imm(i64::from(0x8000_0000u32))
                 && (is_vmovd_r11(v)
-                    || (is_fp_bitop(v, 0x57) && v.reg == vd && v.vvvv == vl && v.rm != vd))
+                    || (is_fp_bitop(v, 0x57)
+                        && v.pp == 0
+                        && v.reg == vd
+                        && v.vvvv == vl
+                        && v.rm != vd))
+            {
+                return Ok(());
+            }
+            if *rhs == MachineOperand::Imm(0x8000_0000_0000_0000u64 as i64)
+                && (is_vmovq_r11(v)
+                    || (is_fp_bitop(v, 0x57)
+                        && v.pp == 1
+                        && v.reg == vd
+                        && v.vvvv == vl
+                        && v.rm != vd))
             {
                 return Ok(());
             }
@@ -281,7 +308,7 @@ pub(super) fn check_alu_vex(
             let i64_emul = vex_int(v, 1)
                 && (matches!(v.opc, 0x70 | 0xEF | 0xFB) || (v.opc == 0x72 && v.reg3 == 4));
             let vandps = is_fp_bitop(v, 0x54) && v.reg == vd && v.vvvv == vl && v.rm != vd;
-            if direct || i64_emul || is_vmovd_r11(v) || vandps {
+            if direct || i64_emul || is_vmovd_r11(v) || is_vmovq_r11(v) || vandps {
                 Ok(())
             } else {
                 Err(err_vex_alu(kind, v))

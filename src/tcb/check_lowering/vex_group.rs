@@ -2,7 +2,7 @@ use crate::ir::{AluKind, ElemTy, MachineOp, MachineOperand, RegClass};
 
 use super::vex::{
     VexInsn, VexKind, check_vec_reg_op, decode_vex_evex, is_packed_f32x8_fma_insn,
-    is_scalar_f32_fma_insn,
+    is_packed_f64x4_fma_insn, is_scalar_f32_fma_insn, is_scalar_f64_fma_insn,
 };
 use super::vex_alu::matches_alu_group_primary;
 
@@ -50,7 +50,35 @@ pub(super) fn check_vex_group(op: &MachineOp, group: &[&[u8]]) -> Result<(), Str
             ..
         } => {
             let vd = check_vec_reg_op(*dst, "SimdFma dst")?;
-            if *elem_ty == ElemTy::F32 && *lanes == 1 {
+            if *elem_ty == ElemTy::F64 && *lanes == 1 {
+                if decoded
+                    .iter()
+                    .any(|v| v.kind != VexKind::Evex && v.opc == 0xB8)
+                {
+                    return Err(
+                        "scalar f64 VEX SimdFma forbids packed vfmadd231pd (0xB8)".to_owned()
+                    );
+                }
+                let fma = decoded
+                    .iter()
+                    .find(|v| v.reg == vd && is_scalar_f64_fma_insn(**v))
+                    .ok_or_else(|| {
+                        "x86_64 scalar f64 SimdFma group missing vfmadd*sd".to_owned()
+                    })?;
+                check_fma_scratch_movs(&decoded, vd, fma, true)?;
+            } else if *elem_ty == ElemTy::F64 && *lanes == 4 {
+                if decoded.iter().any(|v| is_scalar_f64_fma_insn(*v)) {
+                    return Err("packed f64x4 SimdFma forbids scalar vfmadd*sd".to_owned());
+                }
+                let fma = decoded
+                    .iter()
+                    .find(|v| v.reg == vd && is_packed_f64x4_fma_insn(**v))
+                    .ok_or_else(|| {
+                        "x86_64 packed f64x4 SimdFma group missing VEX3 l=1 w=1 vfmadd*pd"
+                            .to_owned()
+                    })?;
+                check_fma_scratch_movs(&decoded, vd, fma, false)?;
+            } else if *elem_ty == ElemTy::F32 && *lanes == 1 {
                 if decoded
                     .iter()
                     .any(|v| v.kind != VexKind::Evex && v.opc == 0xB8)
@@ -132,14 +160,14 @@ pub(super) fn check_vex_group(op: &MachineOp, group: &[&[u8]]) -> Result<(), Str
             if !decoded.iter().any(|v| {
                 v.kind != VexKind::Evex
                     && v.map == 1
-                    && v.pp == 0
+                    && matches!(v.pp, 0 | 1)
                     && v.l == 0
                     && v.w == 0
                     && v.md == 3
                     && v.vvvv == 0
                     && matches!(v.opc, 0x2E | 0x2F)
             }) {
-                return Err("x86_64 scalar f32 Cmp group missing vucomiss/vcomiss".to_owned());
+                return Err("x86_64 scalar fp Cmp group missing vucomiss/vucomisd".to_owned());
             }
         }
         MachineOp::Select {
@@ -172,7 +200,11 @@ pub(super) fn check_vex_group(op: &MachineOp, group: &[&[u8]]) -> Result<(), Str
         MachineOp::SimdBroadcast { dst, .. } => {
             let vd = check_vec_reg_op(*dst, "SimdBroadcast dst")?;
             if !decoded.iter().any(|v| {
-                v.map == 2 && matches!(v.opc, 0x18 | 0x58 | 0x59 | 0x78 | 0x79) && v.reg == vd
+                v.reg == vd
+                    && ((v.map == 2 && matches!(v.opc, 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79))
+                        || (v.map == 1
+                            && ((v.pp == 1 && v.opc == 0x6E)
+                                || (v.pp == 3 && v.l == 0 && v.w == 0 && v.opc == 0x10))))
             }) {
                 return Err("x86_64 SimdBroadcast group missing broadcast opcode".to_owned());
             }
@@ -180,7 +212,11 @@ pub(super) fn check_vex_group(op: &MachineOp, group: &[&[u8]]) -> Result<(), Str
         MachineOp::SimdBroadcastConst { dst, .. } => {
             let vd = check_vec_reg_op(*dst, "SimdBroadcastConst dst")?;
             if !decoded.iter().any(|v| {
-                v.reg == vd && matches!(v.opc, 0xEF | 0x57 | 0x18 | 0x58 | 0x59 | 0x78 | 0x79)
+                v.reg == vd
+                    && (matches!(v.opc, 0xEF | 0x57 | 0x18 | 0x19 | 0x58 | 0x59 | 0x78 | 0x79)
+                        || (v.map == 1
+                            && ((v.pp == 1 && v.opc == 0x6E)
+                                || (v.pp == 3 && v.l == 0 && v.w == 0 && v.opc == 0x10))))
             }) {
                 return Err(
                     "x86_64 SimdBroadcastConst group missing broadcast/zero opcode".to_owned(),

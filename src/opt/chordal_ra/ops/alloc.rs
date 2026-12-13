@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    ArchProfile, DangerSignal, ElemTy, Function, NodeId, Op, PhysReg, RegClass, RegMap, RvsdgModule,
+    ArchProfile, DangerSignal, Function, NodeId, Op, PhysReg, RegClass, RegMap, RvsdgModule,
 };
 
 use crate::opt::cold_spill::{
@@ -92,7 +92,7 @@ fn allocate_registers_prevalidated_with_plans(
     }
     let remat_costs = precompute_remat_costs(func);
     let has_vec_ops = func.nodes.iter().any(|n| {
-        n.ty == ElemTy::F32
+        n.ty.is_float()
             || matches!(
                 n.op,
                 Op::Broadcast { .. } | Op::Shuffle { .. } | Op::NarrowPack { .. }

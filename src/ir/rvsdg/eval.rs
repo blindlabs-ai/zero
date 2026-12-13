@@ -35,6 +35,19 @@ fn eval_f32_cmp(k: CmpKind, a: i64, b: i64) -> i64 {
     i64::from(res)
 }
 
+fn eval_f64_cmp(k: CmpKind, a: i64, b: i64) -> i64 {
+    let (fa, fb) = (f64::from_bits(a as u64), f64::from_bits(b as u64));
+    let res = match k {
+        CmpKind::Eq => fa == fb,
+        CmpKind::Ne => fa != fb,
+        CmpKind::Lt | CmpKind::Ult => fa < fb,
+        CmpKind::Le | CmpKind::Ule => fa <= fb,
+        CmpKind::Gt | CmpKind::Ugt => fa > fb,
+        CmpKind::Ge | CmpKind::Uge => fa >= fb,
+    };
+    i64::from(res)
+}
+
 fn encode_bufs_to_bytes(buf_decls: &[BufDecl], buf_data: &[Vec<i64>]) -> Vec<Vec<u8>> {
     buf_data
         .iter()
@@ -249,6 +262,7 @@ impl Function {
         let val = match &node.op {
             Op::ConstInt(c) => *c,
             Op::ConstF32(bits) => i64::from(*bits),
+            Op::ConstF64(bits) => *bits as i64,
             Op::BufPtr(buf) => {
                 let idx = usize::from(*buf);
                 return Ok(EvalVal::Ptr {
@@ -365,7 +379,9 @@ impl Function {
             }
             Op::Add(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    (f64::from_bits(x as u64) + f64::from_bits(y as u64)).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     i64::from((f32::from_bits(x as u32) + f32::from_bits(y as u32)).to_bits())
                 } else {
                     x.wrapping_add(y)
@@ -373,7 +389,9 @@ impl Function {
             }
             Op::Sub(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    (f64::from_bits(x as u64) - f64::from_bits(y as u64)).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     i64::from((f32::from_bits(x as u32) - f32::from_bits(y as u32)).to_bits())
                 } else {
                     x.wrapping_sub(y)
@@ -381,7 +399,9 @@ impl Function {
             }
             Op::Mul(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    (f64::from_bits(x as u64) * f64::from_bits(y as u64)).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     i64::from((f32::from_bits(x as u32) * f32::from_bits(y as u32)).to_bits())
                 } else {
                     x.wrapping_mul(y)
@@ -390,7 +410,10 @@ impl Function {
             Op::Div(a, b) | Op::Rem(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
                 let is_rem = matches!(node.op, Op::Rem(..));
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    let (fa, fb) = (f64::from_bits(x as u64), f64::from_bits(y as u64));
+                    (if is_rem { fa % fb } else { fa / fb }).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     let (fa, fb) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
                     i64::from((if is_rem { fa % fb } else { fa / fb }).to_bits())
                 } else if node.ty.is_unsigned() {
@@ -459,7 +482,9 @@ impl Function {
             Op::BitNot(a) => !v(*a)?,
             Op::Neg(a) => {
                 let x = v(*a)?;
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    (-f64::from_bits(x as u64)).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     i64::from((-f32::from_bits(x as u32)).to_bits())
                 } else {
                     x.wrapping_neg()
@@ -470,7 +495,10 @@ impl Function {
             Op::Lzcnt(a) => i64::from((v(*a)? as u64).leading_zeros()),
             Op::Cmp(k, a, b) => {
                 let (va, vb) = (v(*a)?, v(*b)?);
-                if self.nodes[*a].ty.is_float() {
+                let lty = self.nodes[*a].ty;
+                if lty == ElemTy::F64 {
+                    eval_f64_cmp(*k, va, vb)
+                } else if lty == ElemTy::F32 {
                     eval_f32_cmp(*k, va, vb)
                 } else {
                     i64::from(k.eval(va, vb))
@@ -505,13 +533,33 @@ impl Function {
                     }
                     let from = self.nodes[*val].ty;
                     if from.is_int() && *to == ElemTy::F32 {
-                        let iv = from.cast_i128(i128::from(x));
-                        let f = if *signed {
-                            (iv as i64) as f32
+                        if from == ElemTy::U32 && !*signed {
+                            to.cast_i64(x)
                         } else {
-                            (iv as u64) as f32
-                        };
-                        i64::from(f.to_bits())
+                            let iv = from.cast_i128(i128::from(x));
+                            let f = if *signed {
+                                (iv as i64) as f32
+                            } else {
+                                (iv as u64) as f32
+                            };
+                            i64::from(f.to_bits())
+                        }
+                    } else if from.is_int() && *to == ElemTy::F64 {
+                        if from == ElemTy::U64 && !*signed {
+                            to.cast_i64(x)
+                        } else {
+                            let iv = from.cast_i128(i128::from(x));
+                            let f = if *signed {
+                                (iv as i64) as f64
+                            } else {
+                                (iv as u64) as f64
+                            };
+                            f.to_bits() as i64
+                        }
+                    } else if from == ElemTy::F32 && *to == ElemTy::F64 {
+                        (f32::from_bits(x as u32) as f64).to_bits() as i64
+                    } else if from == ElemTy::F64 && *to == ElemTy::F32 {
+                        i64::from((f64::from_bits(x as u64) as f32).to_bits())
                     } else {
                         to.cast_i64(x)
                     }
@@ -519,7 +567,12 @@ impl Function {
             },
             Op::Fma(a, b, c) => {
                 let (x, y, z) = (v(*a)?, v(*b)?, v(*c)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    let fa = f64::from_bits(x as u64);
+                    let fb = f64::from_bits(y as u64);
+                    let fc = f64::from_bits(z as u64);
+                    fa.mul_add(fb, fc).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     let fa = f32::from_bits(x as u32);
                     let fb = f32::from_bits(y as u32);
                     let fc = f32::from_bits(z as u32);
@@ -530,7 +583,9 @@ impl Function {
             }
             Op::Abs(a) => {
                 let x = v(*a)?;
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    f64::from_bits(x as u64).abs().to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     i64::from(f32::from_bits(x as u32).abs().to_bits())
                 } else {
                     x.wrapping_abs()
@@ -538,7 +593,10 @@ impl Function {
             }
             Op::Min(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    let (fa, fb) = (f64::from_bits(x as u64), f64::from_bits(y as u64));
+                    (if fa < fb { fa } else { fb }).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     let (fa, fb) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
                     i64::from((if fa < fb { fa } else { fb }).to_bits())
                 } else {
@@ -549,7 +607,10 @@ impl Function {
             }
             Op::Max(a, b) => {
                 let (x, y) = (v(*a)?, v(*b)?);
-                if node.ty.is_float() {
+                if node.ty == ElemTy::F64 {
+                    let (fa, fb) = (f64::from_bits(x as u64), f64::from_bits(y as u64));
+                    (if fa > fb { fa } else { fb }).to_bits() as i64
+                } else if node.ty == ElemTy::F32 {
                     let (fa, fb) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
                     i64::from((if fa > fb { fa } else { fb }).to_bits())
                 } else {
@@ -558,7 +619,14 @@ impl Function {
                     va.max(vb) as i64
                 }
             }
-            Op::FSqrt(a) => i64::from(f32::from_bits(v(*a)? as u32).sqrt().to_bits()),
+            Op::FSqrt(a) => {
+                let x = v(*a)?;
+                if node.ty == ElemTy::F64 {
+                    f64::from_bits(x as u64).sqrt().to_bits() as i64
+                } else {
+                    i64::from(f32::from_bits(x as u32).sqrt().to_bits())
+                }
+            }
             Op::Broadcast { val, .. } => v(*val)?,
             Op::Shuffle { lhs, rhs, .. } => {
                 let _ = v(*rhs)?;

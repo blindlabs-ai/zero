@@ -33,10 +33,19 @@ impl X86Builder {
     ) -> Result<(), DangerSignal> {
         let br = self.buf_hw_reg(lf, buf)?;
         let idx_sib = idx.map(|ir| (map_gpr(ir), src_ty.scale_shift()));
+        if lanes == 1 && src_ty == ElemTy::U16 && dst_ty == ElemTy::F32 {
+            let vd = map_vec(dst, self.max_vecs);
+            let bytes = Self::encode_mem(&[], &[0x0F, 0xB7], R11, br, idx_sib, disp, false);
+            self.emit_raw_insn(&bytes, wop.clone(), sn);
+            self.emit_vex_rrr(1, 1, 0, 0, 0x6E, vd, 0, R11, wop.clone(), sn);
+            self.emit_vex_rrr(2, 1, 0, 0, 0x13, vd, 0, vd, wop, sn);
+            return Ok(());
+        }
         let (opc, l) = match (src_ty, dst_ty) {
             (ElemTy::I8, ElemTy::I16 | ElemTy::U16) => (0x20, u8::from(lanes > 8)),
             (ElemTy::U8, ElemTy::I16 | ElemTy::U16) => (0x30, u8::from(lanes > 8)),
             (ElemTy::U16, ElemTy::I32 | ElemTy::U32) => (0x33, u8::from(lanes > 4)),
+            (ElemTy::U16, ElemTy::F32) => (0x13, u8::from(lanes > 4)),
             (ElemTy::U32, ElemTy::I64 | ElemTy::U64) => (0x35, u8::from(lanes > 2)),
             _ => {
                 return Err(mal_bin(format!(
@@ -386,7 +395,7 @@ impl X86Builder {
                 }
                 self.op_rr2(true, 0x0F, 0xB6, hw_reg, hw_reg, &wop, sn);
             }
-            ElemTy::I64 | ElemTy::U64 | ElemTy::Ptr | ElemTy::MemToken => {}
+            ElemTy::I64 | ElemTy::U64 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken => {}
         }
     }
 

@@ -15,6 +15,7 @@ pub mod epilogue;
 pub mod helpers;
 pub mod lut;
 pub mod nibble_lut;
+pub mod twobuf_fp_decode;
 pub mod twobuf_reduce;
 pub mod types;
 
@@ -30,7 +31,7 @@ pub use classes::{
 };
 pub use classify::{
     active_non_iv_mut_slots, active_non_iv_mut_slots_with_select, extract_iv_and_bounds,
-    locate_theta_site, scan_theta_body,
+    locate_theta_site, scan_theta_body, scan_theta_body_with_opts,
 };
 pub use const_eval::{
     const_eval_i64, const_i64, is_cold_fail_branch, is_post_exit_cold_gamma, is_pure_passthrough,

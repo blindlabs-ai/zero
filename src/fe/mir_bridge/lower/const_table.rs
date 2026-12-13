@@ -13,7 +13,7 @@ pub(in crate::fe::mir_bridge) fn elem_byte_size(elem: ElemTy) -> Option<usize> {
         ElemTy::Bool | ElemTy::I8 | ElemTy::U8 => Some(1),
         ElemTy::I16 | ElemTy::U16 => Some(2),
         ElemTy::I32 | ElemTy::U32 | ElemTy::F32 => Some(4),
-        ElemTy::I64 | ElemTy::U64 => Some(8),
+        ElemTy::I64 | ElemTy::U64 | ElemTy::F64 => Some(8),
         ElemTy::Ptr | ElemTy::MemToken => None,
     }
 }
@@ -33,7 +33,7 @@ pub(in crate::fe::mir_bridge) fn encode_le_scalar(
         ElemTy::I32 => out.extend_from_slice(&(val as i32).to_le_bytes()),
         ElemTy::U64 => out.extend_from_slice(&(val as u64).to_le_bytes()),
         ElemTy::I64 => out.extend_from_slice(&(val as i64).to_le_bytes()),
-        ElemTy::F32 | ElemTy::Ptr | ElemTy::MemToken => return false,
+        ElemTy::F32 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken => return false,
     }
     true
 }
@@ -79,7 +79,7 @@ pub(in crate::fe::mir_bridge) fn decode_le_scalar(
         ElemTy::I64 => Some(i64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
         ])),
-        ElemTy::F32 | ElemTy::Ptr | ElemTy::MemToken => None,
+        ElemTy::F32 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken => None,
     }
 }
 
@@ -111,6 +111,14 @@ pub(super) fn eval_const_table_alloc(
                     let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                     let nid = func.op(region, ElemTy::F32, Op::ConstF32(bits));
                     return Some(MirVal::BorrowedScalar(nid, ElemTy::F32));
+                }
+                if *e == ElemTy::F64 {
+                    let bits = u64::from_le_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]);
+                    let nid = func.op(region, ElemTy::F64, Op::ConstF64(bits));
+                    return Some(MirVal::BorrowedScalar(nid, ElemTy::F64));
                 }
                 let val = decode_le_scalar(bytes, 0, *e)?;
                 let nid = func.ci(region, *e, val);

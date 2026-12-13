@@ -64,6 +64,17 @@ pub(in super::super) fn lower_twobuf_reduce(
             }
             lower_f32_reduce(func, map, profile, spec)
         }
+        TwoBufReduceOp::F64FmaDot
+        | TwoBufReduceOp::F64L2Sq
+        | TwoBufReduceOp::Bf16FmaDot
+        | TwoBufReduceOp::Bf16L2Sq
+        | TwoBufReduceOp::F16FmaDot
+        | TwoBufReduceOp::F16L2Sq => {
+            if !spec.allow_fp_assoc {
+                return None;
+            }
+            super::twobuf_reduce_fp::lower_fp_twobuf_reduce(func, map, profile, spec)
+        }
     }
 }
 
@@ -268,10 +279,12 @@ pub(super) fn emit_twobuf_entry_guards(
         && let Some(&cont_reg_id) = branches.get(cont_br)
         && !region_has_effect(func, func.root_region, spec.out_buf)
         && !region_has_effect(func, cont_reg_id, None)
-        && func.regions[early_reg_id]
-            .nodes
-            .iter()
-            .all(|&n| matches!(func.nodes[n].op, Op::ConstInt(_) | Op::ConstF32(_)))
+        && func.regions[early_reg_id].nodes.iter().all(|&n| {
+            matches!(
+                func.nodes[n].op,
+                Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_)
+            )
+        })
         && is_pure_zero_trip_guard(func, spec, *pred, cont_br)
     {
         let all_slots_match = spec.acc_slots.iter().all(|&acc_slot| {
@@ -303,6 +316,7 @@ pub(super) fn emit_twobuf_entry_guards(
             match (&func.nodes[early_acc].op, &func.nodes[init_acc].op) {
                 (Op::ConstInt(a), Op::ConstInt(b)) => a == b,
                 (Op::ConstF32(a), Op::ConstF32(b)) => a == b,
+                (Op::ConstF64(a), Op::ConstF64(b)) => a == b,
                 _ => false,
             }
         });

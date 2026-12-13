@@ -1,13 +1,13 @@
 //! Unified `Phi0D` narrow-waist classifier for two-buffer associative/product
 //! `Theta` reductions (`WidenMulU8I32`, `SubSqU8I32`, `Cosine3U8I32`,
-//! `XorPopcntU64`, `XorPopcntU8`, `F32FmaDot`, `F32L2Sq`).
+//! `XorPopcntU64`, `XorPopcntU8`, `F32*`, `F64*`, `Bf16*`, `F16*`).
 
 use std::collections::BTreeSet;
 
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, ProofTier, RegionKind};
 
 use super::classify::{
-    active_non_iv_mut_slots, extract_iv_and_bounds, locate_theta_site, scan_theta_body,
+    active_non_iv_mut_slots, extract_iv_and_bounds, locate_theta_site, scan_theta_body_with_opts,
 };
 use super::const_eval::{
     const_eval_i64, const_i64, is_post_exit_cold_gamma, is_pure_passthrough, resolve_to_root,
@@ -17,6 +17,7 @@ use super::epilogue::find_root_acc_node;
 use super::helpers::{
     build_slice_args, certify_bounds_with_dbm, collect_min_bound_leaves, dag_references_node,
 };
+use super::twobuf_fp_decode::{match_bf16_load, match_f16_load};
 use super::types::{
     BoundsOracle, IvSpec, ThetaLoc, TwoBufPostEpilogue, TwoBufReduceOp, TwoBufReduceSpec,
 };
@@ -54,8 +55,8 @@ pub fn classify_twobuf_reduce_with_fp_flag(
     {
         return None;
     }
-    let inv = scan_theta_body(func, loc.theta_body, &loc.theta_inputs)?;
-    if !inv.stores.is_empty() || !inv.inner_gammas.is_empty() || inv.loads.len() < 2 {
+    let inv = scan_theta_body_with_opts(func, loc.theta_body, &loc.theta_inputs, allow_fp_assoc)?;
+    if !inv.stores.is_empty() || inv.loads.len() < 2 {
         return None;
     }
     let iv = extract_iv_and_bounds(func, &loc)?;
@@ -79,7 +80,7 @@ pub fn classify_twobuf_reduce_with_fp_flag(
     let (buf_a, buf_b) = (bufs[0], bufs[1]);
     let ty_a = func.bufs.get(usize::from(buf_a))?.elem_ty;
     let ty_b = func.bufs.get(usize::from(buf_b))?.elem_ty;
-    if ty_a != ty_b {
+    if ty_a != ty_b || (!inv.inner_gammas.is_empty() && ty_a != ElemTy::U16) {
         return None;
     }
     let slice_args = build_slice_args(func, &inv.loads, &inv.stores)?;
@@ -138,8 +139,24 @@ pub fn classify_twobuf_reduce_with_fp_flag(
             if !allow_fp_assoc {
                 return None;
             }
-            let op = classify_f32_body(func, &iv, tb_acc, next_acc, buf_a, buf_b)?;
-            let epi = detect_f32_epilogue(func, &loc, acc_slot)?;
+            let op = classify_fp_body(func, &iv, tb_acc, next_acc, buf_a, buf_b, ElemTy::F32)?;
+            let epi = detect_fp_epilogue(func, &loc, acc_slot, ElemTy::F32)?;
+            (op, epi)
+        }
+        ElemTy::F64 if acc_ty == ElemTy::F64 => {
+            if !allow_fp_assoc {
+                return None;
+            }
+            let op = classify_fp_body(func, &iv, tb_acc, next_acc, buf_a, buf_b, ElemTy::F64)?;
+            let epi = detect_fp_epilogue(func, &loc, acc_slot, ElemTy::F64)?;
+            (op, epi)
+        }
+        ElemTy::U16 if acc_ty == ElemTy::F32 => {
+            if !allow_fp_assoc {
+                return None;
+            }
+            let op = classify_fp_body(func, &iv, tb_acc, next_acc, buf_a, buf_b, ElemTy::U16)?;
+            let epi = detect_fp_epilogue(func, &loc, acc_slot, ElemTy::F32)?;
             (op, epi)
         }
         _ => return None,
@@ -762,13 +779,14 @@ fn classify_xor_popcnt_body(
     }
 }
 
-fn classify_f32_body(
+fn classify_fp_body(
     func: &Function,
     iv: &IvSpec,
     tb_acc: NodeId,
     next_acc: NodeId,
     buf_a: u8,
     buf_b: u8,
+    elem_ty: ElemTy,
 ) -> Option<TwoBufReduceOp> {
     let (m1, m2) = match func.nodes[next_acc].op {
         Op::Fma(a, b, c) if c == tb_acc => (a, b),
@@ -790,9 +808,53 @@ fn classify_f32_body(
     if dag_references_node(func, m1, tb_acc) || dag_references_node(func, m2, tb_acc) {
         return None;
     }
-    match classify_pair_mul_or_subsq(func, iv, m1, m2, buf_a, buf_b, false, match_iv_load_buf)? {
-        PairReduceShape::Mul => Some(TwoBufReduceOp::F32FmaDot),
-        PairReduceShape::SubSq => Some(TwoBufReduceOp::F32L2Sq),
+    match elem_ty {
+        ElemTy::F32 => {
+            match classify_pair_mul_or_subsq(
+                func,
+                iv,
+                m1,
+                m2,
+                buf_a,
+                buf_b,
+                false,
+                match_iv_load_buf,
+            )? {
+                PairReduceShape::Mul => Some(TwoBufReduceOp::F32FmaDot),
+                PairReduceShape::SubSq => Some(TwoBufReduceOp::F32L2Sq),
+            }
+        }
+        ElemTy::F64 => {
+            match classify_pair_mul_or_subsq(
+                func,
+                iv,
+                m1,
+                m2,
+                buf_a,
+                buf_b,
+                false,
+                match_iv_load_buf,
+            )? {
+                PairReduceShape::Mul => Some(TwoBufReduceOp::F64FmaDot),
+                PairReduceShape::SubSq => Some(TwoBufReduceOp::F64L2Sq),
+            }
+        }
+        ElemTy::U16 => {
+            if let Some(shape) =
+                classify_pair_mul_or_subsq(func, iv, m1, m2, buf_a, buf_b, false, match_bf16_load)
+            {
+                return Some(match shape {
+                    PairReduceShape::Mul => TwoBufReduceOp::Bf16FmaDot,
+                    PairReduceShape::SubSq => TwoBufReduceOp::Bf16L2Sq,
+                });
+            }
+            match classify_pair_mul_or_subsq(func, iv, m1, m2, buf_a, buf_b, false, match_f16_load)?
+            {
+                PairReduceShape::Mul => Some(TwoBufReduceOp::F16FmaDot),
+                PairReduceShape::SubSq => Some(TwoBufReduceOp::F16L2Sq),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -854,10 +916,11 @@ fn detect_u64_epilogue(
     (unwrap_cast_only(func, ret) == acc_out).then_some(TwoBufPostEpilogue::IdentityU64)
 }
 
-fn detect_f32_epilogue(
+fn detect_fp_epilogue(
     func: &Function,
     loc: &ThetaLoc,
     acc_slot: usize,
+    acc_ty: ElemTy,
 ) -> Option<TwoBufPostEpilogue> {
     let acc_out = find_root_acc_node(func, loc, acc_slot)?;
     let root = &func.regions[func.root_region];
@@ -865,16 +928,29 @@ fn detect_f32_epilogue(
         return None;
     }
     let ret = root.results[0];
+    let (id_epi, neg_epi) = if acc_ty == ElemTy::F64 {
+        (TwoBufPostEpilogue::IdentityF64, TwoBufPostEpilogue::NegF64)
+    } else {
+        (TwoBufPostEpilogue::IdentityF32, TwoBufPostEpilogue::NegF32)
+    };
     if ret == acc_out {
-        return Some(TwoBufPostEpilogue::IdentityF32);
+        return Some(id_epi);
     }
     match func.nodes[ret].op {
-        Op::Neg(v) if v == acc_out => Some(TwoBufPostEpilogue::NegF32),
+        Op::Neg(v) if v == acc_out => Some(neg_epi),
         Op::Sub(z, v)
-            if matches!(func.nodes[z].op, Op::ConstF32(bits) if bits == 0x8000_0000)
+            if acc_ty == ElemTy::F32
+                && matches!(func.nodes[z].op, Op::ConstF32(bits) if bits == 0x8000_0000)
                 && v == acc_out =>
         {
-            Some(TwoBufPostEpilogue::NegF32)
+            Some(neg_epi)
+        }
+        Op::Sub(z, v)
+            if acc_ty == ElemTy::F64
+                && matches!(func.nodes[z].op, Op::ConstF64(bits) if bits == 0x8000_0000_0000_0000)
+                && v == acc_out =>
+        {
+            Some(neg_epi)
         }
         _ => None,
     }

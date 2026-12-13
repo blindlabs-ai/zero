@@ -184,6 +184,9 @@ impl<'a> ByteMemIrCtx<'a> {
                     Op::ConstF32(bits) => {
                         self.concrete.insert(nid, i64::from(bits));
                     }
+                    Op::ConstF64(bits) => {
+                        self.concrete.insert(nid, bits as i64);
+                    }
                     _ => {
                         self.concrete.remove(&nid);
                     }
@@ -262,6 +265,7 @@ impl<'a> ByteMemIrCtx<'a> {
         match &node.op {
             Op::ConstInt(c) => Ok(bv_i64(*c, 64)),
             Op::ConstF32(bits) => Ok(bv_u64(u64::from(*bits), 64)),
+            Op::ConstF64(bits) => Ok(bv_u64(*bits, 64)),
             Op::MemInit
             | Op::BufPtr(_)
             | Op::Alloc { .. }

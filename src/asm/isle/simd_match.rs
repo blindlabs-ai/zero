@@ -10,12 +10,13 @@ use super::patterns::{LoweredInstr, LoweredOp, SelectedClass, UnaryKind, node_do
 use super::simd::{SimdLowerEnv, VecBuildCtx, infer_expr_domain};
 use super::simd_match_cmp::{match_vec_cmp, push_vec_cmp_mask, try_match_xor_blend};
 
-const CLASS_ELEM_TYS: [(SelectedClass, ElemTy); 5] = [
+const CLASS_ELEM_TYS: [(SelectedClass, ElemTy); 6] = [
     (SelectedClass::VecU8x32, ElemTy::U8),
     (SelectedClass::VecI16x16, ElemTy::I16),
     (SelectedClass::VecI32x8, ElemTy::I32),
     (SelectedClass::VecI64x4, ElemTy::I64),
     (SelectedClass::VecF32x16, ElemTy::F32),
+    (SelectedClass::VecF64x4, ElemTy::F64),
 ];
 
 pub(super) fn class_elem_ty(class: SelectedClass) -> Option<ElemTy> {

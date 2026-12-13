@@ -5,6 +5,7 @@ mod bit_step;
 mod encode;
 pub mod evex;
 mod exec;
+mod fp_ext;
 pub mod host_call;
 mod hot_cold;
 mod scalar;

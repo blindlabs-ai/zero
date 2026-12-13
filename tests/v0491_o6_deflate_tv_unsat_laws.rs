@@ -189,6 +189,7 @@ fn remap_op_ids(op: &mut Op, remap: impl Fn(NodeId) -> NodeId) {
         Op::RegionArg { .. }
         | Op::ConstInt(_)
         | Op::ConstF32(_)
+        | Op::ConstF64(_)
         | Op::MemInit
         | Op::BufPtr(_)
         | Op::SliceLen(_) => {}

@@ -12,7 +12,8 @@ use super::fail_bin;
 use super::scratch_frame::{decode_modrm_sib_disp, scan_legacy_rex};
 use super::vex::{
     check_vex_group, check_vex_insn, decode_vex_evex, is_packed_f32x8_fma_insn,
-    is_packed_vfmadd231ps, is_scalar_f32_fma, modrm_tail_len,
+    is_packed_f64x4_fma_insn, is_packed_vfmadd231ps, is_scalar_f32_fma, is_scalar_f64_fma,
+    modrm_tail_len,
 };
 
 fn check_x86_64_insn(op: &MachineOp, slice: &[u8]) -> Result<(), String> {
@@ -415,7 +416,22 @@ pub(super) fn check_block_control_flow(
                 ArchProfile::X86_64Avx2 | ArchProfile::X86_64Avx512,
                 MachineOp::SimdFma { elem_ty, lanes, .. },
             ) => {
-                if *elem_ty == ElemTy::F32 && *lanes == 1 {
+                if *elem_ty == ElemTy::F64 && *lanes == 1 {
+                    if !group.iter().any(|s| is_scalar_f64_fma(s)) {
+                        return Err(fail_bin(
+                            "x86_64 scalar f64 SimdFma group missing vfmadd*sd (map=2, pp=1, l=0, w=1, 0x99|0xA9|0xB9)",
+                        ));
+                    }
+                } else if *elem_ty == ElemTy::F64 && *lanes == 4 {
+                    if !group
+                        .iter()
+                        .any(|s| matches!(decode_vex_evex(s), Ok(v) if is_packed_f64x4_fma_insn(v)))
+                    {
+                        return Err(fail_bin(
+                            "x86_64 packed f64x4 SimdFma group missing VEX3 l=1 w=1 vfmadd*pd",
+                        ));
+                    }
+                } else if *elem_ty == ElemTy::F32 && *lanes == 1 {
                     let ok = if profile == ArchProfile::X86_64Avx512 {
                         group.iter().any(|s| {
                             is_scalar_f32_fma(s)

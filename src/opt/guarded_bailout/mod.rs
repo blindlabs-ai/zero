@@ -293,6 +293,7 @@ pub(super) fn push_bailout_body(
             ),
             ElemTy::Bool | ElemTy::Ptr => dst.push_node(region, ty, Op::ConstInt(0)),
             ElemTy::F32 => dst.push_node(region, ElemTy::F32, Op::ConstF32(0)),
+            ElemTy::F64 => dst.push_node(region, ElemTy::F64, Op::ConstF64(0)),
             ElemTy::MemToken => mem_arg,
         })
         .collect();
