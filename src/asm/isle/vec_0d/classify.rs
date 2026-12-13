@@ -9,7 +9,7 @@ use crate::opt::monoid_vec::{
 };
 
 use super::super::monoid_avx2::classify_monoid_avx2_summary;
-use super::super::sgemm_detect::detect_sgemm;
+use super::super::sgemm_common::detect_sgemm_or_canon;
 use super::const_unroll::classify_const_unroll;
 use super::types::{
     CountedBoundKind, DataFlow, EarlyExitPredKind, FnShapeSummary, TripMode, VecPlan, VecRoute,
@@ -87,7 +87,7 @@ pub fn classify_theta_0d(
 
     // 2. GemmTile (`SgemmAvx512` / `SgemmAvx2`): requires >= 3 nested Thetas & >= 3 F32 bufs.
     if shape.theta_count >= 3 && shape.f32_buf_count >= 3 && shape.has_f32_mul_add {
-        let sgemm_ok = detect_sgemm(func).is_some();
+        let sgemm_ok = detect_sgemm_or_canon(func).is_some();
         if sgemm_ok {
             let tm = TripMode::Counted {
                 bound_kind: CountedBoundKind::MatrixTile,

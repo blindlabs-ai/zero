@@ -99,6 +99,8 @@ pub struct FullChainTcbReport {
     pub dudect_constant_time_pass: bool,
     pub lean_locks_verified: usize,
     pub all_6_lean_locks_ok: bool,
+    pub agda_locks_verified: usize,
+    pub all_4_agda_locks_ok: bool,
     pub workspace_unlocked_clones: usize,
     pub pass: bool,
 }
