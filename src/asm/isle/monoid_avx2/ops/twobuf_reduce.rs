@@ -661,7 +661,12 @@ fn lower_u8_i32_reduce(
     let (mut sc, r_acc_opt) = init_twobuf_vec_scaffold(func, map, spec, 16, Some(acc_slot))?;
     let r_acc = r_acc_opt?;
 
-    let (v_acc0, v_acc1) = (sc.ctx.alloc_vec()?, sc.ctx.alloc_vec()?);
+    let (v_acc0, v_acc1, v_acc2, v_acc3) = (
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+        sc.ctx.alloc_vec()?,
+    );
     let (v_a0, v_b0, v_a1, v_b1) = (
         sc.ctx.alloc_vec()?,
         sc.ctx.alloc_vec()?,
@@ -673,15 +678,22 @@ fn lower_u8_i32_reduce(
         S::VecI32x8,
         E::I32,
         8,
-        &[(v_acc0, Imm(0)), (v_acc1, Imm(0))],
+        &[
+            (v_acc0, Imm(0)),
+            (v_acc1, Imm(0)),
+            (v_acc2, Imm(0)),
+            (v_acc3, Imm(0)),
+        ],
     );
     let v1_pre_blk = emit_twobuf_vec_loops(
         &mut sc,
-        32,
+        64,
         16,
         |ctx, blk, r_i| {
             emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_acc0, v_a0, v_b0);
             emit_u8_i32_chunk(ctx, blk, spec, r_i, 16, v_acc1, v_a1, v_b1);
+            emit_u8_i32_chunk(ctx, blk, spec, r_i, 32, v_acc2, v_a0, v_b0);
+            emit_u8_i32_chunk(ctx, blk, spec, r_i, 48, v_acc3, v_a1, v_b1);
         },
         |ctx, blk, r_i| emit_u8_i32_chunk(ctx, blk, spec, r_i, 0, v_acc0, v_a0, v_b0),
     );
@@ -690,6 +702,8 @@ fn lower_u8_i32_reduce(
     sc.ctx.emit_steps(
         sc.hred_blk,
         &[
+            Alu(S::VecI32x8, A::Add, v_acc0, v_acc0, Reg(v_acc2), E::I32),
+            Alu(S::VecI32x8, A::Add, v_acc1, v_acc1, Reg(v_acc3), E::I32),
             Alu(S::VecI32x8, A::Add, v_acc0, v_acc0, Reg(v_acc1), E::I32),
             HReduce(S::VecI32x8, r_tmp, v_acc0, v_a0, v_b0, E::I32),
             Alu(S::Scalar32, A::Add, r_acc, r_acc, Reg(r_tmp), E::I32),

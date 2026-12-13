@@ -610,11 +610,24 @@ pub(crate) fn prepare_whole_module_fn(
             orig_mod.functions[fid].name
         )
     })?;
+    let is_gemm_shape = {
+        let f = &work_mod.functions[fid];
+        f.bufs.len() == 3
+            && f.bufs.iter().all(|b| b.elem_ty.is_float())
+            && f.return_tys.iter().all(|t| t.is_mem_token())
+            && f.nodes
+                .iter()
+                .filter(|n| matches!(n.op, Op::Theta { .. }))
+                .count()
+                >= 3
+    };
     if !witness.trace.steps.is_empty() {
         let (pn, pr) = collect_inline_protected(&work_mod.functions[fid], &witness.trace);
-        chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], Some(&pn), Some(&pr));
+        if !is_gemm_shape {
+            chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], Some(&pn), Some(&pr));
+        }
         verify_inline_tcb_boundary(orig_mod, &work_mod, fid, &witness.trace)?;
-    } else {
+    } else if !is_gemm_shape {
         chordal_ra::apply_pre_ra_collapse(&mut work_mod.functions[fid], None, None);
     }
     let mut cur_fn = work_mod.functions[fid].clone();
@@ -651,8 +664,10 @@ pub(crate) fn prepare_whole_module_fn(
             cur_fn = elab.func;
         }
     }
-    chordal_ra::apply_pre_ra_collapse(&mut cur_fn, None, None);
-    if chordal_ra::allocate_registers(&cur_fn, ArchProfile::X86_64Avx2).is_err() {
+    if !is_gemm_shape {
+        chordal_ra::apply_pre_ra_collapse(&mut cur_fn, None, None);
+    }
+    if !is_gemm_shape && chordal_ra::allocate_registers(&cur_fn, ArchProfile::X86_64Avx2).is_err() {
         let mut split_fn = cur_fn.clone();
         let _ =
             chordal_ra::split_theta_boundary_live_ranges(&mut split_fn, ArchProfile::X86_64Avx2);

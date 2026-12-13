@@ -18,6 +18,7 @@ use crate::ir::{Function, ProofTier, RvsdgModule};
 use super::bridge::BridgeFnSpec;
 use super::discover::{CrateTree, DiscoveredFn};
 use super::epilogue::{build_bridge_spec_with_epilogue, factor_post_epilogue};
+use super::tv_cache::{CachedTvReceipt, TvReceiptCache};
 use super::tv_seam::verify_tv_bounded;
 use super::{args, bridge_emit, impl_scan, profit};
 
@@ -98,23 +99,6 @@ fn prepare_candidate_fn(
     Ok(prepare_whole_module_fn(cfg, orig_mod, fid, depth, false)?.map(|p| p.func))
 }
 
-/// Serializes bounded Z3 translation validation across concurrent `rustc`
-/// wrapper processes sharing the same Cargo profile directory so sibling
-/// builds do not oversubscribe CPU cores and trigger spurious TV timeouts.
-fn acquire_tv_lock(out_dir: &Path) -> Option<fs::File> {
-    let lock_dir = out_dir.parent().unwrap_or(out_dir);
-    let lock_path = lock_dir.join(".zero_wrap_tv.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .ok()?;
-    file.lock().ok()?;
-    Some(file)
-}
-
 /// Compiles `fid` at the deepest inline depth, rolling back on register spills.
 pub(super) fn compile_with_spill_rollback(
     tree: &CrateTree,
@@ -123,7 +107,7 @@ pub(super) fn compile_with_spill_rollback(
     df_idx: usize,
     df: &DiscoveredFn,
     crate_hash16: &str,
-    out_dir: &Path,
+    tv_cache: &TvReceiptCache,
 ) -> Result<Option<CompiledKernel>, String> {
     let tv_on = !matches!(env::var("ZERO_WRAP_TV").as_deref(), Ok("0" | "off"));
     let cfg = WholeModuleArchiveConfig::from_base(EmitArchiveConfig {
@@ -150,7 +134,7 @@ pub(super) fn compile_with_spill_rollback(
             }
             Err(e) => return Err(e),
         };
-        match compile_one_kernel(tree, df_idx, df, cur_fn, crate_hash16, out_dir) {
+        match compile_one_kernel(tree, df_idx, df, cur_fn, crate_hash16, tv_cache) {
             Err(e) if depth > 0 && is_spill_err(&e) => {
                 last_err = Some(e);
             }
@@ -166,7 +150,7 @@ fn compile_one_kernel(
     df: &DiscoveredFn,
     mut cur_fn: Function,
     crate_hash16: &str,
-    out_dir: &Path,
+    tv_cache: &TvReceiptCache,
 ) -> Result<Option<CompiledKernel>, String> {
     let key = format!("{crate_hash16}:{}", df.qualified_mir_name);
     let fn_hash8 = &sha256_hex(key.as_bytes())[..8];
@@ -211,10 +195,30 @@ fn compile_one_kernel(
         }
         return Ok(None);
     }
-    let witness_z3_ms = {
-        let _tv_guard = acquire_tv_lock(out_dir);
-        verify_tv_bounded(&mut bundle)?
-    };
+    let tv_disabled = matches!(env::var("ZERO_WRAP_TV").as_deref(), Ok("0" | "off"));
+    let witness_z3_ms =
+        if !tv_disabled && let Some(cache_key) = TvReceiptCache::canonical_key(&bundle) {
+            let key_mu = tv_cache.key_lock(&cache_key);
+            let _key_guard = key_mu
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = tv_cache.get(&cache_key) {
+                bundle.proof.trust_boundary.byte_tv_domain = hit.byte_tv_domain;
+                hit.witness_z3_ms
+            } else {
+                let ms = verify_tv_bounded(&mut bundle)?;
+                tv_cache.put(
+                    &cache_key,
+                    &CachedTvReceipt {
+                        byte_tv_domain: bundle.proof.trust_boundary.byte_tv_domain.clone(),
+                        witness_z3_ms: ms,
+                    },
+                );
+                ms
+            }
+        } else {
+            verify_tv_bounded(&mut bundle)?
+        };
     let CertifiedArtifact::X86Object(obj) = &bundle.artifact else {
         return Ok(None);
     };

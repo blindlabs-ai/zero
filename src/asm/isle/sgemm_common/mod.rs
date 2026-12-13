@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AluKind, ArchProfile, BufAccess, CmpKind, ElemTy, Function, MachineOp, MachineOperand, NodeId,
-    PhysReg, RegClass, RegMap, RegionId, SafetyWitness,
+    Op, PhysReg, RegClass, RegMap, RegionId, RegionKind, SafetyWitness,
 };
 
 use super::lower_regions::build_lowered_function;
@@ -98,6 +98,156 @@ impl SgemmArch {
     }
 }
 
+fn unwrap_bcast1(func: &Function, mut nid: NodeId) -> NodeId {
+    for _ in 0..8 {
+        match func.nodes[nid].op {
+            Op::Broadcast { val, lanes: 1 } => nid = val,
+            Op::Cast { val, .. } if matches!(func.nodes[val].op, Op::Broadcast { lanes: 1, .. }) => {
+                if let Op::Broadcast { val: inner, .. } = func.nodes[val].op {
+                    nid = inner;
+                }
+            }
+            _ => break,
+        }
+    }
+    nid
+}
+
+fn unwrap_inv_cast(func: &Function, mut nid: NodeId) -> NodeId {
+    for _ in 0..12 {
+        nid = unwrap_bcast1(func, nid);
+        match func.nodes[nid].op {
+            Op::Cast { val, .. } => nid = val,
+            Op::RegionArg { region, index } => {
+                let reg = &func.regions[region];
+                if let RegionKind::ThetaBody { theta_node } = reg.kind
+                    && reg.results.get(index + 1) == Some(&nid)
+                    && let Op::Theta { inputs, .. } = &func.nodes[theta_node].op
+                    && let Some(&outer) = inputs.get(index)
+                {
+                    nid = outer;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    nid
+}
+
+fn eval_const_i64_inv(func: &Function, nid: NodeId) -> Option<i64> {
+    match func.nodes[unwrap_inv_cast(func, nid)].op {
+        Op::ConstInt(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn eval_linear_const_mul(func: &Function, nid: NodeId, depth: u8) -> Option<(NodeId, i64)> {
+    if depth >= 8 {
+        return None;
+    }
+    let u = unwrap_inv_cast(func, nid);
+    match func.nodes[u].op {
+        Op::Shl(val, sh_n) => {
+            let sh = eval_const_i64_inv(func, sh_n)?;
+            if !(0..63).contains(&sh) {
+                return None;
+            }
+            let (base, k) = eval_linear_const_mul(func, val, depth + 1)?;
+            Some((base, k.checked_shl(sh as u32)?))
+        }
+        Op::Add(x, y) => {
+            let (bx, kx) = eval_linear_const_mul(func, x, depth + 1)?;
+            let (by, ky) = eval_linear_const_mul(func, y, depth + 1)?;
+            (bx == by).then_some((bx, kx.checked_add(ky)?))
+        }
+        Op::Sub(x, y) => {
+            let (bx, kx) = eval_linear_const_mul(func, x, depth + 1)?;
+            let (by, ky) = eval_linear_const_mul(func, y, depth + 1)?;
+            (bx == by).then_some((bx, kx.checked_sub(ky)?))
+        }
+        Op::Mul(a, b) => {
+            for (v, c) in [(a, b), (b, a)] {
+                if let Some(k) = eval_const_i64_inv(func, c)
+                    && let Some((base, kv)) = eval_linear_const_mul(func, v, depth + 1)
+                {
+                    return Some((base, kv.checked_mul(k)?));
+                }
+            }
+            None
+        }
+        Op::RegionArg { .. } => Some((u, 1)),
+        _ => None,
+    }
+}
+
+fn canonicalize_sgemm_strides(func: &Function) -> Function {
+    let mut f = func.clone();
+    let orig_len = f.nodes.len();
+    for nid in 0..orig_len {
+        let op = f.nodes[nid].op.clone();
+        f.nodes[nid].op = match op {
+            Op::Add(a, b) => Op::Add(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
+            Op::Sub(a, b) => Op::Sub(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
+            Op::Mul(a, b) => Op::Mul(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
+            Op::Shl(a, b) => Op::Shl(unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
+            Op::Cmp(ck, a, b) => Op::Cmp(ck, unwrap_bcast1(&f, a), unwrap_bcast1(&f, b)),
+            Op::Load { mem, buf, idx } => Op::Load {
+                mem,
+                buf,
+                idx: unwrap_bcast1(&f, idx),
+            },
+            Op::Store { mem, buf, idx, val } => Op::Store {
+                mem,
+                buf,
+                idx: unwrap_bcast1(&f, idx),
+                val: unwrap_bcast1(&f, val),
+            },
+            Op::Theta {
+                inputs,
+                body,
+                output_tys,
+            } => Op::Theta {
+                inputs: inputs.into_iter().map(|x| unwrap_bcast1(&f, x)).collect(),
+                body,
+                output_tys,
+            },
+            other => other,
+        };
+    }
+    for r in 0..f.regions.len() {
+        let res: Vec<NodeId> = f.regions[r]
+            .results
+            .iter()
+            .map(|&x| unwrap_bcast1(&f, x))
+            .collect();
+        f.regions[r].results = res;
+    }
+    for nid in 0..orig_len {
+        let (reg, op) = (f.nodes[nid].region, f.nodes[nid].op.clone());
+        let Op::Add(a, b) = op else {
+            continue;
+        };
+        let mut na = a;
+        let mut nb = b;
+        for slot in [&mut na, &mut nb] {
+            let orig = *slot;
+            if let Some((base, k)) = eval_linear_const_mul(&f, orig, 0)
+                && k > 1
+            {
+                let ck = f.push_node(reg, ElemTy::U64, Op::ConstInt(k));
+                let mul = f.push_node(reg, ElemTy::U64, Op::Mul(base, ck));
+                *slot = mul;
+            }
+        }
+        if na != a || nb != b {
+            f.nodes[nid].op = Op::Add(na, nb);
+        }
+    }
+    f
+}
+
 pub(in crate::asm::isle) fn validate_sgemm_entry(
     func: &Function,
     safety: Option<&SafetyWitness>,
@@ -106,12 +256,15 @@ pub(in crate::asm::isle) fn validate_sgemm_entry(
     let sw = safety?;
     if !map.stack_slots.is_empty()
         || func.bufs.len() != 3
-        || !func.return_tys.is_empty()
+        || func.return_tys.iter().any(|t| !t.is_mem_token())
         || func.bufs.iter().any(|b| b.elem_ty != ElemTy::F32)
     {
         return None;
     }
-    let spec = detect_sgemm(func)?;
+    let spec = detect_sgemm(func).or_else(|| {
+        let canon = canonicalize_sgemm_strides(func);
+        detect_sgemm(&canon)
+    })?;
     if !sw.regions.contains_key(&spec.root_region)
         || !sw.regions.contains_key(&spec.k_body)
         || spec.c_buf == spec.a_buf

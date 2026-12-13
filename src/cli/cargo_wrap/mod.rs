@@ -20,6 +20,7 @@ pub mod profit;
 pub mod receiver;
 pub mod splice;
 pub mod struct_receiver;
+pub mod tv_cache;
 pub mod tv_seam;
 pub mod type_alias;
 pub mod wrap_compile;
