@@ -150,6 +150,13 @@ pub(super) fn lower_mir_function<'a>(
     domains: Option<&BTreeMap<String, ValueDomain>>,
     permissive: bool,
 ) -> Result<Function, FrontendError> {
+    if mir_fn.locals.iter().any(|l| {
+        l.raw_ty
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|tok| tok == "f128")
+    }) {
+        return Err(FrontendError::new("unsupported f128: fail-closed"));
+    }
     let mut func = Function::new(&mir_fn.name);
     let root = func.root_region;
     let mut local_bufs = BTreeMap::new();
@@ -221,8 +228,7 @@ pub(super) fn lower_mir_function<'a>(
             if matches!(
                 mir_fn.locals[0].ty,
                 MirTy::Opaque | MirTy::Ref(_, _, Some(_), false)
-            ) && mir_fn.locals[0].raw_ty.trim() != "f64"
-            {
+            ) {
                 let mut concrete_nodes = Vec::new();
                 let mut saw_buf = false;
                 if collect_concrete_ret_nodes(

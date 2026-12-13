@@ -177,7 +177,7 @@ impl<'a> AliveEncodeCtx<'a> {
                 let v = cast_at_carrier(&bv_i128(i128::from(*c), bits), node.ty, bits);
                 Ok(self.sym(v, "false".to_owned()))
             }
-            Op::ConstF32(_) | Op::FSqrt(_) => Err(TvError::UnsupportedIr(format!(
+            Op::ConstF32(_) | Op::ConstF64(_) | Op::FSqrt(_) => Err(TvError::UnsupportedIr(format!(
                 "float op at {nid} outside QF_BV"
             ))),
             Op::MemInit

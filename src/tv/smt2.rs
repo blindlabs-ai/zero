@@ -734,7 +734,7 @@ pub fn cast_bv64_to_elem_ty(expr: &str, ty: ElemTy) -> String {
         ElemTy::U16 => zero_extend(48, &extract(15, 0, expr)),
         ElemTy::U32 | ElemTy::F32 => zero_extend(32, &extract(31, 0, expr)),
         ElemTy::Bool => smt_ite(&bvne(expr, &bv_u64(0, 64)), &bv_u64(1, 64), &bv_u64(0, 64)),
-        ElemTy::I64 | ElemTy::U64 | ElemTy::Ptr | ElemTy::MemToken => expr.to_owned(),
+        ElemTy::I64 | ElemTy::U64 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken => expr.to_owned(),
     }
 }
 

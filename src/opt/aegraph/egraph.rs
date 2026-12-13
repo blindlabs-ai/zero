@@ -19,6 +19,7 @@ fn op_tie_key(op: &Op) -> (u8, i64) {
         Op::RegionArg { index, .. } => (1, *index as i64),
         Op::ConstInt(c) => (2, *c),
         Op::ConstF32(b) => (3, i64::from(*b)),
+        Op::ConstF64(b) => (45, *b as i64),
         Op::MemInit => (4, 0),
         Op::BufPtr(b) => (5, i64::from(*b)),
         Op::SliceLen(b) => (6, i64::from(*b)),
@@ -139,6 +140,7 @@ impl ENode {
             Op::RegionArg { .. }
             | Op::ConstInt(_)
             | Op::ConstF32(_)
+            | Op::ConstF64(_)
             | Op::MemInit
             | Op::BufPtr(_)
             | Op::SliceLen(_) => 0,

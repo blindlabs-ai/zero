@@ -193,7 +193,9 @@ pub(super) fn try_lower_bit_bytes_call(
     if !(callee.starts_with("core::num::")
         || callee.starts_with("std::num::")
         || callee.starts_with("core::f32::")
-        || callee.starts_with("std::f32::"))
+        || callee.starts_with("std::f32::")
+        || callee.starts_with("core::f64::")
+        || callee.starts_with("std::f64::"))
     {
         return Ok(false);
     }
@@ -358,28 +360,54 @@ pub(super) fn try_lower_bit_bytes_call(
         return Ok(true);
     }
 
-    if method == "to_bits" && args.len() == 1 && !callee.contains("f64") {
+    if method == "to_bits" && args.len() == 1 {
         let Ok(raw) = eval_operand_node(ctx, mir_fn, region, &args[0], state) else {
             return Ok(false);
         };
-        if ctx.func.nodes[raw].ty == ElemTy::F32 {
+        let to = match ctx.func.nodes[raw].ty {
+            ElemTy::F32 => Some(ElemTy::U32),
+            ElemTy::F64 => Some(ElemTy::U64),
+            _ => None,
+        };
+        if let Some(to) = to {
             let res = ctx.op(
                 region,
-                ElemTy::U32,
+                to,
                 Op::Cast {
                     val: raw,
-                    to: ElemTy::U32,
+                    to,
                     signed: false,
                 },
             );
-            write_place(
-                ctx,
-                mir_fn,
+            write_place(ctx, mir_fn, region, dest, MirVal::Scalar(res, to), state)?;
+            return Ok(true);
+        }
+    }
+
+    if method == "from_bits" && args.len() == 1 {
+        let Ok(raw) = eval_operand_node(ctx, mir_fn, region, &args[0], state) else {
+            return Ok(false);
+        };
+        let to = match (
+            callee.contains("f64"),
+            callee.contains("f32"),
+            ctx.func.nodes[raw].ty,
+        ) {
+            (false, true, ElemTy::U32) => Some(ElemTy::F32),
+            (true, false, ElemTy::U64) => Some(ElemTy::F64),
+            _ => None,
+        };
+        if let Some(to) = to {
+            let res = ctx.op(
                 region,
-                dest,
-                MirVal::Scalar(res, ElemTy::U32),
-                state,
-            )?;
+                to,
+                Op::Cast {
+                    val: raw,
+                    to,
+                    signed: false,
+                },
+            );
+            write_place(ctx, mir_fn, region, dest, MirVal::Scalar(res, to), state)?;
             return Ok(true);
         }
     }
@@ -396,27 +424,45 @@ pub(super) fn lower_cast_or_transmute_rvalue(
     state: &mut LowerState,
     is_transmute: bool,
 ) -> Result<MirVal, FrontendError> {
-    let a = eval_operand_node(ctx, mir_fn, region, op, state)?;
-    let from = ctx.func.nodes[a].ty;
+    let mut a = eval_operand_node(ctx, mir_fn, region, op, state)?;
+    let mut from = ctx.func.nodes[a].ty;
     if is_transmute {
-        let is_bitcast_ty = |t: ElemTy| t == ElemTy::F32 || (t.is_int() && t != ElemTy::Bool);
+        let is_bitcast_ty = |t: ElemTy| t.is_float() || (t.is_int() && t != ElemTy::Bool);
         // Directional `Bool -> U8|I8` is total and zero-extending (`false -> 0, true -> 1`);
         // reverse `U8|I8 -> Bool` is UB on bytes >= 2 and stays strictly rejected.
         let is_bool_to_byte = from == ElemTy::Bool && matches!(to, ElemTy::U8 | ElemTy::I8);
+        let float_tgt_ok = !to.is_float()
+            || matches!(
+                (from, to),
+                (ElemTy::U32 | ElemTy::F32, ElemTy::F32)
+                    | (ElemTy::U64 | ElemTy::F64, ElemTy::F64)
+            );
         if !is_bool_to_byte
             && (!is_bitcast_ty(from)
                 || !is_bitcast_ty(to)
                 || from.bits() != to.bits()
-                || (to == ElemTy::F32 && from != ElemTy::F32))
+                || !float_tgt_ok)
         {
             return Err(FrontendError::new(format!(
                 "bad transmute `{from:?}->{to:?}`"
             )));
         }
-    } else if !((from.is_int() || (ctx.permissive && from == ElemTy::Ptr))
-        && (to.is_int() || (from.is_int() && from != ElemTy::Bool && to == ElemTy::F32)))
+    } else if !(((from.is_int() || (ctx.permissive && from == ElemTy::Ptr))
+        && (to.is_int() || (from.is_int() && from != ElemTy::Bool && to.is_float())))
+        || (from.is_float() && to.is_float()))
     {
         return Err(FrontendError::new(format!("bad cast `{from:?}->{to:?}`")));
+    } else if from == ElemTy::U32 && to == ElemTy::F32 {
+        a = ctx.op(
+            region,
+            ElemTy::I64,
+            Op::Cast {
+                val: a,
+                to: ElemTy::I64,
+                signed: false,
+            },
+        );
+        from = ElemTy::I64;
     }
     let id = ctx.op(
         region,

@@ -136,6 +136,7 @@ pub(super) fn clone_zero_trip(src: &Function, plan: &IrThetaPlan) -> Function {
                             .map(|&ty| {
                                 let op = match ty {
                                     ElemTy::F32 => Op::ConstF32(0),
+                                    ElemTy::F64 => Op::ConstF64(0),
                                     ElemTy::MemToken => Op::MemInit,
                                     _ => Op::ConstInt(0),
                                 };

@@ -386,7 +386,7 @@ impl X86Builder {
                 }
                 self.op_rr2(true, 0x0F, 0xB6, hw_reg, hw_reg, &wop, sn);
             }
-            ElemTy::I64 | ElemTy::U64 | ElemTy::Ptr | ElemTy::MemToken => {}
+            ElemTy::I64 | ElemTy::U64 | ElemTy::F64 | ElemTy::Ptr | ElemTy::MemToken => {}
         }
     }
 

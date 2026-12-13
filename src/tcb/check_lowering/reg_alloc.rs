@@ -276,7 +276,10 @@ fn has_live_reg(
     nid: NodeId,
 ) -> bool {
     reg_map.assignments.contains_key(&nid)
-        && (!matches!(func.nodes[nid].op, Op::ConstInt(_) | Op::ConstF32(_))
+        && (!matches!(
+            func.nodes[nid].op,
+            Op::ConstInt(_) | Op::ConstF32(_) | Op::ConstF64(_)
+        )
             || emitted_nodes.contains(&nid))
 }
 

@@ -427,7 +427,9 @@ fn try_unrotate_zero_iv_tail_gamma(
         func,
         func.root_region,
         tail.elem_ty,
-        if tail.elem_ty.is_float() {
+        if tail.elem_ty == ElemTy::F64 {
+            Op::ConstF64(0)
+        } else if tail.elem_ty == ElemTy::F32 {
             Op::ConstF32(0)
         } else {
             Op::ConstInt(0)
@@ -648,7 +650,9 @@ pub(super) fn unrotate_slice_iter_theta(
         func,
         root,
         tail.elem_ty,
-        if tail.elem_ty.is_float() {
+        if tail.elem_ty == ElemTy::F64 {
+            Op::ConstF64(0)
+        } else if tail.elem_ty == ElemTy::F32 {
             Op::ConstF32(0)
         } else {
             Op::ConstInt(0)
