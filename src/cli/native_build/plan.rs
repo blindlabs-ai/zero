@@ -5,13 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audit::dep_graph::{
-    DepAuditOptions, DepCrateNode, DepOrigin, parse_cargo_lock, parse_cargo_toml,
-    resolve_dep_graph_for_packages,
+    CargoDepSpec, CargoManifest, DepAuditOptions, DepCrateNode, DepOrigin,
+    expand_workspace_members, parse_cargo_lock, parse_cargo_toml, resolve_dep_graph_for_packages,
 };
 
 use super::cfg_eval::HostCfg;
 use super::plan_local::{
-    crate_dir_from_node, find_upward, find_workspace_info, resolve_local_graph_without_lock,
+    crate_dir_from_node, find_upward, find_workspace_info,
+    materialize_external_workspace_inheritance, resolve_local_graph_without_lock,
 };
 use super::plan_targets::{discover_targets, scan_manifest_extras};
 use super::unify::{UnifyCrateInput, unify_workspace_graph};
@@ -66,6 +67,7 @@ pub struct BuildPlanNode {
     pub origin: DepOrigin,
     pub crate_dir: PathBuf,
     pub edition: String,
+    pub links: Option<String>,
     pub lib: Option<LibTarget>,
     pub bins: Vec<BinTarget>,
     pub integration_tests: Vec<IntTestTarget>,
@@ -140,16 +142,16 @@ pub fn plan_workspace_for_host(
     }
     let root_dir = manifest_path.parent().unwrap_or(&cwd);
     let (workspace_root, ws_ver, ws_ed) = find_workspace_info(root_dir);
-    let target_dir = target_dir_opt.map_or_else(
-        || workspace_root.join("target"),
-        |p| {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                cwd.join(p)
-            }
-        },
-    );
+    let target_dir_env = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let target_dir = target_dir_opt
+        .map(Path::to_path_buf)
+        .or(target_dir_env)
+        .map_or_else(
+            || workspace_root.join("target"),
+            |p| if p.is_absolute() { p } else { cwd.join(p) },
+        );
 
     let mut release_profile = ProfileSettings::default();
     let mut dev_profile = ProfileSettings::default();
@@ -183,13 +185,10 @@ pub fn plan_workspace_for_host(
 
     let root_ws_members: BTreeSet<PathBuf> = fs::read_to_string(&manifest_path)
         .map(|s| {
-            parse_cargo_toml(&s)
-                .workspace_members
+            let rm = parse_cargo_toml(&s);
+            expand_workspace_members(root_dir, &rm.workspace_members, &rm.workspace_exclude)
                 .into_iter()
-                .map(|mem| {
-                    let md = root_dir.join(mem);
-                    fs::canonicalize(&md).unwrap_or(md)
-                })
+                .map(|md| fs::canonicalize(&md).unwrap_or(md))
                 .collect()
         })
         .unwrap_or_default();
@@ -203,24 +202,70 @@ pub fn plan_workspace_for_host(
     let mut unify_inputs: BTreeMap<String, UnifyCrateInput> = BTreeMap::new();
     let mut extras_map = BTreeMap::new();
     let mut dir_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut deferred_uncached: BTreeMap<String, String> = BTreeMap::new();
+    let mut ext_ws_cache: BTreeMap<PathBuf, (BTreeMap<String, CargoDepSpec>, Option<String>)> =
+        BTreeMap::new();
     let mut root_ids = Vec::new();
 
     for id in &topo_order {
         let Some(dn) = by_id.get(id) else {
             continue;
         };
-        let crate_dir = crate_dir_from_node(dn)?;
+        let crate_dir = match crate_dir_from_node(dn) {
+            Ok(d) if d.join("Cargo.toml").is_file() => d,
+            Ok(d) => {
+                deferred_uncached.insert(
+                    id.clone(),
+                    format!("missing manifest '{}/Cargo.toml'", d.display()),
+                );
+                unify_inputs.insert(
+                    id.clone(),
+                    UnifyCrateInput {
+                        id: id.clone(),
+                        name: dn.name.clone(),
+                        manifest: CargoManifest::default(),
+                        lock_dep_ids: dn.deps.clone(),
+                        is_root: false,
+                    },
+                );
+                continue;
+            }
+            Err(err) => {
+                // Defer uncached dependency failure until Knaster-Tarski host cfg / feature
+                // unification determines whether this node is reachable on the host target.
+                deferred_uncached.insert(id.clone(), err);
+                unify_inputs.insert(
+                    id.clone(),
+                    UnifyCrateInput {
+                        id: id.clone(),
+                        name: dn.name.clone(),
+                        manifest: CargoManifest::default(),
+                        lock_dep_ids: dn.deps.clone(),
+                        is_root: false,
+                    },
+                );
+                continue;
+            }
+        };
         let m_raw = fs::read_to_string(crate_dir.join("Cargo.toml"))
             .map_err(|e| format!("read '{}/Cargo.toml': {e}", crate_dir.display()))?;
-        let m = parse_cargo_toml(&m_raw);
-        let ex = scan_manifest_extras(&m_raw);
+        let mut m = parse_cargo_toml(&m_raw);
+        let mut ex = scan_manifest_extras(&m_raw);
+        if dn.origin == DepOrigin::RegistryCached {
+            materialize_external_workspace_inheritance(
+                &crate_dir,
+                &workspace_root,
+                &mut m,
+                &mut ex,
+                &mut ext_ws_cache,
+            );
+        }
         let is_ws_member = root_ws_members
             .contains(&fs::canonicalize(&crate_dir).unwrap_or_else(|_| crate_dir.clone()));
-        let is_root_base = dn.origin == DepOrigin::Root || is_ws_member;
         let is_root = if want_pkgs.is_empty() {
-            is_root_base
+            dn.origin == DepOrigin::Root
         } else {
-            is_root_base && want_pkgs.contains(dn.name.as_str())
+            (dn.origin == DepOrigin::Root || is_ws_member) && want_pkgs.contains(dn.name.as_str())
         };
         if is_root {
             root_ids.push(id.clone());
@@ -254,6 +299,13 @@ pub fn plan_workspace_for_host(
         include_dev_deps,
         host_cfg,
     );
+
+    // Fail closed if any host-reachable dependency is missing from the local cache.
+    for id in &unified.reachable {
+        if let Some(err) = deferred_uncached.get(id) {
+            return Err(err.clone());
+        }
+    }
 
     let mut nodes: BTreeMap<String, BuildPlanNode> = BTreeMap::new();
     for id in &topo_order {
@@ -293,6 +345,7 @@ pub fn plan_workspace_for_host(
                 origin: dn.origin,
                 crate_dir,
                 edition,
+                links: ex.links.clone(),
                 lib,
                 bins,
                 integration_tests,

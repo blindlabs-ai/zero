@@ -21,7 +21,7 @@ use super::bridge_emit::{
 use super::depinfo::rewrite_dep_info;
 use super::discover::discover_crate_tree;
 pub(crate) use super::rmeta_stream::run_rustc_streamed;
-use super::splice::{BodySplice, write_shadow_tree};
+use super::splice::{BodySplice, SpanSplice, write_shadow_tree_with_spans};
 use super::tv_cache::TvReceiptCache;
 use super::wrap_compile::{compile_with_spill_rollback, match_discovered_fn, write_manifest};
 use super::{bridge_emit, profit};
@@ -33,6 +33,7 @@ pub(crate) struct WrapPipelineHooks<'a> {
     pub(crate) mir_extern_overrides: &'a [(String, PathBuf)],
     pub(crate) before_shadow_link: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
     pub(crate) on_rmeta: Option<&'a (dyn Fn(PathBuf) + Sync)>,
+    pub(crate) span_transport_only: bool,
 }
 
 fn has_candidate_kernel_body(tree: &super::discover::CrateTree) -> bool {
@@ -60,7 +61,13 @@ fn apply_mir_extern_overrides(mir_args: &mut [String], overrides: &[(String, Pat
 }
 
 pub(crate) fn wrap_and_compile(inv: &RustcInvocation) -> Result<Option<ExitCode>, String> {
-    wrap_and_compile_with_hooks(inv, &WrapPipelineHooks::default())
+    let primary = env::var("CARGO_PRIMARY_PACKAGE").as_deref() == Ok("1")
+        || env::var("ZERO_WRAP_ALL").as_deref() == Ok("1");
+    let hooks = WrapPipelineHooks {
+        span_transport_only: !primary,
+        ..WrapPipelineHooks::default()
+    };
+    wrap_and_compile_with_hooks(inv, &hooks)
 }
 
 pub(crate) fn wrap_and_compile_with_hooks(
@@ -87,9 +94,13 @@ pub(crate) fn wrap_and_compile_with_hooks(
     let crate_hash16 = sha256_hex(key_str.as_bytes())[..16].to_owned();
 
     let tree = discover_crate_tree(input_rs)?;
-    if tree.fns.iter().all(|f| !f.eligible)
-        || (!profit::wrap_all_enabled() && !has_candidate_kernel_body(&tree))
-    {
+    let forbid_unsafe = tree.forbid_unsafe || inv.has_unsafe_forbid_flag;
+    let span_kernels =
+        super::transport_wrap::compile_span_transport_kernels(&tree, &crate_hash16, forbid_unsafe);
+    let has_fn_candidates = !hooks.span_transport_only
+        && !tree.fns.iter().all(|f| !f.eligible)
+        && (profit::wrap_all_enabled() || has_candidate_kernel_body(&tree));
+    if span_kernels.is_empty() && !has_fn_candidates {
         return Ok(None);
     }
 
@@ -97,18 +108,19 @@ pub(crate) fn wrap_and_compile_with_hooks(
     fs::create_dir_all(&shadow_dir).map_err(|e| format!("mkdir shadow_dir: {e}"))?;
 
     let mut compiled_df = BTreeMap::new();
-    let delta_kernels = super::delta_wrap::compile_delta_transport_kernels(
-        &tree,
-        &crate_hash16,
-        &compiled_df,
-    );
+    let delta_kernels = if has_fn_candidates {
+        super::delta_wrap::compile_delta_transport_kernels(&tree, &crate_hash16, &compiled_df)
+    } else {
+        Vec::new()
+    };
     for k in &delta_kernels {
         compiled_df.insert(k.df_idx, ());
     }
-    let has_other_candidates = tree.fns.iter().enumerate().any(|(idx, f)| {
-        !compiled_df.contains_key(&idx)
-            && (profit::wrap_all_enabled() || super::stub_mir::is_candidate_loop_fn(&tree, f))
-    });
+    let has_other_candidates = has_fn_candidates
+        && tree.fns.iter().enumerate().any(|(idx, f)| {
+            !compiled_df.contains_key(&idx)
+                && (profit::wrap_all_enabled() || super::stub_mir::is_candidate_loop_fn(&tree, f))
+        });
 
     let mut kernels = delta_kernels;
     if has_other_candidates {
@@ -267,14 +279,17 @@ pub(crate) fn wrap_and_compile_with_hooks(
         kernels.extend(ordered_results.into_iter().filter_map(|(_, k)| k));
     }
 
-    if kernels.is_empty() {
+    if kernels.is_empty() && span_kernels.is_empty() {
         return Ok(None);
     }
 
-    let ar_members: Vec<(String, &[u8])> = kernels
+    let mut ar_members: Vec<(String, &[u8])> = kernels
         .iter()
         .map(|k| (format!("{}.o", k.symbol_name), k.elf_bytes.as_slice()))
         .collect();
+    for sk in &span_kernels {
+        ar_members.push((format!("{}.o", sk.symbol_name), sk.elf_bytes.as_slice()));
+    }
     let ar_refs: Vec<(&str, &[u8])> = ar_members.iter().map(|(n, b)| (n.as_str(), *b)).collect();
     let ar_bytes = emit_unix_ar_archive(&ar_refs)?;
     let ar_sha = verify_unix_ar_archive(&ar_bytes)?.archive_sha256;
@@ -282,9 +297,8 @@ pub(crate) fn wrap_and_compile_with_hooks(
     fs::write(&ar_path, &ar_bytes).map_err(|e| format!("write archive: {e}"))?;
     let _ = write_manifest(&shadow_dir, &ar_path, &ar_sha, &kernels)?;
 
-    let forbid_unsafe = tree.forbid_unsafe || inv.has_unsafe_forbid_flag;
     let bridge_crate = format!("__zero_wrap_bridge_{crate_hash16}");
-    let bridge_rlib = if forbid_unsafe {
+    let bridge_rlib = if forbid_unsafe && !kernels.is_empty() {
         let specs: Vec<&BridgeFnSpec> = kernels.iter().map(|k| &k.spec).collect();
         Some(compile_bridge_rlib(
             &inv.rustc_bin,
@@ -332,7 +346,12 @@ pub(crate) fn wrap_and_compile_with_hooks(
         })
         .collect();
 
-    let shadow_plan = write_shadow_tree(&tree, &shadow_dir, &splices)?;
+    let mut span_splices: Vec<SpanSplice> = Vec::new();
+    for sk in span_kernels {
+        span_splices.push(sk.splice);
+        span_splices.extend(sk.extra_splices);
+    }
+    let shadow_plan = write_shadow_tree_with_spans(&tree, &shadow_dir, &splices, &span_splices)?;
     let shadow_args = build_shadow_rustc_args(
         inv,
         &shadow_plan.shadow_root_input,

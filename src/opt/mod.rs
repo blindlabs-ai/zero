@@ -24,6 +24,7 @@ pub mod poc_synth;
 pub mod scc_inline;
 pub mod storage_lattice;
 pub mod struct_soa;
+pub mod tropical_transport;
 pub mod unroll;
 
 pub use aegraph::{

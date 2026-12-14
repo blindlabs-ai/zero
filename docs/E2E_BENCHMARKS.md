@@ -1,6 +1,16 @@
-# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.29`)
+# Whole-Project Benchmarks & Flamegraphs (`zero v0.4.31`)
 
 We benchmarked `zero` on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`), pinned to isolated Core `11` (`taskset -c 11`). We report the median of `5` interleaved unprofiled A/B rounds timed with `/usr/bin/time -v` and per-op histograms, then run a separate `997 Hz` `SIGPROF` pass (`-C force-frame-pointers=yes -C debuginfo=1`) with frame-pointer unwinding to build interactive SVG flamegraphs showing `[zero AVX2]` kernels directly under `main` (`0` `__zw_cold` trampolines).
+
+## 0A. `v0.4.31` Loop-Span AVX2 Benchmarks on Unmodified Zed & Meilisearch `arroy`
+
+![Sub-Function AVX2 Loop Lifting on Unmodified Zed streaming_diff and Meilisearch arroy](../assets/charts/zed_meilisearch_e2e_v0431.svg)
+
+- **Zed `streaming_diff` (`4.39x` to `5.14x`):** We ran `zero` on unmodified Zed `streaming_diff` and cut wall time across all 4 Criterion benchmarks (`9.516` down to `1.850 ms`, `47.151` down to `9.801 ms`, `106.98` down to `24.05 ms`, `100.09` down to `22.81 ms`), shrank `.text` by `194 KiB`, and passed `ITERATIONS=500` randomized diff tests (`2/2`).
+  - Flamegraphs: [stock `rustc -O3` SVG](../assets/flamegraphs/zed_sdiff_rustc.svg) and [`zero v0.4.31` SVG](../assets/flamegraphs/zed_sdiff_zero.svg).
+- **Meilisearch `arroy` Vector Index (`1.845x` / `1.541x`):** Added AVX2 FMA vectorization (`vmovups` + `vfmadd231ps`) for `f32` loops in `arroy`, cutting `384d` index build wall time from `1,203.31` to `652.08 ms` (`1.845x`, Recall@10 `0.4125`) and `1536d` build time from `2,129.65` to `1,381.94 ms` (`1.541x`, Recall@10 `0.9900`).
+  - Flamegraphs: [stock `rustc -O3` SVG](../assets/flamegraphs/meilisearch_arroy_rustc.svg) and [`zero v0.4.31` SVG](../assets/flamegraphs/meilisearch_arroy_zero.svg).
+- Full Cargo-free workspace build results (`typst` `361` crates, `zed` `200` crates, `uv` `117` crates, `freya-engine` `52` crates, `ripgrep` `39` crates) and I/O or C++ baseline controls are documented in [CARGO_FREE_AND_TOP10.md](CARGO_FREE_AND_TOP10.md).
 
 ## 0. `v0.4.28` Zero-Trampoline `zero build` (`0` Flags, `0` `unsafe`) & Top-10 Rust Corpus Scaling
 

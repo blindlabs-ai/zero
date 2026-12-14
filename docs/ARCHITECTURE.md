@@ -1,6 +1,6 @@
-# `zero` (`v0.4.28`) Architecture Guide
+# `zero` (`v0.4.31`) Architecture Guide
 
-`zero` is a pure-Rust (`#![forbid(unsafe_code)]`) compiler targeting x86-64 CPUs (scalar GPR, 128-bit XMM, 256-bit AVX2+FMA3+F16C, and 512-bit AVX-512 EVEX), with `AArch64` and `WASM32` backends. We split the compiler into an untrusted frontend, optimizer, and machine-code emitter (`src/fe/`, `src/opt/`, `src/asm/`) followed by a 9,927-line checker (`src/tcb/`, 23 files) backed by Lean `4.36.0` specs (`lean/`), `8` `--safe` Agda `2.8.0` modules (`agda/`) with extracted Rust tables, and a live Z3 `4.15.x` binary decoder (`src/tv/`).
+`zero` is a pure-Rust (`#![forbid(unsafe_code)]`) compiler targeting x86-64 CPUs (scalar GPR, 128-bit XMM, 256-bit AVX2+FMA3+F16C, and 512-bit AVX-512 EVEX), with `AArch64` and `WASM32` backends. We split the compiler into an untrusted frontend, optimizer, and machine-code emitter (`src/fe/`, `src/opt/`, `src/asm/`) followed by a 9,927-line checker (`src/tcb/`, 23 files) backed by Lean `4.36.0` specs (`lean/`), `13` `--safe` Agda `2.8.0` modules (`agda/`) with extracted Rust tables, and a live Z3 `4.15.x` binary decoder (`src/tv/`).
 
 ---
 
@@ -8,7 +8,7 @@
 
 ```text
 zero/
-|-- agda/                   8 --safe Cubical Agda 2.8.0 modules (VEX/ISLE basis, CSA, tiling, 13-HW, SysV ABI, fuzzer)
+|-- agda/                   13 --safe Cubical Agda 2.8.0 modules (VEX/ISLE, CSA, tiling, 13-HW, SysV ABI, unification, tropical DP, affine FMA, fuzzer)
 |-- lean/                   10 Init-only Lean 4.36.0 formal specifications (0 sorry/axiom)
 |-- src/
 |   |-- fe/                 Fast Rust kernel frontend, counted-loop normalization, MIR bridge
@@ -27,7 +27,7 @@ zero/
 ## 2. Compilation & Checking Pipeline
 
 ### Stage 1: Cargo-Free Native Build Driver & MIR Parsing (`src/cli/native_build/`, `src/fe/`)
-- **Cargo-Free `zero build` / `zero run` / `zero test`:** Parses `Cargo.toml` workspace graphs directly, compiles crates in parallel topological waves via `rustc` without needing a `cargo` binary, and defaults to `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off` plus `FpContractMode::TreeFmaBound` (`--dev`, `--portable`, and `--fp-contract=strict` opt-outs). Matching hot loops compile into static `ET_REL` ELF64 objects, pass all `src/tcb/` and Z3 checks, and link with `5`-byte PC-relative `rel32` calls (`0` GOT/PLT overhead, Full RELRO `BIND_NOW`). Legacy `zero cargo` (`RUSTC_WRAPPER`) remains available in `src/cli/cargo_wrap/`.
+- **Cargo-Free `zero build` / `zero run` / `zero test`:** Parses `Cargo.toml` and `Cargo.lock` workspace graphs directly (supporting member globs `crates/*`/`**`, `exclude`, `default-members`, `[[bin]]`/`[[test]]` isolation, dotted dependency keys, `[lib] name` aliases, lazy Knaster-Tarski host `cfg(...)` pruning of uncached target deps, `~/.cargo/git/checkouts` external workspace inheritance, and `links = "..."` `DEP_<LINKS>_<KEY>` + transitive `-L` forwarding), compiles crates in `.rmeta`-pipelined topological queues via `rustc` without a `cargo` binary, and defaults to `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off` plus `FpContractMode::TreeFmaBound`. Matching hot functions and sub-function loop spans (`SpanSplice`) compile into static `ET_REL` ELF64 objects, pass `src/tcb/` and Z3 checks, and link with `5`-byte PC-relative `rel32` calls (`0` GOT/PLT overhead, Full RELRO `BIND_NOW`). Legacy `zero cargo` (`RUSTC_WRAPPER`) remains available in `src/cli/cargo_wrap/`.
 - **MIR & Fast Frontends (`src/fe/`):** Parses Rust source or `rustc --emit=mir -C opt-level=0` into structured IR with explicit `Op::HostEffect` boundaries separating pure numeric loops from host calls and I/O, covering `u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`/`f32`/`f64`/`bf16`/`f16` (fail-closed rejection for `f128`).
 
 ### Stage 2: Structured IR & Range Analysis (`src/ir/`, `src/opt/fixpoint/`)
@@ -46,8 +46,8 @@ zero/
 
 ### Stage 5: Independent Checker, Cubical Agda, Lean 4 & Compositional Z3 (`src/tcb/`, `src/tv/`, `agda/`, `lean/`)
 - **Independent Checker (`src/tcb/`, `9,927` LOC, `23` files):** Re-checks bounds, rewrite traces, register assignments, definite initialization, stack sizes, VEX/EVEX instruction bytes (using `vex_basis_gen.rs` extracted from `agda/ZeroTcbBasis.agda`), and ELF layout. If anything fails, `zero` rejects the kernel and compiles the original function with `rustc`.
-- **Agda `2.8.0` Tables (`agda/`):** We write `8` `--safe` Agda modules (`0` postulates) to generate `vex_basis_gen.rs`, the `1,128 B` `basis_gen.rs` table, and the `130`-vector VEX fuzzer (`src/cli/agda_fuzzer_gen.rs`). We added `ZeroHardwareSubspace.agda` and `ZeroSysvAbiSubspace.agda` to check register counts, `NN`/`NT` layouts, and System V ABI bounds across `11` x86-64 CPUs, `AArch64`, and `WASM32`. Running `zero agda-sync --check` type-checks all `8` modules, confirms the `3` generated Rust tables match byte-for-byte, and runs all `130` VEX probes in under `4 s`.
-- **Lean `4.36.0` Specs (`lean/`, `10` files):** Standalone Init-only Lean files checked with `leanchecker --fresh` (zero `sorry`/`axiom`), with `8` core specs SHA-256 pinned alongside the `8` Agda modules inside `zero check-tcb --full-chain`.
+- **Agda `2.8.0` Tables (`agda/`):** We write `13` `--safe` Agda modules (`0` postulates) to generate `vex_basis_gen.rs`, the `1,128 B` `basis_gen.rs` table, and the `130`-vector VEX fuzzer (`src/cli/agda_fuzzer_gen.rs`). We added modules to check register counts, `NN`/`NT` layouts, System V ABI bounds, Cargo workspace features, and AVX2 kernels across `11` x86-64 CPUs, `AArch64`, and `WASM32`. Running `zero agda-sync --check` type-checks all `13` modules, confirms the `3` generated Rust tables match byte-for-byte, and runs all `130` VEX probes in under `5 s`.
+- **Lean `4.36.0` Specs (`lean/`, `10` files):** Standalone Init-only Lean files checked with `leanchecker --fresh` (zero `sorry`/`axiom`), with `8` core specs SHA-256 pinned alongside all `13` Agda modules inside `zero check-tcb --full-chain`.
 - **Z3 `4.15.x` Binary Checker (`src/tv/`):** Reads the generated `ELF64` machine bytes back into Z3 `QF_BV` / `QF_ABV` / `QF_FP` queries split by loop phase and bit-slice (`+0` TCB), checking all `7/7` Qdrant kernels in under `1,000 ms` cold while catching 1-byte mutations in both hot loops and epilogues.
 
 ---
@@ -56,7 +56,7 @@ zero/
 
 | Layer | How It Is Checked | Known Limit |
 |---|---|---|
-| **Checker, Agda & Lean** | `9,927` LOC (`23` files), `10` Init-only Lean files (`8` SHA-256 locked), `8` `--safe` Cubical Agda modules (`8` SHA-256 locked) covering 13 hardware targets, System V ABI, plus live VEX/ISLE basis tables and `130`-vector fuzzer | Core checker passes outside the extracted VEX/ISLE tables are tested against Lean specs rather than fully code-extracted from Lean. |
+| **Checker, Agda & Lean** | `9,927` LOC (`23` files), `10` Init-only Lean files (`8` SHA-256 locked), `13` `--safe` Cubical Agda modules (`13` SHA-256 locked) covering 13 hardware targets, System V ABI, workspace unification, tropical DP, unaligned affine FMA, plus live VEX/ISLE basis tables and `130`-vector fuzzer | Core checker passes outside the extracted VEX/ISLE tables are tested against Lean specs rather than fully code-extracted from Lean. |
 | **Emitted Machine Code** | Phase-split Z3 `4.15.x` `QF_BV`/`QF_FP` and bit-slice binary decode (`7/7` Qdrant `< 1,000 ms`) | Covers x86-64 scalar, `0xC5`/`0xC4` VEX, `F16C`, and `0x62` EVEX; `AArch64` and `WASM32` emitters are verified via `src/tcb/` and ISA/WASM checks rather than Z3 byte decoding. |
 | **Float Contraction** | Native `tree-fma-bound` default (`--fp-contract=strict` opt-out) + Higham model in `ZeroQdrantFpSpec.lean` | `ZeroQdrantFpSpec.lean` models Higham FMA rounding bounds with correspondence tests rather than bit-level machine-code FMA rounding. |
 | **Memory & Timing** | Bounds, initialization, and alias checks plus `dudect` Welch `|t| < 4.5` constant-time probes | Assumes caller honors `&mut` non-aliasing and covers architectural UB and timing checks, not speculative execution (`Spectre` v1/v4). |

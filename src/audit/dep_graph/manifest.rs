@@ -180,7 +180,12 @@ pub fn parse_cargo_toml(raw: &str) -> CargoManifest {
             idx += 1;
             continue;
         }
-        if cleaned.starts_with('[') && cleaned.ends_with(']') && !cleaned.starts_with("[[") {
+        if cleaned.starts_with("[[") && cleaned.ends_with("]]") {
+            section = format!("[[{}]]", cleaned[2..cleaned.len() - 2].trim());
+            idx += 1;
+            continue;
+        }
+        if cleaned.starts_with('[') && cleaned.ends_with(']') {
             section = cleaned[1..cleaned.len() - 1].trim().to_owned();
             idx += 1;
             continue;
@@ -190,6 +195,27 @@ pub fn parse_cargo_toml(raw: &str) -> CargoManifest {
             continue;
         };
         let key = unquote_toml(k);
+        let raw_v_head = lines[idx]
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim_start())
+            .unwrap_or("");
+        if let Some(delim) = if raw_v_head.starts_with("\"\"\"") {
+            Some("\"\"\"")
+        } else if raw_v_head.starts_with("'''") {
+            Some("'''")
+        } else {
+            None
+        } {
+            let after_open = &raw_v_head[3..];
+            if !after_open.contains(delim) {
+                idx += 1;
+                while idx < lines.len() && !lines[idx].contains(delim) {
+                    idx += 1;
+                }
+            }
+            idx += 1;
+            continue;
+        }
         let mut val = v_head.trim().to_owned();
         let balance = |s: &str| -> (isize, isize) {
             let mut br = 0isize;
@@ -262,9 +288,16 @@ pub fn parse_cargo_toml(raw: &str) -> CargoManifest {
             "workspace" => {
                 if key == "members" {
                     out.workspace_members = parse_toml_string_list(&val);
+                } else if key == "exclude" {
+                    out.workspace_exclude = parse_toml_string_list(&val);
+                } else if key == "default-members" {
+                    out.workspace_default_members = parse_toml_string_list(&val);
                 } else if is_dotted_pair(k.trim(), "package", "version") {
                     out.workspace_version = Some(unquote_toml(&val));
                 }
+            }
+            "lib" if key == "name" => {
+                out.lib_name = Some(unquote_toml(&val));
             }
             "features" => {
                 out.features.insert(key, parse_toml_string_list(&val));
@@ -280,7 +313,7 @@ pub fn parse_cargo_toml(raw: &str) -> CargoManifest {
             }
             _ => {
                 if let Some((kind, target_cfg, sub_dep)) = classify_dep_section(&section) {
-                    apply_dep_entry(&mut out, kind, target_cfg, sub_dep.as_deref(), &key, &val);
+                    apply_dep_entry(&mut out, kind, target_cfg, sub_dep.as_deref(), k.trim(), &val);
                 }
             }
         }
@@ -374,20 +407,42 @@ fn apply_dep_entry(
     kind: DepSecKind,
     target_cfg: Option<String>,
     sub_dep: Option<&str>,
-    key: &str,
+    raw_key: &str,
     val: &str,
 ) {
+    // Support TOML dotted dependency keys inside `[dependencies]`, `[dev-dependencies]`,
+    // `[build-dependencies]`, `[workspace.dependencies]`, and `[target.'...'.*]`, e.g.
+    // `ordered-float.workspace = true` or `foo.features = ["a"]`.
+    let dotted_owned: Option<(String, String)> = if sub_dep.is_none() {
+        let parts = split_dotted_key(raw_key);
+        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            Some((parts[0].clone(), parts[1].clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let eff_sub: Option<&str> = sub_dep.or_else(|| dotted_owned.as_ref().map(|(d, _)| d.as_str()));
+    let key_owned = match &dotted_owned {
+        Some((_, field)) => field.clone(),
+        None => unquote_toml(raw_key),
+    };
+    let key = key_owned.as_str();
+
     if kind == DepSecKind::Workspace {
-        if let Some(dn) = sub_dep {
+        if let Some(dn) = eff_sub {
             let entry = out
                 .workspace_deps
                 .entry(dn.to_owned())
                 .or_insert_with(|| CargoDepSpec::new(dn.to_owned()));
             apply_dep_kv(entry, key, val);
         } else {
-            let mut spec = CargoDepSpec::new(key.to_owned());
-            apply_dep_inline(&mut spec, val);
-            out.workspace_deps.insert(key.to_owned(), spec);
+            let entry = out
+                .workspace_deps
+                .entry(key.to_owned())
+                .or_insert_with(|| CargoDepSpec::new(key.to_owned()));
+            apply_dep_inline(entry, val);
         }
         return;
     }
@@ -397,7 +452,7 @@ fn apply_dep_entry(
         DepSecKind::Build => &mut out.build_deps,
         DepSecKind::Workspace => unreachable!(),
     };
-    if let Some(dn) = sub_dep {
+    if let Some(dn) = eff_sub {
         let entry = if let Some(pos) = list
             .iter()
             .position(|d| d.name == dn && d.target_cfg == target_cfg)
@@ -412,10 +467,19 @@ fn apply_dep_entry(
         };
         apply_dep_kv(entry, key, val);
     } else {
-        let mut spec = CargoDepSpec::new(key.to_owned());
-        spec.target_cfg = target_cfg;
-        apply_dep_inline(&mut spec, val);
-        list.push(spec);
+        let entry = if let Some(pos) = list
+            .iter()
+            .position(|d| d.name == key && d.target_cfg == target_cfg)
+        {
+            &mut list[pos]
+        } else {
+            let mut spec = CargoDepSpec::new(key.to_owned());
+            spec.target_cfg = target_cfg;
+            list.push(spec);
+            let last = list.len() - 1;
+            &mut list[last]
+        };
+        apply_dep_inline(entry, val);
     }
 }
 
