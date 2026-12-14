@@ -5,10 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::audit::dep_graph::{
-    DepCrateNode, DepOrigin, kahn_topo_sort, parse_cargo_toml, resolve_package_version,
+    CargoDepSpec, CargoManifest, DepCrateNode, DepOrigin, expand_workspace_members,
+    kahn_topo_sort, parse_cargo_toml, resolve_package_version,
 };
 
-use super::plan_targets::scan_manifest_extras;
+use super::plan_targets::{ManifestExtras, scan_manifest_extras};
 
 pub(super) fn find_upward(start: &Path, file_name: &str) -> Option<PathBuf> {
     let mut cur = Some(start);
@@ -67,11 +68,12 @@ pub(super) fn resolve_local_graph_without_lock(
     if root_m.package_name.is_some() {
         queue.push((root_dir.to_path_buf(), DepOrigin::Root));
     } else if !root_m.workspace_members.is_empty() {
-        for mem in &root_m.workspace_members {
-            let md = root_dir.join(mem);
-            if md.join("Cargo.toml").is_file() {
-                queue.push((md, DepOrigin::Root));
-            }
+        for md in expand_workspace_members(
+            root_dir,
+            &root_m.workspace_members,
+            &root_m.workspace_exclude,
+        ) {
+            queue.push((md, DepOrigin::Root));
         }
     } else {
         return Err(format!(
@@ -110,7 +112,6 @@ pub(super) fn resolve_local_graph_without_lock(
         let mp = dir.join("Cargo.toml");
         let mr = fs::read_to_string(&mp).map_err(|e| format!("read '{}': {e}", mp.display()))?;
         let m = parse_cargo_toml(&mr);
-        let ex = scan_manifest_extras(&mr);
         let name = m.package_name.clone().unwrap_or_else(|| {
             dir.file_name()
                 .and_then(|s| s.to_str())
@@ -121,7 +122,7 @@ pub(super) fn resolve_local_graph_without_lock(
         let id = format!("{name}@{ver}");
         let mut dep_specs = m.deps.clone();
         if include_dev_deps && origin == DepOrigin::Root {
-            dep_specs.extend(ex.dev_deps);
+            dep_specs.extend(m.dev_deps.clone());
         }
         let mut dep_ids = Vec::new();
         for d in &dep_specs {
@@ -174,6 +175,63 @@ pub(super) fn resolve_local_graph_without_lock(
     let vec: Vec<DepCrateNode> = nodes.into_values().collect();
     let order = kahn_topo_sort(&vec)?;
     Ok((vec, order))
+}
+
+pub(super) fn materialize_external_workspace_inheritance(
+    crate_dir: &Path,
+    workspace_root: &Path,
+    m: &mut CargoManifest,
+    ex: &mut ManifestExtras,
+    ext_ws_cache: &mut BTreeMap<PathBuf, (BTreeMap<String, CargoDepSpec>, Option<String>)>,
+) {
+    let needs_ws = ex.edition_ws
+        || m.deps
+            .iter()
+            .chain(m.build_deps.iter())
+            .chain(m.dev_deps.iter())
+            .any(|d| d.workspace);
+    if !needs_ws {
+        return;
+    }
+    let (ext_ws_root, _, ext_ws_ed) = find_workspace_info(crate_dir);
+    if ext_ws_root == crate_dir || ext_ws_root == workspace_root {
+        return;
+    }
+    let (ext_deps, ext_ed) = ext_ws_cache.entry(ext_ws_root.clone()).or_insert_with(|| {
+        let deps = fs::read_to_string(ext_ws_root.join("Cargo.toml"))
+            .map(|s| parse_cargo_toml(&s).workspace_deps)
+            .unwrap_or_default();
+        (deps, ext_ws_ed)
+    });
+    for d in m
+        .deps
+        .iter_mut()
+        .chain(m.build_deps.iter_mut())
+        .chain(m.dev_deps.iter_mut())
+    {
+        if d.workspace
+            && let Some(w) = ext_deps.get(&d.name)
+        {
+            if d.package.is_none() {
+                d.package = w.package.clone();
+            }
+            d.default_features = w.default_features && d.default_features;
+            let mut merged = w.features.clone();
+            for f in &d.features {
+                if !merged.contains(f) {
+                    merged.push(f.clone());
+                }
+            }
+            d.features = merged;
+            d.workspace = false;
+        }
+    }
+    if ex.edition_ws
+        && let Some(ed) = ext_ed.clone()
+    {
+        ex.edition = Some(ed);
+        ex.edition_ws = false;
+    }
 }
 
 pub(super) fn crate_dir_from_node(node: &DepCrateNode) -> Result<PathBuf, String> {

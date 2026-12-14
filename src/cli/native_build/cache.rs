@@ -246,6 +246,7 @@ pub struct BuildScriptDirectives {
     pub link_libs: Vec<String>,
     pub link_search: Vec<String>,
     pub envs: Vec<(String, String)>,
+    pub metadata: Vec<(String, String)>,
     pub out_dir: PathBuf,
     pub digest: String,
 }
@@ -266,6 +267,9 @@ impl BuildScriptDirectives {
         }
         for (k, v) in &self.envs {
             let _ = writeln!(s, "env:{k}={v}");
+        }
+        for (k, v) in &self.metadata {
+            let _ = writeln!(s, "meta:{k}={v}");
         }
         self.digest = sha256_hex(s.as_bytes());
     }
@@ -304,6 +308,10 @@ pub fn lookup_build_script_cache(
             && let Some((ek, ev)) = v.split_once('\t')
         {
             out.envs.push((ek.to_owned(), ev.to_owned()));
+        } else if let Some(v) = line.strip_prefix("meta=")
+            && let Some((mk, mv)) = v.split_once('\t')
+        {
+            out.metadata.push((mk.to_owned(), mv.to_owned()));
         }
     }
     if !out.out_dir.is_dir() {
@@ -334,6 +342,9 @@ pub fn store_build_script_cache(
     }
     for (k, v) in &dir.envs {
         let _ = writeln!(body, "env={k}\t{v}");
+    }
+    for (k, v) in &dir.metadata {
+        let _ = writeln!(body, "meta={k}\t{v}");
     }
     let tmp = rp.with_extension("bs.tmp");
     fs::write(&tmp, body).map_err(|e| format!("write bs cache: {e}"))?;

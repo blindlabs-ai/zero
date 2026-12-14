@@ -161,7 +161,8 @@ pub fn unify_workspace_graph(
                                 {
                                     changed = true;
                                 }
-                                if !dep_syntax_opt.contains(dep_nm)
+                                if (m.features.contains_key(dep_nm)
+                                    || !dep_syntax_opt.contains(dep_nm))
                                     && feats
                                         .entry(uid.clone())
                                         .or_default()
@@ -287,12 +288,21 @@ pub fn unify_workspace_graph(
                     continue;
                 }
                 let (pkg_nm, _, _) = resolve_dep(d);
-                let alias = d.name.replace('-', "_");
                 if let Some(tid) = find_target(c, &pkg_nm)
                     && tid != *uid
-                    && seen.insert((alias.clone(), tid.clone()))
                 {
-                    edges.push(DepEdge { alias, node_id: tid });
+                    let alias = if d.name != pkg_nm {
+                        d.name.replace('-', "_")
+                    } else {
+                        crates
+                            .get(&tid)
+                            .and_then(|tc| tc.manifest.lib_name.as_deref())
+                            .unwrap_or(d.name.as_str())
+                            .replace('-', "_")
+                    };
+                    if seen.insert((alias.clone(), tid.clone())) {
+                        edges.push(DepEdge { alias, node_id: tid });
+                    }
                 }
             }
             edges

@@ -110,8 +110,10 @@ pub fn parse_native_build_args(
             i += 1;
         } else if a == "--lib" {
             cmd.lib_only = true;
-        } else if a == "--locked" {
+        } else if a == "--locked" || a == "--frozen" {
             cmd.locked = true;
+        } else if a == "--offline" {
+            // Native build is always hermetic/offline against the local Cargo cache.
         } else if a == "--release" || a == "-r" {
             cmd.release = true;
         } else if a == "--dev" || a == "--debug" {

@@ -9,12 +9,13 @@ use std::thread;
 use crate::cli::fp_contract::FpContractMode;
 
 use super::build_script::{RustcToolchain, ensure_build_script, opt_profile_tag};
+use super::cache::BuildScriptDirectives;
 use super::compile::{
     BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
 };
 use super::compile_tests::{
-    LibState, RootBinTask, build_root_tests, collect_root_bin_tasks, dep_is_proc_macro,
-    record_counts, sorted_deps,
+    LibState, RootBinTask, build_root_tests, collect_dep_link_envs, collect_root_bin_tasks,
+    dep_is_proc_macro, merge_transitive_link_search, record_counts, sorted_deps,
 };
 use super::plan::BuildPlan;
 
@@ -38,6 +39,7 @@ enum BinState {
 
 struct DagSched {
     libs: BTreeMap<String, LibState>,
+    bs_dirs: BTreeMap<String, BuildScriptDirectives>,
     lib_order: Vec<String>,
     bins: Vec<BinState>,
     active_bins: usize,
@@ -106,7 +108,8 @@ fn pop_next_work(
             return NextWork::Lib(id.clone(), deps, bdeps);
         }
     }
-    let allow_bin = st.pending_libs() == 0 || max_workers <= 1 || st.active_bins + 1 < max_workers;
+    let allow_bin = st.libs.values().all(LibState::is_meta_or_done)
+        && (st.pending_libs() == 0 || max_workers <= 1 || st.active_bins + 1 < max_workers);
     if allow_bin {
         for (idx, bt) in bin_tasks.iter().enumerate() {
             if !matches!(st.bins.get(idx), Some(BinState::Pending)) {
@@ -195,6 +198,7 @@ pub fn execute_build_plan(
     let sched = (
         Mutex::new(DagSched {
             libs: lib_states,
+            bs_dirs: BTreeMap::new(),
             lib_order,
             bins: bin_states,
             active_bins: 0,
@@ -280,6 +284,7 @@ pub fn execute_build_plan(
         build_root_tests(
             plan,
             &built_libs,
+            &final_st.bs_dirs,
             &deps_dir,
             &ctx,
             lib_only,
@@ -307,9 +312,14 @@ fn compile_lib_pipelined(
 ) -> Result<BuiltTarget, String> {
     let node = ctx.plan.nodes.get(id).ok_or_else(|| format!("missing DAG node `{id}`"))?;
     let lib = node.lib.as_ref().ok_or_else(|| format!("missing lib target on `{id}`"))?;
+    let dep_link_envs = {
+        let g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        collect_dep_link_envs(ctx.plan, &node.deps, &g.bs_dirs)
+    };
     let bs_dirs = ensure_build_script(
         node,
         build_deps,
+        &dep_link_envs,
         ctx.deps_dir,
         ctx.tc,
         ctx.profile_dir,
@@ -317,6 +327,10 @@ fn compile_lib_pipelined(
         ctx.release,
         ctx.prof_tag,
     )?;
+    if !bs_dirs.metadata.is_empty() || !bs_dirs.link_search.is_empty() {
+        let mut g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.bs_dirs.insert(id.to_owned(), bs_dirs.clone());
+    }
     let ct = if lib.proc_macro { "proc-macro" } else { "rlib" };
     let tag = format!("lib:{}", lib.name);
     let spec = TargetSpec {
@@ -350,9 +364,14 @@ fn compile_root_bin_pipelined(
     sched: &(Mutex<DagSched>, Condvar),
 ) -> Result<BuiltTarget, String> {
     let node = ctx.plan.nodes.get(&task.root_id).ok_or_else(|| format!("missing root node `{}`", task.root_id))?;
-    let bs_dirs = ensure_build_script(
+    let (dep_link_envs, bs_snapshot) = {
+        let g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (collect_dep_link_envs(ctx.plan, &node.deps, &g.bs_dirs), g.bs_dirs.clone())
+    };
+    let mut bs_dirs = ensure_build_script(
         node,
         build_deps,
+        &dep_link_envs,
         ctx.deps_dir,
         ctx.tc,
         ctx.profile_dir,
@@ -360,6 +379,7 @@ fn compile_root_bin_pipelined(
         ctx.release,
         ctx.prof_tag,
     )?;
+    merge_transitive_link_search(&mut bs_dirs, &bs_snapshot);
     let cn = task.bin_name.replace('-', "_");
     let out = ctx.profile_dir.join(&task.bin_name);
     let tag = format!("bin:{}", task.bin_name);

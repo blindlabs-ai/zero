@@ -1,6 +1,7 @@
 //! Direct `x86_64` scalar, AVX2, AVX-512 EVEX, and strict `W^X` `ELF64`
 //! (`ET_REL` and `ET_EXEC`) emitter with exact `EquivWitness` generation.
 
+pub mod affine_stream;
 mod bit_step;
 pub mod delta_bitpar;
 mod encode;
@@ -13,6 +14,7 @@ mod scalar;
 mod scalar_ops;
 mod scratch;
 mod simd;
+pub mod tropical_dp;
 mod vex;
 
 pub use crate::ir::util::{EM_AARCH64, EM_X86_64, ET_EXEC, ET_REL};

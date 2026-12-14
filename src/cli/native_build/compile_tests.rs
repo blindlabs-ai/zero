@@ -1,13 +1,14 @@
 //! Root integration/unit test compilation and shared dep sorting for native builds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::build_script::ensure_build_script;
+use super::cache::BuildScriptDirectives;
 use super::compile::{
     BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
 };
-use super::plan::BuildPlan;
+use super::plan::{BuildPlan, DepEdge};
 
 #[derive(Clone)]
 pub(super) enum LibState {
@@ -127,9 +128,51 @@ pub(super) fn record_counts(
     }
 }
 
+pub(super) fn collect_dep_link_envs(
+    plan: &BuildPlan,
+    deps: &[DepEdge],
+    bs_map: &BTreeMap<String, BuildScriptDirectives>,
+) -> Vec<(String, String)> {
+    let mut envs = Vec::new();
+    let norm = |s: &str| s.to_ascii_uppercase().replace('-', "_");
+    for edge in deps {
+        let Some(dep_node) = plan.nodes.get(&edge.node_id) else {
+            continue;
+        };
+        let Some(links) = dep_node.links.as_deref() else {
+            continue;
+        };
+        let Some(bs) = bs_map.get(&edge.node_id) else {
+            continue;
+        };
+        let lp = norm(links);
+        for (k, v) in &bs.metadata {
+            envs.push((format!("DEP_{lp}_{}", norm(k)), v.clone()));
+        }
+    }
+    envs.sort();
+    envs.dedup();
+    envs
+}
+
+pub(super) fn merge_transitive_link_search(
+    dst: &mut BuildScriptDirectives,
+    bs_map: &BTreeMap<String, BuildScriptDirectives>,
+) {
+    let mut seen: BTreeSet<String> = dst.link_search.iter().cloned().collect();
+    for bs in bs_map.values() {
+        for s in &bs.link_search {
+            if seen.insert(s.clone()) {
+                dst.link_search.push(s.clone());
+            }
+        }
+    }
+}
+
 pub(super) fn build_root_tests(
     plan: &BuildPlan,
     built_libs: &BTreeMap<String, BuiltTarget>,
+    bs_map: &BTreeMap<String, BuildScriptDirectives>,
     deps_dir: &Path,
     ctx: &BuildCtx<'_>,
     lib_only: bool,
@@ -155,9 +198,11 @@ pub(super) fn build_root_tests(
                 })
                 .collect(),
         );
-        let bs_dirs = ensure_build_script(
+        let dep_link_envs = collect_dep_link_envs(plan, &node.deps, bs_map);
+        let mut bs_dirs = ensure_build_script(
             node,
             &bdeps,
+            &dep_link_envs,
             deps_dir,
             ctx.tc,
             ctx.profile_dir,
@@ -165,6 +210,7 @@ pub(super) fn build_root_tests(
             ctx.release,
             ctx.prof_tag,
         )?;
+        merge_transitive_link_search(&mut bs_dirs, bs_map);
         let mut seen_aliases = std::collections::BTreeSet::new();
         let ext_deps = sorted_deps(
             node.deps

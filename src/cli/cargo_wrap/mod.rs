@@ -23,6 +23,7 @@ mod rmeta_stream;
 pub mod splice;
 pub mod struct_receiver;
 mod stub_mir;
+mod transport_wrap;
 pub mod tv_cache;
 pub mod tv_seam;
 pub mod type_alias;

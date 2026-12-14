@@ -15,6 +15,15 @@ pub struct BodySplice {
     pub inject_inline: bool,
 }
 
+/// One arbitrary line-preserving source span replacement (e.g. inner loop transport).
+#[derive(Clone, Debug)]
+pub struct SpanSplice {
+    pub file_idx: usize,
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+}
+
 /// Output of [`write_shadow_tree`].
 #[derive(Clone, Debug)]
 pub struct ShadowTreePlan {
@@ -61,6 +70,16 @@ pub fn write_shadow_tree(
     shadow_dir: &Path,
     splices: &[BodySplice],
 ) -> Result<ShadowTreePlan, String> {
+    write_shadow_tree_with_spans(tree, shadow_dir, splices, &[])
+}
+
+/// Writes line-preserving shadowed `.rs` files with both function-body and span splices.
+pub fn write_shadow_tree_with_spans(
+    tree: &CrateTree,
+    shadow_dir: &Path,
+    splices: &[BodySplice],
+    span_splices: &[SpanSplice],
+) -> Result<ShadowTreePlan, String> {
     if tree.files.is_empty() {
         return Err("empty CrateTree".into());
     }
@@ -76,6 +95,9 @@ pub fn write_shadow_tree(
     for sp in splices {
         let f_idx = tree.fns[sp.fn_idx].file_idx;
         shadowed[f_idx] = true;
+    }
+    for sp in span_splices {
+        shadowed[sp.file_idx] = true;
     }
 
     let mut has_child_refs = vec![false; tree.files.len()];
@@ -154,6 +176,9 @@ pub fn write_shadow_tree(
                 }
             }
         }
+    }
+    for sp in span_splices {
+        per_file_edits[sp.file_idx].push((sp.start, sp.end, sp.replacement.clone()));
     }
 
     let resolve_target = |orig: &Path, is_code: bool| -> PathBuf {

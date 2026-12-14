@@ -319,6 +319,7 @@ fn invoke_rustc_or_zero(
                 mir_extern_overrides: mir_overrides,
                 before_shadow_link: before_link,
                 on_rmeta,
+                span_transport_only: false,
             };
             match wrap_and_compile_with_hooks(&inv, &hooks) {
                 Ok(Some(code)) if code == ExitCode::SUCCESS => zero_wrapped = true,

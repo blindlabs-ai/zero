@@ -3,6 +3,7 @@
 //! and fail-closed Kahn topological bottom-up auditing.
 
 mod manifest;
+mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -14,6 +15,9 @@ use crate::ir::util::sha256_hex;
 
 use manifest::effective_package_version;
 pub use manifest::{parse_cargo_lock, parse_cargo_toml, resolve_package_version};
+pub use workspace::{
+    expand_workspace_members, glob_match_segment, glob_match_segments, locate_git_checkout_crate,
+};
 
 use crate::audit::catalyze::{CatalyzeOptions, catalyze_dir};
 use crate::audit::scanner::parallel_map_indexed;
@@ -113,10 +117,13 @@ impl CargoDepSpec {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CargoManifest {
     pub package_name: Option<String>,
+    pub lib_name: Option<String>,
     pub package_version: Option<String>,
     pub package_version_workspace: bool,
     pub workspace_version: Option<String>,
     pub workspace_members: Vec<String>,
+    pub workspace_exclude: Vec<String>,
+    pub workspace_default_members: Vec<String>,
     pub deps: Vec<CargoDepSpec>,
     pub dev_deps: Vec<CargoDepSpec>,
     pub build_deps: Vec<CargoDepSpec>,
@@ -465,12 +472,20 @@ pub fn resolve_dep_graph_for_packages(
 
     let mut root_dirs = Vec::new();
     let mut cand_members = Vec::new();
+    let mut seen_cand_canon = BTreeSet::new();
     if root_manifest.package_name.is_some() {
-        cand_members.push(root_dir.clone());
+        let canon = fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone());
+        if seen_cand_canon.insert(canon) {
+            cand_members.push(root_dir.clone());
+        }
     }
-    for mem in &root_manifest.workspace_members {
-        let md = root_dir.join(mem);
-        if md.join("Cargo.toml").is_file() {
+    for md in expand_workspace_members(
+        &root_dir,
+        &root_manifest.workspace_members,
+        &root_manifest.workspace_exclude,
+    ) {
+        let canon = fs::canonicalize(&md).unwrap_or_else(|_| md.clone());
+        if seen_cand_canon.insert(canon) {
             cand_members.push(md);
         }
     }
@@ -480,8 +495,36 @@ pub fn resolve_dep_graph_for_packages(
             manifest_path.display()
         ));
     }
+
+    let mut ws_pkg_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for md in &cand_members {
+        let mp = md.join("Cargo.toml");
+        if let Ok(raw) = fs::read_to_string(&mp)
+            && let Some(pn) = parse_cargo_toml(&raw).package_name
+        {
+            ws_pkg_dirs.entry(pn).or_insert_with(|| md.clone());
+        }
+    }
+
     if selected_packages.is_empty() {
-        root_dirs = cand_members;
+        if !root_manifest.workspace_default_members.is_empty() {
+            let defaults = expand_workspace_members(
+                &root_dir,
+                &root_manifest.workspace_default_members,
+                &root_manifest.workspace_exclude,
+            );
+            root_dirs = if defaults.is_empty() {
+                cand_members
+            } else {
+                defaults
+            };
+        } else if root_manifest.package_name.is_some() && !root_manifest.workspace_members.is_empty()
+        {
+            // Cargo default for a root `[package]` that is also a `[workspace]` is the root package.
+            root_dirs.push(root_dir.clone());
+        } else {
+            root_dirs = cand_members;
+        }
     } else {
         let want: BTreeSet<&str> = selected_packages.iter().map(String::as_str).collect();
         let mut found = BTreeSet::new();
@@ -507,6 +550,8 @@ pub fn resolve_dep_graph_for_packages(
         }
     }
 
+    let root_count = root_dirs.len();
+    let mut skipped_unlocked_root: Option<String> = None;
     let mut nodes: BTreeMap<String, DepCrateNode> = BTreeMap::new();
     let mut lock_queue: Vec<(String, String, Option<String>)> = Vec::new();
     let mut path_queue: Vec<(PathBuf, DepOrigin)> = root_dirs
@@ -535,6 +580,10 @@ pub fn resolve_dep_graph_for_packages(
             effective_package_version(&m, workspace_version.as_deref()).map(str::to_owned);
         let ver = resolved_ver.clone().unwrap_or_else(|| "0.0.0".to_owned());
         if !by_name.contains_key(&name) {
+            if origin == DepOrigin::Root && selected_packages.is_empty() && root_count > 1 {
+                skipped_unlocked_root.get_or_insert(name);
+                continue;
+            }
             return Err(format!(
                 "stale Cargo.lock '{}': package '{name}' missing",
                 lock_path.display()
@@ -629,7 +678,8 @@ pub fn resolve_dep_graph_for_packages(
                 continue;
             }
             if dep.optional && !active_opts.contains(&dep.name) {
-                if !(include_locked_opts && root_lock_deps.contains_key(pkg_nm)) {
+                let lock_has_dep = root_lock_deps.contains_key(pkg_nm);
+                if !((include_locked_opts || origin == DepOrigin::WorkspacePath) && lock_has_dep) {
                     continue;
                 }
             }
@@ -705,6 +755,15 @@ pub fn resolve_dep_graph_for_packages(
         );
     }
 
+    if nodes.is_empty()
+        && let Some(missing_name) = skipped_unlocked_root
+    {
+        return Err(format!(
+            "stale Cargo.lock '{}': package '{missing_name}' missing",
+            lock_path.display()
+        ));
+    }
+
     while let Some((nm, vr, src)) = lock_queue.pop() {
         let id = format!("{nm}@{vr}");
         if nodes.contains_key(&id) {
@@ -715,7 +774,7 @@ pub fn resolve_dep_graph_for_packages(
         };
         let folder = format!("{nm}-{vr}");
         let tarball = format!("{folder}.crate");
-        let crate_src_dir = reg_src_dirs.iter().find_map(|base| {
+        let mut crate_src_dir = reg_src_dirs.iter().find_map(|base| {
             let root = base.join(&folder);
             let s = root.join("src");
             if s.is_dir() {
@@ -726,11 +785,29 @@ pub fn resolve_dep_graph_for_packages(
                 None
             }
         });
+        let mut is_ws_local = false;
+        if crate_src_dir.is_none()
+            && let Some(lp_src) = lp.source.as_deref()
+            && lp_src.starts_with("git+")
+            && let Some(ch) = cargo_home.as_deref()
+        {
+            crate_src_dir = locate_git_checkout_crate(ch, &lp.name, lp_src);
+        }
+        if crate_src_dir.is_none()
+            && lp.source.is_none()
+            && let Some(ws_dir) = ws_pkg_dirs.get(&lp.name)
+        {
+            let s = ws_dir.join("src");
+            crate_src_dir = Some(if s.is_dir() { s } else { ws_dir.clone() });
+            is_ws_local = true;
+        }
         let crate_file = reg_cache_dirs
             .iter()
             .map(|base| base.join(&tarball))
             .find(|p| p.is_file());
-        let origin = if crate_src_dir.is_some() {
+        let origin = if is_ws_local {
+            DepOrigin::WorkspacePath
+        } else if crate_src_dir.is_some() {
             DepOrigin::RegistryCached
         } else {
             DepOrigin::RegistryUncached

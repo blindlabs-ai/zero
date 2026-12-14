@@ -118,11 +118,6 @@ impl RustcInvocation {
         if self.is_probe || env::var("ZERO_WRAP").as_deref() == Ok("0") {
             return false;
         }
-        let primary = env::var("CARGO_PRIMARY_PACKAGE").as_deref() == Ok("1")
-            || env::var("ZERO_WRAP_ALL").as_deref() == Ok("1");
-        if !primary {
-            return false;
-        }
         let Some(ref cname) = self.crate_name else {
             return false;
         };
@@ -133,6 +128,11 @@ impl RustcInvocation {
             return false;
         };
         if !inp.exists() {
+            return false;
+        }
+        let primary = env::var("CARGO_PRIMARY_PACKAGE").as_deref() == Ok("1")
+            || env::var("ZERO_WRAP_ALL").as_deref() == Ok("1");
+        if !primary && !super::transport_wrap::crate_root_has_fast_transport_hint(inp) {
             return false;
         }
         let wants_link = self.emit_kinds.is_empty() || self.emit_kinds.iter().any(|k| k == "link");

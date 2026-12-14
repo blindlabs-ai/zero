@@ -228,10 +228,22 @@ pub(super) fn crate_pkg_envs(
         vp.next().unwrap_or("0").to_owned(),
     ));
     envs.push(("CARGO_PKG_VERSION_PRE".to_owned(), ver_pre.to_owned()));
+    for k in [
+        "CARGO_PKG_AUTHORS",
+        "CARGO_PKG_DESCRIPTION",
+        "CARGO_PKG_HOMEPAGE",
+        "CARGO_PKG_REPOSITORY",
+        "CARGO_PKG_LICENSE",
+    ] {
+        envs.push((k.to_owned(), String::new()));
+    }
     envs.extend(tc.host_cfg.to_cargo_cfg_envs());
     for f in &node.active_features {
         let key = format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_"));
         envs.push((key, "1".to_owned()));
+    }
+    if let Some(links) = &node.links {
+        envs.push(("CARGO_MANIFEST_LINKS".to_owned(), links.clone()));
     }
     if let Some(d) = dirs {
         if !d.out_dir.as_os_str().is_empty() {
@@ -251,6 +263,7 @@ pub(super) fn crate_pkg_envs(
 pub(super) fn ensure_build_script(
     node: &BuildPlanNode,
     build_deps: &[DepExtern],
+    dep_link_envs: &[(String, String)],
     deps_dir: &Path,
     tc: &RustcToolchain,
     profile_dir: &Path,
@@ -267,9 +280,14 @@ pub(super) fn ensure_build_script(
         .map(|d| format!("{}={}", d.alias, d.cache_key))
         .collect::<Vec<_>>()
         .join(",");
+    let dep_env_sig: String = dep_link_envs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";");
     let bs_key = sha256_hex(
         format!(
-            "{bs_sha}:{}:{prof_tag}:{}:{bdep_sig}",
+            "{bs_sha}:{}:{prof_tag}:{}:{bdep_sig}:{dep_env_sig}",
             tc.version_hash,
             node.active_features.join(",")
         )
@@ -285,7 +303,9 @@ pub(super) fn ensure_build_script(
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir OUT_DIR: {e}"))?;
     let bs_bin = build_root.join("build_script_build");
 
+    let pkg_envs = crate_pkg_envs(node, tc, release, None);
     let mut comp_cmd = Command::new(&tc.rustc_bin);
+    comp_cmd.envs(pkg_envs.iter().cloned());
     comp_cmd.args([
         "--crate-name",
         "build_script_build",
@@ -316,12 +336,13 @@ pub(super) fn ensure_build_script(
         ));
     }
 
-    let mut envs = crate_pkg_envs(node, tc, release, None);
+    let mut envs = pkg_envs;
     envs.push(("OUT_DIR".to_owned(), out_dir.to_string_lossy().into_owned()));
     envs.push((
         "OPT_LEVEL".to_owned(),
         if release { "3" } else { "0" }.to_owned(),
     ));
+    envs.extend(dep_link_envs.iter().cloned());
     let run = Command::new(&bs_bin)
         .current_dir(&node.crate_dir)
         .envs(envs)
@@ -340,10 +361,11 @@ pub(super) fn ensure_build_script(
         ..BuildScriptDirectives::default()
     };
     for line in String::from_utf8_lossy(&run.stdout).lines() {
-        let Some(cmd) = line
-            .strip_prefix("cargo::")
-            .or_else(|| line.strip_prefix("cargo:"))
-        else {
+        let (is_modern, cmd) = if let Some(v) = line.strip_prefix("cargo::") {
+            (true, v)
+        } else if let Some(v) = line.strip_prefix("cargo:") {
+            (false, v)
+        } else {
             continue;
         };
         if let Some(v) = cmd.strip_prefix("rustc-cfg=") {
@@ -356,6 +378,22 @@ pub(super) fn ensure_build_script(
             && let Some((ek, ev)) = v.split_once('=')
         {
             dirs.envs.push((ek.trim().to_owned(), ev.trim().to_owned()));
+        } else if is_modern
+            && let Some(v) = cmd.strip_prefix("metadata=")
+            && let Some((mk, mv)) = v.split_once('=')
+        {
+            dirs.metadata.push((mk.trim().to_owned(), mv.trim().to_owned()));
+        } else if !is_modern
+            && let Some((mk, mv)) = cmd.split_once('=')
+        {
+            let k = mk.trim();
+            let reserved = k.starts_with("rustc-")
+                || k.starts_with("rerun-if-")
+                || k == "warning"
+                || k == "error";
+            if !reserved && !k.is_empty() {
+                dirs.metadata.push((k.to_owned(), mv.trim().to_owned()));
+            }
         }
     }
     dirs.recompute_digest();
