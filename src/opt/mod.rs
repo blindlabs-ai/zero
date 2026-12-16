@@ -20,6 +20,7 @@ pub mod hot_path_split;
 pub(crate) mod ir_util;
 pub mod leaf_inline;
 pub mod monoid_vec;
+pub mod nibble_lut_transport;
 pub mod poc_synth;
 pub mod scc_inline;
 pub mod storage_lattice;

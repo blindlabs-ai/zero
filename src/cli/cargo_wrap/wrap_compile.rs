@@ -118,8 +118,13 @@ pub(super) fn compile_with_spill_rollback(
         cargo_directives: false,
         fn_filter: Vec::new(),
     });
+    let has_call = orig_mod.functions[fid]
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, crate::ir::Op::HostEffect { .. }));
+    let max_depth = if has_call { cfg.max_inline_depth } else { 0 };
     let mut last_err = None;
-    for depth in (0..=cfg.max_inline_depth).rev() {
+    for depth in (0..=max_depth).rev() {
         let cur_fn = match prepare_candidate_fn(&cfg, orig_mod, fid, depth) {
             Ok(Some(f)) => f,
             Ok(None) => {

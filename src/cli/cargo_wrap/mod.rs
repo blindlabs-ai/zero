@@ -17,6 +17,7 @@ pub mod epilogue;
 pub mod impl_match;
 pub mod impl_scan;
 pub mod lex;
+pub mod nibble_lut_wrap;
 pub mod profit;
 pub mod receiver;
 mod rmeta_stream;
