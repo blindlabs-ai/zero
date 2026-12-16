@@ -1,5 +1,13 @@
 # `zero` (`v0.4.31`) - Cargo-Free Rust-to-AVX2 Compiler with Cubical Agda, Lean 4, and Z3 Checks
 
+### Personal Preface
+I am looking for friends ! 
+My X: https://x.com/blindlabsai
+My discord: wanshang_hao
+My email: founder@blindlabs.ai
+
+## Project
+
 `zero` is a pure-Rust (`#![forbid(unsafe_code)]`) compiler that builds Rust workspaces directly with `rustc`, turns hot Rust loops into x86-64 AVX2+FMA3 and AVX-512 machine code, and checks every generated binary with Agda, Lean 4, and Z3 before linking.
 
 Run `zero build`, `zero run`, `zero test`, bare `zero`, or `zero cargo build --release` in any Rust project with no Cargo binary required, no `build.rs` scripts, and no source edits. Default builds enable `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off`, bounded tree-FMA reductions, row-major batched SGEMM, sub-function AVX2 loop lifting, and direct `#[cold] extern "C"` dispatch with zero wrapper trampolines, with `--dev`, `--portable`, and `--fp-contract=strict` flags when you want debug, portable, or strict IEEE-754 output. Matching hot loops compile straight to `ELF64` object files (`src/asm/`), pass a 9,927-line checker (`src/tcb/`, 23 files) backed by 10 Lean `4.36.0` specs (`lean/`) and 13 `--safe` Agda `2.8.0` modules (`agda/`) with extracted VEX and `1,128 B` ISLE tables, and clear Z3 `4.15.x` byte checks (`src/tv/`) before linking. When a loop is outside our supported subset or fails a check, `zero` hands it back to stock `rustc` so the build still finishes cleanly.
