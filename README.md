@@ -3,8 +3,8 @@
 ### Personal Preface
 I am looking for friends ! 
 My X: https://x.com/blindlabsai
-My discord: wanshang_hao
-My email: founder@blindlabs.ai
+My discord: ` wanshang_hao ` 
+My email: ` founder@blindlabs.ai `
 
 ## Project
 
