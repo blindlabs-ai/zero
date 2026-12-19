@@ -59,6 +59,7 @@ pub(super) struct TargetSpec<'a> {
     pub is_test: bool,
     pub target_tag: &'a str,
     pub out_bin_path: Option<&'a Path>,
+    pub host_override: bool,
 }
 
 /// Optional pipelining callbacks for `compile_one_target`.
@@ -97,13 +98,18 @@ pub(super) fn compile_one_target(
         .iter()
         .map(|d| (d.alias.clone(), d.cache_key.clone()))
         .collect();
+    let prof_key = if spec.host_override {
+        format!("{}:host-override", ctx.prof_tag)
+    } else {
+        ctx.prof_tag.to_owned()
+    };
     let key_inputs = CacheKeyInputs {
         target_tag: spec.target_tag.to_owned(),
         source_tree_sha256: src_sha,
         dep_rlib_sha256s: dep_hashes,
         rustc_version_hash: ctx.tc.version_hash.clone(),
         zero_version: env!("CARGO_PKG_VERSION").to_owned(),
-        opt_profile: ctx.prof_tag.to_owned(),
+        opt_profile: prof_key,
         fp_contract: ctx.fp_contract.as_cli_str().to_owned(),
         features: node.active_features.clone(),
         build_script_hash: bs_dirs.digest.clone(),
@@ -146,7 +152,20 @@ pub(super) fn compile_one_target(
             "--json=artifacts".to_owned(),
         ]);
     }
-    if ctx.release {
+    if spec.host_override {
+        // Match Cargo's build-override cone for proc-macro / build-script-only crates:
+        // skip -O3, codegen-units=1, and target-cpu=native so host crates compile fast
+        // in parallel across rustc's default 16 CGUs without degrading target runtime code.
+        args.extend([
+            "-C".to_owned(),
+            "embed-bitcode=no".to_owned(),
+            "-C".to_owned(),
+            "debug-assertions=off".to_owned(),
+        ]);
+        if spec.crate_type == "proc-macro" {
+            args.extend(["-C".to_owned(), "prefer-dynamic".to_owned()]);
+        }
+    } else if ctx.release {
         let ol = ctx.prof.opt_level.as_deref().unwrap_or("3");
         args.extend(["-C".to_owned(), format!("opt-level={ol}")]);
         if let Some(cgu) = ctx.prof.codegen_units {

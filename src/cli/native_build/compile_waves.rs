@@ -1,6 +1,7 @@
 //! Pipelined ready-queue Kahn DAG execution (`.rmeta` overlap) and root bin/test builds.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
@@ -9,15 +10,16 @@ use std::thread;
 use crate::cli::fp_contract::FpContractMode;
 
 use super::build_script::{RustcToolchain, ensure_build_script, opt_profile_tag};
-use super::cache::BuildScriptDirectives;
 use super::compile::{
     BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
 };
 use super::compile_tests::{
     LibState, RootBinTask, build_root_tests, collect_dep_link_envs, collect_root_bin_tasks,
-    dep_is_proc_macro, merge_transitive_link_search, record_counts, sorted_deps,
+    merge_transitive_link_search, record_counts,
 };
 use super::plan::BuildPlan;
+use super::schedule::{BinState, DagSched, NextWork, pop_next_work};
+pub use super::schedule::{compute_build_override_only, compute_cp_heights};
 
 /// Output of executing all DAG crates and root targets for a build plan.
 #[derive(Clone, Debug)]
@@ -29,118 +31,6 @@ pub struct BuildExecSummary {
     pub built_binaries: Vec<PathBuf>,
     pub test_binaries: Vec<PathBuf>,
     pub rustc_version: String,
-}
-
-enum BinState {
-    Pending,
-    Running,
-    Done(BuiltTarget),
-}
-
-struct DagSched {
-    libs: BTreeMap<String, LibState>,
-    bs_dirs: BTreeMap<String, BuildScriptDirectives>,
-    lib_order: Vec<String>,
-    bins: Vec<BinState>,
-    active_bins: usize,
-    first_err: Option<String>,
-}
-
-impl DagSched {
-    fn all_done(&self) -> bool {
-        self.libs.values().all(LibState::is_done)
-            && self.bins.iter().all(|b| matches!(b, BinState::Done(_)))
-    }
-
-    fn pending_libs(&self) -> usize {
-        self.libs.values().filter(|s| matches!(s, LibState::Pending)).count()
-    }
-}
-
-enum NextWork {
-    Lib(String, Vec<DepExtern>, Vec<DepExtern>),
-    Bin(usize, Vec<DepExtern>, Vec<DepExtern>),
-    Wait,
-    Exit,
-}
-
-fn collect_edges_extern(
-    libs: &BTreeMap<String, LibState>,
-    edges: &[super::plan::DepEdge],
-) -> Vec<DepExtern> {
-    sorted_deps(
-        edges
-            .iter()
-            .filter_map(|e| libs.get(&e.node_id).and_then(|s| s.to_dep_extern(&e.alias)))
-            .collect(),
-    )
-}
-
-fn pop_next_work(
-    st: &mut DagSched,
-    plan: &BuildPlan,
-    bin_tasks: &[RootBinTask],
-    max_workers: usize,
-) -> NextWork {
-    if st.first_err.is_some() || st.all_done() {
-        return NextWork::Exit;
-    }
-    for id in &st.lib_order {
-        if !matches!(st.libs.get(id), Some(LibState::Pending)) {
-            continue;
-        }
-        let Some(node) = plan.nodes.get(id) else {
-            continue;
-        };
-        let need_done = node.lib.as_ref().is_some_and(|l| l.proc_macro);
-        let deps_ready = node.deps.iter().all(|e| {
-            let d_done = need_done || dep_is_proc_macro(plan, &e.node_id);
-            st.libs.get(&e.node_id).is_none_or(|ls| if d_done { ls.is_done() } else { ls.is_meta_or_done() })
-        });
-        let bdeps_ready = node
-            .build_deps
-            .iter()
-            .all(|e| st.libs.get(&e.node_id).is_none_or(LibState::is_done));
-        if deps_ready && bdeps_ready {
-            let deps = collect_edges_extern(&st.libs, &node.deps);
-            let bdeps = collect_edges_extern(&st.libs, &node.build_deps);
-            st.libs.insert(id.clone(), LibState::Running);
-            return NextWork::Lib(id.clone(), deps, bdeps);
-        }
-    }
-    let allow_bin = st.libs.values().all(LibState::is_meta_or_done)
-        && (st.pending_libs() == 0 || max_workers <= 1 || st.active_bins + 1 < max_workers);
-    if allow_bin {
-        for (idx, bt) in bin_tasks.iter().enumerate() {
-            if !matches!(st.bins.get(idx), Some(BinState::Pending)) {
-                continue;
-            }
-            let ready = bt.dep_specs.iter().all(|(_, nid)| {
-                let d_done = max_workers <= 1 || dep_is_proc_macro(plan, nid);
-                st.libs.get(nid).is_none_or(|ls| if d_done { ls.is_done() } else { ls.is_meta_or_done() })
-            });
-            let bdeps_ready = plan.nodes.get(&bt.root_id).is_none_or(|n| {
-                n.build_deps
-                    .iter()
-                    .all(|e| st.libs.get(&e.node_id).is_none_or(LibState::is_done))
-            });
-            if ready && bdeps_ready {
-                let deps = sorted_deps(
-                    bt.dep_specs
-                        .iter()
-                        .filter_map(|(a, nid)| st.libs.get(nid).and_then(|s| s.to_dep_extern(a)))
-                        .collect(),
-                );
-                let bdeps = plan.nodes.get(&bt.root_id).map_or_else(Vec::new, |n| {
-                    collect_edges_extern(&st.libs, &n.build_deps)
-                });
-                st.bins[idx] = BinState::Running;
-                st.active_bins += 1;
-                return NextWork::Bin(idx, deps, bdeps);
-            }
-        }
-    }
-    NextWork::Wait
 }
 
 /// Compiles all DAG crates with `.rmeta` pipelining, plus root binaries or test harnesses.
@@ -155,6 +45,38 @@ pub fn execute_build_plan(
     lib_only: bool,
     cache_dir: &Path,
 ) -> Result<BuildExecSummary, String> {
+    let env_jobs = env::var("ZERO_NATIVE_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1);
+    let (summary, _) = execute_build_plan_with_workers(
+        plan,
+        tc,
+        release,
+        target_cpu,
+        fp_contract,
+        bin_filter,
+        build_tests,
+        lib_only,
+        cache_dir,
+        env_jobs,
+    )?;
+    Ok(summary)
+}
+
+/// Executes `plan` with an explicit worker-count cap and returns sorted per-library SHA-256 digests.
+pub fn execute_build_plan_with_workers(
+    plan: &BuildPlan,
+    tc: &RustcToolchain,
+    release: bool,
+    target_cpu: Option<&str>,
+    fp_contract: FpContractMode,
+    bin_filter: Option<&str>,
+    build_tests: bool,
+    lib_only: bool,
+    cache_dir: &Path,
+    worker_override: Option<usize>,
+) -> Result<(BuildExecSummary, BTreeMap<String, String>), String> {
     let prof_name = if release { "release" } else { "debug" };
     let profile_dir = plan.target_dir.join("zero-native").join(prof_name);
     let deps_dir = profile_dir.join("deps");
@@ -175,6 +97,8 @@ pub fn execute_build_plan(
         fp_contract,
     };
 
+    let host_overrides = compute_build_override_only(plan);
+    let cp_heights = compute_cp_heights(plan);
     let (mut lib_states, mut lib_order) = (BTreeMap::new(), Vec::new());
     for wave in &plan.waves {
         for id in wave {
@@ -188,13 +112,21 @@ pub fn execute_build_plan(
             }
         }
     }
+    lib_order.sort_by(|a, b| {
+        let ha = cp_heights.get(a).copied().unwrap_or(0);
+        let hb = cp_heights.get(b).copied().unwrap_or(0);
+        hb.cmp(&ha).then_with(|| a.cmp(b))
+    });
 
     let bin_tasks = collect_root_bin_tasks(plan, bin_filter, build_tests);
 
     let bin_states: Vec<BinState> = (0..bin_tasks.len()).map(|_| BinState::Pending).collect();
     let total_tasks = lib_order.len() + bin_tasks.len();
     let avail = thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4);
-    let workers = avail.max(2).min(16).min(total_tasks.max(1));
+    let workers = match worker_override {
+        Some(n) => n.max(1).min(total_tasks.max(1)),
+        None => avail.max(2).min(24).min(total_tasks.max(1)),
+    };
     let sched = (
         Mutex::new(DagSched {
             libs: lib_states,
@@ -209,7 +141,7 @@ pub fn execute_build_plan(
 
     thread::scope(|s| {
         for _ in 0..workers {
-            let (sched_ref, ctx_ref, bins_ref) = (&sched, &ctx, &bin_tasks);
+            let (sched_ref, ctx_ref, bins_ref, ho_ref) = (&sched, &ctx, &bin_tasks, &host_overrides);
             s.spawn(move || loop {
                 let work = {
                     let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -225,7 +157,8 @@ pub fn execute_build_plan(
                 match work {
                     NextWork::Exit | NextWork::Wait => break,
                     NextWork::Lib(id, deps, bdeps) => {
-                        let res = compile_lib_pipelined(&id, &deps, &bdeps, ctx_ref, sched_ref);
+                        let is_ho = ho_ref.contains(&id);
+                        let res = compile_lib_pipelined(&id, &deps, &bdeps, is_ho, ctx_ref, sched_ref);
                         let mut g = sched_ref.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         match res {
                             Ok(bt) => {
@@ -265,9 +198,11 @@ pub fn execute_build_plan(
 
     let (mut compiled, mut cached, mut wrapped) = (0, 0, 0);
     let mut built_libs = BTreeMap::new();
+    let mut lib_digests = BTreeMap::new();
     for (id, ls) in final_st.libs {
         if let LibState::Done(Some(bt)) = ls {
             record_counts(&bt, &mut compiled, &mut cached, &mut wrapped);
+            lib_digests.insert(id.clone(), bt.artifact_sha256.clone());
             built_libs.insert(id, bt);
         }
     }
@@ -292,21 +227,25 @@ pub fn execute_build_plan(
             &mut test_binaries,
         )?;
     }
-    Ok(BuildExecSummary {
-        total_crates: plan.nodes.len(),
-        compiled_crates: compiled,
-        skipped_cached: cached,
-        zero_wrapped_crates: wrapped,
-        built_binaries,
-        test_binaries,
-        rustc_version: tc.version_text.clone(),
-    })
+    Ok((
+        BuildExecSummary {
+            total_crates: plan.nodes.len(),
+            compiled_crates: compiled,
+            skipped_cached: cached,
+            zero_wrapped_crates: wrapped,
+            built_binaries,
+            test_binaries,
+            rustc_version: tc.version_text.clone(),
+        },
+        lib_digests,
+    ))
 }
 
 fn compile_lib_pipelined(
     id: &str,
     deps: &[DepExtern],
     build_deps: &[DepExtern],
+    host_override: bool,
     ctx: &BuildCtx<'_>,
     sched: &(Mutex<DagSched>, Condvar),
 ) -> Result<BuiltTarget, String> {
@@ -340,6 +279,7 @@ fn compile_lib_pipelined(
         is_test: false,
         target_tag: &tag,
         out_bin_path: None,
+        host_override: host_override && ctx.release,
     };
     let id_owned = id.to_owned();
     let on_rmeta_cb = |rmeta_path: PathBuf, rlib_path: PathBuf, cache_key: String| {
@@ -390,6 +330,7 @@ fn compile_root_bin_pipelined(
         is_test: false,
         target_tag: &tag,
         out_bin_path: Some(&out),
+        host_override: false,
     };
     let wait_rlibs = || -> Result<(), String> {
         let mut g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

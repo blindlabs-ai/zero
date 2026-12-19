@@ -12,6 +12,7 @@ pub mod plan;
 mod plan_local;
 mod plan_targets;
 pub mod runner;
+mod schedule;
 pub mod unify;
 
 use std::path::PathBuf;

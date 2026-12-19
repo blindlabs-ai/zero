@@ -58,7 +58,7 @@ enum AuditMode {
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Verify(PathBuf, FrontendMode, bool),
-    Compile(PathBuf, FrontendMode, [Option<PathBuf>; 3], bool, bool),
+    Compile(PathBuf, FrontendMode, [Option<PathBuf>; 4], bool, bool, u16),
     Mir(PathBuf),
     Audit(AuditMode, PathBuf, bool, OutputFormat),
     ZipfProfile(Vec<PathBuf>, bool, OutputFormat),
@@ -82,7 +82,7 @@ const USAGE: &str = "Usage:\n  \
  zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
  zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
  zero verify <file.rs> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero mir <file.rs>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
@@ -299,13 +299,35 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `compile`")?);
             let (mut c, mut fe, mut bench, mut tv) =
                 (ArgCur(args, 3), FrontendMode::Fast, false, false);
-            let mut out: [Option<PathBuf>; 3] = [None, None, None];
+            let mut out: [Option<PathBuf>; 4] = [None, None, None, None];
+            let mut sbpf_em: u16 = crate::asm::EM_SBPF;
+            let mut want_sbpf_target = false;
             while let Some(a) = c.cur() {
                 match a {
                     "--frontend" => fe = c.fe()?,
                     "--emit-elf" => out[0] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-exec" => out[1] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-wasm" => out[2] = Some(PathBuf::from(c.val(a, "output path")?)),
+                    "--emit-sbpf" => out[3] = Some(PathBuf::from(c.val(a, "output path")?)),
+                    "--target" => {
+                        let t = c.val(a, "sbpf|sbf-solana-solana")?;
+                        if matches!(t, "sbpf" | "sbf-solana-solana" | "bpf") {
+                            want_sbpf_target = true;
+                            if t == "bpf" {
+                                sbpf_em = crate::asm::EM_BPF;
+                            }
+                        } else {
+                            return Err(format!("unsupported compile target `{t}` (expected sbpf|sbf-solana-solana|bpf)"));
+                        }
+                    }
+                    "--sbpf-em" => {
+                        let em = c.val(a, "sbpf|bpf")?;
+                        sbpf_em = match em {
+                            "sbpf" | "263" => crate::asm::EM_SBPF,
+                            "bpf" | "247" => crate::asm::EM_BPF,
+                            _ => return Err(format!("invalid --sbpf-em `{em}` (expected sbpf|bpf)")),
+                        };
+                    }
                     "--bench" => {
                         bench = true;
                         c.1 += 1;
@@ -317,7 +339,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     o => return Err(format!("unknown flag `{o}`")),
                 }
             }
-            Ok(CliAction::Compile(f, fe, out, bench, tv))
+            if want_sbpf_target && out[3].is_none() {
+                let stem = f
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("program");
+                out[3] = Some(PathBuf::from(format!("{stem}.so")));
+            }
+            Ok(CliAction::Compile(f, fe, out, bench, tv, sbpf_em))
         }
         "--fuzz-tv" | "fuzz-tv" => parse_fuzz_tv(args),
         "--h2h-bench" | "h2h-bench" | "--h2h-zipf" | "h2h-zipf" => {
@@ -538,15 +567,16 @@ fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
 fn run_compile(
     file: &Path,
     fe: FrontendMode,
-    out: [Option<PathBuf>; 3],
+    out: [Option<PathBuf>; 4],
     bench: bool,
     tv: bool,
+    sbpf_em: u16,
 ) -> Result<(), String> {
     verify_workspace_lean_digests(&ws_root())?;
-    let [elf, exec, wasm] = out;
+    let [elf, exec, wasm, sbpf] = out;
     let m = load_mod(file, fe)?;
     let f = m.functions.first().ok_or("module contains no functions")?;
-    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none());
+    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none() && sbpf.is_none());
     bail_if!(
         tv && elf.is_none() && !want_exec,
         "--tv requires x86_64 emission (--emit-elf or --emit-exec)"
@@ -584,6 +614,29 @@ fn run_compile(
                 b.proof.trust_boundary.proof_tier.as_str(),
             );
             println!("COMPILED_WASM fn={nm} path={pd} bytes={nb} tcb_ns={ns} proof_tier={pt}");
+        }
+    }
+    if let Some(p) = sbpf {
+        let b = compile_and_verify_function(
+            f,
+            ArchProfile::X86_64Avx2,
+            &CompileTarget::SbpfObject(sbpf_em),
+        )?;
+        if let CertifiedArtifact::SbpfObject(s) = b.artifact {
+            fs::write(&p, &s.elf_bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+            let vr = &s.verify_report;
+            println!(
+                "COMPILED_SBPF fn={nm} path={} e_machine={} bytes={} insns={} frame_b={} cu_bound={} syscalls={} entry={} tcb_ns={}",
+                p.display(),
+                s.e_machine,
+                s.elf_bytes.len(),
+                vr.logical_insns,
+                s.frame_bytes,
+                vr.cu_upper_bound,
+                vr.syscall_count,
+                s.entrypoint_sym,
+                b.tcb_check_ns
+            );
         }
     }
     if want_exec {
@@ -798,8 +851,8 @@ pub(super) fn main_entry() -> ExitCode {
         }
         CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb())),
         CliAction::Verify(f, fe, tv) => exit_of("verify", ok(run_verify(&f, fe, tv))),
-        CliAction::Compile(f, fe, o, b, tv) => {
-            exit_of("compile", ok(run_compile(&f, fe, o, b, tv)))
+        CliAction::Compile(f, fe, o, b, tv, em) => {
+            exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em)))
         }
         CliAction::Mir(f) => exit_of("mir", ok(run_mir(&f))),
         CliAction::Audit(m, d, e, f) => {

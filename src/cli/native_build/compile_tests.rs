@@ -250,6 +250,7 @@ pub(super) fn build_root_tests(
                     is_test: true,
                     target_tag: &tag,
                     out_bin_path: Some(&out),
+                    host_override: false,
                 };
                 let bt = compile_one_target(node, &spec, ds, &bs_dirs, ctx, &no_cbs)?;
                 record_counts(&bt, compiled, cached, wrapped);
