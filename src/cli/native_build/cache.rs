@@ -32,7 +32,7 @@ fn collect_rs_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     for p in entries {
         if p.is_dir() {
             collect_rs_paths(&p, out);
-        } else if p.extension().is_some_and(|e| e == "rs") {
+        } else if crate::fe::is_rust_or_rattle_file(&p) {
             out.push(p);
         }
     }

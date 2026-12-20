@@ -72,7 +72,7 @@ fn emit_mir_for_path(path: &Path, fp: u64) -> Result<String, FrontendError> {
         }
         let edition = parse_crate_edition(&manifest);
         let dir = manifest.parent().unwrap_or(path);
-        for rel in ["src/lib.rs", "src/main.rs"] {
+        for rel in ["src/lib.rs", "src/lib.rt", "src/main.rs", "src/main.rt"] {
             let p = dir.join(rel);
             if p.exists() {
                 return emit_single_rs_mir(&p, &edition);
@@ -85,17 +85,24 @@ fn emit_mir_for_path(path: &Path, fp: u64) -> Result<String, FrontendError> {
         return Ok(text);
     }
     let rs_path = if path.is_dir() {
-        ["src/lib.rs", "lib.rs", "src/main.rs"]
-            .into_iter()
-            .map(|r| path.join(r))
-            .find(|p| p.exists())
-            .unwrap_or_else(|| path.join("src/main.rs"))
+        [
+            "src/lib.rs",
+            "src/lib.rt",
+            "lib.rs",
+            "lib.rt",
+            "src/main.rs",
+            "src/main.rt",
+        ]
+        .into_iter()
+        .map(|r| path.join(r))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| path.join("src/main.rs"))
     } else {
         path.to_path_buf()
     };
     if !rs_path.exists() {
         return Err(FrontendError::new(format!(
-            "cannot locate Cargo.toml or .rs entry under {}",
+            "cannot locate Cargo.toml or .rs/.rt entry under {}",
             path.display()
         )));
     }
@@ -103,6 +110,7 @@ fn emit_mir_for_path(path: &Path, fp: u64) -> Result<String, FrontendError> {
 }
 
 fn emit_single_rs_mir(rs_path: &Path, edition: &str) -> Result<String, FrontendError> {
+    let staged_path = crate::fe::rattle::stage_path_if_rattle(rs_path)?;
     let h = fnv1a_bytes(rs_path.to_string_lossy().as_bytes());
     let stem = format!("zero_fe_batch_{}_{h:016x}", std::process::id());
     let mir_path = std::env::temp_dir().join(format!("{stem}.mir"));
@@ -122,7 +130,7 @@ fn emit_single_rs_mir(rs_path: &Path, edition: &str) -> Result<String, FrontendE
         ])
         .arg("-o")
         .arg(&mir_path)
-        .arg(rs_path)
+        .arg(&staged_path)
         .output()
         .map_err(|e| FrontendError::new(format!("spawn rustc: {e}")))?;
     if !out.status.success() {
@@ -160,7 +168,7 @@ fn compute_path_fingerprint(path: &Path) -> u64 {
         for p in paths {
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            } else if crate::fe::rattle::is_rust_or_rattle_file(&p) {
                 hash_file_meta(&p, &mut h);
             }
         }

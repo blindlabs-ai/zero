@@ -101,7 +101,7 @@ pub(super) fn apply_toolchain_for_dir(cmd: &mut Command, dir: &Path, pass_rustc_
     }
 }
 
-pub(in super::super) fn tool_command_for_dir(is_cargo: bool, dir: &Path) -> Command {
+pub(crate) fn tool_command_for_dir(is_cargo: bool, dir: &Path) -> Command {
     let bin = match (is_cargo, needs_host_toolchain_fallback(dir)) {
         (true, true) => host_toolchain().cargo_bin.as_str(),
         (false, true) => host_toolchain().rustc_bin.as_str(),

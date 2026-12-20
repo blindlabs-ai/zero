@@ -235,8 +235,12 @@ pub(super) fn parse_manifest(manifest: &Path) -> Result<ManifestInfo, FrontendEr
         edition = "2015".to_owned();
     }
     let crate_dir = manifest.parent().unwrap_or(manifest);
-    if lib_path.is_none() && crate_dir.join("src/lib.rs").exists() {
-        lib_path = Some(PathBuf::from("src/lib.rs"));
+    if lib_path.is_none() {
+        if crate_dir.join("src/lib.rs").exists() {
+            lib_path = Some(PathBuf::from("src/lib.rs"));
+        } else if crate_dir.join("src/lib.rt").exists() {
+            lib_path = Some(PathBuf::from("src/lib.rt"));
+        }
     }
     let bs_cand = build_exp.unwrap_or_else(|| PathBuf::from("build.rs"));
     let build_script = (!build_off && crate_dir.join(&bs_cand).exists()).then_some(bs_cand);

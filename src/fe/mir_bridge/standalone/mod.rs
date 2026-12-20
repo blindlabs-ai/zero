@@ -45,7 +45,7 @@ pub(crate) fn crate_rel_mod_segs(crate_root: &Path, canon_file: &Path) -> Vec<St
         comps.drain(..=src_pos);
     }
     if let Some(last) = comps.last_mut() {
-        if let Some(stem) = last.strip_suffix(".rs") {
+        if let Some(stem) = last.strip_suffix(".rs").or_else(|| last.strip_suffix(".rt")) {
             *last = stem.to_owned();
         }
         if matches!(last.as_str(), "lib" | "main" | "mod") {
@@ -94,7 +94,7 @@ fn compile_standalone_uncached(
         let canon_file = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let rel = canon_file.strip_prefix(canon_root).unwrap_or(&canon_file);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !rel_str.starts_with("src/") && rel_str != "src/lib.rs" {
+        if !rel_str.starts_with("src/") && rel_str != "src/lib.rs" && rel_str != "src/lib.rt" {
             continue;
         }
         let mod_segs = crate_rel_mod_segs(canon_root, &canon_file);

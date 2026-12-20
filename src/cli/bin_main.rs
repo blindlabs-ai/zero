@@ -58,7 +58,15 @@ enum AuditMode {
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Verify(PathBuf, FrontendMode, bool),
-    Compile(PathBuf, FrontendMode, [Option<PathBuf>; 4], bool, bool, u16),
+    Compile(
+        PathBuf,
+        FrontendMode,
+        [Option<PathBuf>; 4],
+        bool,
+        bool,
+        u16,
+        Option<String>,
+    ),
     Mir(PathBuf),
     Audit(AuditMode, PathBuf, bool, OutputFormat),
     ZipfProfile(Vec<PathBuf>, bool, OutputFormat),
@@ -81,15 +89,15 @@ const USAGE: &str = "Usage:\n  \
  zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
  zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
  zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
- zero verify <file.rs> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero mir <file.rs>\n  \
+ zero verify <file.rs|file.rt> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero compile <file.rs|file.rt> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero mir <file.rs|file.rt>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
  zero cargo [--fp-contract=strict|tree-fma-bound] <build|run|test|bench> [args...] (legacy Cargo wrapper)\n  \
  zero agda-sync [--check] [--root <dir>]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
- zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
+ zero --catalyze <dir|file.rt> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
  zero --audit-external <dir> [--format md|json|text]\n  \
  zero --perf <dir> [--audit-external] [--format md|json|text]\n  \
@@ -296,12 +304,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::Verify(f, fe, tv))
         }
         "compile" => {
-            let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `compile`")?);
+            let f = PathBuf::from(args.get(2).ok_or("missing <file.rs|file.rt> for `compile`")?);
             let (mut c, mut fe, mut bench, mut tv) =
                 (ArgCur(args, 3), FrontendMode::Fast, false, false);
             let mut out: [Option<PathBuf>; 4] = [None, None, None, None];
             let mut sbpf_em: u16 = crate::asm::EM_SBPF;
             let mut want_sbpf_target = false;
+            let mut cross_target: Option<String> = None;
             while let Some(a) = c.cur() {
                 match a {
                     "--frontend" => fe = c.fe()?,
@@ -310,14 +319,24 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "--emit-wasm" => out[2] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-sbpf" => out[3] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--target" => {
-                        let t = c.val(a, "sbpf|sbf-solana-solana")?;
+                        let t = c.val(
+                            a,
+                            "sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown",
+                        )?;
                         if matches!(t, "sbpf" | "sbf-solana-solana" | "bpf") {
                             want_sbpf_target = true;
+                            cross_target = None;
                             if t == "bpf" {
                                 sbpf_em = crate::asm::EM_BPF;
                             }
+                        } else if crate::fe::is_supported_rattle_target(t) {
+                            want_sbpf_target = false;
+                            cross_target = Some(t.to_owned());
                         } else {
-                            return Err(format!("unsupported compile target `{t}` (expected sbpf|sbf-solana-solana|bpf)"));
+                            return Err(format!(
+                                "unsupported compile target `{t}` (expected sbpf|sbf-solana-solana|bpf|{})",
+                                crate::fe::RATTLE_SUPPORTED_TARGETS.join("|")
+                            ));
                         }
                     }
                     "--sbpf-em" => {
@@ -346,7 +365,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     .unwrap_or("program");
                 out[3] = Some(PathBuf::from(format!("{stem}.so")));
             }
-            Ok(CliAction::Compile(f, fe, out, bench, tv, sbpf_em))
+            Ok(CliAction::Compile(f, fe, out, bench, tv, sbpf_em, cross_target))
         }
         "--fuzz-tv" | "fuzz-tv" => parse_fuzz_tv(args),
         "--h2h-bench" | "h2h-bench" | "--h2h-zipf" | "h2h-zipf" => {
@@ -494,13 +513,15 @@ fn run_check_tcb() -> Result<(), String> {
 }
 
 fn load_mod(file: &Path, fe: FrontendMode) -> Result<RvsdgModule, String> {
+    let staged = crate::fe::stage_rattle_source(file)
+        .map_err(|e| format!("rattle staging failed: {e}"))?;
     let m = match fe {
         FrontendMode::Fast => {
-            let s =
-                fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            let s = fs::read_to_string(&staged.staged_path)
+                .map_err(|e| format!("read {}: {e}", staged.staged_path.display()))?;
             crate::fe::parse_rust_module(&s).map_err(|e| format!("fast frontend failed: {e}"))?
         }
-        FrontendMode::Mir => crate::fe::compile_via_rustc_mir(file)
+        FrontendMode::Mir => crate::fe::compile_via_rustc_mir(&staged.staged_path)
             .map_err(|e| format!("mir lowering failed: {e}"))?,
     };
     m.validate()
@@ -571,9 +592,36 @@ fn run_compile(
     bench: bool,
     tv: bool,
     sbpf_em: u16,
+    cross_target: Option<&str>,
 ) -> Result<(), String> {
     verify_workspace_lean_digests(&ws_root())?;
     let [elf, exec, wasm, sbpf] = out;
+    if let Some(triple) = cross_target {
+        bail_if!(
+            exec.is_some() || sbpf.is_some() || tv || bench,
+            "--target {triple} does not support --emit-exec, --emit-sbpf, --tv, or --bench"
+        );
+        bail_if!(
+            elf.is_some() && wasm.is_some(),
+            "--target {triple} accepts at most one of --emit-elf or --emit-wasm"
+        );
+        let out_opt = elf.as_deref().or(wasm.as_deref());
+        let art = crate::fe::compile_rattle_for_target(file, triple, out_opt, "2021")
+            .map_err(|e| format!("cross-target compile failed: {e}"))?;
+        println!(
+            "COMPILED_TARGET target={} crate_type={} emit={} path={} bytes={} sha256={} directive_stripped={} orig_lines={} staged_lines={}",
+            art.target_triple,
+            art.crate_type,
+            art.emit_kind,
+            art.output_path.display(),
+            art.output_bytes,
+            art.output_sha256,
+            art.staged.directive_stripped,
+            art.staged.orig_lines,
+            art.staged.staged_lines
+        );
+        return Ok(());
+    }
     let m = load_mod(file, fe)?;
     let f = m.functions.first().ok_or("module contains no functions")?;
     let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none() && sbpf.is_none());
@@ -738,7 +786,9 @@ fn run_audit(
     };
     match mode {
         AuditMode::Catalyze => {
-            let r = catalyze_dir(dir, &co())?;
+            let staged = crate::fe::stage_rattle_tree(dir)
+                .map_err(|e| format!("rattle staging failed: {e}"))?;
+            let r = catalyze_dir(&staged, &co())?;
             emit_conserved(
                 fmt,
                 r.format_text(),
@@ -851,8 +901,8 @@ pub(super) fn main_entry() -> ExitCode {
         }
         CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb())),
         CliAction::Verify(f, fe, tv) => exit_of("verify", ok(run_verify(&f, fe, tv))),
-        CliAction::Compile(f, fe, o, b, tv, em) => {
-            exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em)))
+        CliAction::Compile(f, fe, o, b, tv, em, ct) => {
+            exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref())))
         }
         CliAction::Mir(f) => exit_of("mir", ok(run_mir(&f))),
         CliAction::Audit(m, d, e, f) => {

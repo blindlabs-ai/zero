@@ -268,7 +268,9 @@ pub(super) fn compile_one_target(
     for l in &bs_dirs.link_libs {
         args.extend(["-l".to_owned(), l.clone()]);
     }
-    args.push(spec.input_rs.to_string_lossy().into_owned());
+    let staged_input = crate::fe::stage_path_if_rattle(spec.input_rs)
+        .map_err(|e| format!("stage rattle source '{}': {e}", spec.input_rs.display()))?;
+    args.push(staged_input.to_string_lossy().into_owned());
 
     let envs = crate_pkg_envs(node, ctx.tc, ctx.release, Some(bs_dirs));
     let out_for_cb = out_path.clone();

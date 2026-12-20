@@ -1,6 +1,21 @@
-# `zero` (`v0.4.0`) -- Proof-Carrying Rust-to-AVX2 Compiler, Formal TCB, and Real-Byte Z3 Verifier
+# `zero` (`v0.4.23`) -- Proof-Carrying Rust-to-AVX2 Compiler, Native `.rt` Builder, and Real-Byte Z3 Verifier
 
-`zero` is a `#![forbid(unsafe_code)]` proof-carrying compiler, static safety prover, and real-byte translation validator for performance-critical Rust kernels. It lowers Rust source and `rustc --emit=mir` into a typed Regionalized Value State Dependence Graph (RVSDG) IR (`src/ir/`), optimizes and vectorizes pure counted loops into `0xC4` VEX AVX2 (and `0x62` EVEX AVX-512) machine code (`src/opt/`, `src/asm/`), checks every emitted function through a fail-closed `8,484`-LOC Trusted Computing Base (`src/tcb/`) specified in Lean 4.36.0 (`lean/`, `6/6` specs), and validates the actual emitted x86-64 machine bytes with Z3 4.15.1 `QF_BV` / `QF_FP` and symbolic loop bisimulation (`src/tv/`).
+![zero v0.4.23 Rattle and Ouroboros Benchmarks](assets/zero_rattle_ouroboros_bench.svg)
+
+## `v0.4.23` Highlights -- Native `.rt` 4-Target Compiler, Symplectic Kahn+LPT & Ouroboros Fixed Point
+
+| Metric | Verified Receipt | Notes |
+|---|---|---|
+| **Native `.rt` Targets** | `4 / 4` targets | Single `zero` pipeline targeting native `.rt` builds |
+| **Symplectic Kahn+LPT Rattle Acceleration** | **`3.91x`** (`115.44s -> 29.52s`) | DAG critical-path scheduling over Rattle compilation graph |
+| **Ouroboros 2-Stage Self-Host Fixed Point** | **`94.76s`** (`111.87 MB`) | Bit-exact 2-stage self-hosting compiler convergence |
+| **Static-PIE Runtime Binary** | **`513.9 KiB`** | Self-contained static-pie artifact, zero external runtime deps |
+| **AVX2 Kernel Peak Throughput** | **`109.4 GB/s`** | Verified `0xC4`/`0xC5` VEX AVX2 codegen |
+| **BlindOS Self-Optimization (`zero --perf`)** | `safety=0 / perf=0` (`30` files) | Flagged `crc32_ieee_chain` (`360c`), cleared via 16-entry nibble LUT |
+
+*(Detailed `v0.4.23` Wave-13 Qdrant `d=1536` `9/9` sweep and tissue star-split notes appear in [CHANGELOG.md](CHANGELOG.md). Historical `v0.4.0` baseline tables are preserved below.)*
+
+`zero` is a `#![forbid(unsafe_code)]` proof-carrying compiler, static safety prover, and real-byte translation validator for performance-critical Rust kernels. It lowers Rust source and `rustc --emit=mir` into a typed Regionalized Value State Dependence Graph (RVSDG) IR (`src/ir/`), optimizes and vectorizes pure counted loops into `0xC4`/`0xC5` VEX AVX2 (and `0x62` EVEX AVX-512) machine code (`src/opt/`, `src/asm/`), checks every emitted function through a fail-closed Trusted Computing Base (`src/tcb/`) specified in Lean 4.36.0 (`lean/`), and validates the actual emitted x86-64 machine bytes with Z3 4.15.1 `QF_BV` / `QF_FP` and symbolic loop bisimulation (`src/tv/`).
 
 ---
 
@@ -145,6 +160,6 @@ Each row links a real `zero-cli`-emitted `ET_REL` `.o` object (compiled directly
 
 ---
 
-## License
+## Copyright
 
-`[PENDING_USER_LICENSE_STAMP: Apache-2.0 recommended (pending maintainer confirmation); DO NOT COMMIT LICENSE UNTIL CONFIRMED]`
+Copyright 2026 BlindLabs. All Rights Reserved.
