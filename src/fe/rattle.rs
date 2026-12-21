@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
 use crate::fe::FrontendError;
 use crate::ir::util::sha256_hex;
@@ -209,9 +211,36 @@ pub fn stage_rattle_tree_in(root: &Path, stage_dir: &Path) -> Result<PathBuf, Fr
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root_hash = sha256_hex(canon.to_string_lossy().as_bytes());
     let out_root = stage_dir.join(format!("tree_{}", &root_hash[..16]));
+    let stamp_path = stage_dir.join(format!("tree_{}.stamp", &root_hash[..16]));
+    let (stamp_mtime_ns, prev_stamps) = load_tree_stamp(&stamp_path);
+    let mut next_stamps = HashMap::with_capacity(files.len());
+    let mut stamp_dirty = files.len() != prev_stamps.len();
     for src in files {
         let rel = src.strip_prefix(root).unwrap_or(src.as_path());
-        if is_rattle_file(&src) {
+        let is_rt = is_rattle_file(&src);
+        let dst = if is_rt {
+            out_root.join(rel).with_extension("rs")
+        } else {
+            out_root.join(rel)
+        };
+        let rel_key = sha256_hex(rel.to_string_lossy().as_bytes());
+        let src_stat = fs::metadata(&src)
+            .ok()
+            .and_then(|m| Some((m.len(), mtime_ns(&m)?)));
+        if let (Some(stamp_t), Some((src_len, src_t)), Some(prev)) =
+            (stamp_mtime_ns, src_stat, prev_stamps.get(&rel_key))
+            && src_t < stamp_t
+            && prev.src_len == src_len
+            && prev.src_mtime_ns == src_t
+            && let Ok(dst_meta) = fs::symlink_metadata(&dst)
+            && dst_meta.is_file()
+            && dst_meta.len() == prev.dst_len
+            && mtime_ns(&dst_meta) == Some(prev.dst_mtime_ns)
+        {
+            next_stamps.insert(rel_key, *prev);
+            continue;
+        }
+        let wrote = if is_rt {
             let orig = fs::read_to_string(&src)
                 .map_err(|e| FrontendError::new(format!("read {}: {e}", src.display())))?;
             let (staged_src, _) = rewrite_rattle_source(&orig);
@@ -221,14 +250,30 @@ pub fn stage_rattle_tree_in(root: &Path, stage_dir: &Path) -> Result<PathBuf, Fr
                     src.display()
                 )));
             }
-            let dst = out_root.join(rel).with_extension("rs");
-            write_atomic_if_changed(&dst, staged_src.as_bytes())?;
+            write_atomic_if_changed(&dst, staged_src.as_bytes())?
         } else {
             let bytes = fs::read(&src)
                 .map_err(|e| FrontendError::new(format!("read {}: {e}", src.display())))?;
-            let dst = out_root.join(rel);
-            write_atomic_if_changed(&dst, &bytes)?;
+            write_atomic_if_changed(&dst, &bytes)?
+        };
+        if let Some((src_len, src_t)) = src_stat
+            && let Ok(dst_meta) = fs::symlink_metadata(&dst)
+            && let Some(dst_t) = mtime_ns(&dst_meta)
+        {
+            let entry = FileStamp {
+                src_len,
+                src_mtime_ns: src_t,
+                dst_len: dst_meta.len(),
+                dst_mtime_ns: dst_t,
+            };
+            if wrote || prev_stamps.get(&rel_key) != Some(&entry) {
+                stamp_dirty = true;
+            }
+            next_stamps.insert(rel_key, entry);
         }
+    }
+    if stamp_dirty && !next_stamps.is_empty() {
+        save_tree_stamp(&stamp_path, &next_stamps)?;
     }
     Ok(out_root)
 }
@@ -368,11 +413,89 @@ fn collect_source_files_skip_generated(
     Ok(())
 }
 
-fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<(), FrontendError> {
-    if let Ok(existing) = fs::read(dst)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    src_len: u64,
+    src_mtime_ns: u128,
+    dst_len: u64,
+    dst_mtime_ns: u128,
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+fn load_tree_stamp(path: &Path) -> (Option<u128>, HashMap<String, FileStamp>) {
+    let stamp_mtime_ns = fs::symlink_metadata(path).ok().and_then(|m| mtime_ns(&m));
+    let mut map = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return (None, map);
+    };
+    for line in text.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let (Some(key), Some(sl), Some(st), Some(dl), Some(dt), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if let (Ok(src_len), Ok(src_mtime_ns), Ok(dst_len), Ok(dst_mtime_ns)) = (
+            sl.parse::<u64>(),
+            st.parse::<u128>(),
+            dl.parse::<u64>(),
+            dt.parse::<u128>(),
+        ) {
+            map.insert(
+                key.to_owned(),
+                FileStamp {
+                    src_len,
+                    src_mtime_ns,
+                    dst_len,
+                    dst_mtime_ns,
+                },
+            );
+        }
+    }
+    (stamp_mtime_ns, map)
+}
+
+fn save_tree_stamp(path: &Path, entries: &HashMap<String, FileStamp>) -> Result<(), FrontendError> {
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut buf = String::with_capacity(keys.len() * 112);
+    for key in keys {
+        let e = entries[key];
+        buf.push_str(key);
+        buf.push(' ');
+        buf.push_str(&e.src_len.to_string());
+        buf.push(' ');
+        buf.push_str(&e.src_mtime_ns.to_string());
+        buf.push(' ');
+        buf.push_str(&e.dst_len.to_string());
+        buf.push(' ');
+        buf.push_str(&e.dst_mtime_ns.to_string());
+        buf.push('\n');
+    }
+    write_atomic_if_changed(path, buf.as_bytes())?;
+    Ok(())
+}
+
+fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<bool, FrontendError> {
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && meta.is_file()
+        && meta.len() == bytes.len() as u64
+        && let Ok(existing) = fs::read(dst)
         && existing == bytes
     {
-        return Ok(());
+        return Ok(false);
     }
     let parent = dst
         .parent()
@@ -392,7 +515,7 @@ fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<(), FrontendError
             dst.display()
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn sanitize_ident(raw: &str) -> String {

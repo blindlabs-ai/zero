@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zero::fe::{
     RATTLE_COMMENTED_ATTR, RATTLE_DIALECT_ATTR, RATTLE_SUPPORTED_TARGETS,
-    compile_rattle_for_target, is_rattle_file, resolve_crate_entry_with_rattle,
-    rewrite_rattle_source, stage_rattle_source_in, stage_rattle_tree_in,
+    compile_rattle_for_target, is_rattle_file, is_supported_rattle_target,
+    resolve_crate_entry_with_rattle, rewrite_rattle_source, stage_rattle_source_in,
+    stage_rattle_tree_in,
 };
 
 const EXEC_CORE_RT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../zero-exec-rattle/crates/exec_core/src/lib.rt");
 const RANS8_RT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../zero-rans-rattle/crates/rans8/src/lib.rt");
+const KERNEL_CORE_RT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../blindos/crates/kernel_core/src/lib.rt");
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -167,7 +169,7 @@ fn crate_entry_fallback_and_tree_staging() {
 #[test]
 fn compile_real_rattle_all_four_targets() {
     let out = TempDir::new("cross_targets");
-    assert_eq!(RATTLE_SUPPORTED_TARGETS.len(), 4);
+    assert_eq!(RATTLE_SUPPORTED_TARGETS.len(), 6);
 
     let cases: &[(&str, &str, &[u8])] = &[
         ("x86_64-unknown-linux-musl", "o", b"\x7fELF"),
@@ -366,4 +368,98 @@ fn cli_compile_and_catalyze_real_rattle_files() {
         String::from_utf8_lossy(&r6.stderr)
     );
     assert!(!String::from_utf8_lossy(&r6.stdout).trim().is_empty());
+}
+
+#[test]
+fn stage_tree_idempotence_and_bare_metal_targets() {
+    let dir = TempDir::new("idempotent_bare_metal");
+    let src_root = dir.path().join("ws");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(src_root.join("src")).expect("mkdir ws/src");
+    let lib_rt = src_root.join("src/lib.rt");
+    let util_rs = src_root.join("src/util.rs");
+    let v1 = format!("{RATTLE_DIALECT_ATTR}\npub fn val() -> u32 {{ 1 }}\n");
+    let v2 = format!("{RATTLE_DIALECT_ATTR}\npub fn val() -> u32 {{ 2 }}\n");
+    let util_src = "pub fn id(x: u32) -> u32 { x }\n";
+    fs::write(&lib_rt, &v1).expect("write lib.rt");
+    fs::write(&util_rs, util_src).expect("write util.rs");
+
+    // 1. Idempotence: second call returns same dir, preserves exact files and mtimes.
+    let staged_1 = stage_rattle_tree_in(&src_root, &stage_dir).expect("stage tree 1");
+    let staged_lib = staged_1.join("src/lib.rs");
+    let staged_util = staged_1.join("src/util.rs");
+    let lib_txt_1 = fs::read_to_string(&staged_lib).expect("read staged lib.rs 1");
+    let util_txt_1 = fs::read_to_string(&staged_util).expect("read staged util.rs 1");
+    assert_eq!(lib_txt_1.lines().next(), Some(RATTLE_COMMENTED_ATTR));
+    assert_eq!(util_txt_1, util_src);
+    let lib_mtime_1 = fs::metadata(&staged_lib)
+        .expect("meta lib.rs 1")
+        .modified()
+        .expect("mtime lib.rs 1");
+    let util_mtime_1 = fs::metadata(&staged_util)
+        .expect("meta util.rs 1")
+        .modified()
+        .expect("mtime util.rs 1");
+
+    let staged_2 = stage_rattle_tree_in(&src_root, &stage_dir).expect("stage tree 2");
+    assert_eq!(staged_1, staged_2);
+    assert_eq!(fs::read_to_string(&staged_lib).expect("read staged lib.rs 2"), lib_txt_1);
+    assert_eq!(fs::read_to_string(&staged_util).expect("read staged util.rs 2"), util_txt_1);
+    assert_eq!(
+        fs::metadata(&staged_lib)
+            .expect("meta lib.rs 2")
+            .modified()
+            .expect("mtime lib.rs 2"),
+        lib_mtime_1
+    );
+    assert_eq!(
+        fs::metadata(&staged_util)
+            .expect("meta util.rs 2")
+            .modified()
+            .expect("mtime util.rs 2"),
+        util_mtime_1
+    );
+
+    // 2. Same-length edit (even inside same mtime tick) must invalidate and update staged output.
+    assert_eq!(v1.len(), v2.len());
+    fs::write(&lib_rt, &v2).expect("overwrite lib.rt");
+    let staged_3 = stage_rattle_tree_in(&src_root, &stage_dir).expect("stage tree 3");
+    assert_eq!(staged_1, staged_3);
+    let lib_txt_3 = fs::read_to_string(&staged_lib).expect("read staged lib.rs 3");
+    assert_ne!(lib_txt_3, lib_txt_1);
+    assert!(lib_txt_3.contains("2"));
+
+    // 3. Deleted staged file must be restored cleanly.
+    fs::remove_file(&staged_util).expect("remove staged util.rs");
+    assert!(!staged_util.exists());
+    let staged_4 = stage_rattle_tree_in(&src_root, &stage_dir).expect("stage tree 4");
+    assert_eq!(staged_1, staged_4);
+    assert_eq!(fs::read_to_string(&staged_util).expect("restored util.rs"), util_src);
+
+    // 4. Bare-metal target support checks (6-target matrix).
+    assert!(is_supported_rattle_target("aarch64-unknown-none"));
+    assert!(is_supported_rattle_target("x86_64-unknown-none"));
+    assert_eq!(RATTLE_SUPPORTED_TARGETS.len(), 6);
+
+    // 5. Bare-metal compile_rattle_for_target on kernel_core/src/lib.rt.
+    let kernel_path = Path::new(KERNEL_CORE_RT);
+    let arm_out = dir.path().join("kernel_core_arm64.o");
+    let x86_out = dir.path().join("kernel_core_x86_64.o");
+    let a_arm = compile_rattle_for_target(kernel_path, "aarch64-unknown-none", Some(&arm_out), "2021")
+        .expect("compile kernel_core for aarch64-unknown-none");
+    let a_x86 = compile_rattle_for_target(kernel_path, "x86_64-unknown-none", Some(&x86_out), "2021")
+        .expect("compile kernel_core for x86_64-unknown-none");
+
+    let arm_bytes = fs::read(&arm_out).expect("read arm64 kernel_core obj");
+    let x86_bytes = fs::read(&x86_out).expect("read x86_64 kernel_core obj");
+    assert!(arm_bytes.starts_with(b"\x7fELF"), "expected ELF magic for arm64");
+    assert_eq!(arm_bytes[4], 2, "expected ELF64 class for arm64");
+    assert_eq!(u16::from_le_bytes([arm_bytes[18], arm_bytes[19]]), 183);
+
+    assert!(x86_bytes.starts_with(b"\x7fELF"), "expected ELF magic for x86_64");
+    assert_eq!(x86_bytes[4], 2, "expected ELF64 class for x86_64");
+    assert_eq!(u16::from_le_bytes([x86_bytes[18], x86_bytes[19]]), 62);
+
+    assert_ne!(a_arm.output_sha256, a_x86.output_sha256);
+    assert_ne!(arm_bytes, x86_bytes);
 }
