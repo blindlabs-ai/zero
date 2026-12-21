@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aarch64_tv;
 pub mod alive_slice;
 pub mod bisim;
 pub mod fuzz_rvsdg;
 pub mod inductive_loop;
+pub mod is_compiled_from;
 pub mod monoid_fuzz;
 pub mod rvsdg_bv;
 pub(crate) mod sexpr;
@@ -16,6 +18,7 @@ pub mod smt2_fp;
 pub mod smt2_fp_mem;
 pub(crate) mod smt2_prune;
 pub(crate) mod smt2_tactics;
+pub mod wasm32_tv;
 pub mod witness_bisim;
 pub mod x86_bv;
 pub mod x86_decode;

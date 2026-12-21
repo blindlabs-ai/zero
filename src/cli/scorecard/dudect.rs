@@ -92,8 +92,8 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// All 16 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 16] = [
+/// All 17 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 17] = [
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -157,6 +157,10 @@ pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 16] = [
     (
         "ZeroSbpfIsaSubspace.agda",
         "d11a95210588eea8b9dd17d33c738f5bdff5875face7bd4decbf80c96a17f184",
+    ),
+    (
+        "ZeroMultiTargetIsCompiledFrom.agda",
+        "29d9b0594aca0fa3c920470fb189642b6044adb3b150c666a60eecfaf6189a70",
     ),
 ];
 
