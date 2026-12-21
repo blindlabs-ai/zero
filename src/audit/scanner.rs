@@ -1033,7 +1033,10 @@ pub fn collect_rust_files(
                 {
                     stack.push(path);
                 }
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") && !is_skipped(&path)
+            } else if matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("rs" | "rt")
+            ) && !is_skipped(&path)
             {
                 out.push(path);
             }

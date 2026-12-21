@@ -268,8 +268,18 @@ pub(super) fn compile_one_target(
     for l in &bs_dirs.link_libs {
         args.extend(["-l".to_owned(), l.clone()]);
     }
-    let staged_input = crate::fe::stage_path_if_rattle(spec.input_rs)
-        .map_err(|e| format!("stage rattle source '{}': {e}", spec.input_rs.display()))?;
+    let staged_input = if crate::fe::is_rattle_file(spec.input_rs) {
+        if let (Some(parent), Some(stem)) = (spec.input_rs.parent(), spec.input_rs.file_stem()) {
+            let staged_dir = crate::fe::stage_rattle_tree(parent)
+                .map_err(|e| format!("stage rattle tree '{}': {e}", parent.display()))?;
+            staged_dir.join(format!("{}.rs", stem.to_string_lossy()))
+        } else {
+            crate::fe::stage_path_if_rattle(spec.input_rs)
+                .map_err(|e| format!("stage rattle source '{}': {e}", spec.input_rs.display()))?
+        }
+    } else {
+        spec.input_rs.to_path_buf()
+    };
     args.push(staged_input.to_string_lossy().into_owned());
 
     let envs = crate_pkg_envs(node, ctx.tc, ctx.release, Some(bs_dirs));

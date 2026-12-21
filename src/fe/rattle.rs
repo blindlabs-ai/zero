@@ -23,6 +23,8 @@ pub const RATTLE_SUPPORTED_TARGETS: &[&str] = &[
     "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
     "wasm32-unknown-unknown",
+    "x86_64-unknown-none",
+    "aarch64-unknown-none",
 ];
 
 static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -248,6 +250,17 @@ pub fn compile_rattle_for_target(
         )));
     }
     let staged = stage_rattle_source(src_path)?;
+    if target_triple.ends_with("-none") {
+        let content = fs::read_to_string(&staged.staged_path).map_err(|e| {
+            FrontendError::new(format!("read staged '{}': {e}", staged.staged_path.display()))
+        })?;
+        if content.starts_with(RATTLE_COMMENTED_ATTR) {
+            let nostd = content.replacen(RATTLE_COMMENTED_ATTR, "#![no_std]", 1);
+            fs::write(&staged.staged_path, nostd).map_err(|e| {
+                FrontendError::new(format!("write no_std '{}': {e}", staged.staged_path.display()))
+            })?;
+        }
+    }
     let stem = sanitize_ident(
         src_path
             .file_stem()
