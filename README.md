@@ -1,17 +1,18 @@
-# `zero` (`v0.4.23`) -- Proof-Carrying Rust-to-AVX2 Compiler, Native `.rt` Builder, and Real-Byte Z3 Verifier
+# `zero` (`v0.4.36`) -- Proof-Carrying Multi-Target Compiler, Native `.rt` Builder, and Real-Byte Z3 `IsCompiledFrom` Verifier
 
 ![zero v0.4.23 Rattle and Ouroboros Benchmarks](assets/zero_rattle_ouroboros_bench.svg)
 
-## `v0.4.23` Highlights -- Native `.rt` 4-Target Compiler, Symplectic Kahn+LPT & Ouroboros Fixed Point
+## `v0.4.36` Highlights -- End-to-End Multi-Target `IsCompiledFrom`, `zero verify-icf`, and `17/17` Cubical Agda Locks
 
 | Metric | Verified Receipt | Notes |
 |---|---|---|
-| **Native `.rt` Targets** | `4 / 4` targets | Single `zero` pipeline targeting native `.rt` builds |
-| **Symplectic Kahn+LPT Rattle Acceleration** | **`3.91x`** (`115.44s -> 29.52s`) | DAG critical-path scheduling over Rattle compilation graph |
-| **Ouroboros 2-Stage Self-Host Fixed Point** | **`94.76s`** (`111.87 MB`) | Bit-exact 2-stage self-hosting compiler convergence |
-| **Static-PIE Runtime Binary** | **`513.9 KiB`** | Self-contained static-pie artifact, zero external runtime deps |
-| **AVX2 Kernel Peak Throughput** | **`109.4 GB/s`** | Verified `0xC4`/`0xC5` VEX AVX2 codegen |
-| **BlindOS Self-Optimization (`zero --perf`)** | `safety=0 / perf=0` (`30` files) | Flagged `crc32_ieee_chain` (`360c`), cleared via 16-entry nibble LUT |
+| **Multi-Target Byte-Decoded Z3 `QF_BV` TV** | `x86_64`, `AArch64`, `Wasm32`, `sBPF v2` | Live Z3 `4.15.1` `unsat` (valid) + `sat` (1-bit mutant) across `aarch64_tv`, `wasm32_tv` (130-local `PROD_LOCALS` + Node `v22` parity), and `sbpf_tv` (`LDXDW`/`STXDW` frame + Agave shift bounds) |
+| **Proof-Carrying `ZICF0001` Containers** | `146 B` cert (`ELF64` + `Wasm32`) | Bit-exact `strip(append(raw, cert)) == raw` for `.note.zero.icf` (`SHT_NOTE`) and `"zero.icf"` custom section; LCF `VerifiedZ3Witness` + strict `e_machine`/target bijection |
+| **Mechanical RVSDG -> `IsCompiledFrom` CLI** | `zero verify-icf` (`48/48` tests, `0` warnings) | Linear $O(\|V\|)$ `let`-bound RVSDG lowering (`icf_pipeline.rs`), ELF64 `.text` SHT verification (Trojan-ELF proof), and fail-closed `zero verify-icf <bin> [--source <src>] [--json]` |
+| **Cubical Agda `2.8.0.2` `--cubical --safe`** | **`17 / 17` modules** (`36` new theorems) | `ZeroMultiTargetIsCompiledFrom.agda` locked in `AGDA_4_SHA256_LOCKS`; `zero agda-sync --check` `fuzz_pos=31/31`, `fuzz_adv=99/99` |
+| **Native `.rt` Multi-Target & Bare-Metal** | `6 / 6` targets (`_nostd.rs` isolated) | `x86_64`/`aarch64` musl, `aarch64-apple-darwin` Mach-O, `wasm32-unknown-unknown`, `x86_64`/`aarch64-unknown-none` with 8-thread race-free staging |
+| **Tissue Ceiling & Symplectic Ouroboros** | **`0` files `>= 40 KiB`** / **`3.91x`** Rattle | `src/cli/bin_main.rs` split (`37.3 KiB`); 209-crate Rattle stage `115.44s -> 29.52s`; 2-stage Ouroboros fixed point `94.76s` (`111.87 MB` bit-exact) |
+| **AVX2 Kernel Peak Throughput** | **`109.4 GB/s`** | Verified `0xC4`/`0xC5` VEX AVX2 codegen; `513.9 KiB` static-PIE runtime binary |
 
 *(Detailed `v0.4.23` Wave-13 Qdrant `d=1536` `9/9` sweep and tissue star-split notes appear in [CHANGELOG.md](CHANGELOG.md). Historical `v0.4.0` baseline tables are preserved below.)*
 
@@ -70,7 +71,7 @@ Every compiled bundle records its active assumptions in `zero::ir::TrustBoundary
 | Layer / Surface | Proof Mechanism | Verified Artifact / Scope | What Is NOT Proved (Explicit Limit) |
 |---|---|---|---|
 | **TCB & Rewrite Axioms** | Lean `4.36.0` + `lean4checker --fresh` (Init-only, `0` `sorry`/`axiom`/`admit`/`native_decide`) | `6/6` Lean specs (`7,900` lines, `216` theorems) SHA-256 pinned in `src/tcb/` (`15` files, `8,484` LOC `<= 8,500` budget); `check-tcb --full-chain` | Rust `src/tcb/` is specified and conformance-tested (`lean_spec_conformance`), not mechanically extracted from Lean; `HostEffect` barrier soundness stops at host-call boundary |
-| **Emitted x86-64 / VEX / EVEX Bytes** | Live Z3 `4.15.1` `QF_BV` / `QF_ABV` / `QF_FP` + `1`-vec-step == `W`-scalar-steps loop bisimulation | Decodes raw emitted scalar, `0xC4` VEX AVX2, and `0x62` EVEX AVX-512 ELF bytes (`z3_decode_errors = 0`); pairs with Lean chunk-fold induction over `N in [0, 2^64-1]` | AArch64 and WASM32 emitters are outside `zero-tv` byte decoding; `f32` SGEMM uses `FloatApproxSafety` (`(fp.fma RNE ...)`), not arbitrary-reassociation bit-exactness |
+| **Emitted Multi-Target Machine Bytes** | Live Z3 `4.15.1` `QF_BV` / `QF_ABV` / `QF_FP` + `1`-vec-step == `W`-scalar-steps loop bisimulation + `ZICF0001` container certs | Decodes raw emitted `x86_64` (`0xC4` VEX AVX2 / `0x62` EVEX AVX-512), `AArch64` (`MOVZ`/`MOVK`/`SP` frame), `Wasm32` (`130`-local `PROD_LOCALS`), and `sBPF v2` (`LDXDW`/`STXDW` frame) bytes (`z3_decode_errors = 0`); verified by `zero verify-icf` | `f32` SGEMM uses `FloatApproxSafety` (`(fp.fma RNE ...)`), not arbitrary-reassociation bit-exactness; Mach-O Arm64 container note bundling is planned next |
 | **Optimizer & Loop Governor** | Untrusted optimization + fail-closed TCB re-check + closed-loop SCC/L1i budget | `aegraph`, `monoid_vec`, `chordal_ra`, `cold_spill`, and closed-loop L1i cap (`tier0_baseline_evictions = 0`) | Optimizer heuristics and e-graph search are untrusted; if an optimization breaks an invariant, `src/tcb/` rejects it fail-closed |
 | **Memory, Aliasing & Side Channels** | `PackedDbm` + `ShadowEpoch` + `AliasZoneMap` + `B_inner == 0` / `H_spill == 0` + Dudect Welch `\|t\| < 4.5` | Architectural bounds/def-init/spill safety (`0` spills in hot loops); live Dudect timing checks on CT probes | Assumes caller honors `&mut` non-aliasing (`requires_caller_noalias`); proves architectural UB/bounds safety only, NOT speculative execution (`Spectre` v1/v4; no `lfence` barriers) |
 | **Silicon & Host Hardware** | Physical execution on idle `AMD Ryzen 9 3900X` (Zen 2 `avx2`, `taskset -c 0`) | Live `X86Exec == Function::eval` parity + `s1 != s2` counterfactuals | Hardware microcode, silicon errata, and OS kernel/hypervisor isolation are trusted; AVX-512 `Zen4`/`Zen5`/`Xeon` targets are verified via TCB + Z3 `QF_FP` + whole-ELF ISA oracle, not measured on AVX-512 silicon |

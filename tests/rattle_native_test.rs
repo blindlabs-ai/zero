@@ -463,3 +463,214 @@ fn stage_tree_idempotence_and_bare_metal_targets() {
     assert_ne!(a_arm.output_sha256, a_x86.output_sha256);
     assert_ne!(arm_bytes, x86_bytes);
 }
+
+#[test]
+fn bare_metal_staging_isolated_from_std() {
+    let dir = TempDir::new("nostd_isolation");
+    let src_rt = dir.path().join("iso_kernel.rt");
+    let orig_src = format!(
+        "{RATTLE_DIALECT_ATTR}\npub fn iso_add(a: u64, b: u64) -> u64 {{\n    a.wrapping_add(b)\n}}\n"
+    );
+    fs::write(&src_rt, &orig_src).expect("write iso_kernel.rt");
+
+    let std_out = dir.path().join("iso_std.o");
+    let nostd_out = dir.path().join("iso_nostd.o");
+
+    let a_std = compile_rattle_for_target(&src_rt, "x86_64-unknown-linux-musl", Some(&std_out), "2021")
+        .expect("compile iso_kernel for std target");
+    let std_txt_before =
+        fs::read_to_string(&a_std.staged.staged_path).expect("read std staged file before");
+
+    let a_nostd = compile_rattle_for_target(&src_rt, "x86_64-unknown-none", Some(&nostd_out), "2021")
+        .expect("compile iso_kernel for -none target");
+    let std_txt_after =
+        fs::read_to_string(&a_std.staged.staged_path).expect("read std staged file after");
+    let nostd_txt =
+        fs::read_to_string(&a_nostd.staged.staged_path).expect("read nostd staged file");
+
+    let std_name = a_std
+        .staged
+        .staged_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("std staged filename");
+    let nostd_name = a_nostd
+        .staged
+        .staged_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("nostd staged filename");
+
+    assert_ne!(a_std.staged.staged_path, a_nostd.staged.staged_path);
+    assert!(std_name.ends_with(".rs") && !std_name.ends_with("_nostd.rs"));
+    assert!(nostd_name.ends_with("_nostd.rs"));
+
+    assert!(a_std.staged.directive_stripped);
+    assert!(a_nostd.staged.directive_stripped);
+    assert_eq!(a_std.staged.orig_sha256, a_nostd.staged.orig_sha256);
+    assert_ne!(a_std.staged.staged_sha256, a_nostd.staged.staged_sha256);
+
+    assert_eq!(a_std.staged.orig_lines, orig_src.lines().count());
+    assert_eq!(a_std.staged.staged_lines, a_std.staged.orig_lines);
+    assert_eq!(a_nostd.staged.orig_lines, orig_src.lines().count());
+    assert_eq!(a_nostd.staged.staged_lines, a_nostd.staged.orig_lines);
+    assert_eq!(a_std.staged.staged_lines, a_nostd.staged.staged_lines);
+    assert_eq!(std_txt_after.lines().count(), orig_src.lines().count());
+    assert_eq!(nostd_txt.lines().count(), orig_src.lines().count());
+
+    assert_eq!(std_txt_after, std_txt_before);
+    assert_ne!(std_txt_after, nostd_txt);
+    assert_eq!(std_txt_after.lines().next(), Some(RATTLE_COMMENTED_ATTR));
+    assert!(!std_txt_after.contains("#![no_std]"));
+    assert_eq!(nostd_txt.lines().next(), Some("#![no_std]"));
+    assert_eq!(
+        orig_src.lines().skip(1).collect::<Vec<_>>(),
+        std_txt_after.lines().skip(1).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        orig_src.lines().skip(1).collect::<Vec<_>>(),
+        nostd_txt.lines().skip(1).collect::<Vec<_>>()
+    );
+
+    // Original .rt file must remain untouched.
+    assert_eq!(fs::read_to_string(&src_rt).expect("re-read iso_kernel.rt"), orig_src);
+    assert!(a_std.output_bytes > 4);
+    assert!(a_nostd.output_bytes > 4);
+}
+
+#[test]
+fn bare_metal_indented_and_preexisting_nostd_and_crlf() {
+    let dir = TempDir::new("nostd_edge_cases");
+
+    // 1. Indented line-1 #![dialect(Rust)] preserves indentation and injects #![no_std].
+    let indented_rt = dir.path().join("indented_kernel.rt");
+    let indented_src = format!("  {RATTLE_DIALECT_ATTR}\npub fn indented_fn(x: u32) -> u32 {{ x }}\n");
+    fs::write(&indented_rt, &indented_src).expect("write indented_kernel.rt");
+    let indented_out = dir.path().join("indented_kernel.o");
+    let a_ind = compile_rattle_for_target(&indented_rt, "x86_64-unknown-none", Some(&indented_out), "2021")
+        .expect("compile indented_kernel.rt for -none");
+    let ind_txt = fs::read_to_string(&a_ind.staged.staged_path).expect("read indented staged");
+    assert!(a_ind.staged.directive_stripped);
+    assert_eq!(a_ind.staged.orig_lines, indented_src.lines().count());
+    assert_eq!(a_ind.staged.staged_lines, a_ind.staged.orig_lines);
+    assert_eq!(ind_txt.lines().count(), indented_src.lines().count());
+    assert_eq!(ind_txt.lines().next(), Some("  #![no_std]"));
+    assert_eq!(ind_txt.matches("#![no_std]").count(), 1);
+    assert_eq!(fs::read_to_string(&indented_rt).expect("re-read indented_kernel.rt"), indented_src);
+    assert!(a_ind.output_bytes > 4);
+
+    // 2. Tab + CRLF line-1 #![dialect(Rust)] preserves tab and CRLF endings.
+    let crlf_rt = dir.path().join("tab_crlf_kernel.rt");
+    let crlf_src = format!("\t{RATTLE_DIALECT_ATTR}\r\npub fn tab_fn(x: u32) -> u32 {{ x }}\r\n");
+    fs::write(&crlf_rt, &crlf_src).expect("write tab_crlf_kernel.rt");
+    let crlf_out = dir.path().join("tab_crlf_kernel.o");
+    let a_crlf = compile_rattle_for_target(&crlf_rt, "x86_64-unknown-none", Some(&crlf_out), "2021")
+        .expect("compile tab_crlf_kernel.rt for -none");
+    let crlf_txt = fs::read_to_string(&a_crlf.staged.staged_path).expect("read crlf staged");
+    assert_eq!(crlf_txt, "\t#![no_std]\r\npub fn tab_fn(x: u32) -> u32 { x }\r\n");
+    assert_eq!(a_crlf.staged.staged_lines, a_crlf.staged.orig_lines);
+    assert!(a_crlf.output_bytes > 4);
+
+    // 3. Pre-existing #![no_std] on line 2 must NOT cause a duplicate #![no_std] attribute.
+    let pre_rt = dir.path().join("pre_nostd_kernel.rt");
+    let pre_src = format!("{RATTLE_DIALECT_ATTR}\n#![no_std]\npub fn pre_nostd(x: u32) -> u32 {{ x }}\n");
+    fs::write(&pre_rt, &pre_src).expect("write pre_nostd_kernel.rt");
+    let pre_out = dir.path().join("pre_nostd_kernel.o");
+    let a_pre = compile_rattle_for_target(&pre_rt, "x86_64-unknown-none", Some(&pre_out), "2021")
+        .expect("compile pre_nostd_kernel.rt for -none");
+    let pre_txt = fs::read_to_string(&a_pre.staged.staged_path).expect("read pre_nostd staged");
+    assert!(a_pre.staged.directive_stripped);
+    assert_eq!(a_pre.staged.orig_lines, pre_src.lines().count());
+    assert_eq!(a_pre.staged.staged_lines, a_pre.staged.orig_lines);
+    assert_eq!(pre_txt.lines().count(), pre_src.lines().count());
+    assert_eq!(pre_txt.lines().next(), Some(RATTLE_COMMENTED_ATTR));
+    assert_eq!(pre_txt.lines().nth(1), Some("#![no_std]"));
+    assert_eq!(pre_txt.lines().filter(|l| l.trim() == "#![no_std]").count(), 1);
+    assert_eq!(pre_txt.matches("#![no_std]").count(), 1);
+    assert!(a_pre.output_bytes > 4);
+}
+
+#[test]
+fn concurrent_std_and_bare_metal_default_output_compile() {
+    let dir = TempDir::new("concurrent_nostd");
+    let src_rt = dir.path().join("conc_kernel.rt");
+    let orig_src = format!(
+        "{RATTLE_DIALECT_ATTR}\npub fn conc_mix(a: u64, b: u64) -> u64 {{\n    a.wrapping_mul(31).wrapping_add(b)\n}}\n"
+    );
+    fs::write(&src_rt, &orig_src).expect("write conc_kernel.rt");
+
+    let n_threads = 8usize;
+    let barrier = std::sync::Barrier::new(n_threads);
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..n_threads)
+            .map(|idx| {
+                let target = if idx % 2 == 0 {
+                    "x86_64-unknown-linux-musl"
+                } else {
+                    "x86_64-unknown-none"
+                };
+                let src_ref = &src_rt;
+                let bar_ref = &barrier;
+                s.spawn(move || {
+                    bar_ref.wait();
+                    compile_rattle_for_target(src_ref, target, None, "2021")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked").expect("compile failed"))
+            .collect()
+    });
+
+    assert_eq!(results.len(), n_threads);
+    let mut std_ref = None;
+    let mut nostd_ref = None;
+    for (idx, art) in results.iter().enumerate() {
+        assert!(art.staged.directive_stripped);
+        assert_eq!(art.staged.orig_lines, orig_src.lines().count());
+        assert_eq!(art.staged.staged_lines, orig_src.lines().count());
+        assert!(art.output_bytes > 4);
+        assert!(art.output_path.is_file());
+        if idx % 2 == 0 {
+            match std_ref {
+                None => std_ref = Some(art),
+                Some(r) => {
+                    assert_eq!(art.staged.staged_path, r.staged.staged_path);
+                    assert_eq!(art.staged.staged_sha256, r.staged.staged_sha256);
+                    assert_eq!(art.output_path, r.output_path);
+                }
+            }
+        } else {
+            match nostd_ref {
+                None => nostd_ref = Some(art),
+                Some(r) => {
+                    assert_eq!(art.staged.staged_path, r.staged.staged_path);
+                    assert_eq!(art.staged.staged_sha256, r.staged.staged_sha256);
+                    assert_eq!(art.output_path, r.output_path);
+                }
+            }
+        }
+    }
+
+    let s_art = std_ref.expect("std artifact present");
+    let n_art = nostd_ref.expect("nostd artifact present");
+    assert_ne!(s_art.staged.staged_path, n_art.staged.staged_path);
+    assert_ne!(s_art.staged.staged_sha256, n_art.staged.staged_sha256);
+    assert_eq!(s_art.staged.orig_sha256, n_art.staged.orig_sha256);
+    assert_ne!(s_art.output_path, n_art.output_path);
+
+    let std_txt = fs::read_to_string(&s_art.staged.staged_path).expect("read std staged");
+    let nostd_txt = fs::read_to_string(&n_art.staged.staged_path).expect("read nostd staged");
+    assert_eq!(std_txt.lines().next(), Some(RATTLE_COMMENTED_ATTR));
+    assert!(!std_txt.contains("#![no_std]"));
+    assert_eq!(nostd_txt.lines().next(), Some("#![no_std]"));
+
+    if let Some(out_dir) = s_art.output_path.parent() {
+        for entry in fs::read_dir(out_dir).expect("read out dir") {
+            let name = entry.expect("dir entry").file_name();
+            let name_str = name.to_string_lossy();
+            assert!(!name_str.contains(".tmp."), "leaked temp artifact: {name_str}");
+        }
+    }
+}

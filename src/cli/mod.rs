@@ -18,11 +18,13 @@ pub mod fp_contract;
 pub mod h2h_soma;
 pub mod h2h_zipf;
 pub mod harvest_bench;
+pub mod icf_cli;
 pub mod native_build;
 pub mod offload_tier;
 pub mod replay_bench;
 pub mod scorecard;
 pub mod soma_exec;
+mod tcb_archive_cli;
 
 pub use closed_loop::*;
 

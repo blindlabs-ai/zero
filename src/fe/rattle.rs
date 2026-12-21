@@ -145,6 +145,14 @@ pub fn stage_rattle_source_in(
     src_path: &Path,
     stage_dir: &Path,
 ) -> Result<StagedRattle, FrontendError> {
+    stage_rattle_source_mode_in(src_path, stage_dir, false)
+}
+
+fn stage_rattle_source_mode_in(
+    src_path: &Path,
+    stage_dir: &Path,
+    no_std: bool,
+) -> Result<StagedRattle, FrontendError> {
     let orig = fs::read_to_string(src_path)
         .map_err(|e| FrontendError::new(format!("read rattle source {}: {e}", src_path.display())))?;
     let orig_lines = orig.lines().count();
@@ -160,7 +168,10 @@ pub fn stage_rattle_source_in(
             staged_sha256: orig_sha256,
         });
     }
-    let (staged_src, directive_stripped) = rewrite_rattle_source(&orig);
+    let (mut staged_src, directive_stripped) = rewrite_rattle_source(&orig);
+    if no_std && directive_stripped {
+        staged_src = inject_nostd_on_first_line(&staged_src);
+    }
     let staged_lines = staged_src.lines().count();
     if staged_lines != orig_lines {
         return Err(FrontendError::new(format!(
@@ -175,7 +186,8 @@ pub fn stage_rattle_source_in(
             .and_then(|s| s.to_str())
             .unwrap_or("rattle_src"),
     );
-    let staged_path = stage_dir.join(format!("{stem}_{}.rs", &orig_sha256[..16]));
+    let suffix = if no_std { "_nostd" } else { "" };
+    let staged_path = stage_dir.join(format!("{stem}_{}{suffix}.rs", &orig_sha256[..16]));
     write_atomic_if_changed(&staged_path, staged_src.as_bytes())?;
     Ok(StagedRattle {
         original_path: src_path.to_path_buf(),
@@ -294,18 +306,11 @@ pub fn compile_rattle_for_target(
             RATTLE_SUPPORTED_TARGETS.join(", ")
         )));
     }
-    let staged = stage_rattle_source(src_path)?;
-    if target_triple.ends_with("-none") {
-        let content = fs::read_to_string(&staged.staged_path).map_err(|e| {
-            FrontendError::new(format!("read staged '{}': {e}", staged.staged_path.display()))
-        })?;
-        if content.starts_with(RATTLE_COMMENTED_ATTR) {
-            let nostd = content.replacen(RATTLE_COMMENTED_ATTR, "#![no_std]", 1);
-            fs::write(&staged.staged_path, nostd).map_err(|e| {
-                FrontendError::new(format!("write no_std '{}': {e}", staged.staged_path.display()))
-            })?;
-        }
-    }
+    let staged = stage_rattle_source_mode_in(
+        src_path,
+        &default_rattle_stage_dir(),
+        target_triple.ends_with("-none"),
+    )?;
     let stem = sanitize_ident(
         src_path
             .file_stem()
@@ -345,6 +350,27 @@ pub fn compile_rattle_for_target(
         .filter(|p| p.is_dir())
         .map(Path::to_path_buf)
         .unwrap_or_else(env::temp_dir);
+    let tmp_dir_guard = if out_path.is_none() {
+        let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_dir = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| FrontendError::new(format!("mkdir {}: {e}", tmp_dir.display())))?;
+        Some(TempDirCleanup(tmp_dir))
+    } else {
+        None
+    };
+    let compile_out_path = match &tmp_dir_guard {
+        Some(g) => g.0.join(
+            output_path
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("out.rlib")),
+        ),
+        None => output_path.clone(),
+    };
     let mut cmd = super::mir_bridge::tool_command_for_dir(false, &work_dir);
     cmd.args([
         "--edition",
@@ -361,7 +387,7 @@ pub fn compile_rattle_for_target(
     if let Some(ef) = emit_flag {
         cmd.arg(ef);
     }
-    cmd.arg("-o").arg(&output_path).arg(&staged.staged_path);
+    cmd.arg("-o").arg(&compile_out_path).arg(&staged.staged_path);
     let out = cmd
         .output()
         .map_err(|e| FrontendError::new(format!("spawn rustc for {target_triple}: {e}")))?;
@@ -372,8 +398,18 @@ pub fn compile_rattle_for_target(
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    let bytes = fs::read(&output_path)
-        .map_err(|e| FrontendError::new(format!("read {}: {e}", output_path.display())))?;
+    let bytes = fs::read(&compile_out_path)
+        .map_err(|e| FrontendError::new(format!("read {}: {e}", compile_out_path.display())))?;
+    if tmp_dir_guard.is_some()
+        && let Err(e) = fs::rename(&compile_out_path, &output_path)
+    {
+        return Err(FrontendError::new(format!(
+            "rename {} -> {}: {e}",
+            compile_out_path.display(),
+            output_path.display()
+        )));
+    }
+    drop(tmp_dir_guard);
     let output_sha256 = sha256_hex(&bytes);
     Ok(RattleTargetArtifact {
         staged,
@@ -516,6 +552,35 @@ fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<bool, FrontendErr
         )));
     }
     Ok(true)
+}
+
+fn inject_nostd_on_first_line(src: &str) -> String {
+    if src.lines().any(|l| l.trim() == "#![no_std]") {
+        return src.to_owned();
+    }
+    let (first, rest) = match src.find('\n') {
+        Some(idx) => (&src[..idx], &src[idx..]),
+        None => (src, ""),
+    };
+    let no_cr = first.strip_suffix('\r').unwrap_or(first);
+    let cr = &first[no_cr.len()..];
+    if no_cr.trim() != RATTLE_COMMENTED_ATTR {
+        return src.to_owned();
+    }
+    let replaced = no_cr.replacen(RATTLE_COMMENTED_ATTR, "#![no_std]", 1);
+    let mut out = String::with_capacity(replaced.len() + cr.len() + rest.len());
+    out.push_str(&replaced);
+    out.push_str(cr);
+    out.push_str(rest);
+    out
+}
+
+struct TempDirCleanup(PathBuf);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn sanitize_ident(raw: &str) -> String {

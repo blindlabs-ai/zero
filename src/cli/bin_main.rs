@@ -2,18 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::archive::{
-    EmitArchiveConfig, WholeModuleArchiveConfig, emit_archive_bundle, emit_whole_module_archive,
+use super::archive::EmitArchiveConfig;
+use super::audit_fmt::{self, OutputFormat};
+use super::icf_cli::{VerifyIcfOptions, parse_verify_icf_args, run_verify_icf};
+use super::tcb_archive_cli::{parse_emit_flags, run_check_tcb, run_emit_mode};
+pub use super::tcb_archive_cli::{
+    parse_emit_archive_args, run_audit_summary_cli, run_emit_archive_cli,
 };
-use super::audit_fmt::{self, OutputFormat, format_honest_audit};
-use super::offload_tier::audit_crate_offload;
 use crate::asm::ExecSpec;
 use crate::audit::{
     CatalyzeOptions, DepAuditOptions, LintOptions, ZipfConfig, audit_dep_graph, catalyze_dir,
     dep_graph_exit_code, run_zipf_profile, scan_crate_dir_with_opts,
 };
 use crate::cli::bench_h2h::{H2hFormat, run_h2h_bench};
-use crate::cli::bench_kernels::{H2H_BENCH_KERNELS, build_cyclic_slice_acc_ir};
 use crate::cli::closed_loop::format_closed_loop_audit_report;
 use crate::cli::h2h_soma::run_soma_replay_cli;
 use crate::cli::h2h_zipf::run_zipf_h2h_bench;
@@ -21,7 +22,7 @@ use crate::cli::harvest_bench::{HarvestCliAction, run_harvest_cli_action, try_pa
 use crate::cli::replay_bench::{ReplayCliAction, run_replay_cli_action, try_parse_replay_cli};
 use crate::cli::scorecard::{
     ScorecardCliAction, run_scorecard_cli_action, try_parse_scorecard_cli,
-    verify_host_call_trampoline_gate, verify_workspace_lean_digests,
+    verify_workspace_lean_digests,
 };
 use crate::cli::soma_exec::{
     format_soma_exec_report, run_soma_closed_loop_audit, run_soma_native_exec,
@@ -32,7 +33,6 @@ use crate::cli::{
 };
 use crate::ir::{ArchProfile, Function, Op, RvsdgModule, TrustBoundary};
 use crate::tv::ByteTvReport;
-use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -77,6 +77,7 @@ enum CliAction {
     ClosedLoopAudit(Option<PathBuf>, OutputFormat),
     AuditSummary(PathBuf, bool),
     EmitArchive(EmitArchiveConfig, bool),
+    VerifyIcf(VerifyIcfOptions),
     ScorecardExt(ScorecardCliAction),
     HarvestExt(HarvestCliAction),
     ReplayExt(ReplayCliAction),
@@ -90,6 +91,7 @@ const USAGE: &str = "Usage:\n  \
  zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
  zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
  zero verify <file.rs|file.rt> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
  zero compile <file.rs|file.rt> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero mir <file.rs|file.rt>\n  \
  zero audit <path> [--json]\n  \
@@ -288,6 +290,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let (c, wm) = parse_emit_flags(args)?;
             Ok(CliAction::EmitArchive(c, wm))
         }
+        "verify-icf" => Ok(CliAction::VerifyIcf(parse_verify_icf_args(&args[2..])?)),
         "verify" => {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `verify`")?);
             let (mut c, mut fe, mut tv) = (ArgCur(args, 3), FrontendMode::Fast, false);
@@ -455,61 +458,6 @@ fn print_tv_tb(nm: &str, tv: Option<ByteTvReport>, tb: &TrustBoundary) {
         );
     }
     println!("{}", format_trust_boundary(nm, tb));
-}
-
-fn run_check_tcb() -> Result<(), String> {
-    let root = ws_root();
-    let r = audit_tcb(&root)?;
-    bail_if!(
-        !r.forbidden_lean_tokens.is_empty(),
-        "forbidden Lean tokens in {}: {:?}",
-        r.lean_path.display(),
-        r.forbidden_lean_tokens
-    );
-    bail_if!(
-        !r.tcb_forbidden_rust_tokens.is_empty(),
-        "forbidden Rust tokens in src/tcb: {:?}",
-        r.tcb_forbidden_rust_tokens
-    );
-    bail_if!(
-        !r.tcb_forbidden_imports.is_empty(),
-        "forbidden non-TCB imports in src/tcb: {:?}",
-        r.tcb_forbidden_imports
-    );
-    bail_if!(
-        !r.tcb_all_files_under_40kib,
-        "src/tcb file exceeds 40 KiB cap (max={} bytes)",
-        r.tcb_max_file_bytes
-    );
-    bail_if!(!r.pass, "src/tcb structural audit failed");
-    verify_workspace_lean_digests(&root)?;
-    let cyc = build_cyclic_slice_acc_ir();
-    cyc.validate()
-        .map_err(|e| format!("cyclic IR validation failed: {e}"))?;
-    let b = compile_and_verify_function(&cyc, ArchProfile::X86_64Avx2, &CompileTarget::X86Object)?;
-    let hc = verify_host_call_trampoline_gate();
-    bail_if!(!hc, "host_call trampoline [0x90] knockout gate failed");
-    let tb = &b.proof.trust_boundary;
-    let (lp, ls, ts, nf, nl) = (
-        r.lean_path.display(),
-        &r.lean_sha256_hex,
-        &tb.tcb_spec_sha256,
-        r.tcb_src_files,
-        r.tcb_loc,
-    );
-    let (u40, mb, bk, rb, pt, vx) = (
-        r.tcb_all_files_under_40kib,
-        r.tcb_max_file_bytes,
-        H2H_BENCH_KERNELS.len(),
-        crate::asm::isle::rule_basis_bytes(),
-        tb.proof_tier.as_str(),
-        tb.vex_opcode_checked,
-    );
-    println!(
-        "TCB_AUDIT lean={lp} sha256={ls} tcb_spec_sha256={ts} forbidden=0 tcb_files={nf} tcb_loc={nl} all_files_under_40kib={u40} max_file_bytes={mb} bench_kernels={bk} rule_basis_bytes={rb} proof_tier={pt} vex_opcode_checked={vx} host_call_trampoline_checked={hc}"
-    );
-    println!("{}", format_trust_boundary(&cyc.name, tb));
-    Ok(())
 }
 
 fn load_mod(file: &Path, fe: FrontendMode) -> Result<RvsdgModule, String> {
@@ -899,7 +847,7 @@ pub(super) fn main_entry() -> ExitCode {
             println!("zero {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb())),
+        CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb(&ws_root()))),
         CliAction::Verify(f, fe, tv) => exit_of("verify", ok(run_verify(&f, fe, tv))),
         CliAction::Compile(f, fe, o, b, tv, em, ct) => {
             exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref())))
@@ -1003,87 +951,14 @@ pub(super) fn main_entry() -> ExitCode {
             "emit-archive",
             ok(run_emit_mode(&cfg, wm).map(|s| println!("{s}"))),
         ),
+        CliAction::VerifyIcf(opts) => exit_of(
+            "verify-icf",
+            ok(run_verify_icf(&opts).map(|s| println!("{s}"))),
+        ),
         CliAction::ScorecardExt(x) => {
             exit_of("scorecard", ok(run_scorecard_cli_action(x, &ws_root())))
         }
         CliAction::HarvestExt(x) => exit_of("harvest-bench", ok(run_harvest_cli_action(x))),
         CliAction::ReplayExt(x) => exit_of("replay-bench", ok(run_replay_cli_action(x))),
     }
-}
-
-/// Parses `zero emit-archive` arguments.
-pub fn parse_emit_archive_args(args: &[String]) -> Result<EmitArchiveConfig, String> {
-    parse_emit_flags(args).map(|(c, _)| c)
-}
-
-fn parse_emit_flags(args: &[String]) -> Result<(EmitArchiveConfig, bool), String> {
-    let (mut src, mut out_dir, mut lib) = (None, None, "zero_kernels".to_owned());
-    let (mut tv, mut cargo, mut wm, mut fns, mut c) =
-        (false, false, false, Vec::new(), ArgCur(args, 2));
-    while let Some(a) = c.cur() {
-        match a {
-            "--src" => src = Some(PathBuf::from(c.val(a, "<path>")?)),
-            "--out" => out_dir = Some(PathBuf::from(c.val(a, "<dir>")?)),
-            "--lib-name" => lib = c.val(a, "<name>")?.to_owned(),
-            "--fn" => {
-                for s in c.val(a, "<names>")?.split(',').map(str::trim) {
-                    if !s.is_empty() {
-                        fns.push(s.to_owned());
-                    }
-                }
-            }
-            "--tv" => (tv, c.1) = (true, c.1 + 1),
-            "--cargo-directives" => (cargo, c.1) = (true, c.1 + 1),
-            "--whole-module" => (wm, c.1) = (true, c.1 + 1),
-            o => return Err(format!("unknown flag `{o}`")),
-        }
-    }
-    let src = src.ok_or("emit-archive requires --src <path>")?;
-    let out_dir = out_dir.ok_or("emit-archive requires --out <dir>")?;
-    super::archive::check_ident(&lib)?;
-    let cfg = EmitArchiveConfig {
-        src,
-        out_dir,
-        lib_name: lib,
-        verify_tv: tv,
-        cargo_directives: cargo,
-        fn_filter: fns,
-    };
-    Ok((cfg, wm))
-}
-
-/// Runs `zero audit <path>` and formats crisp developer text or structured JSON.
-pub fn run_audit_summary_cli(path: &Path, json: bool) -> Result<String, String> {
-    Ok(format_honest_audit(&audit_crate_offload(path)?, json))
-}
-
-/// Runs `zero emit-archive` and returns stdout status lines.
-pub fn run_emit_archive_cli(cfg: &EmitArchiveConfig) -> Result<String, String> {
-    run_emit_mode(cfg, false)
-}
-
-fn run_emit_mode(cfg: &EmitArchiveConfig, wm: bool) -> Result<String, String> {
-    let res = if wm {
-        emit_whole_module_archive(&WholeModuleArchiveConfig::from_base(cfg.clone()))?.bundle
-    } else {
-        emit_archive_bundle(cfg)?
-    };
-    let mut out = String::new();
-    if cfg.cargo_directives {
-        let abs = fs::canonicalize(&cfg.out_dir).unwrap_or_else(|_| cfg.out_dir.clone());
-        let _ = writeln!(out, "cargo:rustc-link-search=native={}", abs.display());
-        let _ = writeln!(out, "cargo:rustc-link-lib=static={}", cfg.lib_name);
-        let _ = writeln!(out, "cargo:rerun-if-changed={}", cfg.src.display());
-    }
-    let _ = write!(
-        out,
-        "EMIT_ARCHIVE lib={} kernels={} archive={} wrapper={} manifest={} sha256={}",
-        cfg.lib_name,
-        res.kernels.len(),
-        res.archive_path.display(),
-        res.wrapper_path.display(),
-        res.manifest_path.display(),
-        res.archive_sha256
-    );
-    Ok(out)
 }
