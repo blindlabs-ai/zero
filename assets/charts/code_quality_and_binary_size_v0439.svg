@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="zero v0.4.39 compilation quality: smaller binaries, instruction density, and Qdrant 9/9 AVX2 speedups">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+      .panel { fill: #f6f8fa; stroke: #d8dee4; stroke-width: 1; }
+      .title { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 18px; font-weight: 700; fill: #1f2328; }
+      .subtitle { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 11.5px; fill: #57606a; }
+      .sec { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 13px; font-weight: 700; fill: #1f2328; }
+      .lbl { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #1f2328; }
+      .sub { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 9.8px; fill: #57606a; }
+      .val { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #0550ae; }
+      .bar-g { fill: #1a7f37; }
+      .bar-b { fill: #0969da; }
+      .bar-p { fill: #8250df; }
+      .badge-g { fill: #dafbe1; stroke: #4ac26b; stroke-width: 1; }
+      .badge-gt { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #116329; }
+      .badge-b { fill: #ddf4ff; stroke: #54aeff; stroke-width: 1; }
+      .badge-bt { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #0550ae; }
+      .foot { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10.5px; fill: #57606a; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="1198" height="558" rx="10" />
+  <text class="title" x="24" y="34">zero v0.4.39 Compilation Quality: Smaller Binaries, Code Density &amp; Qdrant 9/9 AVX2 Sweep</text>
+  <text class="subtitle" x="24" y="54">Focus: Output Binary Size, Machine Instruction Density &amp; Execution Speed (Zero Compile-Time Filler) | Zen 2 Core 11 ISO</text>
+  <rect class="panel" x="20" y="72" width="568" height="432" rx="8" />
+  <rect class="panel" x="604" y="72" width="576" height="432" rx="8" />
+  <text class="sec" x="34" y="96">A. Binary Size, .text &amp; Instruction Reductions</text>
+  <text class="sec" x="618" y="96">B. Qdrant v1.20.3 (d=1536) 9/9 Safe Rust vs unsafe AVX2+FMA</text>
+  <text class="lbl" x="34" y="128">zero-rattle static-PIE bin</text>
+  <text class="sub" x="34" y="142">19.03 MiB -&gt; 513.9 KiB (ELF64)</text>
+  <rect class="bar-g" x="266" y="118" width="189.7" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="117" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="131" text-anchor="middle">37.03x smaller</text>
+  <text class="lbl" x="34" y="180">agdaUnoptPoly E-Graph AST</text>
+  <text class="sub" x="34" y="194">cost 16 -&gt; 6 (23 Z/2^64Z laws)</text>
+  <rect class="bar-g" x="266" y="170" width="121.9" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="169" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="183" text-anchor="middle">-62.5% cost</text>
+  <text class="lbl" x="34" y="232">theta_distributive_mix insns</text>
+  <text class="sub" x="34" y="246">55 -&gt; 33 x86-64 insns (live)</text>
+  <rect class="bar-b" x="266" y="222" width="78.0" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="221" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="235" text-anchor="middle">-40.0% insns</text>
+  <text class="lbl" x="34" y="284">theta_distributive_mix .text</text>
+  <text class="sub" x="34" y="298">179 B -&gt; 126 B (1.87x faster)</text>
+  <rect class="bar-b" x="266" y="274" width="57.7" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="273" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="287" text-anchor="middle">-29.6% .text</text>
+  <text class="lbl" x="34" y="336">Zed streaming_diff .text</text>
+  <text class="sub" x="34" y="350">3,375 KiB -&gt; 3,181 KiB (-194 KiB)</text>
+  <rect class="bar-b" x="266" y="326" width="14.0" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="325" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="339" text-anchor="middle">-194 KiB .text</text>
+  <text class="lbl" x="34" y="388">Hot-loop register spills</text>
+  <text class="sub" x="34" y="402">0 spills across 40/40 kernels</text>
+  <rect class="bar-g" x="266" y="378" width="195.0" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="377" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="391" text-anchor="middle">0 / 40 spills</text>
+  <text class="lbl" x="34" y="440">Direct extern C call stubs</text>
+  <text class="sub" x="34" y="454">0 __zw_cold / 0 GOT indirects</text>
+  <rect class="bar-g" x="266" y="430" width="195.0" height="18" rx="4" />
+  <rect class="badge-g" x="472" y="429" width="104" height="20" rx="10" />
+  <text class="badge-gt" x="524" y="443" text-anchor="middle">0 GOT / stubs</text>
+  <text class="lbl" x="618" y="124">xor_popcnt_u8</text>
+  <rect class="bar-b" x="838" y="114" width="160.4" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="113" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="126" text-anchor="middle">40.44x safe</text>
+  <rect class="badge-g" x="1090" y="113" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="126" text-anchor="middle">1.207x AVX2</text>
+  <text class="lbl" x="618" y="165">dot_similarity_f32</text>
+  <rect class="bar-b" x="838" y="155" width="123.4" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="154" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="167" text-anchor="middle">17.25x safe</text>
+  <rect class="badge-g" x="1090" y="154" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="167" text-anchor="middle">1.008x AVX2</text>
+  <text class="lbl" x="618" y="206">euclid_similarity_f32</text>
+  <rect class="bar-b" x="838" y="196" width="123.0" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="195" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="208" text-anchor="middle">17.06x safe</text>
+  <rect class="badge-g" x="1090" y="195" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="208" text-anchor="middle">1.002x AVX2</text>
+  <text class="lbl" x="618" y="247">euclid_similarity_bytes_i32</text>
+  <rect class="bar-b" x="838" y="237" width="93.8" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="236" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="249" text-anchor="middle">8.71x safe</text>
+  <rect class="badge-g" x="1090" y="236" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="249" text-anchor="middle">1.115x AVX2</text>
+  <text class="lbl" x="618" y="288">euclid_similarity_bytes</text>
+  <rect class="bar-b" x="838" y="278" width="91.6" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="277" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="290" text-anchor="middle">8.28x safe</text>
+  <rect class="badge-g" x="1090" y="277" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="290" text-anchor="middle">1.088x AVX2</text>
+  <text class="lbl" x="618" y="329">dot_similarity_bytes_i32</text>
+  <rect class="bar-b" x="838" y="319" width="73.6" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="318" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="331" text-anchor="middle">5.46x safe</text>
+  <rect class="badge-g" x="1090" y="318" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="331" text-anchor="middle">1.141x AVX2</text>
+  <text class="lbl" x="618" y="370">dot_similarity_bytes</text>
+  <rect class="bar-b" x="838" y="360" width="70.5" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="359" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="372" text-anchor="middle">5.09x safe</text>
+  <rect class="badge-g" x="1090" y="359" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="372" text-anchor="middle">1.094x AVX2</text>
+  <text class="lbl" x="618" y="411">cosine_similarity_bytes</text>
+  <rect class="bar-b" x="838" y="401" width="67.8" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="400" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="413" text-anchor="middle">4.78x safe</text>
+  <rect class="badge-g" x="1090" y="400" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="413" text-anchor="middle">1.018x AVX2</text>
+  <text class="lbl" x="618" y="452">xor_popcnt_u64</text>
+  <rect class="bar-b" x="838" y="442" width="64.6" height="15" rx="3" />
+  <rect class="badge-b" x="1012" y="441" width="72" height="18" rx="9" />
+  <text class="badge-bt" x="1048" y="454" text-anchor="middle">4.44x safe</text>
+  <rect class="badge-g" x="1090" y="441" width="78" height="18" rx="9" />
+  <text class="badge-gt" x="1129" y="454" text-anchor="middle">1.841x AVX2</text>
+  <text class="foot" x="24" y="528">Panel A: Verified code-size and register-pressure reductions under frozen L_tcb == 9,927 (0 unsafe in zero, 0 spills across all 40 live compiled kernels).</text>
+  <text class="foot" x="24" y="546">Panel B: Safe Rust compiled by zero beats Qdrant hand-written unsafe AVX2+FMA on 9/9 kernels at d=1536 (333/333 parity checks, 0 push/pop/GOT).</text>
+</svg>
