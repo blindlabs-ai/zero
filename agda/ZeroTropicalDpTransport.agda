@@ -14,7 +14,7 @@ open import Cubical.Foundations.Prelude
 --      between IEEE `maxNum` (`f64::max`) and branchless hardware `vmaxpd`.
 --   3. Sparse-Match (`vpcmpeqd == 0`) fast-path equivalence (`equalRun = 0`,
 --      `max(prev + c_ins, -inf) == prev + c_ins`) justifying fused zero-fill.
---   4. Concrete `WithNegInf Nat` negative-control negative control
+--   4. Concrete `WithNegInf Nat` negative-control counterfactual knockout
 --      proving dropping the `c + 2d` carry term falsifies sequential DP.
 -- Constructive --cubical --safe --guardedness proof with zero axioms.
 

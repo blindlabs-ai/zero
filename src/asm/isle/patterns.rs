@@ -1193,7 +1193,26 @@ impl LoweredFunction {
                 }
             }
             if widen_lanes > 0 {
-                let unroll = (max_iv_step / widen_lanes).max(1);
+                let unroll = if widen_lanes.is_power_of_two() {
+                    max_iv_step >> widen_lanes.trailing_zeros()
+                } else {
+                    let mut rem = max_iv_step;
+                    let mut q = 0u64;
+                    if rem >= widen_lanes {
+                        let max_shift = widen_lanes.leading_zeros() - rem.leading_zeros();
+                        let mut sd = widen_lanes << max_shift;
+                        for _ in 0..=max_shift {
+                            q <<= 1;
+                            if rem >= sd {
+                                rem -= sd;
+                                q |= 1;
+                            }
+                            sd >>= 1;
+                        }
+                    }
+                    q
+                }
+                .max(1);
                 let cand = (unroll, widen_lanes);
                 if best_widen.is_none_or(|b| cand.0 * cand.1 > b.0 * b.1) {
                     best_widen = Some(cand);

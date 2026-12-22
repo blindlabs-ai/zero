@@ -541,12 +541,16 @@ pub(crate) fn synthesize_frame_map(
 
     let (ind_slot_pos, limit_slot_pos, limit_signed) = detect_ind_and_limit(slices);
     let (mut ir_sigs, mut x86_sigs) = run_traces(false)?;
-    let trace_stalled = |sig: &[u64; 6]| {
-        (sig[1] == sig[0] && sig[2] == sig[0]) || (sig[4] == sig[3] && sig[5] == sig[3])
+    let trace_stalled = |trace_fp: &[u64; 6]| {
+        (trace_fp[1] == trace_fp[0] && trace_fp[2] == trace_fp[0])
+            || (trace_fp[4] == trace_fp[3] && trace_fp[5] == trace_fp[3])
     };
-    let x86_advances = x86_sigs
-        .iter()
-        .any(|sig| sig[1] != sig[0] || sig[2] != sig[0] || sig[4] != sig[3] || sig[5] != sig[3]);
+    let x86_advances = x86_sigs.iter().any(|trace_fp| {
+        trace_fp[1] != trace_fp[0]
+            || trace_fp[2] != trace_fp[0]
+            || trace_fp[4] != trace_fp[3]
+            || trace_fp[5] != trace_fp[3]
+    });
     let ir_stalled = ir.bufs.len() >= 2
         && !ir_sigs.is_empty()
         && x86_advances

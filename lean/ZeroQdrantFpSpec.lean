@@ -297,17 +297,17 @@ theorem vpmaddwd_bv32_u8_lane_exact (a b : BitVec 8) :
 -- 3. Decoupled 1-Vector Tier Break-Even Soundness & Negative Knockouts
 -- ============================================================================
 
-structure DispatchCost where
+structure VacuumCost where
   c0d_scalar : Nat
   c_guard_tax : Nat
   c_vec_step : Nat
   deriving DecidableEq, Repr
 
-def DispatchCost.cScalarStep (vc : DispatchCost) : Nat := vc.c0d_scalar
-def DispatchCost.cVecStep (vc : DispatchCost) : Nat := vc.c_vec_step
+def VacuumCost.cScalarStep (vc : VacuumCost) : Nat := vc.c0d_scalar
+def VacuumCost.cVecStep (vc : VacuumCost) : Nat := vc.c_vec_step
 
-/-- Coupled short-slice cutoff (`unroll * vecW` floor). -/
-def hybridCutoffElems (vc : DispatchCost) (cCall unroll vecW : Nat) : Nat :=
+/-- Wave-8 coupled cutoff (`unroll * vecW` floor). -/
+def hybridCutoffElems (vc : VacuumCost) (cCall unroll vecW : Nat) : Nat :=
   if vc.cScalarStep * vecW > vc.cVecStep then
     let delta := vc.cScalarStep * vecW - vc.cVecStep
     let ceilBreakEven := ((cCall * vecW) + delta - 1) / delta
@@ -315,12 +315,12 @@ def hybridCutoffElems (vc : DispatchCost) (cCall unroll vecW : Nat) : Nat :=
   else
     0
 
-/-- Decoupled 1-vector / short-tier cutoff (`minVecElems` floor):
+/-- Wave-9 decoupled 1-vector / short-tier cutoff (`minVecElems` floor):
     Decouples the smallest active vector/short-path tier width `minVecElems`
     (e.g. `8` for `1-ymm` `f32`, `16` for `16B xmm`, `1` for fast-GPR high-`c_scalar`)
     from the outer unroll factor `unroll * vecW`.
     Matches Rust `offload_tier::hybrid_cutoff_elems_decoupled` bit-for-bit. -/
-def decoupledCutoffElems (vc : DispatchCost) (cCall minVecElems vecW : Nat) : Nat :=
+def decoupledCutoffElems (vc : VacuumCost) (cCall minVecElems vecW : Nat) : Nat :=
   if vc.cScalarStep * vecW > vc.cVecStep then
     let delta := vc.cScalarStep * vecW - vc.cVecStep
     let ceilBreakEven := ((cCall * vecW) + delta - 1) / delta
@@ -336,7 +336,7 @@ def decoupledCutoffElems (vc : DispatchCost) (cCall minVecElems vecW : Nat) : Na
     (b) `n * vc.cVecStep + cCall * vecW <= n * (vc.cScalarStep * vecW)`
         (vector/short-tier dispatch strictly beats or equals scalar baseline cost). -/
 theorem decoupled_cutoff_breakeven_sound
-    (vc : DispatchCost) (cCall minVecElems vecW n : Nat)
+    (vc : VacuumCost) (cCall minVecElems vecW n : Nat)
     (hsave : vc.cVecStep < vc.cScalarStep * vecW)
     (hmin : 1 <= minVecElems) (hvecW : 1 <= vecW)
     (hn : decoupledCutoffElems vc cCall minVecElems vecW <= n) :
@@ -372,9 +372,9 @@ theorem decoupled_cutoff_breakeven_sound
 /-- Admissibility in the `vecW <= d < unroll * vecW` band (`decoupled_admits_1vec_band`):
     Whenever `minVecElems <= d < unroll * vecW` and `decoupledCutoffElems <= d`
     (with positive vector savings), decoupled dispatch admits `d` with guaranteed
-    cost dominance, whereas coupled `hybridCutoffElems` falsely rejects `d`. -/
+    cost dominance, whereas Wave-8 coupled `hybridCutoffElems` falsely rejects `d`. -/
 theorem decoupled_admits_1vec_band
-    (vc : DispatchCost) (cCall minVecElems unroll vecW d : Nat)
+    (vc : VacuumCost) (cCall minVecElems unroll vecW d : Nat)
     (hsave : vc.cVecStep < vc.cScalarStep * vecW)
     (hmin : 1 <= minVecElems) (hvecW : 1 <= vecW)
     (hband_hi : d < unroll * vecW)
@@ -397,8 +397,8 @@ theorem decoupled_admits_1vec_band
     2) Below `minVecElems` (`d = 4 < 8`) or when `cCall = 4000` exceeds `d = 32`
        break-even (`32 < 36`), `d < decoupledCutoffElems` and cost dominance fails! -/
 theorem knockout_decoupled_below_minvec_and_coupled_band :
-    let vc_f32 : DispatchCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
-    let vc_u8 : DispatchCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    let vc_f32 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    let vc_u8 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
     (decoupledCutoffElems vc_f32 200 8 8 = 8 /\
      8 < hybridCutoffElems vc_f32 200 4 8 /\
      24 < hybridCutoffElems vc_f32 200 4 8) /\

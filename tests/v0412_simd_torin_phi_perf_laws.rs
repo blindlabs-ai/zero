@@ -116,12 +116,9 @@ fn ref_torin_layout_pass(rects: &[f32], bounds: &[f32], out_areas: &mut [f32], n
     total
 }
 
-fn build_torin_after_inline() -> Option<Function> {
-    let path = Path::new("/tmp/zero_v048_whole_prog_benches/torin_layout/src/kernels.rs");
-    if !path.exists() {
-        return None;
-    }
-    let src = fs::read_to_string(path).expect("read torin_layout kernels.rs");
+fn build_torin_after_inline() -> Function {
+    let src = fs::read_to_string("/tmp/zero_v048_whole_prog_benches/torin_layout/src/kernels.rs")
+        .expect("read torin_layout kernels.rs");
     let mut m = compile_source_via_rustc_mir("torin_layout_kernels", &src)
         .expect("compile torin_layout via mir_bridge");
     let fid = m
@@ -131,7 +128,7 @@ fn build_torin_after_inline() -> Option<Function> {
         .expect("find torin_layout_pass");
     m.entry = fid;
     let _ = inline_pure_dag(&mut m, fid, InlineBudget::default()).expect("inline_pure_dag");
-    Some(m.functions[fid].clone())
+    m.functions[fid].clone()
 }
 
 fn write_f32_array_c(out: &mut String, name: &str, vals: &[f32]) {
@@ -230,9 +227,7 @@ fn set_case(rects: &mut [f32], bounds: &mut [f32], idx: usize, r: [f32; 4], b: [
 
 #[test]
 fn law1_torin_layout_vec_f32x8_tcb_and_0ulp_parity_with_corner_cases() {
-    let Some(mut func) = build_torin_after_inline() else {
-        return;
-    };
+    let mut func = build_torin_after_inline();
     let changed = collapse_pure_gammas_and_hoist_bounds(&mut func);
     assert!(
         changed,
@@ -623,10 +618,9 @@ fn build_unsafe_aliased_gamma_theta() -> Function {
 
 #[test]
 fn law2_f32_gamma_hoist_safety_and_sparse_dbm_negative_knockouts() {
-    if let Some(mut safe_fn) = build_torin_after_inline() {
-        let safe_changed = collapse_pure_gammas_and_hoist_bounds(&mut safe_fn);
-        assert!(safe_changed, "safe torin_layout_pass must hoist bounds");
-    }
+    let mut safe_fn = build_torin_after_inline();
+    let safe_changed = collapse_pure_gammas_and_hoist_bounds(&mut safe_fn);
+    assert!(safe_changed, "safe torin_layout_pass must hoist bounds");
 
     let unsafe_orig = build_unsafe_aliased_gamma_theta();
     let mut unsafe_fn = unsafe_orig.clone();

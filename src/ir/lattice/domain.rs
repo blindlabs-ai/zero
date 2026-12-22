@@ -934,5 +934,5 @@ impl ValueDomain {
     }
 }
 
-/// Alias matching the standard domain name used across the compiler pipeline.
+/// Alias matching the classical domain name used across the compiler pipeline.
 pub type Domain = ValueDomain;

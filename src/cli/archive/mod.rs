@@ -1,4 +1,4 @@
-//! Narrow-waist static archive emitter (`zero emit-archive`) and fast
+//! Titzer narrow-waist static archive emitter (`zero emit-archive`) and fast
 //! developer audit (`zero audit`). Pure safe Rust; zero external `ar`/`ranlib`.
 
 #![forbid(unsafe_code)]

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Gate `v0.4.13` W13_B: Drop-in zero-`build.rs` `RUSTC_WRAPPER` + `zero cargo`
+//! Gate `v0.4.13` W13_B: Platonic zero-`build.rs` drop-in `RUSTC_WRAPPER` + `zero cargo`
 //! Kill-Switches (`KS-1`..`KS-4`), strictly hermetic with zero external bench paths.
 
 use std::collections::BTreeMap;

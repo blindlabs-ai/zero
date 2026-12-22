@@ -1,4 +1,4 @@
-//! Unified Verification & Measurement Scorecard suite.
+//! Unified Anti-Goodhart Measurement & Strong-Convergence Scorecard suite.
 
 #![forbid(unsafe_code)]
 

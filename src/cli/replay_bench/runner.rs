@@ -104,10 +104,10 @@ pub fn calibrate_legacy_vs_cal(
     for (name, weight, rustc_ns, zero_ns) in samples {
         let r_leg = rustc_ns.max(1e-6);
         let z_leg = zero_ns.max(1e-6);
-        let j_legacy_ratio = r_leg / z_leg;
+        let j_legacy_ratio = r_leg * z_leg.recip();
         let r_cal = (r_leg - (floor_ns * 0.5).min(r_leg * 0.25)).max(1e-6);
         let z_cal = (z_leg - (floor_ns * 0.5).min(z_leg * 0.25)).max(1e-6);
-        let j_cal_ratio = r_cal / z_cal;
+        let j_cal_ratio = r_cal * z_cal.recip();
 
         legacy_ratios.push(j_legacy_ratio);
         legacy_pairs.push((*weight, j_legacy_ratio));

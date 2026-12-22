@@ -1,4 +1,4 @@
-//! Wave `v0.3.0` Verification ZeroScorecard executable laws:
+//! Wave `v0.3.0` Anti-Goodhart ZeroScorecard executable laws:
 //! - Law 1: Winsorized geometric mean (`cap = 4.0`) + `min_kernel_ratio` counterfactual sensitivity.
 //! - Law 2: `p_sup < 0.05` -> `UNVERIFIED_ZERO_SUPPORT` fail-closed gate.
 //! - Law 3: Dudect Welch `|t|` synthetic 2x skew (`|t| > 4.5`) vs balanced (`|t| < 4.5`),
@@ -315,5 +315,5 @@ fn law5_strict_simd_zipf_and_unified_scorecard_e2e() {
     let sc_json = format_zero_scorecard(&sc, H2hFormat::Json);
     assert!(sc_json.contains("\"overall_pass\":true"));
     let sc_md = format_zero_scorecard(&sc, H2hFormat::Md);
-    assert!(sc_md.contains("Zero Verification Scorecard"));
+    assert!(sc_md.contains("Zero Anti-Goodhart Scorecard"));
 }

@@ -8,10 +8,13 @@ pub mod cfg_eval;
 pub mod compile;
 mod compile_tests;
 pub mod compile_waves;
+mod iface_lex;
+pub mod iface_quotient;
 pub mod plan;
 mod plan_local;
 mod plan_targets;
 pub mod runner;
+mod schedule;
 pub mod unify;
 
 use std::path::PathBuf;
@@ -83,6 +86,7 @@ pub struct NativeBuildReport {
     pub total_crates: usize,
     pub compiled_crates: usize,
     pub skipped_cached: usize,
+    pub early_cutoff_crates: usize,
     pub zero_wrapped_crates: usize,
     pub built_binaries: Vec<PathBuf>,
     pub test_binaries: Vec<PathBuf>,

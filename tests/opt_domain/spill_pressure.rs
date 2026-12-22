@@ -415,7 +415,7 @@ fn eval_dbm_ops(
 }
 
 #[test]
-fn law3_church_rosser_packed_dbm_permutation_invariance() {
+fn law3_titzer_click_church_rosser_packed_dbm_permutation_invariance() {
     let vars: Vec<NodeId> = (1..=10).collect();
     let base: Vec<RawDbmOp> = vec![
         (1, 1, 0, 0),

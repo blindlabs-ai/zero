@@ -1,4 +1,4 @@
-//! Bit-Parallel Bounded-Delta DP Recognizer (`RepSpace`)
+//! General Higher-Dimensional Representation-Transport Recognizer (`RepSpace`)
 //! for bounded-delta 2D dynamic programming recurrences (`agda/ZeroDeltaBitTransport.agda`).
 //!
 //! Completely name-oblivious and pragma-free: analyzes the tokenized AST structure of any

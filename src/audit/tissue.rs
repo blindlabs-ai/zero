@@ -1,4 +1,4 @@
-//! Structural purity and safety classifier for Rust functions.
+//! Polly Matzinger anti-Goodhart tissue classifier for Rust functions.
 //!
 //! Enforces the hard structural AST invariant that any function containing
 //! numeric/slice hot loops, slice/array indexing, numeric compute over
@@ -251,7 +251,7 @@ impl AstSignals {
     }
 }
 
-/// Hard structural invariant: returns `true` iff `func` contains numeric/slice
+/// Hard anti-Goodhart invariant: returns `true` iff `func` contains numeric/slice
 /// loops, slice/array indexing, numeric compute over numeric/slice signatures, or
 /// unsafe/raw-pointer operations and therefore MUST NEVER be classified as `HostShell`.
 #[must_use]

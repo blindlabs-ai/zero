@@ -828,26 +828,36 @@ fn gen_high_pressure_spill(rng: &mut SplitMix64, index: usize) -> GeneratedCase 
 
     let live_width = 16 + rng.gen_range(7); // 16..=22 simultaneously live values (>14 GPRs!)
     let mut layer0 = Vec::with_capacity(live_width);
-    for k in 0..live_width {
+    let mut mod3 = 0usize;
+    for _ in 0..live_width {
         let k_c = func.push_node(root, ElemTy::I64, Op::ConstInt(rng.gen_i64(1, 255)));
         let mul_c = func.push_node(root, ElemTy::I64, Op::ConstInt(rng.gen_i64(3, 31)));
-        let base = match k % 3 {
+        let base = match mod3 {
             0 => func.push_node(root, ElemTy::I64, Op::Add(a, k_c)),
             1 => func.push_node(root, ElemTy::I64, Op::BitXor(b, k_c)),
             _ => func.push_node(root, ElemTy::I64, Op::Sub(c, k_c)),
         };
+        mod3 += 1;
+        if mod3 == 3 {
+            mod3 = 0;
+        }
         let mixed = func.push_node(root, ElemTy::I64, Op::Mul(base, mul_c));
         layer0.push(mixed);
     }
 
     // Second pass overlaps all `live_width` values before reducing them in reverse order.
     let mut layer1 = Vec::with_capacity(live_width);
-    for k in 0..live_width {
-        let partner = layer0[(k + 5) % live_width];
+    let mut partner_idx = 5usize;
+    for &l0 in &layer0 {
+        let partner = layer0[partner_idx];
+        partner_idx += 1;
+        if partner_idx == live_width {
+            partner_idx = 0;
+        }
         let combined = match rng.gen_range(3) {
-            0 => func.push_node(root, ElemTy::I64, Op::Add(layer0[k], partner)),
-            1 => func.push_node(root, ElemTy::I64, Op::BitXor(layer0[k], partner)),
-            _ => func.push_node(root, ElemTy::I64, Op::Sub(layer0[k], partner)),
+            0 => func.push_node(root, ElemTy::I64, Op::Add(l0, partner)),
+            1 => func.push_node(root, ElemTy::I64, Op::BitXor(l0, partner)),
+            _ => func.push_node(root, ElemTy::I64, Op::Sub(l0, partner)),
         };
         layer1.push(combined);
     }

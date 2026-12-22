@@ -113,17 +113,17 @@ pub struct AuditOffloadSummary {
 
 /// Zero-D analytical dispatch cost model grounded in `ZeroPhiMasterSpec.lean`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DispatchCost {
+pub struct VacuumCost {
     pub c0d_scalar: u64,
     pub c_guard_tax: u64,
     pub c_vec_step: u64,
 }
 
-impl DispatchCost {
+impl VacuumCost {
     /// Returns `true` iff dispatch guard tax is at most 1% of scalar work and `w`-lane
     /// vector step amortizes the guard tax.
     #[must_use]
-    pub const fn dispatch_admissible(self, w: u64) -> bool {
+    pub const fn vacuum_admissible(self, w: u64) -> bool {
         let c0 = self.c0d_scalar as u128;
         let tax = self.c_guard_tax as u128;
         let step = self.c_vec_step as u128;
@@ -194,11 +194,11 @@ fn collect_top_theta_bodies(func: &Function, region_id: usize, out: &mut Vec<usi
 
 /// Computes the 0D scalar/vector/guard cost triple from pure RVSDG `Theta` bodies (or root).
 #[must_use]
-pub fn compute_0d_dispatch_cost(
+pub fn compute_0d_vacuum_cost(
     func: &Function,
     is_inline_attr: bool,
     is_hybrid_guarded: bool,
-) -> DispatchCost {
+) -> VacuumCost {
     let mut theta_bodies = Vec::new();
     collect_top_theta_bodies(func, func.root_region, &mut theta_bodies);
     let mut c0d_scalar = if theta_bodies.is_empty() {
@@ -220,7 +220,7 @@ pub fn compute_0d_dispatch_cost(
         1
     };
     let c_vec_step = c0d_scalar.saturating_mul(2);
-    DispatchCost {
+    VacuumCost {
         c0d_scalar,
         c_guard_tax,
         c_vec_step,
@@ -253,9 +253,9 @@ pub fn has_theta_avx2_fma(lowered: &LoweredFunction) -> bool {
     })
 }
 
-/// Evaluates whether a lowered kernel satisfies the 0D dispatch-admissibility gate.
+/// Evaluates whether a lowered kernel satisfies the 0D vacuum-admissibility gate.
 #[must_use]
-pub fn is_0d_dispatch_admissible(
+pub fn is_0d_vacuum_admissible(
     func: &Function,
     lowered: &LoweredFunction,
     is_inline_attr: bool,
@@ -278,7 +278,7 @@ pub fn is_0d_dispatch_admissible(
     } else {
         0
     };
-    compute_0d_dispatch_cost(func, is_inline_attr, is_hybrid).dispatch_admissible(vec_w)
+    compute_0d_vacuum_cost(func, is_inline_attr, is_hybrid).vacuum_admissible(vec_w)
 }
 
 const fn hybrid_cutoff_elems_u128(
@@ -377,7 +377,7 @@ fn min_fma_loop_elems(lf: &LoweredFunction) -> Option<u64> {
 }
 
 /// Computes the analytical hybrid dispatch cutoff in elements strictly from
-/// RVSDG cost (`compute_0d_dispatch_cost`), lowered loop geometry (`emitted_unroll_geometry`),
+/// RVSDG cost (`compute_0d_vacuum_cost`), lowered loop geometry (`emitted_unroll_geometry`),
 /// decoupled short/1-vec tiers (`min_vec_elems`), lowered IR epilogue/mode-switch ops, and
 /// `has_post_epilogue` (zero crate or function-name hardcoding).
 #[must_use]
@@ -390,7 +390,7 @@ pub fn compute_hybrid_cutoff_elems(
     if vec_w == 0 {
         return 0;
     }
-    let vc = compute_0d_dispatch_cost(func, false, true);
+    let vc = compute_0d_vacuum_cost(func, false, true);
     let mut has_vzeroupper = false;
     let mut has_widen_load_extend = false;
     let mut has_vpmaddwd = false;

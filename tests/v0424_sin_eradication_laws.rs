@@ -1,4 +1,4 @@
-//! `v0.4.24` Phase-Order Invariant Laws:
+//! `v0.4.24` Sin Eradication Laws:
 //! 1. Sin #3: Weak-commutative phase ordering (`[T_preRA, T_vec_sel] == 0`) with zero `is_gemm_shape` hack.
 //! 2. Sin #2: Agda-TCB cryptographic SHA-256 lock (`4/4`) + 1-byte tamper negative knockout.
 //! 3. Sin #1: Honest cold (`ZERO_TV_CACHE=0`) vs warm (`ZERO_TV_CACHE_DIR`) ruler verification.

@@ -173,7 +173,8 @@ pub(super) fn seed_init_env(
                 4096
             } else if hi > lo {
                 let span = (hi - lo).min(1_000_000) as u64;
-                (lo as u64).wrapping_add(rng.next_u64() % span.max(1))
+                let off = ((u128::from(rng.next_u64()) * u128::from(span.max(1))) >> 64) as u64;
+                (lo as u64).wrapping_add(off)
             } else {
                 5 + (rng.next_u64() % 64)
             }

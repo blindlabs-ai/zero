@@ -1,4 +1,4 @@
-//! Integration tests for `v0.4.3` Narrow-Waist `zero audit`
+//! Integration tests for `v0.4.3` Ben L. Titzer Narrow-Waist `zero audit`
 //! and `zero emit-archive` static archive co-compilation.
 
 #![forbid(unsafe_code)]

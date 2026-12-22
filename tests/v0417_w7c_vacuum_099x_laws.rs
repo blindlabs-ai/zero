@@ -2,7 +2,7 @@
 
 //! Gate `v0.4.17` Wave-7 Lane `O_W7C`:
 //! - Release `overflow-checks=off` MIR emission counterfactuals + live `zero cargo` wrapping math.
-//! - Lean-grounded 0D `DispatchCost` gate rejecting `#[inline]` trivial leaves while admitting
+//! - Lean-grounded 0D `VacuumCost` gate rejecting `#[inline]` trivial leaves while admitting
 //!   `NibbleLut` and 2-buffer Qdrant reductions (`DotInt`, `XorPopcnt`, `Cosine3`).
 //! - `ZERO_ALLOW_FP_ASSOC` fail-closed gate (`false` default vs `"1"` opt-in) and bridge parity
 //!   for `(&[u8], &[u8]) -> i32`, `(&[f32], &[f32]) -> f32`, `(&[u64], &[u64]) -> usize`.
@@ -25,8 +25,8 @@ use zero::cli::cargo_wrap::bridge::build_bridge_spec;
 use zero::cli::cargo_wrap::bridge_emit::emit_hybrid_body;
 use zero::cli::cargo_wrap::discover::discover_crate_tree;
 use zero::cli::offload_tier::{
-    DispatchCost, OffloadTier, compile_and_classify_native_elf, compute_0d_dispatch_cost,
-    is_0d_dispatch_admissible,
+    OffloadTier, VacuumCost, compile_and_classify_native_elf, compute_0d_vacuum_cost,
+    is_0d_vacuum_admissible,
 };
 use zero::fe::mir_bridge::compile_source_via_rustc_mir;
 use zero::ir::ProofTier;
@@ -259,23 +259,23 @@ fn main() {
 }
 
 #[test]
-fn law2_0d_dispatch_admissible_rejects_inline_leaf_accepts_nibble_lut_and_twobuf_qdrant() {
-    let exact_100 = DispatchCost {
+fn law2_0d_vacuum_admissible_rejects_inline_leaf_accepts_nibble_lut_and_twobuf_qdrant() {
+    let exact_100 = VacuumCost {
         c0d_scalar: 100,
         c_guard_tax: 1,
         c_vec_step: 200,
     };
-    let reject_98 = DispatchCost {
+    let reject_98 = VacuumCost {
         c0d_scalar: 98,
         c_guard_tax: 1,
         c_vec_step: 196,
     };
-    assert!(exact_100.dispatch_admissible(32));
-    assert!(!reject_98.dispatch_admissible(32));
-    assert!(!exact_100.dispatch_admissible(0));
+    assert!(exact_100.vacuum_admissible(32));
+    assert!(!reject_98.vacuum_admissible(32));
+    assert!(!exact_100.vacuum_admissible(0));
     assert_ne!(
-        exact_100.dispatch_admissible(32),
-        reject_98.dispatch_admissible(32)
+        exact_100.vacuum_admissible(32),
+        reject_98.vacuum_admissible(32)
     );
 
     let src = r#"
@@ -351,48 +351,48 @@ pub fn qdrant_cosine_f32(a: &[f32], b: &[f32]) -> f32 {
         leaf_b.lowered.has_theta,
         leaf_b.lowered.packed_info
     );
-    let leaf_vc = compute_0d_dispatch_cost(leaf_fn, true, true);
-    let leaf_ok = is_0d_dispatch_admissible(leaf_fn, &leaf_b.lowered, true);
+    let leaf_vc = compute_0d_vacuum_cost(leaf_fn, true, true);
+    let leaf_ok = is_0d_vacuum_admissible(leaf_fn, &leaf_b.lowered, true);
     assert!(
         !leaf_ok,
-        "trivial #[inline] 1-op leaf must be rejected by 0D dispatch gate: {leaf_vc:?}"
+        "trivial #[inline] 1-op leaf must be rejected by 0D vacuum gate: {leaf_vc:?}"
     );
 
     let lut_fn = find_fn("nibble_b64_scan");
     let (lut_b, _, lut_a) =
         compile_and_classify_native_elf(lut_fn).expect("compile nibble_b64_scan");
     assert_eq!(lut_a.tier, OffloadTier::Avx2OffloadRecommended);
-    let lut_vc = compute_0d_dispatch_cost(lut_fn, false, true);
-    let lut_ok = is_0d_dispatch_admissible(lut_fn, &lut_b.lowered, false);
+    let lut_vc = compute_0d_vacuum_cost(lut_fn, false, true);
+    let lut_ok = is_0d_vacuum_admissible(lut_fn, &lut_b.lowered, false);
     assert!(
         lut_ok,
-        "NibbleLut scan must pass 0D dispatch gate: {lut_vc:?}"
+        "NibbleLut scan must pass 0D vacuum gate: {lut_vc:?}"
     );
     assert_ne!(leaf_ok, lut_ok);
 
     let dot_fn = find_fn("qdrant_dot_u8");
-    let dot_vc = compute_0d_dispatch_cost(dot_fn, false, true);
+    let dot_vc = compute_0d_vacuum_cost(dot_fn, false, true);
     assert!(
-        dot_vc.dispatch_admissible(32),
-        "2-buf Qdrant DotInt must pass 0D dispatch gate: {dot_vc:?}"
+        dot_vc.vacuum_admissible(32),
+        "2-buf Qdrant DotInt must pass 0D vacuum gate: {dot_vc:?}"
     );
-    assert_ne!(leaf_ok, dot_vc.dispatch_admissible(32));
+    assert_ne!(leaf_ok, dot_vc.vacuum_admissible(32));
 
     let xor_fn = find_fn("qdrant_xor_popcnt_u64");
-    let xor_vc = compute_0d_dispatch_cost(xor_fn, false, true);
+    let xor_vc = compute_0d_vacuum_cost(xor_fn, false, true);
     assert!(
-        xor_vc.dispatch_admissible(4),
-        "2-buf Qdrant XorPopcnt must pass 0D dispatch gate: {xor_vc:?}"
+        xor_vc.vacuum_admissible(4),
+        "2-buf Qdrant XorPopcnt must pass 0D vacuum gate: {xor_vc:?}"
     );
-    assert_ne!(leaf_ok, xor_vc.dispatch_admissible(4));
+    assert_ne!(leaf_ok, xor_vc.vacuum_admissible(4));
 
     let cos_fn = find_fn("qdrant_cosine_f32");
-    let cos_vc = compute_0d_dispatch_cost(cos_fn, false, true);
+    let cos_vc = compute_0d_vacuum_cost(cos_fn, false, true);
     assert!(
-        cos_vc.dispatch_admissible(8),
-        "2-buf Qdrant Cosine3 must pass 0D dispatch gate: {cos_vc:?}"
+        cos_vc.vacuum_admissible(8),
+        "2-buf Qdrant Cosine3 must pass 0D vacuum gate: {cos_vc:?}"
     );
-    assert_ne!(leaf_ok, cos_vc.dispatch_admissible(8));
+    assert_ne!(leaf_ok, cos_vc.vacuum_admissible(8));
 
     let tmp = TempDir::new("vacuum_live");
     let proj = &tmp.path;
@@ -693,7 +693,7 @@ fn law4_hygiene_ascii_sizes_no_clamp() {
     assert!(!ot_txt.contains(&dot_pat) && !ot_txt.contains(&col_pat));
 
     let self_txt =
-        fs::read_to_string(root.join("tests/v0417_w7c_dispatch_cost_laws.rs")).expect("read self");
+        fs::read_to_string(root.join("tests/v0417_w7c_vacuum_099x_laws.rs")).expect("read self");
     assert!(self_txt.is_ascii());
     assert!(!self_txt.contains(&dot_pat) && !self_txt.contains(&col_pat));
 }
@@ -762,11 +762,11 @@ pub fn xor_popcnt_u8(a: &[u8], b: &[u8]) -> usize {
             });
         }
 
-        let adm_popcnt = is_0d_dispatch_admissible(ir_fn, &with_popcnt, false);
-        let adm_no_popcnt = is_0d_dispatch_admissible(ir_fn, &without_popcnt, false);
+        let adm_popcnt = is_0d_vacuum_admissible(ir_fn, &with_popcnt, false);
+        let adm_no_popcnt = is_0d_vacuum_admissible(ir_fn, &without_popcnt, false);
         assert!(
             adm_popcnt,
-            "packed_info == None with UnaryKind::Popcnt must pass 0D dispatch gate for {name}"
+            "packed_info == None with UnaryKind::Popcnt must pass 0D vacuum gate for {name}"
         );
         assert!(
             !adm_no_popcnt,

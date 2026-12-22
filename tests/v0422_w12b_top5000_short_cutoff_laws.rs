@@ -10,7 +10,7 @@ use zero::asm::{
 };
 use zero::cli::cargo_wrap::epilogue::factor_post_epilogue;
 use zero::cli::offload_tier::{
-    compile_and_classify_native_elf, compute_0d_dispatch_cost, compute_hybrid_cutoff_elems,
+    compile_and_classify_native_elf, compute_0d_vacuum_cost, compute_hybrid_cutoff_elems,
     hybrid_cutoff_elems_decoupled,
 };
 use zero::fe::mir_bridge::parse_mir_crate_text;
@@ -338,7 +338,7 @@ pub fn utf7_base64_up_to(bytes: &[u8]) -> usize {
             .position(|f| f.name.ends_with(name))
             .unwrap_or_else(|| panic!("missing {name}"));
         let f = prep(&rmod, fid);
-        let vc = compute_0d_dispatch_cost(&f, false, true);
+        let vc = compute_0d_vacuum_cost(&f, false, true);
         let (b, _, _) = compile_and_classify_native_elf(&f).expect(name);
         let cutoff = compute_hybrid_cutoff_elems(&f, &b.lowered, false);
         (vc.c0d_scalar, cutoff)

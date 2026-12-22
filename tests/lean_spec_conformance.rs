@@ -28,7 +28,7 @@ use zero::tcb::{
 };
 
 const ZERO_TCB_SPEC_SHA256: &str =
-    "263b56b5e03acfa64bc9d42c1ccae5224782ad1ef568a12e06bcae3a785fa0b9";
+    "6f3b9784b5f8ed6abc660721ce924d1ad4b5a7e246da8af9f9769c15e9dd998b";
 
 #[test]
 fn spec_file_digest_axioms_and_theorems_locked() {

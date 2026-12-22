@@ -1,7 +1,7 @@
 /-
   ZeroStorageLatticeSpec.lean -- Standalone Init-only Lean 4.36.0 specification,
   weighted pigeonhole lower bound, monotone tier-addition dominance, hot-loop
-  zero-stack invariant, and paired negative-knockout proofs for the 4-tier
+  zero-stack invariant, and paired negative-knockout proofs for the Platonic
   Unified Storage-Lattice Quotient:
     Imm(0) < Gpr(1) < Xmm(2) < Stack(10)
 
@@ -654,7 +654,7 @@ theorem hot_loop_zero_stack
         simp [locFitsCapsAndElig, hHot] at hFit }
 
 -- ============================================================================
--- 6. Computable Plan Verifier & Paired Negative Control Checks
+-- 6. Computable Plan Verifier & Paired Negative Counterfactual Knockouts
 -- ============================================================================
 
 def listGetOpt {a : Type} : List a -> Nat -> Option a
@@ -679,14 +679,14 @@ def checkConcretePlan
   ((List.zip eligs assign).all fun (e, l) => locFitsCapsAndElig caps e l) &&
   checkPairsConflictFree assign edges
 
-/-- Theorem 4a (Negative Control -- Disabling XMM):
+/-- Theorem 4a (Negative Counterfactual Knockout -- Disabling XMM):
     On an 18-node clique with `kGpr = 14`, `mXmm = 4`, setting `kXmm = 0`
     strictly raises the minimum achievable cost (`22 < 54`). -/
 theorem knockout_disable_xmm_strictly_worse :
     pigeonholeLatticeFloor 18 0 4 14 4 < pigeonholeLatticeFloor 18 0 4 14 0 := by
   decide
 
-/-- Theorem 4b (Negative Control -- Disabling Imm):
+/-- Theorem 4b (Negative Counterfactual Knockout -- Disabling Imm):
     On an 18-node clique with `kGpr = 14`, `kXmm = 0`, disabling `Imm`
     (`mImm = 4 -> 0`) strictly raises the minimum achievable cost (`14 < 54`). -/
 theorem knockout_disable_imm_strictly_worse :

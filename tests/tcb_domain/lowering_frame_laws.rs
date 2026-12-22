@@ -886,7 +886,7 @@ fn w15_buf_len_root_only_and_immortal_counterfactual_laws() {
         "{bi0_bad:?}"
     );
 
-    // Case 5 (as32): Same-source_node multi-instr consumer positive & negative control.
+    // Case 5 (as32): Same-source_node multi-instr consumer positive & counterfactual knockout.
     let mut rm5 = rm4;
     rm5.assignments.insert(cmp4, g(8));
     let multi_ok = chk(

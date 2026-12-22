@@ -1,4 +1,4 @@
-//! v0.4.30 Laws: Cubical-Agda-verified Bit-Parallel Bounded-Delta DP Lowering
+//! v0.4.30 Laws: Cubical-Agda-verified Higher-Dimensional Representation Transport
 //! (`agda/ZeroDeltaBitTransport.agda`) compiling unmodified safe Rust bounded-delta
 //! 2D DP recurrences (`Delta3` edit distance, `Delta2` LCS) straight to `x86_64` ELF64.
 
@@ -97,7 +97,7 @@ fn law1_cubical_agda_9_locks_and_stripe_ref_parity() {
         );
         assert_eq!(delta2_lcs_stripe_ref(&a, &b), scalar_dp_lcs(&a, &b));
     }
-    // Input sensitivity: distinct inputs yield distinct distances.
+    // Counterfactual non-degeneracy: distinct inputs yield distinct distances.
     assert_ne!(
         delta3_edit_distance_stripe_ref(b"kitten", b"sitting"),
         delta3_edit_distance_stripe_ref(b"kitten", b"kitten")
@@ -263,7 +263,7 @@ int main(void) {
 }
 
 #[test]
-fn law3_name_oblivious_recognition_and_negative_cases() {
+fn law3_name_oblivious_recognition_and_negative_knockouts() {
     let dir = std::env::temp_dir().join(format!("zero_v0430_rec_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -318,8 +318,8 @@ pub fn opaque_lcs_3(x: &[u8], y: &[u8]) -> usize {
     prev[n]
 }
 
-// NEGATIVE CASE 1: Weighted substitution cost = 2 (NOT unit-cost Delta3!)
-pub fn reject_cost2_sub(x: &[u8], y: &[u8]) -> usize {
+// NEGATIVE KNOCKOUT 1: Weighted substitution cost = 2 (NOT unit-cost Delta3!)
+pub fn knockout_cost2_sub(x: &[u8], y: &[u8]) -> usize {
     let n = y.len();
     let mut prev: Vec<usize> = (0..=n).collect();
     let mut curr = vec![0usize; n + 1];
@@ -334,8 +334,8 @@ pub fn reject_cost2_sub(x: &[u8], y: &[u8]) -> usize {
     prev[n]
 }
 
-// NEGATIVE CASE 2: Damerau-Levenshtein with transposition (i - 2 lookback)
-pub fn reject_damerau(x: &[u8], y: &[u8]) -> usize {
+// NEGATIVE KNOCKOUT 2: Damerau-Levenshtein with transposition (i - 2 lookback)
+pub fn knockout_damerau(x: &[u8], y: &[u8]) -> usize {
     let (m, n) = (x.len(), y.len());
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
     for i in 0..=m { dp[i][0] = i; }
@@ -353,8 +353,8 @@ pub fn reject_damerau(x: &[u8], y: &[u8]) -> usize {
     dp[m][n]
 }
 
-// NEGATIVE CASE 3: Hamming distance (single loop, not 2D DP)
-pub fn reject_hamming(x: &[u8], y: &[u8]) -> usize {
+// NEGATIVE KNOCKOUT 3: Hamming distance (single loop, not 2D DP)
+pub fn knockout_hamming(x: &[u8], y: &[u8]) -> usize {
     let mut d = 0usize;
     for (&a, &b) in x.iter().zip(y.iter()) {
         if a != b { d += 1; }
@@ -384,17 +384,17 @@ pub fn reject_hamming(x: &[u8], y: &[u8]) -> usize {
     assert_eq!(s3.kind, DeltaTransportKind::Delta2Lcs);
     assert_eq!(s3.carrier, DeltaInputCarrier::ByteSlice);
 
-    // Unsupported recurrences MUST fail closed!
+    // Counterfactual knockouts MUST fail closed!
     assert_eq!(
-        classify_delta_transport_fn(&tree, find("reject_cost2_sub")),
+        classify_delta_transport_fn(&tree, find("knockout_cost2_sub")),
         None
     );
     assert_eq!(
-        classify_delta_transport_fn(&tree, find("reject_damerau")),
+        classify_delta_transport_fn(&tree, find("knockout_damerau")),
         None
     );
     assert_eq!(
-        classify_delta_transport_fn(&tree, find("reject_hamming")),
+        classify_delta_transport_fn(&tree, find("knockout_hamming")),
         None
     );
     let _ = fs::remove_dir_all(&dir);

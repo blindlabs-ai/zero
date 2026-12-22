@@ -196,7 +196,7 @@ fn lean_zero_host_effect_and_vex_mem_specs_hygiene() {
 }
 
 #[test]
-fn tri_regime_tcb_credit_thin_wrapper_and_padding_knockouts() {
+fn tri_regime_tcb_credit_thin_wrapper_and_goodhart_knockouts() {
     let m = AuditedHostManifest::with_audited_tags(16, [1]);
     let spec = sp(1, 16, 64, vec![CalleeSavedReg::Rbx], false, HostTblReg::R15);
     let tr = hex("53 41FF9708000000 5B");

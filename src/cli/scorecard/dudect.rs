@@ -68,7 +68,7 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
     (
         "ZeroHostEffectSpec.lean",
-        "ddcaa75fe9e5fcb3a6bd706bf27efaa76a5b4270823e348d50805b00920b53fb",
+        "9e77284b9dd12427fcbce6f190e4a5e358fdcc32dd194e7549938831984ce8c8",
     ),
     (
         "ZeroHotPathLoopSpec.lean",
@@ -76,7 +76,7 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
     (
         "ZeroTcbSpec.lean",
-        "263b56b5e03acfa64bc9d42c1ccae5224782ad1ef568a12e06bcae3a785fa0b9",
+        "6f3b9784b5f8ed6abc660721ce924d1ad4b5a7e246da8af9f9769c15e9dd998b",
     ),
     (
         "ZeroVexMemSpec.lean",
@@ -88,12 +88,12 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
     (
         "ZeroStorageLatticeSpec.lean",
-        "6857f2687276e8906ca799173a6df19ca30580ea8004f2a24f0869364125350c",
+        "456545d7420f31c63f3c2ba988d8e4c008568913e252fe47fe0967242f179e00",
     ),
 ];
 
-/// All 13 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 13] = [
+/// All 22 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 22] = [
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -128,23 +128,59 @@ pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 13] = [
     ),
     (
         "ZeroDeltaBitTransport.agda",
-        "eb2043e7a1b014650d74f40ce14f54157aea1c91d68fe760e92619de13519c6a",
+        "68212f03dfbe74b0ac792013ab303cf9a4da3a7edbd86153ddd366f72f508156",
     ),
     (
         "ZeroSliceChunksTransport.agda",
-        "6b3129e75a03e24f947c2c592abbb0c03819887d52bafc70d044ea5ddb26b834",
+        "a68c643c75f77330cff0e705dc461e188944846b8179d8b1a71015ef1f08b066",
     ),
     (
         "ZeroNativeBuildUnification.agda",
-        "d5a54ea669fc9a52609ef9fb382fdfe4f034e1a1854b49b718150c718467dc66",
+        "87d6d96aa395762dd9cdab8c845cc1d88682ebdd21300118e4b4c043420332ae",
     ),
     (
         "ZeroTropicalDpTransport.agda",
-        "de7081d685c3bcb400c6af5f46006b9cf7fb4da3d4c99745943a5eb4981595ea",
+        "b337ac4e6abfad8fded58ad5edc9f73cf36e8dd93e322b367e5d6a053fdf3abc",
     ),
     (
         "ZeroUnalignedAffineTransport.agda",
-        "79ea9ab919afad34373cce6bb03c2ff0de294c4fd3470521d296f1e421fd2d10",
+        "32092cf70acc350a59bf513271c67f4999ad79fc944647128d41dd44ff940b0a",
+    ),
+    (
+        "ZeroNibbleLutTransport.agda",
+        "9215c237ae23d2b7e3faee1639e24019d17cc184bbf95fc0dee49371e774d831",
+    ),
+    (
+        "ZeroParallelDagConfluence.agda",
+        "ad88b2279d84635635dec1d2f3f4e48cf045739ed416f54e82eccecfad9e66eb",
+    ),
+    (
+        "ZeroSbpfIsaSubspace.agda",
+        "d11a95210588eea8b9dd17d33c738f5bdff5875face7bd4decbf80c96a17f184",
+    ),
+    (
+        "ZeroMultiTargetIsCompiledFrom.agda",
+        "29d9b0594aca0fa3c920470fb189642b6044adb3b150c666a60eecfaf6189a70",
+    ),
+    (
+        "ZeroArm64MetalMachine.agda",
+        "10b24452c611f47a5cf2c484deccd6d3143d6004d36d9569b80b348ab01ef990",
+    ),
+    (
+        "ZeroWasm32Machine.agda",
+        "3ac5e8feea13cb048434110524e1b5a995156939027c4ee1d7001be05038224a",
+    ),
+    (
+        "ZeroUniversalMachineQuotient.agda",
+        "9d86b6e869f2ff5d06c232ebd0b1d21fdf79712eb8d9385504ab905f10be810b",
+    ),
+    (
+        "ZeroAgdaFirstClassQuotient.agda",
+        "98f669f9a85599c686f28af71f33d3e46eb68c4612d8d8b16ee457ecbbfc3dfa",
+    ),
+    (
+        "ZeroBeyondDagFlywheel.agda",
+        "e9a10f6b63d83f9e2bfff23ec901d7a68ffda9949848f99e7403c2b7908ecf03",
     ),
 ];
 
@@ -180,7 +216,7 @@ fn verify_workspace_spec_digests(
                 .map_err(|e| format!("Lean digest mismatch: {e}"))?;
         }
         let digest = crate::tcb::sha256_hex(&bytes);
-        if digest != expected {
+        if !crate::tv::is_compiled_from::ct_eq_bytes(digest.as_bytes(), expected.as_bytes()) {
             return Err(format!(
                 "{file_name} digest mismatch: expected {expected}, got {digest}"
             ));

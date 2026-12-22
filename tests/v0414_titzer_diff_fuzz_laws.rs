@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! General SplitMix64 Differential Fuzzer (`v0.4.14`).
+//! Ben L. Titzer General SplitMix64 Differential Fuzzer (`v0.4.14` Lane A2).
 //!
 //! Deterministically generates `>= 40` randomized multi-feature Rust kernels per
 //! batch covering integer/shift/bitwise/wrapping/div-by-const, `f32`/`f64` pure

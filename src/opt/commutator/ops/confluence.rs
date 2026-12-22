@@ -588,7 +588,9 @@ pub fn run_confluence_audit_64(base_seed: u64) -> Result<ConfluenceReport, Confl
             ^ ((idx as u64)
                 .wrapping_add(1)
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let len = ((kseed % 19) + 5) as i64;
+        // Exact Granlund-Montgomery quotient for all u64: ceil(2^68 / 19) = 0xD794_35E5_0D79_435F.
+        let q = ((u128::from(kseed) * 0xD794_35E5_0D79_435Fu128) >> 68) as u64;
+        let len = ((kseed - q * 19) + 5) as i64;
         let (scalars, bufs) = build_eval_inputs(func, len, kseed);
         let rep = check_kernel_confluence_64(func, &scalars, &bufs, kseed)?;
         combined_hash.u64(rep.baseline_hash);

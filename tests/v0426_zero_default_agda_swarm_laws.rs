@@ -5,7 +5,7 @@
 //! 2. Automatic Cubical Agda proof + fuzzer compiler (`zero agda-sync --check`,
 //!    `6/6` Agda modules, `3/3` extracted Rust modules, `31/31` positive + `99/99`
 //!    adversarial live TCB fuzzer in `< 5 ms`, `0` `.agdai` in repo, 1-byte drift fail-closed).
-//! 3. `CSA`-guided Harley-Seal 8x32 (256B) stateless 3:2 CSA bit-compressor:
+//! 3. `symplectic-swarm`-guided Harley-Seal 8x32 (256B) stateless 3:2 CSA bit-compressor:
 //!    SplitMix64 live `ET_EXEC` bit-exact parity + counterfactual `assert_ne!` across
 //!    lengths `0..=1536` + cold Fubini bit-slice Z3 witness bisimulation `< 1,000 ms`.
 
@@ -317,7 +317,7 @@ fn law2_zero_agda_sync_and_live_130_vector_adversarial_fuzzer() {
         fz.elapsed_us
     );
 
-    // Negative-controls directly on live TCB probe evaluator
+    // Counterfactual knockouts directly on live TCB probe evaluator
     let valid_f64_fma = check_vex_basis_probe(6, 2, 1, 1, 1, 184, false, 0, 0);
     let flipped_w_fma = check_vex_basis_probe(6, 2, 1, 1, 0, 184, false, 0, 0);
     let load_as_store = check_vex_basis_probe(2, 1, 0, 0, 0, 16, false, 0, 0);
@@ -342,8 +342,12 @@ fn law2_zero_agda_sync_and_live_130_vector_adversarial_fuzzer() {
         ok_out.status.success(),
         "agda-sync --check failed:\n{ok_stdout}\n{ok_stderr}"
     );
+    let exp_sync = format!(
+        "AGDA_SYNC mode=check modules={} targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99",
+        AGDA_4_SHA256_LOCKS.len()
+    );
     assert!(
-        ok_stdout.contains(&format!("AGDA_SYNC mode=check modules={} targets=3 updated=0 fuzz_pos=31/31 fuzz_adv=99/99", AGDA_4_SHA256_LOCKS.len())),
+        ok_stdout.contains(&exp_sync),
         "unexpected agda-sync summary: {ok_stdout}"
     );
     assert_eq!(count_agdai(&root), 0, "repo must contain zero .agdai files");

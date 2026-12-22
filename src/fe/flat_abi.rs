@@ -1,4 +1,4 @@
-//! *Virgil III* (`PLDI 2013`) `SsaNormalizer` flat-struct boundary
+//! Ben L. Titzer's *Virgil III* (`PLDI 2013`) `SsaNormalizer` flat-struct boundary
 //! lowering and idiomatic slice-length threading helpers for `zero-fe`.
 
 #![forbid(unsafe_code)]

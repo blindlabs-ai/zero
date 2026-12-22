@@ -1,4 +1,4 @@
-//! Packed Algebraic Data Types (`<= 64b` disjoint bit-interval solver + RVSDG encode/decode).
+//! Titzer Packed Algebraic Data Types (`<= 64b` disjoint bit-interval solver + RVSDG encode/decode).
 
 pub mod rewrite;
 pub mod solver;

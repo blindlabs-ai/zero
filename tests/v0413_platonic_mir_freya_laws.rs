@@ -1,4 +1,4 @@
-//! MIR-First Uniform Architecture & Honest External Offload Laws (v0.4.13 W13_A).
+//! Platonic MIR-First Uniform Architecture & Honest External Offload Laws (v0.4.13 W13_A).
 
 use std::fs;
 use std::path::Path;
@@ -16,9 +16,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[test]
 fn law1_honest_freya_core_native_elf_floor_and_safety() {
     let freya_core = Path::new("/tmp/zero_v043_receipts/freya/crates/freya-core");
-    if !freya_core.exists() {
-        return;
-    }
+    assert!(
+        freya_core.exists(),
+        "missing external workspace fixture at {}",
+        freya_core.display()
+    );
     let summary = audit_crate_offload(freya_core).expect("audit_crate_offload freya-core");
     assert!(
         summary.native_elf >= 25,
@@ -161,14 +163,13 @@ fn law3_toolchain_fallback_and_fail_closed_missing_deps() {
 
     // 1) Toolchain 1.99.0 fallback inside freya workspace with standalone leaf crate.
     let freya_probe = Path::new("/tmp/zero_v043_receipts/freya/crates/tiny-notify");
-    if freya_probe.exists() {
-        let tiny_fns = compile_crate_via_rustc_mir(freya_probe)
-            .expect("1.99.0 rust-toolchain.toml must fall back cleanly to host 1.91.0");
-        assert!(
-            !tiny_fns.is_empty(),
-            "expected functions from workspace crate under 1.99.0 pin"
-        );
-    }
+    assert!(freya_probe.exists());
+    let tiny_fns = compile_crate_via_rustc_mir(freya_probe)
+        .expect("1.99.0 rust-toolchain.toml must fall back cleanly to host 1.91.0");
+    assert!(
+        !tiny_fns.is_empty(),
+        "expected functions from workspace crate under 1.99.0 pin"
+    );
 
     // 2) Fail-closed missing-dependency crate MUST return Err(offline_missing_dep:...).
     let miss = base.join("miss_dep");

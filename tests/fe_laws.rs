@@ -149,7 +149,7 @@ pub fn straight_add(a: i64, b: i64) -> i64 {
         );
     }
 
-    // Negative control: cyclic loop Theta count > 0 vs straight-line == 0.
+    // Counterfactual knockout: cyclic loop Theta count > 0 vs straight-line == 0.
     let straight_mir = compile_source_via_rustc_mir("straight_add", straight_src)
         .expect("mir_bridge straight_add");
     let straight_kfe = parse_rust_module(straight_src).expect("kernel_fe straight_add");

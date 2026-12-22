@@ -1,4 +1,4 @@
-//! RVSDG AoS-to-SoA layout scalarization and unit-stride field splitting.
+//! Titzer RVSDG AoS-to-SoA layout scalarization and unit-stride field splitting.
 
 mod byte_scan_norm;
 mod detect;

@@ -58,7 +58,7 @@ fn push_audit_op(func: &mut Function, op: Op) {
 }
 
 #[test]
-fn knockout_defective_kernels_never_host_shell_and_lower_m_obs() {
+fn anti_goodhart_knockout_defective_kernels_never_host_shell_and_lower_m_obs() {
     let clean_src = r#"
 /// @domain x: 0..=1000, y: 1..=1000
 pub fn clean_kernel(x: u64, y: u64) -> u64 { (x + 3) / y }

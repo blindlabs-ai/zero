@@ -1,4 +1,4 @@
-//! Untrusted-Witness Local Bisimulation (`+0` TCB).
+//! Platonic Untrusted-Witness Local Bisimulation (`+0` TCB).
 
 pub mod emit;
 mod ir_slice;

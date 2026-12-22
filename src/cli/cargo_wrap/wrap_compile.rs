@@ -118,8 +118,13 @@ pub(super) fn compile_with_spill_rollback(
         cargo_directives: false,
         fn_filter: Vec::new(),
     });
+    let has_call = orig_mod.functions[fid]
+        .nodes
+        .iter()
+        .any(|n| matches!(n.op, crate::ir::Op::HostEffect { .. }));
+    let max_depth = if has_call { cfg.max_inline_depth } else { 0 };
     let mut last_err = None;
-    for depth in (0..=cfg.max_inline_depth).rev() {
+    for depth in (0..=max_depth).rev() {
         let cur_fn = match prepare_candidate_fn(&cfg, orig_mod, fid, depth) {
             Ok(Some(f)) => f,
             Ok(None) => {
@@ -189,9 +194,9 @@ fn compile_one_kernel(
         }
         return Ok(None);
     }
-    if !wrap_all && !bridge_emit::is_fn_0d_dispatch_admissible(df, work_fn, &bundle.lowered) {
+    if !wrap_all && !bridge_emit::is_fn_0d_vacuum_admissible(df, work_fn, &bundle.lowered) {
         if profit::trace_enabled() {
-            eprintln!("zero-wrap: dispatch_skip {}", df.qualified_mir_name);
+            eprintln!("zero-wrap: vacuum_skip {}", df.qualified_mir_name);
         }
         return Ok(None);
     }

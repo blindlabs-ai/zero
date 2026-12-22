@@ -395,6 +395,8 @@ fn allocate_region_regs(
 ) -> Result<(), DangerSignal> {
     let region = &func.regions[region_id];
     let mut active_vec = 0usize;
+    let vec_cap = vec_limit.max(1);
+    let mut vec_slot = 0usize;
     let mut last_use: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut root_len_last_use: BTreeMap<u8, usize> = BTreeMap::new();
     let is_root = matches!(region.kind, RegionKind::Root);
@@ -454,6 +456,7 @@ fn allocate_region_regs(
                 }
                 let r = PhysReg::vec(active_vec as u8);
                 active_vec += 1;
+                vec_slot = if active_vec < vec_cap { active_vec } else { 0 };
                 map.peak_vecs = map.peak_vecs.max(active_vec);
                 r
             } else {
@@ -654,7 +657,11 @@ fn allocate_region_regs(
             || map.assignments.contains_key(&nid))
         {
             if node.ty.is_float() {
-                let r = PhysReg::vec((active_vec % vec_limit.max(1)) as u8);
+                let r = PhysReg::vec(vec_slot as u8);
+                vec_slot += 1;
+                if vec_slot == vec_cap {
+                    vec_slot = 0;
+                }
                 active_vec += 1;
                 map.peak_vecs = map.peak_vecs.max(active_vec.min(vec_limit));
                 map.assignments.insert(nid, r);

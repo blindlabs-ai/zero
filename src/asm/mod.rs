@@ -8,11 +8,17 @@ pub mod aarch64;
 mod backend_common;
 pub mod elf64;
 pub mod isle;
+pub mod sbpf;
 pub mod target;
 pub mod wasm32;
 pub mod x86_64;
 
 pub use aarch64::{CompiledAarch64, compile_aarch64_object};
+pub use sbpf::{
+    CompiledSbpf, EM_BPF, EM_SBPF, SbpfElfInfo, SbpfInsn, SbpfVerifyReport, compile_sbpf_object,
+    compile_sbpf_so, disassemble_sbpf, emit_sbpf_elf, parse_sbpf_elf, verify_sbpf_elf,
+    verify_sbpf_program,
+};
 pub use elf64::{
     ELF_EXEC_BASE, ELF_EXEC_TEXT_OFF, ELF_EXEC_TEXT_VADDR, ElfExecSummary, ElfObjectSummary,
     ElfReloc, ElfSymbol, elf64_exec_data_vaddr, emit_elf64_executable, emit_elf64_object,

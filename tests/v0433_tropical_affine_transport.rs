@@ -58,7 +58,7 @@ fn tropical_dp_and_affine_elf64_disassemble_and_match_scalar_differential() {
     assert!(dis_a_s.contains("vfmadd231ps"), "missing vfmadd231ps:\n{dis_a_s}");
     assert!(dis_a_s.contains("vzeroupper"), "missing vzeroupper:\n{dis_a_s}");
 
-    // 2. Link & execute live SplitMix64 differential + negative control probe.
+    // 2. Link & execute live SplitMix64 differential + counterfactual knockout probe.
     let probe_rs = dir.join("probe.rs");
     let probe_bin = dir.join("probe");
     fs::write(
@@ -149,7 +149,7 @@ fn main() {
         }
     }
 
-    // negative control on tropical kernel: changing key changes output!
+    // Counterfactual knockout on tropical kernel: changing key changes output!
     {
         let old = vec![5u32; 32];
         let prev_scores = vec![10.0f64; 33];
@@ -164,8 +164,8 @@ fn main() {
             zero_trop_probe(old.as_ptr(), prev_scores.as_ptr(), s1.as_mut_ptr(), 32, &p1);
             zero_trop_probe(old.as_ptr(), prev_scores.as_ptr(), s2.as_mut_ptr(), 32, &p2);
         }
-        assert_ne!(s1[16], s2[16], "negative control failed on tropical key");
-        assert_ne!(r1[16], r2[16], "negative control failed on tropical runs");
+        assert_ne!(s1[16], s2[16], "counterfactual knockout failed on tropical key");
+        assert_ne!(r1[16], r2[16], "counterfactual knockout failed on tropical runs");
     }
 
     // Differential + unaligned + in-place test for affine FMA kernel
@@ -207,7 +207,7 @@ fn main() {
         if n >= 16 {
             let mut dst2 = vec![0u8; n * 4];
             unsafe { zero_aff_probe(dst2.as_mut_ptr(), a_bytes[1..].as_ptr(), b_bytes[1..].as_ptr(), n, 1.0, -1.0); }
-            assert_ne!(&dst_bytes[1..], &dst2[..], "negative control failed on affine coeffs");
+            assert_ne!(&dst_bytes[1..], &dst2[..], "counterfactual knockout failed on affine coeffs");
         }
     }
     println!("V0433_DIFFERENTIAL_OK");

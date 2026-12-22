@@ -5,7 +5,7 @@
 //!   `OffloadTier::Avx2OffloadRecommended` (`packed_info.is_some()`, genuine `0xC4`/`0xC5` `%ymm`
 //!   instructions, `reg_map.spills == 0`) + Z3 `witness_bisim` `UNSAT` + `ET_EXEC` SplitMix64
 //!   `0-ULP` parity.
-//! - Law 2: Counterfactual non-degeneracy `Scalar64` `write_once_latch` keeps
+//! - Law 2: Counterfactual Anti-Goodharting `Scalar64` `write_once_latch` keeps
 //!   `packed_info.is_none()` (`assert_ne!` vs `nostd_memchr_u8`).
 //! - Law 3: Counterfactual 1-byte `.text` mutation kill on `BitXor`/`BitOr` AVX2 reductions
 //!   returns `TvVerdict::Counterexample` (`assert_ne!`).

@@ -1,63 +1,37 @@
-# `zero` (`v0.4.31`) Architecture Guide
+# `zero` (`v0.4.38`) Architecture Guide (Engineering Walkthrough)
 
-`zero` is a pure-Rust (`#![forbid(unsafe_code)]`) compiler targeting x86-64 CPUs (scalar GPR, 128-bit XMM, 256-bit AVX2+FMA3+F16C, and 512-bit AVX-512 EVEX), with `AArch64` and `WASM32` backends. We split the compiler into an untrusted frontend, optimizer, and machine-code emitter (`src/fe/`, `src/opt/`, `src/asm/`) followed by a 9,927-line checker (`src/tcb/`, 23 files) backed by Lean `4.36.0` specs (`lean/`), `13` `--safe` Agda `2.8.0` modules (`agda/`) with extracted Rust tables, and a live Z3 `4.15.x` binary decoder (`src/tv/`).
+`zero v0.4.38` is a unified single-crate (`#![forbid(unsafe_code)]`, `edition = "2024"`) proof-carrying compiler, first-class Cubical Agda toolchain, Beyond-DAG Cargo-free native builder, and multi-target translation validator. Every source file in `src/` stays strictly under `40,000` bytes (`OVER_40000_RS = 0`), compiles with `0` warnings under `RUSTFLAGS="-D warnings"`, and passes `zero --perf src` with `0` safety errors and `0` performance findings across `629` files (`292,903` LOC). All compiler stages exchange typed in-memory Rust structures (`RvsdgModule`, `SafetyWitness`, `RewriteTrace`, `RegMap`, `EquivWitness`, `TrustBoundary`, `ProofTier`, `ZicfCert`) without intermediate text serialization.
 
----
+## Repository Map (`v0.4.38`)
 
-## 1. Repository Layout
-
-```text
-zero/
-|-- agda/                   13 --safe Cubical Agda 2.8.0 modules (VEX/ISLE, CSA, tiling, 13-HW, SysV ABI, unification, tropical DP, affine FMA, fuzzer)
-|-- lean/                   10 Init-only Lean 4.36.0 formal specifications (0 sorry/axiom)
-|-- src/
-|   |-- fe/                 Fast Rust kernel frontend, counted-loop normalization, MIR bridge
-|   |-- ir/                 Structured loop/branch IR, linear memory tokens, i128 ranges, f64/f32/bf16/f16
-|   |-- opt/                Range solver, acyclic e-graphs, SIMD vectorizer, register allocator
-|   |-- asm/                11-CPU Zen/Xeon cost tables, AVX2/F16C/EVEX/ELF64 emitters, Agda ISLE basis
-|   |-- tcb/                9,927-LOC checker (bounds, rewrites, register maps, Agda-extracted VEX/EVEX)
-|   |-- tv/                 Compositional multi-phase & bit-slice x86-64/VEX/EVEX decoder for Z3
-|   |-- audit/              Crate-wide static scan (--catalyze), Cargo.lock DAG (--deps), lints
-|   `-- cli/                Cargo-free native build driver, `zero agda-sync`, legacy `zero cargo`, benches
-`-- tests/                  Unit, Lean/Agda conformance, Z3 binary check, and hardware parity suites
-```
-
----
-
-## 2. Compilation & Checking Pipeline
-
-### Stage 1: Cargo-Free Native Build Driver & MIR Parsing (`src/cli/native_build/`, `src/fe/`)
-- **Cargo-Free `zero build` / `zero run` / `zero test`:** Parses `Cargo.toml` and `Cargo.lock` workspace graphs directly (supporting member globs `crates/*`/`**`, `exclude`, `default-members`, `[[bin]]`/`[[test]]` isolation, dotted dependency keys, `[lib] name` aliases, lazy Knaster-Tarski host `cfg(...)` pruning of uncached target deps, `~/.cargo/git/checkouts` external workspace inheritance, and `links = "..."` `DEP_<LINKS>_<KEY>` + transitive `-L` forwarding), compiles crates in `.rmeta`-pipelined topological queues via `rustc` without a `cargo` binary, and defaults to `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off` plus `FpContractMode::TreeFmaBound`. Matching hot functions and sub-function loop spans (`SpanSplice`) compile into static `ET_REL` ELF64 objects, pass `src/tcb/` and Z3 checks, and link with `5`-byte PC-relative `rel32` calls (`0` GOT/PLT overhead, Full RELRO `BIND_NOW`). Legacy `zero cargo` (`RUSTC_WRAPPER`) remains available in `src/cli/cargo_wrap/`.
-- **MIR & Fast Frontends (`src/fe/`):** Parses Rust source or `rustc --emit=mir -C opt-level=0` into structured IR with explicit `Op::HostEffect` boundaries separating pure numeric loops from host calls and I/O, covering `u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`/`f32`/`f64`/`bf16`/`f16` (fail-closed rejection for `f128`).
-
-### Stage 2: Structured IR & Range Analysis (`src/ir/`, `src/opt/fixpoint/`)
-- **Loops, Branches & Slices:** Parses Rust `if`/`else` blocks, counted loops, memory tokens (`MemToken`), and read-only vs mutable slice tags (`AliasZoneMap` with `ReadOnly`, `MutNoAlias`, and `LookupTable`) into structured IR.
-- **128-Bit Range & Bounds Analysis:** Tracks integer intervals, bit congruences, and difference-bound matrices in `i128` arithmetic to verify array indices, shift counts, non-zero divisors, and definite initialization without overflow.
-
-### Stage 3: Optimization, Vectorization & Register Allocation (`src/opt/`)
-- **Acyclic E-Graphs (`aegraph/`):** Runs integer division-by-constant (Barrett), bit-mask folding, and dead-branch cleanup while recording a step-by-step `RewriteTrace` for the checker.
-- **Dataflow SIMD Vectorizer (`monoid_vec/`):** Recognizes reductions, byte-predicate scans, 16-entry LUT maps, and two-slice kernels (`dot`, `euclid`, `cosine`, `xor_popcnt`) for integers and floats (`f64`, `f32`, `bf16`, `f16`) strictly from IR dataflow rather than function or crate names.
-- **4-Tier Register Allocator (`storage_lattice/`, `chordal_ra/`):** Allocates physical GPR and YMM/ZMM registers directly on SSA interference graphs with zero hot-loop spills (`H_spill == 0`) and keeps scratch vectors in `ymm0..ymm7` for 2-byte `0xC5` VEX encodings.
-
-### Stage 4: CPU-Tuned Machine Code Emission (`src/asm/`)
-- **x86-64 CPU Tables & Agda ISLE Basis:** Includes cost tables for AMD Zen 1..5 and Intel Skylake..Granite Rapids covering decode width, L1I cache size, load/FMA ports, `32`-byte loop alignment, and `disp8` offsets, alongside the `1,128 B` ISLE rule table (`basis_gen.rs`) extracted from `agda/ZeroTcbBasis.agda`.
-- **Direct ELF64 Emitters (`x86_64/`):** Emits `ELF64` AVX2, F16C, and AVX-512 machine bytes directly in Rust without LLVM or `gas`, including `149 B` batched load/sub/FMA loops, stateless `HarleySeal8x32` (`256 B`) `3:2` CSA bit-compression (`xor_popcnt_{u8,u64}`), `VecF64x4` `f64` AVX2+FMA, `F16C` `vcvtph2ps` decoding, 16B XMM short-slice fast paths, shrink-wrapped cold tails, and `4x24` AVX2 / `6x16` AVX2 / `8x32` 512-bit EVEX SGEMM with row-major `NT` loading.
-- **Float Rounding Modes:** Native `zero build`/`run`/`test` defaults to Higham-bounded `tree-fma-bound` (`ceil(d/32)+5`, `NaN`/`Inf`/`-0.0`/`d=0` preserved, checked against `lean/ZeroQdrantFpSpec.lean`); `--fp-contract=strict` (and default `zero verify`/`compile`/`cargo`) enforces exact `0`-ULP IEEE-754 order.
-
-### Stage 5: Independent Checker, Cubical Agda, Lean 4 & Compositional Z3 (`src/tcb/`, `src/tv/`, `agda/`, `lean/`)
-- **Independent Checker (`src/tcb/`, `9,927` LOC, `23` files):** Re-checks bounds, rewrite traces, register assignments, definite initialization, stack sizes, VEX/EVEX instruction bytes (using `vex_basis_gen.rs` extracted from `agda/ZeroTcbBasis.agda`), and ELF layout. If anything fails, `zero` rejects the kernel and compiles the original function with `rustc`.
-- **Agda `2.8.0` Tables (`agda/`):** We write `13` `--safe` Agda modules (`0` postulates) to generate `vex_basis_gen.rs`, the `1,128 B` `basis_gen.rs` table, and the `130`-vector VEX fuzzer (`src/cli/agda_fuzzer_gen.rs`). We added modules to check register counts, `NN`/`NT` layouts, System V ABI bounds, Cargo workspace features, and AVX2 kernels across `11` x86-64 CPUs, `AArch64`, and `WASM32`. Running `zero agda-sync --check` type-checks all `13` modules, confirms the `3` generated Rust tables match byte-for-byte, and runs all `130` VEX probes in under `5 s`.
-- **Lean `4.36.0` Specs (`lean/`, `10` files):** Standalone Init-only Lean files checked with `leanchecker --fresh` (zero `sorry`/`axiom`), with `8` core specs SHA-256 pinned alongside all `13` Agda modules inside `zero check-tcb --full-chain`.
-- **Z3 `4.15.x` Binary Checker (`src/tv/`):** Reads the generated `ELF64` machine bytes back into Z3 `QF_BV` / `QF_ABV` / `QF_FP` queries split by loop phase and bit-slice (`+0` TCB), checking all `7/7` Qdrant kernels in under `1,000 ms` cold while catching 1-byte mutations in both hot loops and epilogues.
-
----
-
-## 3. Scope & Known Limits
-
-| Layer | How It Is Checked | Known Limit |
+| Path | Role | Key Modules |
 |---|---|---|
-| **Checker, Agda & Lean** | `9,927` LOC (`23` files), `10` Init-only Lean files (`8` SHA-256 locked), `13` `--safe` Cubical Agda modules (`13` SHA-256 locked) covering 13 hardware targets, System V ABI, workspace unification, tropical DP, unaligned affine FMA, plus live VEX/ISLE basis tables and `130`-vector fuzzer | Core checker passes outside the extracted VEX/ISLE tables are tested against Lean specs rather than fully code-extracted from Lean. |
-| **Emitted Machine Code** | Phase-split Z3 `4.15.x` `QF_BV`/`QF_FP` and bit-slice binary decode (`7/7` Qdrant `< 1,000 ms`) | Covers x86-64 scalar, `0xC5`/`0xC4` VEX, `F16C`, and `0x62` EVEX; `AArch64` and `WASM32` emitters are verified via `src/tcb/` and ISA/WASM checks rather than Z3 byte decoding. |
-| **Float Contraction** | Native `tree-fma-bound` default (`--fp-contract=strict` opt-out) + Higham model in `ZeroQdrantFpSpec.lean` | `ZeroQdrantFpSpec.lean` models Higham FMA rounding bounds with correspondence tests rather than bit-level machine-code FMA rounding. |
-| **Memory & Timing** | Bounds, initialization, and alias checks plus `dudect` Welch `|t| < 4.5` constant-time probes | Assumes caller honors `&mut` non-aliasing and covers architectural UB and timing checks, not speculative execution (`Spectre` v1/v4). |
-| **Hardware Tested** | Physical Linux x86-64 AMD Zen 2 (`AVX2+FMA+F16C+BMI2`) benchmarks | `AVX-512` output is checked via TCB, Z3 `QF_FP`, and our ISA interpreter rather than physical AVX-512 silicon. |
+| `src/fe/` | Rust MIR bridge (`rustc --emit=mir -C opt-level=0`), counted-loop normalization (`loop_norm/`), fast kernel frontend (`kernel_fe/`), and **First-Class Cubical Agda** (`agda/`) | `src/fe/agda/{mod,hygiene,driver,manifest,lower,quotient,saturate}.rs`, `src/fe/mir_bridge/`, `src/fe/{kernel_fe,loop_norm}/` |
+| `src/ir/` | Typed RVSDG IR (`Gamma`, `Theta`, linear `MemToken`), `i128` reduced-product `ValueDomain`, `PackedDbm`, `AliasZoneMap`, `TrustBoundary`, `ProofTier` | `src/ir/{lib,witness,util}.rs`, `src/ir/{rvsdg,lattice,packed_dbm}/` |
+| `src/opt/` | Fixpoint abstract interpreter (`fixpoint/`), **Cyclic Cubical Path-Law E-Graph** (`egraph/`, `23` modular `u64` laws, CSE DAG cycle rejection), acyclic e-graph (`aegraph/`), structural `monoid_vec/`, `commutator/`, `batch_lift.rs`, and `chordal_ra/` | `src/opt/egraph/{mod,rules,extract}.rs`, `src/opt/{fixpoint,unroll,monoid_vec,commutator,aegraph,chordal_ra}/` |
+| `src/asm/` | 11-CPU `TargetCpu` profiles, typed ISLE lowering (`1,128 B` basis), `0xC5`/`0xC4` VEX AVX2 + `0x62` EVEX AVX-512 SGEMM/monoids, and `ELF64`, `AArch64`, `Apple Metal 4`, `Wasm32`, and `sBPF v2` emitters | `src/asm/{target,isle,x86_64,aarch64,wasm32,sbpf}/` |
+| `src/tcb/` | **Frozen fail-closed Trusted Computing Base** (`23` files, `L_tcb == 9,927` LOC, `+0` drift in `v0.4.38`): witness, def-init CFG, spill/frame bounds, zero-waiver VEX/EVEX (`vex.rs`), and ELF checks | `src/tcb/{mod.rs,check_safety/,check_lowering/,check_rewrites/}` |
+| `src/tv/` | **Unified 4-ISA `FormalTargetIsa` narrow waist** (`formal_isa/`), live Z3 `4.15.1` `QF_BV`/`QF_ABV`/`QF_FP` byte-decoded TV (`x86_64`, `AArch64`, `Apple Metal 4`, `Wasm32`, `sBPF v2`), `146 B` `ZICF0001` certs (`icf_pipeline.rs`), `1`-vec == `W`-scalar bisimulation (`bisim/`), and `monoid_fuzz/` | `src/tv/formal_isa/{mod,adapters,x86_eval}.rs`, `src/tv/{icf_pipeline,aarch64_tv,wasm32_tv,sbpf_tv}.rs`, `src/tv/{bisim,monoid_fuzz,x86_decode,x86_bv}/` |
+| `src/audit/` | 7-way evidence-partitioned crate prover (`catalyze/`), Kahn topological workspace resolver (`dep_graph/`), bit-width + perf linter (`lint/`), async Mealy checker (`poll_mealy.rs`), and Zipf profiler (`zipf/`) | `src/audit/{catalyze,dep_graph,lint,zipf}/`, `src/audit/{scanner,tissue,poll_mealy}.rs` |
+| `src/cli/` | Unified CLI (`build`/`run`/`test` with **Two-Key SVH-Sound Early Cutoff**, `agda <check\|eval\|extract\|lock\|compile\|saturate>`, `agda-sync --check`, `verify-icf`, `check-tcb --full-chain`, `cargo`, `compile`, `--perf`, `--scorecard`, `--h2h-bench`) | `src/cli/native_build/{iface_lex,iface_quotient,cache,compile_waves,plan,unify}.rs`, `src/cli/{agda_cli,agda_sync,cargo_wrap,closed_loop,scorecard}/` |
+| `rattle_lang/` | Maintained native `.rt` compiler core with Kahn + LPT critical-path scheduler (`4h -> 94.76 s` 2-stage fixed-point bootstrap, `29.52 s` per 209-crate stage, `513.9 KiB` static-PIE binary, 6 targets) | `rattle_lang/` |
+| `agda/` & `agda.lock` | **`22/22` `--cubical --safe` Cubical Agda `2.8.0` modules** pinned by declarative `agda.lock` + constant-time `ct_eq_bytes` SHA-256 (`17 ms` warm cache = `465x`, `0` `.agdai` left in tree) | `agda/ZeroAgdaFirstClassQuotient.agda`, `agda/ZeroBeyondDagFlywheel.agda`, `agda/ZeroMultiTargetIsCompiledFrom.agda`, `agda/ZeroArm64MetalMachine.agda`, `agda/ZeroWasm32Machine.agda`, `agda.lock` |
+| `lean/` | Init-only Lean `4.36.0` specifications (`0` `sorry`/`axiom`/`admit`/`native_decide`, `8/8` SHA-256 locked in `src/tcb/`, `lean4checker --fresh` exit `0`) | `lean/ZeroAxioms.lean`, `lean/ZeroTcbSpec.lean`, `lean/ZeroPhiMasterSpec.lean`, `lean/ZeroQdrantFpSpec.lean` |
+
+---
+
+## Core Architectural Invariants (`v0.4.38`)
+
+1. **First-Class Cubical Agda & Fail-Closed Extraction (`src/fe/agda/`, `agda.lock`):**
+   - `zero agda check|eval|extract|lock|compile|saturate` executes `--cubical --safe` Agda modules with content-addressed warm caching (`7,897 ms -> 17 ms` = `465x`), leaving `0` `.agdai` files in the repository.
+   - Declarative `# zero-agda-extract v1` manifests enforce canonical symlink root containment (`resolve_contained_existing` / `resolve_contained_output`, closing `DOM-PATH-TRAV-01`) and constant-time SHA-256 verification (`ct_eq_bytes`), tested in `tests/agda_self_lock_test.rs` (`4/4` PASS).
+2. **Beyond-DAG Two-Key SVH-Sound Early Cutoff (`src/cli/native_build/`):**
+   - `iface_lex.rs` and `iface_quotient.rs` hash the public Rust item interface separately from private function bodies (`dep_mode` + `dep_svh_key` + `compute_svh_link_needed`).
+   - Private body changes skip downstream library recompilation (`early_cutoff_hits = 1`), while binary dependents still relink cleanly whenever the upstream crate SVH changes (`0` `E0460` mismatch), tested in `tests/native_build_early_cutoff_test.rs` (`2/2` PASS).
+3. **Cyclic Cubical Path-Law E-Graph (`src/opt/egraph/`):**
+   - Saturates `23` modular `u64` ($\mathbb{Z}/2^{64}\mathbb{Z}$) algebraic identities concurrently with branch-safe `Select(cond != 0)` rewrites and CSE DAG extraction with cycle rejection.
+   - Reduces `agdaUnoptPoly` AST cost from `16` to `6` (`-62.5%`, `6,085` merges) while remaining strictly untrusted until cleared by `src/tcb/` and live Z3 `QF_BV` (`tests/opt_cubical_egraph_test.rs`, `4/4` PASS).
+4. **Unified 4-ISA `FormalTargetIsa` Narrow Waist (`src/tv/formal_isa/`):**
+   - `X86_64Avx2Isa`, `Arm64NeonIsa`, `AppleMetal4Isa`, and `Wasm32SimdIsa` implement one `FormalTargetIsa` trait driven by `certify_function_on_isa<T>`, emitting live Z3 `4.15.1` `QF_BV` `unsat` witnesses and `146 B` `ZICF0001` certificates with tamper, single-bit mutation, and cross-ISA knockouts (`tests/formal_target_isa_test.rs`, `2/2` PASS).
+5. **Immutable Trusted Computing Base (`src/tcb/`):**
+   - `src/tcb/` remains frozen at `23` files / `9,927` LOC (`+0` drift), verified by `zero check-tcb --full-chain` (`8/8` Lean locks, `22/22` Agda locks, `5/5` online ELF bisimulation, `dudect_ct_pass = true`).

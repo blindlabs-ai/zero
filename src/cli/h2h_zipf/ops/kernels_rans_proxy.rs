@@ -105,17 +105,31 @@ pub fn zproxy_xdp_cksum(words: &[u16], n: usize) -> u32 {
 }
 "#;
 
+const CRC32C_BYTE_LUT: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            let m = 0u32.wrapping_sub(c & 1);
+            c = (c >> 1) ^ (0x82F6_3B78u32 & m);
+            k += 1;
+        }
+        lut[i] = c;
+        i += 1;
+    }
+    lut
+};
+
 /// Reference Rust evaluation of `zrans_crc32c_sw`.
 #[must_use]
 pub fn ref_zrans_crc32c_sw(data: &[u8], n: usize) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     let lim = n.min(data.len());
     for &b in &data[..lim] {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let m = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0x82F6_3B78u32 & m);
-        }
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_BYTE_LUT[idx];
     }
     !crc
 }

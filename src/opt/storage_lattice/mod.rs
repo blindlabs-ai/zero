@@ -1,4 +1,4 @@
-//! Unified 4-Tier Storage-Lattice Quotient (`Imm(0) < Gpr(1) < Xmm(2) < Stack(10)`).
+//! Platonic Unified Storage-Lattice Quotient (`Imm(0) < Gpr(1) < Xmm(2) < Stack(10)`).
 //!
 //! Composes directly on `chordal_ra` and `cold_spill` liveness/PEO structures
 //! with +0 TCB (`src/tcb/**` and `src/ir/**` untouched) and Lean 4.36.0 proofs.

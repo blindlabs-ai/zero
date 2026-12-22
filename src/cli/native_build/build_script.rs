@@ -2,10 +2,14 @@
 
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
+
+static NAMED_CACHE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 use crate::ir::util::sha256_hex;
 
@@ -146,16 +150,40 @@ pub fn resolve_rustc_toolchain(cache_dir: Option<&Path>) -> Result<RustcToolchai
     })
 }
 
-fn read_named_cache(cache_dir: &Path, file: &str, bin_sig: &str) -> Option<String> {
+fn read_named_cache(cache_dir: &Path, file: &str, bin_ver: &str) -> Option<String> {
     let raw = fs::read_to_string(cache_dir.join(file)).ok()?;
-    let (sig, rest) = raw.split_once("\n---\n")?;
-    (sig == bin_sig).then(|| rest.to_owned())
+    let (cached_ver, rest) = raw.split_once("\n---\n")?;
+    (cached_ver == bin_ver).then(|| rest.to_owned())
 }
 
 fn write_named_cache(cache_dir: &Path, file: &str, bin_sig: &str, body: &str) -> Result<(), String> {
     fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
-    fs::write(cache_dir.join(file), format!("{bin_sig}\n---\n{body}"))
-        .map_err(|e| format!("write {file}: {e}"))
+    let dst = cache_dir.join(file);
+    let pid = std::process::id();
+    let seq = NAMED_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!("{file}.tmp.{pid}.{seq}"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {file} temp: {e}"))?;
+    let payload = format!("{bin_sig}\n---\n{body}");
+    if let Err(e) = out.write_all(payload.as_bytes()) {
+        drop(out);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {file}: {e}"));
+    }
+    drop(out);
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit {file}: {e}"));
+    }
+    Ok(())
 }
 
 fn read_vv_cache(cache_dir: &Path, bin_sig: &str) -> Option<String> {

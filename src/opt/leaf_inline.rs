@@ -1,4 +1,4 @@
-//! Progressive pure-leaf relaxation + L1I utility-per-byte
+//! Titzer `makePure` progressive relaxation + `arXiv:2609.40127` L1I utility-per-byte
 //! bottom-up SCC pure-leaf RVSDG substitution (`inline_pure_leaf_calls`).
 //!
 //! Dissolves intra-crate `Op::HostEffect` call barriers to pure acyclic scalar leaf
@@ -661,6 +661,13 @@ fn collect_live_nodes_preorder(func: &Function, rid: RegionId, live_order: &mut 
     }
 }
 
+fn remap_slot_slice(slots: &mut [usize], id_map: &[usize]) {
+    for slot in slots {
+        let old = *slot;
+        *slot = id_map[old];
+    }
+}
+
 fn compact_dead_nodes(func: &mut Function) {
     let mut live_order = Vec::with_capacity(func.nodes.len());
     collect_live_nodes_preorder(func, func.root_region, &mut live_order);
@@ -677,22 +684,18 @@ fn compact_dead_nodes(func: &mut Function) {
     }
     func.nodes = new_nodes;
     for reg in &mut func.regions {
-        for slot in &mut reg.arguments {
-            *slot = id_map[*slot];
-        }
-        for slot in &mut reg.nodes {
-            *slot = id_map[*slot];
-        }
-        for slot in &mut reg.results {
-            *slot = id_map[*slot];
-        }
+        remap_slot_slice(&mut reg.arguments, &id_map);
+        remap_slot_slice(&mut reg.nodes, &id_map);
+        remap_slot_slice(&mut reg.results, &id_map);
         match &mut reg.kind {
             RegionKind::Root => {}
             RegionKind::GammaBranch { gamma_node, .. } => {
-                *gamma_node = id_map[*gamma_node];
+                let old = *gamma_node;
+                *gamma_node = id_map[old];
             }
             RegionKind::ThetaBody { theta_node } => {
-                *theta_node = id_map[*theta_node];
+                let old = *theta_node;
+                *theta_node = id_map[old];
             }
         }
         if !reg.proof_guards.is_empty() {

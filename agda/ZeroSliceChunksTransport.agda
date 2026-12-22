@@ -10,7 +10,7 @@ open import Cubical.Foundations.Prelude
 --   2. Fold-OR equivalence (`fold or 0 xs == 0` iff `allZero xs`).
 --   3. Combined chunked + remainder (`.all` and `.fold`) transport to single-pass `allZero`.
 --   4. Dual-pipe 4x32B (128B) AVX2 `vpor` reduction tree equivalence.
---   5. Negative test proving a single non-zero byte falsifies `allZero`.
+--   5. Negative-control knockout proving a single non-zero byte falsifies `allZero`.
 -- Constructive --cubical --safe proof with zero axioms.
 
 data Bool : Type where

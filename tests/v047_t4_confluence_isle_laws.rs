@@ -119,7 +119,7 @@ fn gate_g_cr_sin_non_commutative_rule_pair_diverges() {
         },
     ];
     let err = check_confluence_with_extra_rules(&f, &[5], &[], 0x47_5401, &critical_pair)
-        .expect_err("order-dependent critical pair must fail confluence");
+        .expect_err("non-commutative critical pair must fail confluence");
     let ConfluenceError::Divergence(v) = err else {
         panic!("expected Divergence error, got {err:?}");
     };

@@ -10,6 +10,7 @@ mod exec;
 mod fp_ext;
 pub mod host_call;
 mod hot_cold;
+pub mod nibble_lut_accum;
 mod scalar;
 mod scalar_ops;
 mod scratch;

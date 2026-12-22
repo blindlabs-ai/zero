@@ -1,4 +1,4 @@
-//! Unified 4-tier storage lattice, capacities, eligibility, and unified
+//! Platonic 4-tier storage lattice, capacities, eligibility, and unified
 //! RVSDG liveness/interference builder composing on `chordal_ra` and `cold_spill`.
 
 use std::collections::{BTreeMap, BTreeSet};

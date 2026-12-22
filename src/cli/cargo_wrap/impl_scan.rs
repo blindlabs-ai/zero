@@ -307,8 +307,16 @@ pub(crate) fn parse_fn_item(
             r_st = Some(toks[k].start);
         }
     }
-    while k < toks.len() && !matches!(toks[k].kind, TokKind::Punct(b'{') | TokKind::Punct(b';')) {
-        if toks[k].kind == TokKind::Ident && txt(src, &toks[k]) == "where" {
+    let mut bdepth = 0isize;
+    while k < toks.len()
+        && !(bdepth == 0 && matches!(toks[k].kind, TokKind::Punct(b'{') | TokKind::Punct(b';')))
+    {
+        match toks[k].kind {
+            TokKind::Punct(b'[') | TokKind::Punct(b'(') => bdepth += 1,
+            TokKind::Punct(b']') | TokKind::Punct(b')') => bdepth = (bdepth - 1).max(0),
+            _ => {}
+        }
+        if bdepth == 0 && toks[k].kind == TokKind::Ident && txt(src, &toks[k]) == "where" {
             if where_idx.is_none() {
                 where_idx = Some(k);
             }

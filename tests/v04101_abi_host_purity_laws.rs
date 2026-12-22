@@ -199,7 +199,7 @@ fn resolve_axis_sysv_vec3_pin_and_def_init_knockout() {
         "GOOD resolve_axis must pass TCB: {good_tcb:?}"
     );
 
-    // Negative control: shift arg_3 off Vec(3) while encode.rs expects Vec(3).
+    // Counterfactual knockout: shift arg_3 off Vec(3) while encode.rs expects Vec(3).
     let mut bad_witness = obj.witness.clone();
     let arg_3 = root_args[3];
     bad_witness
@@ -344,7 +344,7 @@ fn purity_lattice_tagindex_and_impure_knockouts() {
         prev = Some(out);
     }
 
-    // Negative controls: MIR_DROP, MIR_UNSAFE_OBLIGATION, UnloweredPure, external FFI, self-recursion.
+    // Counterfactual knockouts: MIR_DROP, MIR_UNSAFE_OBLIGATION, UnloweredPure, external FFI, self-recursion.
     for bad_tag in [
         MIR_DROP,
         MIR_UNSAFE_OBLIGATION,

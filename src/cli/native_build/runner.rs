@@ -39,11 +39,12 @@ fn parse_and_run(kind: NativeBuildKind, tail: &[String]) -> Result<ExitCode, Str
         NativeBuildKind::Test => "NATIVE_TEST",
     };
     println!(
-        "{label} profile={} crates={} compiled={} cached={} zero_wrapped={} bins={} tests_passed={} elapsed_ms={} fp_contract={} target_cpu={}",
+        "{label} profile={} crates={} compiled={} cached={} early_cutoff={} zero_wrapped={} bins={} tests_passed={} elapsed_ms={} fp_contract={} target_cpu={}",
         report.profile,
         report.total_crates,
         report.compiled_crates,
         report.skipped_cached,
+        report.early_cutoff_crates,
         report.zero_wrapped_crates,
         report.built_binaries.len(),
         report.tests_passed,
@@ -190,6 +191,7 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         include_dev,
         &tc.host_cfg,
     )?;
+    verify_workspace_agda_lock_if_present(&plan.manifest_path)?;
     let cache_dir = cache_root_dir(&plan.target_dir, cmd.release);
     let _fp_guard = set_scoped_fp_contract(fp_contract);
     let summary = execute_build_plan(
@@ -270,6 +272,7 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         total_crates: summary.total_crates,
         compiled_crates: summary.compiled_crates,
         skipped_cached: summary.skipped_cached,
+        early_cutoff_crates: summary.early_cutoff_crates,
         zero_wrapped_crates: summary.zero_wrapped_crates,
         built_binaries: summary.built_binaries,
         test_binaries: summary.test_binaries,
@@ -279,6 +282,17 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         fp_contract,
         stdout_captured,
     })
+}
+
+fn verify_workspace_agda_lock_if_present(manifest_path: &Path) -> Result<(), String> {
+    let Some(ws_dir) = manifest_path.parent() else {
+        return Ok(());
+    };
+    let lock_path = ws_dir.join("agda.lock");
+    let agda_dir = ws_dir.join("agda");
+    let opts = crate::fe::agda::AgdaCheckOptions::default();
+    let _ = crate::fe::agda::verify_agda_lock_if_present(&agda_dir, &lock_path, &opts)?;
+    Ok(())
 }
 
 fn count_passed_tests(stdout: &str) -> usize {

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,6 +81,36 @@ fn has_zcc_symbol(obj_bytes: &[u8], kernel_name: &str, shape: ZipfKernelShape) -
     obj_bytes.windows(sym.len()).any(|w| w == sym.as_bytes())
 }
 
+fn write_atomic_private(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let seq = ZIPF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".zipf_tmp_{}_{seq}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), dst.display()));
+    }
+    Ok(())
+}
+
 struct ZccProbeResult {
     objs: Vec<PathBuf>,
     flags: [bool; 10],
@@ -104,23 +135,39 @@ fn probe_zipf_zero_cc(work_dir: &Path, zcc_bin: &Path) -> Result<ZccProbeResult,
         }
         let rs = work_dir.join(format!("zcc_zipf_{}.rs", spec.name));
         let obj = work_dir.join(format!("zcc_zipf_{}.o", spec.name));
-        fs::write(&rs, spec.source).map_err(|e| format!("write zcc src: {e}"))?;
+        write_atomic_private(&rs, spec.source.as_bytes())?;
         let t0 = Instant::now();
-        let out = Command::new(zcc_bin)
+        let out = match Command::new(zcc_bin)
             .arg(&rs)
             .arg("--emit-elf")
             .arg(&obj)
             .output()
-            .map_err(|e| format!("spawn zero-cc {}: {e}", zcc_bin.display()))?;
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(ZccProbeResult {
+                    objs: Vec::new(),
+                    flags: [false; 10],
+                    notes: BTreeMap::new(),
+                    compile_us: BTreeMap::new(),
+                });
+            }
+            Err(e) => return Err(format!("spawn zero-cc {}: {e}", zcc_bin.display())),
+        };
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-        if out.status.success() && obj.exists() {
-            let bytes = fs::read(&obj).map_err(|e| format!("read {}: {e}", obj.display()))?;
-            if has_zcc_symbol(&bytes, spec.name, spec.shape) {
-                objs.push(obj);
-                flags[idx] = true;
-                notes.insert(spec.name.to_owned(), "zen2_rome".to_owned());
-                compile_us.insert(spec.name.to_owned(), elapsed_us);
-                continue;
+        if out.status.success() {
+            match fs::read(&obj) {
+                Ok(bytes) => {
+                    if has_zcc_symbol(&bytes, spec.name, spec.shape) {
+                        objs.push(obj);
+                        flags[idx] = true;
+                        notes.insert(spec.name.to_owned(), "zen2_rome".to_owned());
+                        compile_us.insert(spec.name.to_owned(), elapsed_us);
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("read {}: {e}", obj.display())),
             }
         }
         notes.insert(spec.name.to_owned(), "N/A (unsupported)".to_owned());
@@ -284,7 +331,7 @@ pub fn execute_zipf_h2h_bench_with_mode(
     )?;
     let rustc_total_compile_us = rustc_t0.elapsed().as_secs_f64() * 1_000_000.0;
 
-    let zcc = if let Some(bin) = zero_cc_bin.filter(|p| p.exists()) {
+    let zcc = if let Some(bin) = zero_cc_bin {
         probe_zipf_zero_cc(&work_dir, bin)?
     } else {
         ZccProbeResult {
@@ -298,8 +345,7 @@ pub fn execute_zipf_h2h_bench_with_mode(
 
     let c_path = work_dir.join("zipf_h2h_driver.c");
     let exe_path = work_dir.join("zipf_h2h_driver");
-    fs::write(&c_path, build_zipf_c_driver_source(&zcc.flags))
-        .map_err(|e| format!("write zipf driver: {e}"))?;
+    write_atomic_private(&c_path, build_zipf_c_driver_source(&zcc.flags).as_bytes())?;
 
     let cc_out = Command::new("cc")
         .args(["-O3", "-march=native"])
@@ -360,7 +406,7 @@ pub fn execute_zipf_h2h_bench_with_mode(
         }
         let (zero_compile_us, tcb_us, insns, vex_c4, spills, proof_tier, b_inner, h_spill) =
             zero_metas[idx];
-        let speedup = r_ns / z_ns.max(1e-6);
+        let speedup = r_ns * z_ns.max(1e-6).recip();
         let note = zcc
             .notes
             .get(spec.name)

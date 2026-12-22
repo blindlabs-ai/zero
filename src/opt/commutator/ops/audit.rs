@@ -112,7 +112,7 @@ pub fn run_commutator_audit(seed: u64) -> CommutatorAuditReport {
         }
     }
 
-    // 3. Non-associative negative controls (must reject as NonAssociativeOp).
+    // 3. Non-associative counterfactual knockouts (must reject as NonAssociativeOp).
     let bad_cases = build_non_associative_counterfactuals();
     let non_associative_total = bad_cases.len();
     let mut non_associative_rejected = 0usize;

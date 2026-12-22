@@ -14,7 +14,7 @@
   - Zero external packages (Lean 4 Init only).
   - Pure constructive/standard proofs only: zero proof placeholders, zero custom
     postulates, and zero kernel-reduction shortcuts.
-  - Pure 7-bit ASCII, standard compiler and formal-verification terminology.
+  - Pure 7-bit ASCII, classical CS / formal-verification terminology.
 -/
 
 namespace ZeroHostEffectSpec
@@ -1183,7 +1183,7 @@ def countNativePure : List LoweredOpEntry -> Nat
       | EffectClass.nativePure => 1 + countNativePure rest
       | _ => countNativePure rest
 
-/-- Naive 90%-purity ratio gate (vulnerable to dummy-op padding and spurious rejection). -/
+/-- Naive 90%-purity ratio gate (vulnerable to Goodhart padding and autoimmune rejection). -/
 def naivePurityRatio90 (ops : List LoweredOpEntry) : Bool :=
   0 < ops.length && decide (countNativePure ops * 100 >= 90 * ops.length)
 
@@ -1205,7 +1205,7 @@ theorem countNativePure_replicate_pure (k : Nat) (e : LoweredOpEntry)
 
 /-- Theorem 8 (`tri_regime_credit_sound_and_anti_nop`):
     (a) ANY `unloweredPure` op anywhere forces `tcbCredit = false` (even when padded
-        with 1000 `nativePure` ops, defeating dummy-ALU op padding);
+        with 1000 `nativePure` ops, defeating dummy-ALU Goodhart padding);
     (b) ANY unquarantined `unsafeObligation` anywhere forces `tcbCredit = false`;
     (c) ANY `capabilityCall` with un-audited tag (`tag >= maxTag` or `isAudited = false`)
         or `0x90` placeholder bytes forces `tcbCredit = false`;

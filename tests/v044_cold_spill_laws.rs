@@ -492,9 +492,7 @@ fn law2_hot_inner_loop_spill_still_rejected_fail_closed() {
 fn law3_freya_reg_spill_reduction_and_zero_perf_regression() {
     let cli = env!("CARGO_BIN_EXE_zero-cli");
     let freya_dir = Path::new("/tmp/zero_v043_receipts/freya");
-    if !freya_dir.is_dir() {
-        return;
-    }
+    assert!(freya_dir.is_dir(), "missing /tmp/zero_v043_receipts/freya");
     let freya_out = Command::new(cli)
         .args([
             "--catalyze",

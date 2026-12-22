@@ -2,7 +2,7 @@
 //! 1. Live zero-trust re-extraction via Agda 2.8 `--cubical --safe --guardedness`
 //!    (`--interaction-json`) reproducing `vex_basis_gen.rs` and `basis_gen.rs`
 //!    byte-for-byte with 0 errors, 0 warnings, and 0 `.agdai` left in repo.
-//! 2. Live runtime negative-controls proving `zero::tcb::check_lowering`
+//! 2. Live runtime counterfactual knockouts proving `zero::tcb::check_lowering`
 //!    and `zero::asm::isle::{ISLE_RULES, VEC_BASIS_RULES, select_rule}` consume
 //!    the Agda-extracted tables (`rule_basis_bytes() == 1,128`, VEX `w`-bit and
 //!    `Load`/`Store` punning rejection).

@@ -88,7 +88,7 @@ const-oid = { version = "0.10.0", optional = true }
     assert!(gated_off.active_features["digest@0.11.3"].contains(&"block-api".to_owned()));
     assert!(gated_off.active_deps["digest@0.11.3"].is_empty());
 
-    // Negative check: enabling default-features = true MUST activate oid + const-oid.
+    // Counterfactual knockout: enabling default-features = true MUST activate oid + const-oid.
     let gated_on = build_graph(true);
     assert_ne!(gated_off.reachable, gated_on.reachable);
     assert!(gated_on.reachable.contains("const-oid@0.10.0"));
@@ -179,7 +179,7 @@ curve25519-dalek = { version = "4.1.3", default-features = false, features = ["e
     assert!(order_ab.reachable.contains("zeroize@1.9.0"));
     assert!(order_ab.active_features["zeroize@1.9.0"].contains(&"alloc".to_owned()));
 
-    // Weak-only check: `zeroize?/alloc` alone MUST NOT activate optional `zeroize`.
+    // Weak-only knockout: `zeroize?/alloc` alone MUST NOT activate optional `zeroize`.
     let weak_only = run(&["parent-a@0.1.0"]);
     assert!(!weak_only.reachable.contains("zeroize@1.9.0"));
     assert_ne!(weak_only.reachable, order_ab.reachable);
@@ -199,7 +199,7 @@ fn law_target_cfg_eval_linux_x86_64_vs_aarch64() {
     assert!(eval_target_cfg(e_both, &x86));
     assert!(eval_target_cfg(e_not_win, &x86));
 
-    // Host target contrast check.
+    // Counterfactual host knockout.
     assert_ne!(eval_target_cfg(e_x86, &x86), eval_target_cfg(e_x86, &arm));
     assert_ne!(eval_target_cfg(e_arm, &x86), eval_target_cfg(e_arm, &arm));
     assert!(eval_target_cfg(e_arm, &arm));

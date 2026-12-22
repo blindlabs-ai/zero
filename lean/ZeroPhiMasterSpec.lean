@@ -1,7 +1,7 @@
 /-
   ZeroPhiMasterSpec.lean -- Standalone Init-only Lean 4.36.0 Master
-  Parametric 0D-to-1D Functor (`PhiFunctor0D`), Universal Subspace Chunk
-  Equivalence, 0D Dispatch-Admissibility Dominance, 6 Prior Proof Subspace
+  Platonic 0D-to-1D Functor (`PhiFunctor0D`), Universal Subspace Chunk
+  Equivalence, 0D Vacuum-Admissibility Dominance, 6 Prior Proof Subspace
   Coverages, 4 Qdrant Vector Kernel Subspace Coverages, and Negative Knockouts.
 
   Constraints:
@@ -14,11 +14,11 @@
 namespace ZeroPhiMasterSpec
 
 -- ============================================================================
--- 1. Unified Parametric 0D-to-1D Functor & Execution Semantics
+-- 1. Unified Platonic 0D-to-1D Functor & Execution Semantics
 -- ============================================================================
 
-/-- Parametric 0D-to-1D Functor unifying reduction accumulation,
-    early-exit mismatch, and neutral identity `e`
+/-- Parametric Platonic 0D-to-1D Functor unifying Resonance (signal/hit),
+    Dissonance (mismatch/early-exit), and Vacuum (neutral identity `e`)
     inside a single associative monoid carrier `M`. -/
 structure PhiFunctor0D (In M Out : Type) where
   map0d : In -> M
@@ -85,18 +85,18 @@ def evalProduct {In M1 M2 M3 Out : Type}
     `c0d_scalar`: scalar baseline floor at `len = 0..1` and per-element cost.
     `c_guard_tax`: one-time branch/dispatch overhead of hybrid `0D -> 1D` entry.
     `c_vec_step`: cost of one `w`-wide SIMD chunk iteration. -/
-structure DispatchCost where
+structure VacuumCost where
   c0d_scalar : Nat
   c_guard_tax : Nat
   c_vec_step : Nat
   deriving DecidableEq, Repr
 
 /-- Exact scalar baseline cost for length `n` (preserving `len = 0..1` floor). -/
-def scalarBaselineCost (vc : DispatchCost) (n : Nat) : Nat :=
+def scalarBaselineCost (vc : VacuumCost) (n : Nat) : Nat :=
   if n = 0 then vc.c0d_scalar else n * vc.c0d_scalar
 
 /-- Unified `0D -> 1D` dispatch cost for length `n` and chunk width `w`. -/
-def unifiedDispatchCost (vc : DispatchCost) (w n : Nat) : Nat :=
+def unifiedDispatchCost (vc : VacuumCost) (w n : Nat) : Nat :=
   if w = 0 then scalarBaselineCost vc n
   else if n < w then scalarBaselineCost vc n + vc.c_guard_tax
   else vc.c_guard_tax + (n / w) * vc.c_vec_step + (n % w) * vc.c0d_scalar
@@ -105,20 +105,20 @@ def unifiedDispatchCost (vc : DispatchCost) (w n : Nat) : Nat :=
     1) positive SIMD width `0 < w`,
     2) `0D` boundary `len = 0..1` achieves `>= 0.99x` (`99 * (c0d + tax) <= 100 * c0d`),
     3) `1D` vector step + guard tax beats `w` scalar iterations. -/
-def dispatchAdmissible (vc : DispatchCost) (w : Nat) : Bool :=
+def vacuumAdmissible (vc : VacuumCost) (w : Nat) : Bool :=
   decide (0 < w) &&
   decide (99 * (vc.c0d_scalar + vc.c_guard_tax) <= 100 * vc.c0d_scalar) &&
   decide (vc.c_vec_step + vc.c_guard_tax <= w * vc.c0d_scalar)
 
-/-- Fail-closed gated evaluator: uses `evalChunk` iff `dispatchAdmissible`,
+/-- Fail-closed gated evaluator: uses `evalChunk` iff `vacuumAdmissible`,
     else retains pure scalar `evalSeq` without hybrid dispatch tax. -/
 def evalGated {In M Out : Type} (F : PhiFunctor0D In M Out)
-    (vc : DispatchCost) (w : Nat) (xs : List In) : Out :=
-  if dispatchAdmissible vc w then evalChunk F w xs else evalSeq F xs
+    (vc : VacuumCost) (w : Nat) (xs : List In) : Out :=
+  if vacuumAdmissible vc w then evalChunk F w xs else evalSeq F xs
 
 /-- Cost of gated evaluation across all input lengths `n`. -/
-def gatedCost (vc : DispatchCost) (w n : Nat) : Nat :=
-  if dispatchAdmissible vc w then unifiedDispatchCost vc w n else scalarBaselineCost vc n
+def gatedCost (vc : VacuumCost) (w n : Nat) : Nat :=
+  if vacuumAdmissible vc w then unifiedDispatchCost vc w n else scalarBaselineCost vc n
 
 -- ============================================================================
 -- 3. Universal Master Theorems (Chunk Equivalence & Vacuum Dominance)
@@ -182,7 +182,7 @@ theorem evalChunk_eq_evalSeq_all {In M Out : Type}
     simp [hw]
   . exact master_phi_0d_chunk_subspace F w (Nat.pos_of_ne_zero hw) xs
 
-theorem scalarBaselineCost_ge_c0d (vc : DispatchCost) (n : Nat) :
+theorem scalarBaselineCost_ge_c0d (vc : VacuumCost) (n : Nat) :
     vc.c0d_scalar <= scalarBaselineCost vc n := by
   unfold scalarBaselineCost
   by_cases hn : n = 0
@@ -193,12 +193,12 @@ theorem scalarBaselineCost_ge_c0d (vc : DispatchCost) (n : Nat) :
       vc.c0d_scalar = 1 * vc.c0d_scalar := (Nat.one_mul vc.c0d_scalar).symm
       _ <= n * vc.c0d_scalar := Nat.mul_le_mul_right vc.c0d_scalar hpos
 
-theorem dispatchAdmissible_unpack (vc : DispatchCost) (w : Nat)
-    (hadm : dispatchAdmissible vc w = true) :
+theorem vacuumAdmissible_unpack (vc : VacuumCost) (w : Nat)
+    (hadm : vacuumAdmissible vc w = true) :
     0 < w /\
     99 * (vc.c0d_scalar + vc.c_guard_tax) <= 100 * vc.c0d_scalar /\
     vc.c_vec_step + vc.c_guard_tax <= w * vc.c0d_scalar := by
-  unfold dispatchAdmissible at hadm
+  unfold vacuumAdmissible at hadm
   have h12 : (decide (0 < w) && decide (99 * (vc.c0d_scalar + vc.c_guard_tax) <= 100 * vc.c0d_scalar)) = true :=
     (Bool.and_eq_true _ _ |>.mp hadm).1
   have h3 : decide (vc.c_vec_step + vc.c_guard_tax <= w * vc.c0d_scalar) = true :=
@@ -209,10 +209,10 @@ theorem dispatchAdmissible_unpack (vc : DispatchCost) (w : Nat)
   exact And.intro (decide_eq_true_iff.mp h1)
     (And.intro (decide_eq_true_iff.mp h2) (decide_eq_true_iff.mp h3))
 
-theorem unified_1d_dominance (vc : DispatchCost) (w n : Nat)
-    (hadm : dispatchAdmissible vc w = true) (hle : w <= n) :
+theorem unified_1d_dominance (vc : VacuumCost) (w n : Nat)
+    (hadm : vacuumAdmissible vc w = true) (hle : w <= n) :
     unifiedDispatchCost vc w n <= scalarBaselineCost vc n := by
-  have h := dispatchAdmissible_unpack vc w hadm
+  have h := vacuumAdmissible_unpack vc w hadm
   have hw_pos := h.1
   have hvec := h.2.2
   have hw0 : Not (w = 0) := by omega
@@ -239,18 +239,18 @@ theorem unified_1d_dominance (vc : DispatchCost) (w n : Nat)
   omega
 
 /-- MASTER THEOREM 2 (`master_phi_0d_vacuum_dominance`):
-    When `dispatchAdmissible vc w = true`, the unified `0D -> 1D` functor dispatch:
+    When `vacuumAdmissible vc w = true`, the unified `0D -> 1D` functor dispatch:
     1) preserves exact sequential semantics for all `xs : List In`,
     2) guarantees `>= 0.99x` cost dominance across ALL `n : Nat` (including the
        `0D` vacuum boundary `n = 0`, `n = 1`, and `n < w`),
     3) achieves strict `<= 1.00x` cost dominance on all `1D` lengths `w <= n`. -/
 theorem master_phi_0d_vacuum_dominance {In M Out : Type}
-    (F : PhiFunctor0D In M Out) (vc : DispatchCost) (w : Nat)
-    (hadm : dispatchAdmissible vc w = true) :
+    (F : PhiFunctor0D In M Out) (vc : VacuumCost) (w : Nat)
+    (hadm : vacuumAdmissible vc w = true) :
     (forall xs : List In, evalChunk F w xs = evalSeq F xs) /\
     (forall n : Nat, 99 * unifiedDispatchCost vc w n <= 100 * scalarBaselineCost vc n) /\
     (forall n : Nat, w <= n -> unifiedDispatchCost vc w n <= scalarBaselineCost vc n) := by
-  have h := dispatchAdmissible_unpack vc w hadm
+  have h := vacuumAdmissible_unpack vc w hadm
   have hw_pos := h.1
   have h0d := h.2.1
   refine And.intro (fun xs => master_phi_0d_chunk_subspace F w hw_pos xs) (And.intro ?_ ?_)
@@ -522,21 +522,21 @@ theorem subspace_argmax_scan (w : Nat) (hw : 0 < w) (xs : List (Prod Int Nat)) :
     (master_phi_0d_chunk_subspace argMinPhi w hw xs)
 
 /-- Subspace Coverage 6 (covers `ZeroAxioms.phi_semantic_and_cost_dominance`):
-    For ANY `PhiFunctor0D`, `DispatchCost`, and width `w`, fail-closed `evalGated`
+    For ANY `PhiFunctor0D`, `VacuumCost`, and width `w`, fail-closed `evalGated`
     always matches `evalSeq` and never regresses below `0.99x` scalar cost. -/
 theorem subspace_phi_semantic_and_cost_dominance {In M Out : Type}
-    (F : PhiFunctor0D In M Out) (vc : DispatchCost) (w : Nat) :
+    (F : PhiFunctor0D In M Out) (vc : VacuumCost) (w : Nat) :
     (forall xs : List In, evalGated F vc w xs = evalSeq F xs) /\
     (forall n : Nat, 99 * gatedCost vc w n <= 100 * scalarBaselineCost vc n) := by
   constructor
   . intro xs
     unfold evalGated
-    cases hadm : dispatchAdmissible vc w
+    cases hadm : vacuumAdmissible vc w
     . simp
     . exact (master_phi_0d_vacuum_dominance F vc w hadm).1 xs
   . intro n
     unfold gatedCost
-    cases hadm : dispatchAdmissible vc w
+    cases hadm : vacuumAdmissible vc w
     . simp; omega
     . exact (master_phi_0d_vacuum_dominance F vc w hadm).2.1 n
 
@@ -666,23 +666,23 @@ theorem knockout_non_assoc_sub :
 
 /-- Negative Knockout 2 (`knockout_inadmissible_0d_vacuum`):
     When `c_guard_tax` violates the `0D` boundary tolerance at `len = 1`
-    (e.g. `c0d_scalar = 100`, `c_guard_tax = 5`), `dispatchAdmissible` returns
+    (e.g. `c0d_scalar = 100`, `c_guard_tax = 5`), `vacuumAdmissible` returns
     `false`, proving the `0D` gate refuses sub-0.99x trivial leaf wrapping. -/
 theorem knockout_inadmissible_0d_vacuum :
-    let vc : DispatchCost := { c0d_scalar := 100, c_guard_tax := 5, c_vec_step := 200 }
-    dispatchAdmissible vc 32 = false /\
+    let vc : VacuumCost := { c0d_scalar := 100, c_guard_tax := 5, c_vec_step := 200 }
+    vacuumAdmissible vc 32 = false /\
     100 * scalarBaselineCost vc 1 < 99 * unifiedDispatchCost vc 32 1 := by
   decide
 
 -- ============================================================================
--- 7. Short-Slice Break-Even Cutoff & Zero-Frame Sibcall Laws
+-- 7. Wave-8 SQ-Space Break-Even Cutoff & Zero-Frame Sibcall Laws
 -- ============================================================================
 
-/-- Scalar per-element step cost alias matching `DispatchCost` field naming. -/
-def DispatchCost.cScalarStep (vc : DispatchCost) : Nat := vc.c0d_scalar
+/-- Scalar per-element step cost alias matching Wave-8 `VacuumCost` naming. -/
+def VacuumCost.cScalarStep (vc : VacuumCost) : Nat := vc.c0d_scalar
 
-/-- One `vecW`-wide SIMD iteration cost alias matching `DispatchCost` field naming. -/
-def DispatchCost.cVecStep (vc : DispatchCost) : Nat := vc.c_vec_step
+/-- One `vecW`-wide SIMD iteration cost alias matching Wave-8 `VacuumCost` naming. -/
+def VacuumCost.cVecStep (vc : VacuumCost) : Nat := vc.c_vec_step
 
 /-- Exact SQ-space break-even cutoff in elements:
     Takes explicit `cCall : Nat` (taken cold-FFI + epilogue cost, decoupled from
@@ -691,7 +691,7 @@ def DispatchCost.cVecStep (vc : DispatchCost) : Nat := vc.c_vec_step
     returns `max(unroll * vecW, ceil((cCall * vecW) / delta))` using exact
     Nat ceiling division `((cCall * vecW) + delta - 1) / delta`.
     Returns `0` sentinel when `delta = 0` (non-positive SIMD savings). -/
-def hybridCutoffElems (vc : DispatchCost) (cCall unroll vecW : Nat) : Nat :=
+def hybridCutoffElems (vc : VacuumCost) (cCall unroll vecW : Nat) : Nat :=
   if vc.cScalarStep * vecW > vc.cVecStep then
     let delta := vc.cScalarStep * vecW - vc.cVecStep
     let ceilBreakEven := ((cCall * vecW) + delta - 1) / delta
@@ -706,7 +706,7 @@ def hybridCutoffElems (vc : DispatchCost) (cCall unroll vecW : Nat) : Nat :=
         entering FFI only for a scalar tail like Qdrant `f32` `d = 8`), and
     (b) `n * vc.cVecStep + cCall * vecW <= n * (vc.cScalarStep * vecW)`
         (vectorized FFI path strictly beats or equals scalar baseline cost). -/
-theorem hybrid_cutoff_breakeven_sound (vc : DispatchCost) (cCall unroll vecW n : Nat)
+theorem hybrid_cutoff_breakeven_sound (vc : VacuumCost) (cCall unroll vecW n : Nat)
     (hsave : vc.cVecStep < vc.cScalarStep * vecW)
     (hunroll : 1 <= unroll) (hvecW : 1 <= vecW)
     (hn : hybridCutoffElems vc cCall unroll vecW <= n) :
@@ -740,7 +740,7 @@ theorem hybrid_cutoff_breakeven_sound (vc : DispatchCost) (cCall unroll vecW n :
   exact Nat.add_le_add_left hcall_le (n * vc.cVecStep)
 
 /-- Negative Knockout 3 (`hybrid_cutoff_below_fails_breakeven`):
-    Exhibits both short-slice failure modes when `n = vecW < hybridCutoffElems`
+    Exhibits both empirical Wave-8 failure modes when `n = vecW < hybridCutoffElems`
     while keeping `vc.c_guard_tax = 1` (not-taken 0D branch tax) distinct from `cCall`:
     1) Qdrant `f32` `d = 8` (`unroll = 4`, `vecW = 8`, `cCall = 200`): `8 < 32 = hybridCutoffElems`,
        violating `n >= unroll * vecW` (would enter FFI only for a scalar tail);
@@ -748,8 +748,8 @@ theorem hybrid_cutoff_breakeven_sound (vc : DispatchCost) (cCall unroll vecW n :
        `32 < 36 = hybridCutoffElems`, strictly violating the vectorized cost bound
        `n * cVecStep + cCall * vecW <= n * (cScalarStep * vecW)`. -/
 theorem hybrid_cutoff_below_fails_breakeven :
-    let vc_f32 : DispatchCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
-    let vc_u8 : DispatchCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    let vc_f32 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
+    let vc_u8 : VacuumCost := { c0d_scalar := 120, c_guard_tax := 1, c_vec_step := 240 }
     (8 < hybridCutoffElems vc_f32 200 4 8 /\ Not (4 * 8 <= 8)) /\
     (32 < hybridCutoffElems vc_u8 4000 1 32 /\
       32 * (vc_u8.cScalarStep * 32) < 32 * vc_u8.cVecStep + 4000 * 32) := by
@@ -759,7 +759,7 @@ theorem hybrid_cutoff_below_fails_breakeven :
     Increasing `cCall` or `unroll` (with fixed per-element scalar and vector
     step costs) never decreases `hybridCutoffElems`. -/
 theorem hybrid_cutoff_monotone_call_and_unroll
-    (vc1 vc2 : DispatchCost) (cCall1 cCall2 unroll1 unroll2 vecW : Nat)
+    (vc1 vc2 : VacuumCost) (cCall1 cCall2 unroll1 unroll2 vecW : Nat)
     (hscalar : vc1.cScalarStep = vc2.cScalarStep)
     (hvec : vc1.cVecStep = vc2.cVecStep)
     (hcall : cCall1 <= cCall2)

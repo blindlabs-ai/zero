@@ -513,7 +513,8 @@ fn prune_site_slots(func: &mut Function, site: &ThetaSite, protected: &BTreeSet<
                 if let Op::Project { owner, index } = &mut func.nodes[nid].op
                     && *owner == gid
                 {
-                    *index = remap_idx[*index];
+                    let prev_slot = *index;
+                    *index = remap_idx[prev_slot];
                 }
             }
             edits += 1;
@@ -660,7 +661,8 @@ pub(super) fn prune_dead_theta_slots(
         if let Op::Project { owner, index } = &mut func.nodes[nid].op
             && *owner == theta_node
         {
-            *index = remap[*index];
+            let prev_slot = *index;
+            *index = remap[prev_slot];
         }
     }
     1
@@ -699,7 +701,8 @@ fn prune_dead_gamma_inputs(
             .filter(|&(i, _)| keep[i])
             .map(|(_, a)| {
                 if let Op::RegionArg { index, .. } = &mut func.nodes[a].op {
-                    *index = remap[*index];
+                    let prev_arg = *index;
+                    *index = remap[prev_arg];
                 }
                 a
             })

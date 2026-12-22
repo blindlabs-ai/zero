@@ -5,7 +5,7 @@
 //! 3. Dotted-key dependency syntax (`ordered-float.workspace = true`, `foo.features = [...]`)
 //!    and `[lib] name` `--extern` alias resolution
 //! 4. Lazy host-target `cfg(...)` pruning of uncached registry deps (e.g. `wasm32` `js-sys`)
-//!    with fail-closed negative control, git-checkout lookup, and `--offline`/`--frozen`
+//!    with fail-closed counterfactual knockout, git-checkout lookup, and `--offline`/`--frozen`
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -218,7 +218,7 @@ members = ["crates/*"]
     let (_, order) = res_all.expect("ok graph");
     assert_eq!(order, vec!["locked-a@0.1.0".to_owned()]);
 
-    // negative fail-closed control: explicit `-p unlocked-b` MUST fail closed.
+    // Counterfactual fail-closed knockout: explicit `-p unlocked-b` MUST fail closed.
     let res_explicit = resolve_dep_graph_for_packages(&ws, &opts, &["unlocked-b".to_owned()]);
     assert_ne!(all_ok, res_explicit.is_ok());
     let err = res_explicit.expect_err("must reject stale lock");
@@ -375,7 +375,7 @@ checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     assert!(linux_plan.nodes.contains_key("host-app@0.1.0"));
     assert!(!linux_plan.nodes.contains_key("js-sys@0.3.103"));
 
-    // negative host control: wasm32 host MUST reach `js-sys` and fail closed as uncached.
+    // Counterfactual host knockout: wasm32 host MUST reach `js-sys` and fail closed as uncached.
     let wasm_res = plan_workspace_for_host(Some(&ws), None, &[], &[], false, false, &wasm_host);
     assert_ne!(linux_ok, wasm_res.is_ok());
     let wasm_err = wasm_res.expect_err("wasm32 host must fail closed on uncached js-sys");

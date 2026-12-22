@@ -881,7 +881,7 @@ pub fn fixed_xor_8(src: &[u32; 8], out: &mut [u32; 8]) {
     );
     assert!(nib_bound);
 
-    // Packed u64 reduction uses analytical DispatchCost cutoff (>= vec_w=4 elements).
+    // Packed u64 reduction uses analytical VacuumCost cutoff (>= vec_w=4 elements).
     let sum_fn = get_fn("sum_u64");
     let (sum_b, _, _) = compile_and_classify_native_elf(sum_fn).expect("compile sum_u64");
     let (sum_guard, sum_bound) = build_hybrid_guards(

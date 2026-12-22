@@ -4,11 +4,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agda;
 pub(crate) mod builder;
 pub mod flat_abi;
 pub mod kernel_fe;
 pub mod loop_norm;
 pub mod mir_bridge;
+pub mod rattle;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -145,4 +147,11 @@ pub use mir_bridge::{
     compile_crate_via_rustc_mir, compile_source_via_rustc_mir,
     compile_source_via_rustc_mir_permissive, compile_standalone_pure_mir, compile_via_rustc_mir,
     parse_mir_crate_text, parse_mir_module, parse_mir_module_permissive,
+};
+pub use rattle::{
+    RATTLE_COMMENTED_ATTR, RATTLE_DIALECT_ATTR, RATTLE_SUPPORTED_TARGETS, RattleTargetArtifact,
+    StagedRattle, compile_rattle_for_target, default_rattle_stage_dir, is_rattle_file,
+    is_rust_or_rattle_file, is_supported_rattle_target, resolve_crate_entry_with_rattle,
+    rewrite_rattle_source, stage_path_if_rattle, stage_rattle_source, stage_rattle_source_in,
+    stage_rattle_tree, stage_rattle_tree_in,
 };

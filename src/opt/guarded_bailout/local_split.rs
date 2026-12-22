@@ -730,6 +730,82 @@ fn collect_node_refs(
     }
 }
 
+fn emit_local_const_factor_mul_guard(
+    dst: &mut Function,
+    reg: RegionId,
+    rx: NodeId,
+    dx: ValueDomain,
+    c: i128,
+    ty: ElemTy,
+) -> NodeId {
+    if c == 0 {
+        return dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1));
+    }
+    let nat = ty.natural_domain();
+    let mut cs = Vec::new();
+    if ty.is_unsigned() {
+        let hi = nat.hi / c;
+        let ch = dst.push_node(reg, ty, Op::ConstInt((hi as u64) as i64));
+        cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ule, rx, ch)));
+    } else {
+        let (lo, hi) = if c > 0 {
+            ((nat.lo / c).max(nat.lo), (nat.hi / c).min(nat.hi))
+        } else {
+            ((nat.hi / c).max(nat.lo), (nat.lo / c).min(nat.hi))
+        };
+        if dx.lo < lo {
+            let cl = dst.push_node(reg, ty, Op::ConstInt(lo as i64));
+            cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ge, rx, cl)));
+        }
+        if dx.hi > hi {
+            let ch = dst.push_node(reg, ty, Op::ConstInt(hi as i64));
+            cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Le, rx, ch)));
+        }
+    }
+    if cs.is_empty() {
+        dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1))
+    } else {
+        and_fold_balanced(dst, reg, &cs)
+    }
+}
+
+fn try_emit_local_bounded_mul_guard(
+    dst: &mut Function,
+    reg: RegionId,
+    rx: NodeId,
+    dx: ValueDomain,
+    d_self: ValueDomain,
+    s: i128,
+    nat_hi: i128,
+    ty: ElemTy,
+) -> Option<NodeId> {
+    let max_abs = d_self.lo.abs().max(d_self.hi.abs());
+    if max_abs <= 0 || max_abs > s {
+        return None;
+    }
+    let lim = nat_hi / max_abs;
+    let mut cs = Vec::new();
+    if ty.is_unsigned() {
+        let ch = dst.push_node(reg, ty, Op::ConstInt((lim as u64) as i64));
+        cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ule, rx, ch)));
+    } else {
+        if dx.lo < -lim {
+            let cl = dst.push_node(reg, ty, Op::ConstInt((-lim) as i64));
+            cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ge, rx, cl)));
+        }
+        if dx.hi > lim {
+            let ch = dst.push_node(reg, ty, Op::ConstInt(lim as i64));
+            cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Le, rx, ch)));
+        }
+    }
+    let pred = if cs.is_empty() {
+        dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1))
+    } else {
+        and_fold_balanced(dst, reg, &cs)
+    };
+    Some(pred)
+}
+
 fn emit_local_mul_guard(
     dst: &mut Function,
     reg: RegionId,
@@ -738,66 +814,19 @@ fn emit_local_mul_guard(
     ty: ElemTy,
 ) -> Result<(NodeId, Option<LocalMulSplit>), ()> {
     let nat = ty.natural_domain();
-    for (rx, dx, dc) in [(ra, da, db), (rb, db, da)] {
-        if let Some(c) = dc.is_const() {
-            if c == 0 {
-                return Ok((dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1)), None));
-            }
-            let mut cs = Vec::new();
-            if ty.is_unsigned() {
-                let hi = nat.hi / c;
-                let ch = dst.push_node(reg, ty, Op::ConstInt((hi as u64) as i64));
-                cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ule, rx, ch)));
-            } else {
-                let (lo, hi) = if c > 0 {
-                    ((nat.lo / c).max(nat.lo), (nat.hi / c).min(nat.hi))
-                } else {
-                    ((nat.hi / c).max(nat.lo), (nat.lo / c).min(nat.hi))
-                };
-                if dx.lo < lo {
-                    let cl = dst.push_node(reg, ty, Op::ConstInt(lo as i64));
-                    cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ge, rx, cl)));
-                }
-                if dx.hi > hi {
-                    let ch = dst.push_node(reg, ty, Op::ConstInt(hi as i64));
-                    cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Le, rx, ch)));
-                }
-            }
-            let pred = if cs.is_empty() {
-                dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1))
-            } else {
-                and_fold_balanced(dst, reg, &cs)
-            };
-            return Ok((pred, None));
-        }
+    if let Some(c) = db.is_const() {
+        return Ok((emit_local_const_factor_mul_guard(dst, reg, ra, da, c, ty), None));
+    }
+    if let Some(c) = da.is_const() {
+        return Ok((emit_local_const_factor_mul_guard(dst, reg, rb, db, c, ty), None));
     }
     let s = isqrt_u128(nat.hi as u128) as i128;
     let bound = i64::try_from(s).map_err(|_| ())?;
-    for (rx, dx, d_self) in [(rb, db, da), (ra, da, db)] {
-        let max_abs = d_self.lo.abs().max(d_self.hi.abs());
-        if max_abs > 0 && max_abs <= s {
-            let lim = nat.hi / max_abs;
-            let mut cs = Vec::new();
-            if ty.is_unsigned() {
-                let ch = dst.push_node(reg, ty, Op::ConstInt((lim as u64) as i64));
-                cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ule, rx, ch)));
-            } else {
-                if dx.lo < -lim {
-                    let cl = dst.push_node(reg, ty, Op::ConstInt((-lim) as i64));
-                    cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ge, rx, cl)));
-                }
-                if dx.hi > lim {
-                    let ch = dst.push_node(reg, ty, Op::ConstInt(lim as i64));
-                    cs.push(dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Le, rx, ch)));
-                }
-            }
-            let pred = if cs.is_empty() {
-                dst.push_node(reg, ElemTy::Bool, Op::ConstInt(1))
-            } else {
-                and_fold_balanced(dst, reg, &cs)
-            };
-            return Ok((pred, None));
-        }
+    if let Some(pred) = try_emit_local_bounded_mul_guard(dst, reg, rb, db, da, s, nat.hi, ty) {
+        return Ok((pred, None));
+    }
+    if let Some(pred) = try_emit_local_bounded_mul_guard(dst, reg, ra, da, db, s, nat.hi, ty) {
+        return Ok((pred, None));
     }
     let z = dst.push_node(reg, ty, Op::ConstInt(0));
     let a0 = dst.push_node(reg, ElemTy::Bool, Op::Cmp(CmpKind::Eq, ra, z));

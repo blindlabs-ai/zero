@@ -1,4 +1,4 @@
-//! Public report types and non-vacuous support predicates for `monoid_fuzz`.
+//! Public report types and anti-Goodhart support predicates for `monoid_fuzz`.
 
 /// Per-`MonoidVecKind`-drawer compiled kernel counts in a fuzz campaign.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,7 +20,7 @@ impl MonoidClassCounts {
     }
 }
 
-/// Fail-closed non-vacuous zero-support predicate.
+/// Fail-closed anti-Goodhart zero-support predicate (`#1153` Lock #2).
 #[must_use]
 pub const fn compute_unverified_zero_support(
     p_sup_monoid_avx2: f64,

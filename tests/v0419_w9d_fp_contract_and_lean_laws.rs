@@ -46,7 +46,7 @@ use zero::tcb::sha256_hex;
 
 const PROF: ArchProfile = ArchProfile::X86_64Avx2;
 const ZERO_QDRANT_FP_SPEC_SHA256: &str =
-    "d971a4475c0f1caf08dd5f1757f01175a767223f171bf5047febbde2a65e5d91";
+    "7b9e1f855df98ef5fba3de2041aef3f9f2609b855101d1cc8d78361ac9173c99";
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {

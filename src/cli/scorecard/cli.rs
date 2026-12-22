@@ -1,4 +1,4 @@
-//! CLI argument parser and command dispatchers for v0.3.0 verification scorecard flags
+//! CLI argument parser and command dispatchers for v0.3.0 Anti-Goodhart flags
 //! (`--scorecard`, `--corpus-funnel`, `--fuzz-monoid-tv`, `--commutator-audit`,
 //! `--h2h-zipf --strict-simd`, and `check-tcb --full-chain`), keeping `main.rs` lean.
 

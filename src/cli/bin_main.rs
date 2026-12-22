@@ -2,18 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::archive::{
-    EmitArchiveConfig, WholeModuleArchiveConfig, emit_archive_bundle, emit_whole_module_archive,
+use super::archive::EmitArchiveConfig;
+use super::audit_fmt::{self, OutputFormat};
+use super::icf_cli::{VerifyIcfOptions, parse_verify_icf_args, run_verify_icf};
+use super::tcb_archive_cli::{parse_emit_flags, run_check_tcb, run_emit_mode};
+pub use super::tcb_archive_cli::{
+    parse_emit_archive_args, run_audit_summary_cli, run_emit_archive_cli,
 };
-use super::audit_fmt::{self, OutputFormat, format_honest_audit};
-use super::offload_tier::audit_crate_offload;
 use crate::asm::ExecSpec;
 use crate::audit::{
     CatalyzeOptions, DepAuditOptions, LintOptions, ZipfConfig, audit_dep_graph, catalyze_dir,
     dep_graph_exit_code, run_zipf_profile, scan_crate_dir_with_opts,
 };
 use crate::cli::bench_h2h::{H2hFormat, run_h2h_bench};
-use crate::cli::bench_kernels::{H2H_BENCH_KERNELS, build_cyclic_slice_acc_ir};
 use crate::cli::closed_loop::format_closed_loop_audit_report;
 use crate::cli::h2h_soma::run_soma_replay_cli;
 use crate::cli::h2h_zipf::run_zipf_h2h_bench;
@@ -21,7 +22,7 @@ use crate::cli::harvest_bench::{HarvestCliAction, run_harvest_cli_action, try_pa
 use crate::cli::replay_bench::{ReplayCliAction, run_replay_cli_action, try_parse_replay_cli};
 use crate::cli::scorecard::{
     ScorecardCliAction, run_scorecard_cli_action, try_parse_scorecard_cli,
-    verify_host_call_trampoline_gate, verify_workspace_lean_digests,
+    verify_workspace_lean_digests,
 };
 use crate::cli::soma_exec::{
     format_soma_exec_report, run_soma_closed_loop_audit, run_soma_native_exec,
@@ -32,7 +33,6 @@ use crate::cli::{
 };
 use crate::ir::{ArchProfile, Function, Op, RvsdgModule, TrustBoundary};
 use crate::tv::ByteTvReport;
-use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -58,7 +58,15 @@ enum AuditMode {
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
     Verify(PathBuf, FrontendMode, bool),
-    Compile(PathBuf, FrontendMode, [Option<PathBuf>; 3], bool, bool),
+    Compile(
+        PathBuf,
+        FrontendMode,
+        [Option<PathBuf>; 4],
+        bool,
+        bool,
+        u16,
+        Option<String>,
+    ),
     Mir(PathBuf),
     Audit(AuditMode, PathBuf, bool, OutputFormat),
     ZipfProfile(Vec<PathBuf>, bool, OutputFormat),
@@ -69,6 +77,7 @@ enum CliAction {
     ClosedLoopAudit(Option<PathBuf>, OutputFormat),
     AuditSummary(PathBuf, bool),
     EmitArchive(EmitArchiveConfig, bool),
+    VerifyIcf(VerifyIcfOptions),
     ScorecardExt(ScorecardCliAction),
     HarvestExt(HarvestCliAction),
     ReplayExt(ReplayCliAction),
@@ -81,15 +90,17 @@ const USAGE: &str = "Usage:\n  \
  zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
  zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
  zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
- zero verify <file.rs> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero compile <file.rs> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero mir <file.rs>\n  \
+ zero verify <file.rs|file.rt|file.agda> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
+ zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
+ zero mir <file.rs|file.rt>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
  zero cargo [--fp-contract=strict|tree-fma-bound] <build|run|test|bench> [args...] (legacy Cargo wrapper)\n  \
  zero agda-sync [--check] [--root <dir>]\n  \
  zero check-tcb [--full-chain] [--format md|json|text]\n  \
- zero --catalyze <dir> [--audit-external] [--format md|json|text]\n  \
+ zero --catalyze <dir|file.rt> [--audit-external] [--format md|json|text]\n  \
  zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
  zero --audit-external <dir> [--format md|json|text]\n  \
  zero --perf <dir> [--audit-external] [--format md|json|text]\n  \
@@ -280,6 +291,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let (c, wm) = parse_emit_flags(args)?;
             Ok(CliAction::EmitArchive(c, wm))
         }
+        "verify-icf" => Ok(CliAction::VerifyIcf(parse_verify_icf_args(&args[2..])?)),
         "verify" => {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `verify`")?);
             let (mut c, mut fe, mut tv) = (ArgCur(args, 3), FrontendMode::Fast, false);
@@ -296,16 +308,49 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::Verify(f, fe, tv))
         }
         "compile" => {
-            let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `compile`")?);
+            let f = PathBuf::from(args.get(2).ok_or("missing <file.rs|file.rt> for `compile`")?);
             let (mut c, mut fe, mut bench, mut tv) =
                 (ArgCur(args, 3), FrontendMode::Fast, false, false);
-            let mut out: [Option<PathBuf>; 3] = [None, None, None];
+            let mut out: [Option<PathBuf>; 4] = [None, None, None, None];
+            let mut sbpf_em: u16 = crate::asm::EM_SBPF;
+            let mut want_sbpf_target = false;
+            let mut cross_target: Option<String> = None;
             while let Some(a) = c.cur() {
                 match a {
                     "--frontend" => fe = c.fe()?,
                     "--emit-elf" => out[0] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-exec" => out[1] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-wasm" => out[2] = Some(PathBuf::from(c.val(a, "output path")?)),
+                    "--emit-sbpf" => out[3] = Some(PathBuf::from(c.val(a, "output path")?)),
+                    "--target" => {
+                        let t = c.val(
+                            a,
+                            "sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown",
+                        )?;
+                        if matches!(t, "sbpf" | "sbf-solana-solana" | "bpf") {
+                            want_sbpf_target = true;
+                            cross_target = None;
+                            if t == "bpf" {
+                                sbpf_em = crate::asm::EM_BPF;
+                            }
+                        } else if crate::fe::is_supported_rattle_target(t) {
+                            want_sbpf_target = false;
+                            cross_target = Some(t.to_owned());
+                        } else {
+                            return Err(format!(
+                                "unsupported compile target `{t}` (expected sbpf|sbf-solana-solana|bpf|{})",
+                                crate::fe::RATTLE_SUPPORTED_TARGETS.join("|")
+                            ));
+                        }
+                    }
+                    "--sbpf-em" => {
+                        let em = c.val(a, "sbpf|bpf")?;
+                        sbpf_em = match em {
+                            "sbpf" | "263" => crate::asm::EM_SBPF,
+                            "bpf" | "247" => crate::asm::EM_BPF,
+                            _ => return Err(format!("invalid --sbpf-em `{em}` (expected sbpf|bpf)")),
+                        };
+                    }
                     "--bench" => {
                         bench = true;
                         c.1 += 1;
@@ -317,7 +362,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     o => return Err(format!("unknown flag `{o}`")),
                 }
             }
-            Ok(CliAction::Compile(f, fe, out, bench, tv))
+            if want_sbpf_target && out[3].is_none() {
+                let stem = f
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("program");
+                out[3] = Some(PathBuf::from(format!("{stem}.so")));
+            }
+            Ok(CliAction::Compile(f, fe, out, bench, tv, sbpf_em, cross_target))
         }
         "--fuzz-tv" | "fuzz-tv" => parse_fuzz_tv(args),
         "--h2h-bench" | "h2h-bench" | "--h2h-zipf" | "h2h-zipf" => {
@@ -409,69 +461,24 @@ fn print_tv_tb(nm: &str, tv: Option<ByteTvReport>, tb: &TrustBoundary) {
     println!("{}", format_trust_boundary(nm, tb));
 }
 
-fn run_check_tcb() -> Result<(), String> {
-    let root = ws_root();
-    let r = audit_tcb(&root)?;
-    bail_if!(
-        !r.forbidden_lean_tokens.is_empty(),
-        "forbidden Lean tokens in {}: {:?}",
-        r.lean_path.display(),
-        r.forbidden_lean_tokens
-    );
-    bail_if!(
-        !r.tcb_forbidden_rust_tokens.is_empty(),
-        "forbidden Rust tokens in src/tcb: {:?}",
-        r.tcb_forbidden_rust_tokens
-    );
-    bail_if!(
-        !r.tcb_forbidden_imports.is_empty(),
-        "forbidden non-TCB imports in src/tcb: {:?}",
-        r.tcb_forbidden_imports
-    );
-    bail_if!(
-        !r.tcb_all_files_under_40kib,
-        "src/tcb file exceeds 40 KiB cap (max={} bytes)",
-        r.tcb_max_file_bytes
-    );
-    bail_if!(!r.pass, "src/tcb structural audit failed");
-    verify_workspace_lean_digests(&root)?;
-    let cyc = build_cyclic_slice_acc_ir();
-    cyc.validate()
-        .map_err(|e| format!("cyclic IR validation failed: {e}"))?;
-    let b = compile_and_verify_function(&cyc, ArchProfile::X86_64Avx2, &CompileTarget::X86Object)?;
-    let hc = verify_host_call_trampoline_gate();
-    bail_if!(!hc, "host_call trampoline [0x90] knockout gate failed");
-    let tb = &b.proof.trust_boundary;
-    let (lp, ls, ts, nf, nl) = (
-        r.lean_path.display(),
-        &r.lean_sha256_hex,
-        &tb.tcb_spec_sha256,
-        r.tcb_src_files,
-        r.tcb_loc,
-    );
-    let (u40, mb, bk, rb, pt, vx) = (
-        r.tcb_all_files_under_40kib,
-        r.tcb_max_file_bytes,
-        H2H_BENCH_KERNELS.len(),
-        crate::asm::isle::rule_basis_bytes(),
-        tb.proof_tier.as_str(),
-        tb.vex_opcode_checked,
-    );
-    println!(
-        "TCB_AUDIT lean={lp} sha256={ls} tcb_spec_sha256={ts} forbidden=0 tcb_files={nf} tcb_loc={nl} all_files_under_40kib={u40} max_file_bytes={mb} bench_kernels={bk} rule_basis_bytes={rb} proof_tier={pt} vex_opcode_checked={vx} host_call_trampoline_checked={hc}"
-    );
-    println!("{}", format_trust_boundary(&cyc.name, tb));
-    Ok(())
-}
-
 fn load_mod(file: &Path, fe: FrontendMode) -> Result<RvsdgModule, String> {
+    if crate::fe::agda::is_agda_file(file) {
+        let (m, _) = crate::fe::agda::lower_agda_file_to_rvsdg(
+            file,
+            None,
+            &crate::fe::agda::AgdaCheckOptions::default(),
+        )?;
+        return Ok(m);
+    }
+    let staged = crate::fe::stage_rattle_source(file)
+        .map_err(|e| format!("rattle staging failed: {e}"))?;
     let m = match fe {
         FrontendMode::Fast => {
-            let s =
-                fs::read_to_string(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+            let s = fs::read_to_string(&staged.staged_path)
+                .map_err(|e| format!("read {}: {e}", staged.staged_path.display()))?;
             crate::fe::parse_rust_module(&s).map_err(|e| format!("fast frontend failed: {e}"))?
         }
-        FrontendMode::Mir => crate::fe::compile_via_rustc_mir(file)
+        FrontendMode::Mir => crate::fe::compile_via_rustc_mir(&staged.staged_path)
             .map_err(|e| format!("mir lowering failed: {e}"))?,
     };
     m.validate()
@@ -503,6 +510,9 @@ fn def_exec_spec(f: &Function, bench: bool) -> ExecSpec {
 }
 
 fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
+    if crate::fe::agda::is_agda_file(file) {
+        return super::agda_cli::run_verify_agda_file(file, tv);
+    }
     verify_workspace_lean_digests(&ws_root())?;
     for f in &load_mod(file, fe)?.functions {
         if let Err(sig) = crate::opt::prove_and_optimize(f, ArchProfile::X86_64Avx2) {
@@ -538,15 +548,43 @@ fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
 fn run_compile(
     file: &Path,
     fe: FrontendMode,
-    out: [Option<PathBuf>; 3],
+    out: [Option<PathBuf>; 4],
     bench: bool,
     tv: bool,
+    sbpf_em: u16,
+    cross_target: Option<&str>,
 ) -> Result<(), String> {
     verify_workspace_lean_digests(&ws_root())?;
-    let [elf, exec, wasm] = out;
+    let [elf, exec, wasm, sbpf] = out;
+    if let Some(triple) = cross_target {
+        bail_if!(
+            exec.is_some() || sbpf.is_some() || tv || bench,
+            "--target {triple} does not support --emit-exec, --emit-sbpf, --tv, or --bench"
+        );
+        bail_if!(
+            elf.is_some() && wasm.is_some(),
+            "--target {triple} accepts at most one of --emit-elf or --emit-wasm"
+        );
+        let out_opt = elf.as_deref().or(wasm.as_deref());
+        let art = crate::fe::compile_rattle_for_target(file, triple, out_opt, "2021")
+            .map_err(|e| format!("cross-target compile failed: {e}"))?;
+        println!(
+            "COMPILED_TARGET target={} crate_type={} emit={} path={} bytes={} sha256={} directive_stripped={} orig_lines={} staged_lines={}",
+            art.target_triple,
+            art.crate_type,
+            art.emit_kind,
+            art.output_path.display(),
+            art.output_bytes,
+            art.output_sha256,
+            art.staged.directive_stripped,
+            art.staged.orig_lines,
+            art.staged.staged_lines
+        );
+        return Ok(());
+    }
     let m = load_mod(file, fe)?;
     let f = m.functions.first().ok_or("module contains no functions")?;
-    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none());
+    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none() && sbpf.is_none());
     bail_if!(
         tv && elf.is_none() && !want_exec,
         "--tv requires x86_64 emission (--emit-elf or --emit-exec)"
@@ -584,6 +622,29 @@ fn run_compile(
                 b.proof.trust_boundary.proof_tier.as_str(),
             );
             println!("COMPILED_WASM fn={nm} path={pd} bytes={nb} tcb_ns={ns} proof_tier={pt}");
+        }
+    }
+    if let Some(p) = sbpf {
+        let b = compile_and_verify_function(
+            f,
+            ArchProfile::X86_64Avx2,
+            &CompileTarget::SbpfObject(sbpf_em),
+        )?;
+        if let CertifiedArtifact::SbpfObject(s) = b.artifact {
+            fs::write(&p, &s.elf_bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+            let vr = &s.verify_report;
+            println!(
+                "COMPILED_SBPF fn={nm} path={} e_machine={} bytes={} insns={} frame_b={} cu_bound={} syscalls={} entry={} tcb_ns={}",
+                p.display(),
+                s.e_machine,
+                s.elf_bytes.len(),
+                vr.logical_insns,
+                s.frame_bytes,
+                vr.cu_upper_bound,
+                vr.syscall_count,
+                s.entrypoint_sym,
+                b.tcb_check_ns
+            );
         }
     }
     if want_exec {
@@ -685,7 +746,9 @@ fn run_audit(
     };
     match mode {
         AuditMode::Catalyze => {
-            let r = catalyze_dir(dir, &co())?;
+            let staged = crate::fe::stage_rattle_tree(dir)
+                .map_err(|e| format!("rattle staging failed: {e}"))?;
+            let r = catalyze_dir(&staged, &co())?;
             emit_conserved(
                 fmt,
                 r.format_text(),
@@ -747,6 +810,55 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
     })
 }
 
+fn try_handle_sentinel(args: &[String]) -> Option<ExitCode> {
+    if args.get(1).map(String::as_str) != Some("sentinel") {
+        return None;
+    }
+    let sibling = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("zero-sentinel")))
+        .filter(|p| p.is_file());
+    let bin = sibling.unwrap_or_else(|| PathBuf::from("zero-sentinel"));
+    let mut fwd: Vec<String> = Vec::new();
+    let mut no_fail = false;
+    let mut has_target = false;
+    let mut expect_val = false;
+    for a in args.iter().skip(2) {
+        if a == "--no-fail" {
+            no_fail = true;
+            continue;
+        }
+        if expect_val {
+            expect_val = false;
+            fwd.push(a.clone());
+            continue;
+        }
+        if matches!(a.as_str(), "--out" | "--mir" | "--max-findings" | "--e2e-url") {
+            expect_val = true;
+            fwd.push(a.clone());
+            continue;
+        }
+        if !a.starts_with('-') {
+            has_target = true;
+        }
+        fwd.push(a.clone());
+    }
+    if !no_fail && !fwd.iter().any(|a| a == "--fail-on-high" || a == "--help" || a == "-h") {
+        fwd.insert(0, "--fail-on-high".to_string());
+    }
+    if !has_target && !fwd.iter().any(|a| a == "--help" || a == "-h" || a == "--mir") {
+        fwd.push(".".to_string());
+    }
+    let st = match std::process::Command::new(&bin).args(&fwd).status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zero sentinel failed spawning {}: {e}", bin.display());
+            return Some(ExitCode::from(1));
+        }
+    };
+    Some(ExitCode::from(st.code().unwrap_or(1) as u8))
+}
+
 pub(super) fn main_entry() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let (args, early_exit) = match super::fp_contract::handle_fp_contract_entry(&raw_args, || {
@@ -767,11 +879,20 @@ pub(super) fn main_entry() -> ExitCode {
             ExitCode::from(1)
         });
     }
+    if let Some(res) = super::agda_cli::try_handle_agda_cli(&args) {
+        return res.unwrap_or_else(|e| {
+            eprintln!("agda failed: {e}");
+            ExitCode::from(1)
+        });
+    }
     if let Some(res) = super::agda_sync::try_handle_agda_sync(&args, &ws_root()) {
         return res.unwrap_or_else(|e| {
             eprintln!("agda-sync failed: {e}");
             ExitCode::from(1)
         });
+    }
+    if let Some(code) = try_handle_sentinel(&args) {
+        return code;
     }
     if let Some(res) = super::cargo_wrap::try_handle_cargo_wrap(&args) {
         return res.unwrap_or_else(|e| {
@@ -796,10 +917,10 @@ pub(super) fn main_entry() -> ExitCode {
             println!("zero {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb())),
+        CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb(&ws_root()))),
         CliAction::Verify(f, fe, tv) => exit_of("verify", ok(run_verify(&f, fe, tv))),
-        CliAction::Compile(f, fe, o, b, tv) => {
-            exit_of("compile", ok(run_compile(&f, fe, o, b, tv)))
+        CliAction::Compile(f, fe, o, b, tv, em, ct) => {
+            exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref())))
         }
         CliAction::Mir(f) => exit_of("mir", ok(run_mir(&f))),
         CliAction::Audit(m, d, e, f) => {
@@ -900,87 +1021,14 @@ pub(super) fn main_entry() -> ExitCode {
             "emit-archive",
             ok(run_emit_mode(&cfg, wm).map(|s| println!("{s}"))),
         ),
+        CliAction::VerifyIcf(opts) => exit_of(
+            "verify-icf",
+            ok(run_verify_icf(&opts).map(|s| println!("{s}"))),
+        ),
         CliAction::ScorecardExt(x) => {
             exit_of("scorecard", ok(run_scorecard_cli_action(x, &ws_root())))
         }
         CliAction::HarvestExt(x) => exit_of("harvest-bench", ok(run_harvest_cli_action(x))),
         CliAction::ReplayExt(x) => exit_of("replay-bench", ok(run_replay_cli_action(x))),
     }
-}
-
-/// Parses `zero emit-archive` arguments.
-pub fn parse_emit_archive_args(args: &[String]) -> Result<EmitArchiveConfig, String> {
-    parse_emit_flags(args).map(|(c, _)| c)
-}
-
-fn parse_emit_flags(args: &[String]) -> Result<(EmitArchiveConfig, bool), String> {
-    let (mut src, mut out_dir, mut lib) = (None, None, "zero_kernels".to_owned());
-    let (mut tv, mut cargo, mut wm, mut fns, mut c) =
-        (false, false, false, Vec::new(), ArgCur(args, 2));
-    while let Some(a) = c.cur() {
-        match a {
-            "--src" => src = Some(PathBuf::from(c.val(a, "<path>")?)),
-            "--out" => out_dir = Some(PathBuf::from(c.val(a, "<dir>")?)),
-            "--lib-name" => lib = c.val(a, "<name>")?.to_owned(),
-            "--fn" => {
-                for s in c.val(a, "<names>")?.split(',').map(str::trim) {
-                    if !s.is_empty() {
-                        fns.push(s.to_owned());
-                    }
-                }
-            }
-            "--tv" => (tv, c.1) = (true, c.1 + 1),
-            "--cargo-directives" => (cargo, c.1) = (true, c.1 + 1),
-            "--whole-module" => (wm, c.1) = (true, c.1 + 1),
-            o => return Err(format!("unknown flag `{o}`")),
-        }
-    }
-    let src = src.ok_or("emit-archive requires --src <path>")?;
-    let out_dir = out_dir.ok_or("emit-archive requires --out <dir>")?;
-    super::archive::check_ident(&lib)?;
-    let cfg = EmitArchiveConfig {
-        src,
-        out_dir,
-        lib_name: lib,
-        verify_tv: tv,
-        cargo_directives: cargo,
-        fn_filter: fns,
-    };
-    Ok((cfg, wm))
-}
-
-/// Runs `zero audit <path>` and formats crisp developer text or structured JSON.
-pub fn run_audit_summary_cli(path: &Path, json: bool) -> Result<String, String> {
-    Ok(format_honest_audit(&audit_crate_offload(path)?, json))
-}
-
-/// Runs `zero emit-archive` and returns stdout status lines.
-pub fn run_emit_archive_cli(cfg: &EmitArchiveConfig) -> Result<String, String> {
-    run_emit_mode(cfg, false)
-}
-
-fn run_emit_mode(cfg: &EmitArchiveConfig, wm: bool) -> Result<String, String> {
-    let res = if wm {
-        emit_whole_module_archive(&WholeModuleArchiveConfig::from_base(cfg.clone()))?.bundle
-    } else {
-        emit_archive_bundle(cfg)?
-    };
-    let mut out = String::new();
-    if cfg.cargo_directives {
-        let abs = fs::canonicalize(&cfg.out_dir).unwrap_or_else(|_| cfg.out_dir.clone());
-        let _ = writeln!(out, "cargo:rustc-link-search=native={}", abs.display());
-        let _ = writeln!(out, "cargo:rustc-link-lib=static={}", cfg.lib_name);
-        let _ = writeln!(out, "cargo:rerun-if-changed={}", cfg.src.display());
-    }
-    let _ = write!(
-        out,
-        "EMIT_ARCHIVE lib={} kernels={} archive={} wrapper={} manifest={} sha256={}",
-        cfg.lib_name,
-        res.kernels.len(),
-        res.archive_path.display(),
-        res.wrapper_path.display(),
-        res.manifest_path.display(),
-        res.archive_sha256
-    );
-    Ok(out)
 }

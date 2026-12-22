@@ -178,9 +178,9 @@ pub fn should_inject_inline(
         && !orig_body_refs_file_static(file_src, orig_body)
 }
 
-/// Returns `true` when `df`/`func` passes the 0D dispatch admissibility gate.
+/// Returns `true` when `df`/`func` passes the 0D vacuum admissibility gate.
 #[must_use]
-pub fn is_fn_0d_dispatch_admissible(
+pub fn is_fn_0d_vacuum_admissible(
     df: &DiscoveredFn,
     func: &Function,
     lowered: &LoweredFunction,
@@ -193,7 +193,7 @@ pub fn is_fn_0d_dispatch_admissible(
     {
         return false;
     }
-    ot::is_0d_dispatch_admissible(func, lowered, df.has_inline_attr)
+    ot::is_0d_vacuum_admissible(func, lowered, df.has_inline_attr)
 }
 
 fn inner_guard_len_expr(spec: &BridgeFnSpec, cond_lhs: &str) -> String {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Untrusted-Witness Local Bisimulation (`+0` TCB) Law Suite (W13_C).
+//! Platonic Untrusted-Witness Local Bisimulation (`+0` TCB) Law Suite (W13_C).
 
 use zero::asm::{CompiledX86, LoweredFunction, compile_x86_64_object, select_function};
 use zero::cli::CertifiedArtifact;

@@ -175,16 +175,16 @@ pub(super) fn discover_targets(
     Vec<IntTestTarget>,
     Option<PathBuf>,
 ) {
-    let def_lib = crate_dir.join("src").join("lib.rs");
-    let lib = if ex.has_lib_sec || def_lib.is_file() {
+    let def_lib = crate::fe::resolve_crate_entry_with_rattle(crate_dir, "src/lib.rs", "src/lib.rt");
+    let lib = if ex.has_lib_sec || def_lib.is_some() {
         let lp = ex
             .lib_path
             .as_ref()
             .map(|p| crate_dir.join(p))
-            .unwrap_or(def_lib);
-        lp.is_file().then(|| LibTarget {
+            .or(def_lib);
+        lp.filter(|p| p.is_file()).map(|path| LibTarget {
             name: ex.lib_name.as_deref().unwrap_or(pkg_name).replace('-', "_"),
-            path: lp,
+            path,
             proc_macro: ex.lib_proc_macro,
         })
     } else {
@@ -197,21 +197,29 @@ pub(super) fn discover_targets(
         let name = bn.clone().unwrap_or_else(|| pkg_name.to_owned());
         let path = if let Some(p) = bp {
             crate_dir.join(p)
-        } else if name == pkg_name && crate_dir.join("src/main.rs").is_file() {
-            crate_dir.join("src/main.rs")
+        } else if name == pkg_name
+            && let Some(mp) =
+                crate::fe::resolve_crate_entry_with_rattle(crate_dir, "src/main.rs", "src/main.rt")
+        {
+            mp
         } else {
-            crate_dir.join(format!("src/bin/{name}.rs"))
+            let rs = format!("src/bin/{name}.rs");
+            let rt = format!("src/bin/{name}.rt");
+            crate::fe::resolve_crate_entry_with_rattle(crate_dir, &rs, &rt)
+                .unwrap_or_else(|| crate_dir.join(rs))
         };
         if path.is_file() && seen_bin.insert(name.clone()) {
             bins.push(BinTarget { name, path });
         }
     }
     if ex.autobins {
-        let main_rs = crate_dir.join("src").join("main.rs");
-        if main_rs.is_file() && seen_bin.insert(pkg_name.to_owned()) {
+        if let Some(main_entry) =
+            crate::fe::resolve_crate_entry_with_rattle(crate_dir, "src/main.rs", "src/main.rt")
+            && seen_bin.insert(pkg_name.to_owned())
+        {
             bins.push(BinTarget {
                 name: pkg_name.to_owned(),
-                path: main_rs,
+                path: main_entry,
             });
         }
         let bin_dir = crate_dir.join("src").join("bin");
@@ -219,7 +227,7 @@ pub(super) fn discover_targets(
             let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             entries.sort();
             for p in entries {
-                if p.extension().is_some_and(|e| e == "rs") {
+                if crate::fe::is_rust_or_rattle_file(&p) {
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
                         && seen_bin.insert(stem.to_owned())
                     {
@@ -228,15 +236,16 @@ pub(super) fn discover_targets(
                             path: p,
                         });
                     }
-                } else if p.is_dir() && p.join("main.rs").is_file() {
-                    if let Some(stem) = p.file_name().and_then(|s| s.to_str())
-                        && seen_bin.insert(stem.to_owned())
-                    {
-                        bins.push(BinTarget {
-                            name: stem.to_owned(),
-                            path: p.join("main.rs"),
-                        });
-                    }
+                } else if p.is_dir()
+                    && let Some(main_entry) =
+                        crate::fe::resolve_crate_entry_with_rattle(&p, "main.rs", "main.rt")
+                    && let Some(stem) = p.file_name().and_then(|s| s.to_str())
+                    && seen_bin.insert(stem.to_owned())
+                {
+                    bins.push(BinTarget {
+                        name: stem.to_owned(),
+                        path: main_entry,
+                    });
                 }
             }
         }

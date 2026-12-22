@@ -108,21 +108,34 @@ pub(crate) fn wrap_and_compile_with_hooks(
     fs::create_dir_all(&shadow_dir).map_err(|e| format!("mkdir shadow_dir: {e}"))?;
 
     let mut compiled_df = BTreeMap::new();
-    let delta_kernels = if has_fn_candidates {
+    let mut pre_kernels = if has_fn_candidates {
         super::delta_wrap::compile_delta_transport_kernels(&tree, &crate_hash16, &compiled_df)
     } else {
         Vec::new()
     };
-    for k in &delta_kernels {
+    for k in &pre_kernels {
         compiled_df.insert(k.df_idx, ());
     }
+    let niblut_kernels = if has_fn_candidates {
+        super::nibble_lut_wrap::compile_nibble_lut_transport_kernels(
+            &tree,
+            &crate_hash16,
+            &compiled_df,
+        )
+    } else {
+        Vec::new()
+    };
+    for k in &niblut_kernels {
+        compiled_df.insert(k.df_idx, ());
+    }
+    pre_kernels.extend(niblut_kernels);
     let has_other_candidates = has_fn_candidates
         && tree.fns.iter().enumerate().any(|(idx, f)| {
             !compiled_df.contains_key(&idx)
                 && (profit::wrap_all_enabled() || super::stub_mir::is_candidate_loop_fn(&tree, f))
         });
 
-    let mut kernels = delta_kernels;
+    let mut kernels = pre_kernels;
     if has_other_candidates {
         let (lowered_pairs, stub_name_map) = if !profit::wrap_all_enabled()
             && let Some(fast) = super::stub_mir::try_isolated_stub_mir(inv, &tree, &shadow_dir)

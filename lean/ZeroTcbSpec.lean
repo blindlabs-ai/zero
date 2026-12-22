@@ -7,7 +7,7 @@
   - Zero external packages (Lean 4 Init only).
   - Pure constructive/standard proofs only: zero proof placeholders, zero custom
     postulates, and zero kernel-reduction shortcuts.
-  - Pure 7-bit ASCII, standard compiler and formal-verification terminology.
+  - Pure 7-bit ASCII, classical CS / formal-verification terminology.
 -/
 
 namespace ZeroTcbSpec

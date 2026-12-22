@@ -1,14 +1,23 @@
 //! Root integration/unit test compilation and shared dep sorting for native builds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::audit::dep_graph::DepOrigin;
+use crate::cli::cargo_wrap::args::RustcInvocation;
+use crate::cli::cargo_wrap::profit;
+use crate::cli::cargo_wrap::wrap_driver::{
+    WrapPipelineHooks, run_rustc_streamed, wrap_and_compile_with_hooks,
+};
 
 use super::build_script::ensure_build_script;
 use super::cache::BuildScriptDirectives;
 use super::compile::{
     BuildCtx, BuiltTarget, CompileCallbacks, DepExtern, TargetSpec, compile_one_target,
 };
-use super::plan::{BuildPlan, DepEdge};
+use super::plan::{BuildPlan, BuildPlanNode, DepEdge};
 
 #[derive(Clone)]
 pub(super) enum LibState {
@@ -18,6 +27,8 @@ pub(super) enum LibState {
         rmeta_path: PathBuf,
         rlib_path: PathBuf,
         cache_key: String,
+        iface_sha256: String,
+        rmeta_sha256: String,
     },
     Done(Option<BuiltTarget>),
 }
@@ -37,17 +48,23 @@ impl LibState {
                 rmeta_path,
                 rlib_path,
                 cache_key,
+                iface_sha256,
+                rmeta_sha256,
             } => Some(DepExtern {
                 alias: alias.to_owned(),
                 link_path: rlib_path.clone(),
                 meta_path: rmeta_path.clone(),
                 cache_key: cache_key.clone(),
+                iface_sha256: iface_sha256.clone(),
+                rmeta_sha256: rmeta_sha256.clone(),
             }),
             Self::Done(Some(bt)) => Some(DepExtern {
                 alias: alias.to_owned(),
                 link_path: bt.artifact_path.clone(),
                 meta_path: bt.artifact_path.clone(),
                 cache_key: bt.cache_key.clone(),
+                iface_sha256: bt.iface_sha256.clone(),
+                rmeta_sha256: bt.rmeta_sha256.clone(),
             }),
             _ => None,
         }
@@ -65,9 +82,10 @@ pub(super) fn collect_root_bin_tasks(
     plan: &BuildPlan,
     bin_filter: Option<&str>,
     build_tests: bool,
+    lib_only: bool,
 ) -> Vec<RootBinTask> {
     let mut bin_tasks = Vec::new();
-    if build_tests {
+    if build_tests || lib_only {
         return bin_tasks;
     }
     for root_id in &plan.root_ids {
@@ -116,10 +134,14 @@ pub(super) fn record_counts(
     bt: &BuiltTarget,
     compiled: &mut usize,
     cached: &mut usize,
+    early_cutoff: &mut usize,
     wrapped: &mut usize,
 ) {
     if bt.cached {
         *cached += 1;
+        if bt.early_cutoff {
+            *early_cutoff += 1;
+        }
     } else {
         *compiled += 1;
     }
@@ -176,11 +198,11 @@ pub(super) fn build_root_tests(
     deps_dir: &Path,
     ctx: &BuildCtx<'_>,
     lib_only: bool,
-    counts: (&mut usize, &mut usize, &mut usize),
+    counts: (&mut usize, &mut usize, &mut usize, &mut usize),
     test_binaries: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let no_cbs = CompileCallbacks::default();
-    let (compiled, cached, wrapped) = counts;
+    let (compiled, cached, early_cutoff, wrapped) = counts;
     for root_id in &plan.root_ids {
         let Some(node) = plan.nodes.get(root_id) else {
             continue;
@@ -194,6 +216,8 @@ pub(super) fn build_root_tests(
                         link_path: bt.artifact_path.clone(),
                         meta_path: bt.artifact_path.clone(),
                         cache_key: bt.cache_key.clone(),
+                        iface_sha256: bt.iface_sha256.clone(),
+                        rmeta_sha256: bt.rmeta_sha256.clone(),
                     })
                 })
                 .collect(),
@@ -225,6 +249,8 @@ pub(super) fn build_root_tests(
                         link_path: bt.artifact_path.clone(),
                         meta_path: bt.artifact_path.clone(),
                         cache_key: bt.cache_key.clone(),
+                        iface_sha256: bt.iface_sha256.clone(),
+                        rmeta_sha256: bt.rmeta_sha256.clone(),
                     })
                 })
                 .collect(),
@@ -238,6 +264,8 @@ pub(super) fn build_root_tests(
                 link_path: self_bt.artifact_path.clone(),
                 meta_path: self_bt.artifact_path.clone(),
                 cache_key: self_bt.cache_key.clone(),
+                iface_sha256: self_bt.iface_sha256.clone(),
+                rmeta_sha256: self_bt.rmeta_sha256.clone(),
             });
             all_deps = sorted_deps(all_deps);
         }
@@ -250,9 +278,10 @@ pub(super) fn build_root_tests(
                     is_test: true,
                     target_tag: &tag,
                     out_bin_path: Some(&out),
+                    host_override: false,
                 };
                 let bt = compile_one_target(node, &spec, ds, &bs_dirs, ctx, &no_cbs)?;
-                record_counts(&bt, compiled, cached, wrapped);
+                record_counts(&bt, compiled, cached, early_cutoff, wrapped);
                 test_binaries.push(bt.artifact_path);
                 Ok(())
             };
@@ -289,4 +318,57 @@ pub(super) fn build_root_tests(
         }
     }
     Ok(())
+}
+
+pub(super) fn invoke_rustc_or_zero(
+    node: &BuildPlanNode,
+    spec: &TargetSpec<'_>,
+    args: &[String],
+    envs: &[(String, String)],
+    mir_overrides: &[(String, PathBuf)],
+    before_link: Option<&(dyn Fn() -> Result<(), String> + Sync)>,
+    on_rmeta: Option<&(dyn Fn(PathBuf) + Sync)>,
+    ctx: &BuildCtx<'_>,
+) -> Result<bool, String> {
+    let allow_wrap = spec.crate_type != "proc-macro"
+        && env::var("ZERO_WRAP").as_deref() != Ok("0")
+        && (node.origin != DepOrigin::RegistryCached || profit::wrap_all_enabled());
+    let mut zero_wrapped = false;
+
+    if allow_wrap {
+        let mut wrap_argv = Vec::with_capacity(args.len() + 2);
+        wrap_argv.push("zero".to_owned());
+        wrap_argv.push(ctx.tc.rustc_bin.to_string_lossy().into_owned());
+        wrap_argv.extend(args.iter().cloned());
+        if let Some(inv) = RustcInvocation::parse(&wrap_argv) {
+            let hooks = WrapPipelineHooks {
+                extra_envs: envs,
+                mir_extern_overrides: mir_overrides,
+                before_shadow_link: before_link,
+                on_rmeta,
+                span_transport_only: false,
+            };
+            match wrap_and_compile_with_hooks(&inv, &hooks) {
+                Ok(Some(code)) if code == ExitCode::SUCCESS => zero_wrapped = true,
+                Ok(Some(code)) => return Err(format!("zero wrap driver exited with {:?}", code)),
+                Ok(None) => {}
+                Err(e) if env::var("ZERO_WRAP_STRICT").as_deref() == Ok("1") => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+
+    if !zero_wrapped {
+        if let Some(wait_fn) = before_link {
+            wait_fn()?;
+        }
+        run_rustc_streamed(&ctx.tc.rustc_bin, args, envs, on_rmeta).map_err(|e| {
+            format!(
+                "rustc failed for {} ({}):\n{e}",
+                spec.crate_name,
+                spec.input_rs.display()
+            )
+        })?;
+    }
+    Ok(zero_wrapped)
 }

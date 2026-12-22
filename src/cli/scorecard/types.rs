@@ -1,7 +1,7 @@
-//! Data types for the unified Verification & Measurement Scorecard CLI:
+//! Data types for the unified Anti-Goodhart Measurement & Strong-Convergence Scorecard CLI:
 //! - `--corpus-funnel <dir>`: monotonic denominator funnel + top-5 Zipfian rejections
 //! - `check-tcb --full-chain`: structural TCB + online ELF `QF_BV` bisimulation + Dudect Welch `|t|`
-//! - `--scorecard`: unified `ZeroScorecard` report across all 5 verification systems
+//! - `--scorecard`: unified `ZeroScorecard` report across all 5 anti-Goodhart systems
 
 #![forbid(unsafe_code)]
 
@@ -191,7 +191,7 @@ pub struct ScorecardTriRegimeHoldout {
     pub pass: bool,
 }
 
-/// Unified Verification `ZeroScorecard` across all 7 systems.
+/// Unified Anti-Goodhart `ZeroScorecard` across all 7 systems.
 #[derive(Clone, Debug)]
 pub struct ZeroScorecard {
     pub version: String,

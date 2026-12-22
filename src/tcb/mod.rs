@@ -26,7 +26,7 @@ use crate::ir::{
 /// Exact SHA-256 hex digest of `lean/ZeroTcbSpec.lean`
 /// verified by Lean 4.36.0 + `lean4checker`.
 pub const ZERO_TCB_SPEC_SHA256: &str =
-    "263b56b5e03acfa64bc9d42c1ccae5224782ad1ef568a12e06bcae3a785fa0b9";
+    "6f3b9784b5f8ed6abc660721ce924d1ad4b5a7e246da8af9f9769c15e9dd998b";
 
 /// Summary produced after `verify_all` discharges all safety, rewrite, and lowering checks.
 #[derive(Clone, Debug, PartialEq, Eq)]

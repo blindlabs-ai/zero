@@ -1,5 +1,5 @@
 //! Unified `ZeroScorecard` execution and deterministic JSON/Markdown/Text formatting
-//! across all 5 Verification & Measurement systems.
+//! across all 5 Anti-Goodhart Measurement & Strong-Convergence systems.
 
 #![forbid(unsafe_code)]
 
@@ -358,14 +358,9 @@ pub fn evaluate_zero_scorecard_gates(sc: &mut ZeroScorecard) {
         failure_reasons.push("full_chain_tcb_or_dudect_failed".to_owned());
     }
 
-    let is_external_corpus = sc.soma_exec.source_dir.contains("soma");
-    sc.soma_exec.pass = if is_external_corpus {
-        sc.soma_exec.native_exec_loops >= 25
-            && sc.soma_exec.real_monoid_hits >= 5
-            && sc.soma_exec.parity_mismatches == 0
-    } else {
-        sc.soma_exec.native_exec_loops >= 10 && sc.soma_exec.parity_mismatches == 0
-    };
+    sc.soma_exec.pass = sc.soma_exec.native_exec_loops >= 25
+        && sc.soma_exec.real_monoid_hits >= 5
+        && sc.soma_exec.parity_mismatches == 0;
     if !sc.soma_exec.pass {
         failure_reasons.push("soma_exec_gate_failed".to_owned());
     }
@@ -389,7 +384,7 @@ pub fn evaluate_zero_scorecard_gates(sc: &mut ZeroScorecard) {
     sc.failure_reasons = failure_reasons;
 }
 
-/// Executes all 7 verification measurement systems and builds a unified [`ZeroScorecard`].
+/// Executes all 7 anti-Goodhart measurement systems and builds a unified [`ZeroScorecard`].
 pub fn execute_zero_scorecard(
     workspace_root: &Path,
     corpus_dir: Option<&Path>,
@@ -580,7 +575,7 @@ pub fn format_zero_scorecard(sc: &ZeroScorecard, format: H2hFormat) -> String {
             let mut s = String::new();
             let _ = writeln!(
                 s,
-                "# Zero Verification Scorecard v{} (overall_pass={}, support={})\n",
+                "# Zero Anti-Goodhart Scorecard v{} (overall_pass={}, support={})\n",
                 sc.version,
                 sc.overall_pass,
                 monoid_support_banner(&sc.monoid_fuzz),

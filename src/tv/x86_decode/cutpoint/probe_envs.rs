@@ -48,12 +48,18 @@ fn collect_eq_free_couplings(
     }
 }
 
-fn find_uf(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
+fn find_uf(parent: &mut [usize], start: usize) -> usize {
+    let mut root = start;
+    for _ in 0..parent.len() {
+        let p = parent[root];
+        if p == root {
+            break;
+        }
+        let gp = parent[p];
+        parent[root] = gp;
+        root = gp;
     }
-    x
+    root
 }
 
 fn build_free_scalar_groups(

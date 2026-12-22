@@ -1,6 +1,33 @@
 # Changelog
 
-Added release notes covering Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+
+## [0.4.38] - First-Class Cubical Agda, Beyond-DAG Early Cutoff, Cyclic E-Graph & Unified 4-ISA `FormalTargetIsa`
+
+### Added & Hardened
+- **First-Class Cubical Agda CLI & Declarative Self-Hosted `agda.lock` (`src/fe/agda/`, `src/cli/agda_cli.rs`, `src/cli/agda_sync.rs`, `agda.lock`, `agda/ZeroAgdaFirstClassQuotient.agda`, `agda/ZeroBeyondDagFlywheel.agda`):**
+  - Promoted `--cubical --safe` Cubical Agda `2.8.0` to a first-class CLI surface (`zero agda check|eval|extract|lock|compile|saturate`, plus `zero verify/compile <file.agda>` and automatic `agda.lock` checks inside `zero build`).
+  - Added content-addressed warm caching cutting `zero agda-sync --check` across all `22/22` modules from `7,897 ms` cold to `17 ms` warm (`465x` speedup) with `0` `.agdai` pollution left in the repository.
+  - Hardened manifest extraction (`# zero-agda-extract v1`) with canonical symlink root containment (`resolve_contained_existing` / `resolve_contained_output`, closing `DOM-PATH-TRAV-01: 2 -> 0`) and constant-time SHA-256 verification (`ct_eq_bytes`). Verified by `tests/agda_self_lock_test.rs` (`4/4` PASS, including `law4_symlink_escape_knockouts`).
+- **Two-Key SVH-Sound Interface-Quotient Early Cutoff (`src/cli/native_build/iface_lex.rs`, `iface_quotient.rs`, `tests/native_build_early_cutoff_test.rs`):**
+  - Replaced pure file-hash DAG invalidation with a two-key interface-quotient cache (`dep_mode` + `dep_svh_key` + `compute_svh_link_needed`), skipping downstream recompilation on private library body edits (`early_cutoff_hits = 1`) while triggering SVH-sound binary relinks when crate SVH changes (`VAL=41->42`, `0` `E0460`). Verified `2/2` PASS.
+- **Cyclic Cubical Path-Law E-Graph Optimizer (`src/opt/egraph/{mod,rules,extract}.rs`, `tests/opt_cubical_egraph_test.rs`):**
+  - Added general cyclic E-Graph saturation with `23` modular `u64` ($\mathbb{Z}/2^{64}\mathbb{Z}$) algebraic laws, branch-safe `Select(cond != 0)` rewrites (verified safe at `cond = 2`), and CSE DAG extraction with explicit cycle rejection. Cuts `agdaUnoptPoly` AST cost from `16` to `6` (`-62.5%`, `6,085` merges, `z3_icf = true`). Verified `4/4` PASS.
+- **Unified 4-ISA `FormalTargetIsa` Narrow Waist (`src/tv/formal_isa/{mod,adapters,x86_eval}.rs`, `tests/formal_target_isa_test.rs`):**
+  - Unified `X86_64Avx2Isa`, `Arm64NeonIsa`, `AppleMetal4Isa`, and `Wasm32SimdIsa` behind one `FormalTargetIsa` trait and `certify_function_on_isa<T>` verification driver, producing live Z3 `4.15.1` `QF_BV` `unsat` certificates plus `ZICF0001` tamper, single-bit mutation, and cross-ISA mismatch knockouts (`2/2` PASS).
+- **Whole-Compiler Verification & Updated Visual Suite (`assets/*.svg`):**
+  - Verified `127/127` integrated tests PASS (`0` warnings), `OVER_40000_RS = 0`, `L_tcb == 9,927` (`+0` TCB drift), `zero --perf src` (`629` files, `292,903` LOC, `safety_errors = 0`, `perf_findings = 0`, `perf_high = 0`), `zero-sentinel` `0` findings across all 6 watched security classes, and `zero check-tcb --full-chain` (`pass = true`, `8/8` Lean locks, `22/22` Agda locks, `5/5` online ELF bisimulation, `dudect_ct_pass = true`).
+  - Added `assets/zero_v0438_overview.svg`, `assets/zero_agda_egraph_flywheel.svg`, `assets/zero_4isa_formal_matrix.svg`, and `assets/zero_rattle_bootstrap_bench.svg`.
+
+## [0.4.37] - Formal ARM64/NEON, Apple Metal 4 & Wasm32 SIMD128 Machine Models, `20/20` Agda Locks & `0/0` `--perf`
+
+- Added formal finite-width machine models in `--cubical --safe` Cubical Agda (`agda/ZeroArm64MetalMachine.agda`, `agda/ZeroWasm32Machine.agda`, `agda/ZeroUniversalMachineQuotient.agda`, bringing locked modules to `20/20`).
+- Eliminated all remaining whole-compiler `--perf` findings (`0/0` across `src/`) and closed TOCTOU and symlink hygiene gaps across native compilation paths.
+
+## [0.4.36] - End-to-End Multi-Target `IsCompiledFrom`, `zero verify-icf`, `ZICF0001` Containers & Native `.rt` Core
+
+- Unified the maintained `rattle_lang/` core inside `zero` with Kahn + LPT critical-path scheduling (`4h -> 94.76 s` 2-stage fixed-point bootstrap, `29.52 s` per 209-crate stage = `3.91x`, `513.9 KiB` static-PIE binary, `109.4 GB/s` Z3-verified AVX2) and 6-target native `.rt` builds (`x86_64`/`aarch64` musl, `aarch64-apple-darwin`, `wasm32-unknown-unknown`, `x86_64`/`aarch64-unknown-none`).
+- Added mechanical RVSDG -> byte-decoded Z3 `QF_BV` `IsCompiledFrom` verification across `x86_64`, `AArch64`, `Wasm32` (`130`-local `PROD_LOCALS`), and `sBPF v2`, sealing `146 B` `ZICF0001` certs inside `ELF64` (`.note.zero.icf`) and `Wasm32` (`zero.icf`) containers verified fail-closed by `zero verify-icf` (`17/17` Agda locks).
 
 ## [0.4.31] - Loop-Span AVX2 Lowering (`4.39x-5.14x` Zed, `1.54x-1.85x` Meilisearch) & Cargo-Free Monorepo Builds (`361`-Crate `typst`)
 

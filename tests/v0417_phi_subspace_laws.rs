@@ -3,7 +3,7 @@
 //! Gate `W7-A`: Init-only Lean 4.36.0 `PhiFunctor0D` Master Specification
 //! SHA-256 lock, hygiene verification, and SplitMix64 counterfactual laws
 //! covering `DotInt`, `XorPopcnt`, `L2Int`, `CosineProduct3`, `FirstHit`,
-//! `ArgMax`/`ArgMin`, and `dispatchAdmissible` 0D dominance / knockouts.
+//! `ArgMax`/`ArgMin`, and `vacuumAdmissible` 0D dominance / knockouts.
 
 #[path = "common/rng.rs"]
 mod rng;
@@ -17,9 +17,9 @@ use zero::tcb::sha256_hex;
 
 /// Exact SHA-256 hex digest of `lean/ZeroPhiMasterSpec.lean`.
 pub const LEAN_PHI_MASTER_SPEC_SHA256: &str =
-    "b0d578bc0e85845fcfb8e3ab2fdec057c7961bae6557da09ecb12212b2efb142";
+    "72b2e3a74ba5e734f4e4bb0ddca09ec40fd441985f650230bfc7d8dcdd8da0bf";
 
-/// Parametric Parametric 0D-to-1D Functor mirroring `ZeroPhiMasterSpec.PhiFunctor0D`.
+/// Parametric Platonic 0D-to-1D Functor mirroring `ZeroPhiMasterSpec.PhiFunctor0D`.
 struct PhiFunctor0D<In, M, Out, FMap, FOp, FProj> {
     map0d: FMap,
     op: FOp,
@@ -75,15 +75,15 @@ where
     }
 }
 
-/// 1-to-1 mirror of `ZeroPhiMasterSpec.DispatchCost`.
+/// 1-to-1 mirror of `ZeroPhiMasterSpec.VacuumCost`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DispatchCost {
+struct VacuumCost {
     c0d_scalar: u64,
     c_guard_tax: u64,
     c_vec_step: u64,
 }
 
-fn scalar_baseline_cost(vc: DispatchCost, n: u64) -> u64 {
+fn scalar_baseline_cost(vc: VacuumCost, n: u64) -> u64 {
     if n == 0 {
         vc.c0d_scalar
     } else {
@@ -91,7 +91,7 @@ fn scalar_baseline_cost(vc: DispatchCost, n: u64) -> u64 {
     }
 }
 
-fn unified_dispatch_cost(vc: DispatchCost, w: u64, n: u64) -> u64 {
+fn unified_dispatch_cost(vc: VacuumCost, w: u64, n: u64) -> u64 {
     if w == 0 {
         scalar_baseline_cost(vc, n)
     } else if n < w {
@@ -103,15 +103,15 @@ fn unified_dispatch_cost(vc: DispatchCost, w: u64, n: u64) -> u64 {
     }
 }
 
-fn dispatch_admissible(vc: DispatchCost, w: u64) -> bool {
+fn vacuum_admissible(vc: VacuumCost, w: u64) -> bool {
     w > 0
         && 99u64.saturating_mul(vc.c0d_scalar.saturating_add(vc.c_guard_tax))
             <= 100u64.saturating_mul(vc.c0d_scalar)
         && vc.c_vec_step.saturating_add(vc.c_guard_tax) <= w.saturating_mul(vc.c0d_scalar)
 }
 
-fn gated_cost(vc: DispatchCost, w: u64, n: u64) -> u64 {
-    if dispatch_admissible(vc, w) {
+fn gated_cost(vc: VacuumCost, w: u64, n: u64) -> u64 {
+    if vacuum_admissible(vc, w) {
         unified_dispatch_cost(vc, w, n)
     } else {
         scalar_baseline_cost(vc, n)
@@ -168,8 +168,8 @@ fn law1_lean_phi_master_spec_sha256_and_hygiene_locked() {
         "def evalSeq",
         "def evalChunk",
         "def evalProduct",
-        "structure DispatchCost",
-        "def dispatchAdmissible",
+        "structure VacuumCost",
+        "def vacuumAdmissible",
         "theorem master_phi_0d_chunk_subspace",
         "theorem master_phi_0d_vacuum_dominance",
         "theorem subspace_assoc_monoid_chunk_fold",
@@ -412,14 +412,14 @@ fn law3_qdrant_xor_popcnt_and_first_hit_splitmix64() {
 }
 
 #[test]
-fn law4_dispatch_admissible_0d_dominance_and_knockouts() {
-    let good = DispatchCost {
+fn law4_vacuum_admissible_0d_dominance_and_knockouts() {
+    let good = VacuumCost {
         c0d_scalar: 1000,
         c_guard_tax: 10,
         c_vec_step: 4000,
     };
     let w = 32u64;
-    assert!(dispatch_admissible(good, w));
+    assert!(vacuum_admissible(good, w));
     for n in 0..=256u64 {
         let base = scalar_baseline_cost(good, n);
         let uni = unified_dispatch_cost(good, w, n);
@@ -433,17 +433,14 @@ fn law4_dispatch_admissible_0d_dominance_and_knockouts() {
     }
 
     // Counterfactual 0D vacuum knockout: excessive guard tax on tiny 0D leaf (1.22 -> 1.80 ns).
-    let bad_leaf = DispatchCost {
+    let bad_leaf = VacuumCost {
         c0d_scalar: 100,
         c_guard_tax: 48,
         c_vec_step: 200,
     };
-    assert!(!dispatch_admissible(bad_leaf, w));
+    assert!(!vacuum_admissible(bad_leaf, w));
     assert!(100 * scalar_baseline_cost(bad_leaf, 1) < 99 * unified_dispatch_cost(bad_leaf, w, 1));
-    assert_ne!(
-        dispatch_admissible(good, w),
-        dispatch_admissible(bad_leaf, w)
-    );
+    assert_ne!(vacuum_admissible(good, w), vacuum_admissible(bad_leaf, w));
 
     // Gated fallback never regresses below 0.99x even for inadmissible leaves.
     for n in 0..=128u64 {
@@ -453,18 +450,18 @@ fn law4_dispatch_admissible_0d_dominance_and_knockouts() {
         assert_eq!(gated, base);
     }
 
-    // Counterfactual SplitMix64 sweep over random DispatchCost tuples.
+    // Counterfactual SplitMix64 sweep over random VacuumCost tuples.
     let mut seed = 0x0D0D_FACE_B00C_1234u64;
     for _ in 0..128 {
         let c0d = 10 + (splitmix64(&mut seed) % 500);
         let tax = splitmix64(&mut seed) % 100;
         let vec_step = 10 + (splitmix64(&mut seed) % (w * c0d + 200));
-        let vc = DispatchCost {
+        let vc = VacuumCost {
             c0d_scalar: c0d,
             c_guard_tax: tax,
             c_vec_step: vec_step,
         };
-        if dispatch_admissible(vc, w) {
+        if vacuum_admissible(vc, w) {
             for n in [0u64, 1, 2, 15, 31, 32, 33, 64, 255] {
                 assert!(99 * unified_dispatch_cost(vc, w, n) <= 100 * scalar_baseline_cost(vc, n));
             }

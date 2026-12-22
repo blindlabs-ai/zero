@@ -85,7 +85,7 @@ fn law_as_chunks_zero_scan_lowers_compiles_and_proves_z3_tv() {
 }
 
 #[test]
-fn law_as_chunks_64b_avx2_live_exec_exhaustive_parity_and_sentinel() {
+fn law_as_chunks_64b_avx2_live_exec_exhaustive_parity_and_knockout() {
     let dir = std::env::temp_dir().join(format!("zero_v0431_exec_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("src")).expect("mkdir");

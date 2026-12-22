@@ -192,8 +192,9 @@ pub(super) fn reorder_blocks(ctx: &mut LowerCtx, order: &[usize]) {
                 LoweredOp::Jump { target_block }
                 | LoweredOp::BranchIf { target_block, .. }
                 | LoweredOp::CmpBranch { target_block, .. } => {
-                    if *target_block < n {
-                        *target_block = remap[*target_block];
+                    let old_idx = *target_block;
+                    if let Some(&new_idx) = remap.get(old_idx) {
+                        *target_block = new_idx;
                     }
                 }
                 _ => {}
@@ -202,8 +203,9 @@ pub(super) fn reorder_blocks(ctx: &mut LowerCtx, order: &[usize]) {
                 crate::ir::MachineOp::Jump { target_block }
                 | crate::ir::MachineOp::BranchIf { target_block, .. }
                 | crate::ir::MachineOp::CmpBranch { target_block, .. } => {
-                    if *target_block < n {
-                        *target_block = remap[*target_block];
+                    let old_idx = *target_block;
+                    if let Some(&new_idx) = remap.get(old_idx) {
+                        *target_block = new_idx;
                     }
                 }
                 _ => {}

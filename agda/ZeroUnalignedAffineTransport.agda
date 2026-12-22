@@ -16,7 +16,7 @@ open import Cubical.Foundations.Univalence
 --      direct unaligned vector lane execution (`vmovups` + `vmulps` + `vfmadd231ps`).
 --   3. Tile-Partition Compositionality (`map2 f (a1 ++ a2) (b1 ++ b2)`) for
 --      8-lane AVX2 vector tiles plus scalar remainder tail.
---   4. Concrete `Nat` negative-control negative control proving dropping
+--   4. Concrete `Nat` negative-control counterfactual knockout proving dropping
 --      the distributive `* s` factor on the second term breaks equivalence.
 -- Constructive --cubical --safe --guardedness proof with zero axioms.
 
@@ -169,7 +169,7 @@ thm-zipMap-append f (a :: a1) a2 (b :: b1) b2 p =
     predN (suc k) = k
 
 -- ==========================================================================
--- Part 4: Concrete Negative-Control negative control
+-- Part 4: Concrete Negative-Control Counterfactual Knockout
 -- ==========================================================================
 
 addN : Nat -> Nat -> Nat

@@ -19,16 +19,21 @@ use crate::fe::{FrontendError, parse_domain_annotations};
 use crate::ir::{ElemTy, Function, RvsdgModule};
 
 pub use batch::{cached_mir_crate_count, compile_crate_via_rustc_mir};
+pub(crate) use resolve::tool_command_for_dir;
 pub use standalone::compile_standalone_pure_mir;
 pub(crate) use standalone::crate_rel_mod_segs;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn compile_via_rustc_mir(rs_path: &Path) -> Result<RvsdgModule, FrontendError> {
-    let rs_src = fs::read_to_string(rs_path)
-        .map_err(|e| FrontendError::new(format!("read {}: {e}", rs_path.display())))?;
+    let staged = crate::fe::rattle::stage_rattle_source(rs_path)?;
+    let rs_src = fs::read_to_string(&staged.staged_path)
+        .map_err(|e| FrontendError::new(format!("read {}: {e}", staged.staged_path.display())))?;
     let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mir_text = emit_rs_mir_to_temp(rs_path, &format!("zero_fe_{}_{id}", std::process::id()))?;
+    let mir_text = emit_rs_mir_to_temp(
+        &staged.staged_path,
+        &format!("zero_fe_{}_{id}", std::process::id()),
+    )?;
     parse_mir_module_with_source(&mir_text, Some(&rs_src))
 }
 

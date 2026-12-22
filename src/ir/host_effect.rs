@@ -245,7 +245,7 @@ pub fn count_native_pure(ops: &[LoweredHostOp]) -> usize {
 }
 
 /// Naive 90% purity ratio gate (`ZeroHostEffectSpec.naivePurityRatio90`),
-/// contrasting dummy-op padding vulnerability against `tcb_credit`.
+/// contrasting Goodhart-padding vulnerability against `tcb_credit`.
 #[must_use]
 pub fn naive_purity_ratio_90(ops: &[LoweredHostOp]) -> bool {
     !ops.is_empty() && count_native_pure(ops).saturating_mul(100) >= ops.len().saturating_mul(90)

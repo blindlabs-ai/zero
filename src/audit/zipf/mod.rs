@@ -1,4 +1,4 @@
-//! Zipfian narrow-body profiler (`zero-cli --zipf-profile`).
+//! Ben Titzer Zipfian narrow-body profiler (`zero-cli --zipf-profile`).
 //!
 //! 3-tier star-topology module:
 //! - `types.rs`: configuration, bucket, tail-latency, and report schemas.

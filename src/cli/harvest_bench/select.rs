@@ -417,7 +417,7 @@ fn shuffle_and_take(pool: &mut Vec<HarvestedKernel>, rng: &mut u64, cap: usize) 
     });
     let n = pool.len();
     for i in (1..n).rev() {
-        let j = (splitmix64(rng) as usize) % (i + 1);
+        let j = ((u128::from(splitmix64(rng)) * ((i + 1) as u128)) >> 64) as usize;
         pool.swap(i, j);
     }
     if pool.len() > cap {

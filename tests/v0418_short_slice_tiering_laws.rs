@@ -2,7 +2,7 @@
 
 //! V0.4.18 Wave-8 Lane-A Short-Slice Zero-Overhead Tiering Laws:
 //! - Law 1: `lean/ZeroPhiMasterSpec.lean` SHA-256 lock, `37` theorems,
-//!   decoupled `cCall` signature (`DispatchCost.cCall` conflation removed),
+//!   decoupled `cCall` signature (`VacuumCost.cCall` conflation removed),
 //!   pure 7-bit ASCII, `< 39,500 B`, and zero banned tokens / `.olean`.
 //! - Law 2: `hybrid_cutoff_elems` Lean bit-parity, soundness & strict
 //!   `cutoff - 1` violation check, monotonicity, and SplitMix64 counterfactuals.
@@ -24,13 +24,13 @@ use zero::asm::isle::monoid_avx2::try_lower_twobuf_reduce_spec;
 use zero::asm::isle::packed_base_reg_map;
 use zero::cli::cargo_wrap::bridge::BridgeFnSpec;
 use zero::cli::cargo_wrap::bridge_emit::{
-    emit_hybrid_body, ir_allows_inline_wrap, ir_is_byte_hw_popcnt, is_fn_0d_dispatch_admissible,
+    emit_hybrid_body, ir_allows_inline_wrap, ir_is_byte_hw_popcnt, is_fn_0d_vacuum_admissible,
     should_inject_inline,
 };
 use zero::cli::cargo_wrap::discover::discover_crate_tree;
 use zero::cli::cargo_wrap::epilogue::factor_post_epilogue;
 use zero::cli::offload_tier::{
-    OffloadTier, compile_and_classify_native_elf, compute_0d_dispatch_cost,
+    OffloadTier, compile_and_classify_native_elf, compute_0d_vacuum_cost,
     compute_hybrid_cutoff_elems, hybrid_cutoff_elems,
 };
 use zero::fe::mir_bridge::parse_mir_crate_text;
@@ -46,7 +46,7 @@ use zero::tv::{TvVerdict, return_values_equal};
 
 /// Exact SHA-256 hex digest of Wave-8 `lean/ZeroPhiMasterSpec.lean`.
 pub const LEAN_PHI_MASTER_SPEC_W8_SHA256: &str =
-    "b0d578bc0e85845fcfb8e3ab2fdec057c7961bae6557da09ecb12212b2efb142";
+    "72b2e3a74ba5e734f4e4bb0ddca09ec40fd441985f650230bfc7d8dcdd8da0bf";
 
 fn compile_crate_mir_release_like(name: &str, src: &str) -> RvsdgModule {
     static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -155,8 +155,8 @@ fn law1_lean_phi_master_spec_w8_sha256_and_hygiene_locked() {
         "banned 'axiom' declaration"
     );
     assert!(
-        !src.contains("DispatchCost.cCall"),
-        "DispatchCost.cCall conflation alias must stay removed"
+        !src.contains("VacuumCost.cCall"),
+        "VacuumCost.cCall conflation alias must stay removed"
     );
 
     let theorem_count = src.lines().filter(|l| l.starts_with("theorem ")).count();
@@ -166,7 +166,7 @@ fn law1_lean_phi_master_spec_w8_sha256_and_hygiene_locked() {
     );
 
     for decl in [
-        "def hybridCutoffElems (vc : DispatchCost) (cCall unroll vecW : Nat) : Nat",
+        "def hybridCutoffElems (vc : VacuumCost) (cCall unroll vecW : Nat) : Nat",
         "theorem hybrid_cutoff_breakeven_sound",
         "theorem hybrid_cutoff_below_fails_breakeven",
         "theorem hybrid_cutoff_monotone_call_and_unroll",
@@ -364,7 +364,7 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     );
     let dot_epi_false = compute_hybrid_cutoff_elems(&dot_factored.f_int, &dot_b.lowered, false);
     let dot_epi_true = compute_hybrid_cutoff_elems(&dot_factored.f_int, &dot_b.lowered, true);
-    let dot_vc = compute_0d_dispatch_cost(&dot_factored.f_int, false, true);
+    let dot_vc = compute_0d_vacuum_cost(&dot_factored.f_int, false, true);
     assert_eq!(
         dot_epi_false, 32,
         "dot_epi_false={dot_epi_false}, vc={dot_vc:?}"
@@ -383,7 +383,7 @@ pub fn nibble_b64_scan(bytes: &[u8]) -> usize {
     );
     let cos_epi_false = compute_hybrid_cutoff_elems(&cos_factored.f_int, &cos_b.lowered, false);
     let cos_epi_true = compute_hybrid_cutoff_elems(&cos_factored.f_int, &cos_b.lowered, true);
-    let cos_vc = compute_0d_dispatch_cost(&cos_factored.f_int, false, true);
+    let cos_vc = compute_0d_vacuum_cost(&cos_factored.f_int, false, true);
     assert_eq!(cos_epi_false, 32, "cos_epi_false={cos_epi_false}");
     assert_eq!(
         cos_epi_true, 32,
@@ -604,7 +604,7 @@ pub fn one_buf_hreduce_sum(a: &[i32]) -> i32 {
 }
 
 #[test]
-fn law7_private_inline_never_0d_dispatch_admissibility_counterfactual() {
+fn law7_private_inline_never_0d_vacuum_admissibility_counterfactual() {
     let probe_src = r#"
 #[inline(never)]
 pub fn pub_never_icmp(a: &[u8], b: &[u8]) -> bool {
@@ -631,7 +631,7 @@ fn priv_never_icmp(a: &[u8], b: &[u8]) -> bool {
     let mut s = 0x517c_c1b7_2722_0a95u64;
     let nonce = splitmix64(&mut s);
     let root = std::env::temp_dir().join(format!(
-        "zero_w8_dispatch_probe_{nonce:016x}_{}",
+        "zero_w8_vacuum_probe_{nonce:016x}_{}",
         std::process::id()
     ));
     fs::create_dir_all(&root).expect("mkdir");
@@ -651,7 +651,7 @@ fn priv_never_icmp(a: &[u8], b: &[u8]) -> bool {
     assert!(pub_df.is_pub && pub_df.has_inline_never_attr);
     assert!(!priv_df.is_pub && priv_df.has_inline_never_attr);
 
-    let rmod = compile_crate_mir_release_like("w8_dispatch_probe", probe_src);
+    let rmod = compile_crate_mir_release_like("w8_vacuum_probe", probe_src);
     let find_ir = |name: &str| {
         rmod.functions
             .iter()
@@ -664,19 +664,19 @@ fn priv_never_icmp(a: &[u8], b: &[u8]) -> bool {
     let (priv_b, _, _) =
         compile_and_classify_native_elf(&priv_ir).expect("compile priv_never_icmp");
 
-    let pub_ok = is_fn_0d_dispatch_admissible(pub_df, &pub_ir, &pub_b.lowered);
-    let priv_ok = is_fn_0d_dispatch_admissible(priv_df, &priv_ir, &priv_b.lowered);
+    let pub_ok = is_fn_0d_vacuum_admissible(pub_df, &pub_ir, &pub_b.lowered);
+    let priv_ok = is_fn_0d_vacuum_admissible(priv_df, &priv_ir, &priv_b.lowered);
     assert_ne!(
         pub_ok, priv_ok,
         "counterfactual pub vs private #[inline(never)]"
     );
     assert!(
         pub_ok,
-        "pub #[inline(never)] must remain 0D dispatch admissible"
+        "pub #[inline(never)] must remain 0D vacuum admissible"
     );
     assert!(
         !priv_ok,
-        "private #[inline(never)] must be rejected by 0D dispatch gate"
+        "private #[inline(never)] must be rejected by 0D vacuum gate"
     );
 }
 
@@ -826,7 +826,7 @@ pub fn uses_mut_static(s: &[u8]) -> bool {
 }
 
 #[test]
-fn law10_private_non_inline_two_reg_zero_ret_pair_0d_dispatch_counterfactual() {
+fn law10_private_non_inline_two_reg_zero_ret_pair_0d_vacuum_counterfactual() {
     let probe_src = r#"
 pub fn pub_opt_scan(a: &[u8]) -> Option<usize> {
     for (i, &b) in a.iter().enumerate() {
@@ -894,18 +894,15 @@ pub(crate) fn pub_crate_opt_scan(a: &[u8]) -> Option<usize> {
     let (priv_b, _, _) = compile_and_classify_native_elf(&priv_ir).expect("compile priv_opt_scan");
     let (pc_b, _, _) = compile_and_classify_native_elf(&pc_ir).expect("compile pub_crate_opt_scan");
 
-    let pub_ok = is_fn_0d_dispatch_admissible(pub_df, &pub_ir, &pub_b.lowered);
-    let priv_ok = is_fn_0d_dispatch_admissible(priv_df, &priv_ir, &priv_b.lowered);
-    let pc_ok = is_fn_0d_dispatch_admissible(pc_df, &pc_ir, &pc_b.lowered);
+    let pub_ok = is_fn_0d_vacuum_admissible(pub_df, &pub_ir, &pub_b.lowered);
+    let priv_ok = is_fn_0d_vacuum_admissible(priv_df, &priv_ir, &priv_b.lowered);
+    let pc_ok = is_fn_0d_vacuum_admissible(pc_df, &pc_ir, &pc_b.lowered);
     assert_ne!(pub_ok, priv_ok);
     assert_ne!(pc_ok, priv_ok);
-    assert!(
-        pub_ok,
-        "pub 2-ret helper must remain 0D dispatch admissible"
-    );
+    assert!(pub_ok, "pub 2-ret helper must remain 0D vacuum admissible");
     assert!(
         pc_ok,
-        "pub(crate) 2-ret helper must remain 0D dispatch admissible"
+        "pub(crate) 2-ret helper must remain 0D vacuum admissible"
     );
     assert!(
         !priv_ok,

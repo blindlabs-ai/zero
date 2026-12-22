@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Gate G-SOA (`v0.4.7`): affine strided AoS-to-SoA scalarization,
+//! Gate G-SOA (`v0.4.7` Cone W2-C): Titzer affine strided AoS-to-SoA scalarization,
 //! dead-field elimination, unit-stride splitting, SplitMix64 differential `Function::eval`
 //! + native lowering parity, and fail-closed `assert_ne!` negative knockouts.
 

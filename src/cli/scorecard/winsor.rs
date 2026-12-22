@@ -1,4 +1,4 @@
-//! Pure statistical and operator-norm helpers for robust benchmark aggregation:
+//! Pure statistical and operator-norm helpers for anti-Goodhart benchmarking:
 //! - Winsorized geometric mean (`cap = 4.0x` upper tail cap without mutating downside floor)
 //! - Worst-case (`min_kernel_ratio`) and `p10_kernel_ratio` edge summaries
 //! - Dudect Welch two-sample `|t|` timing leakage test (`|t| >= 4.5` threshold)

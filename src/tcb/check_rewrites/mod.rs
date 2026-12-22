@@ -25,7 +25,7 @@ use conditions::{
 /// Exact SHA-256 hex digest of `lean/ZeroAxioms.lean`
 /// verified by Lean 4.36.0 + `lean4checker`.
 pub const ZERO_AXIOMS_SHA256: &str =
-    "b76e7fd10ba9f6b9bdb4850083b3884f313a33a32922040fa4aedb2106837d69";
+    "4107f8aacbf0ca02b15c0e892bbb54df85ba8d5c6761140f747f46e0920924bf";
 
 /// Verifies that `ZeroAxioms.lean` bytes match the locked SHA-256 digest.
 pub fn verify_zero_axioms_digest(lean_bytes: &[u8]) -> Result<(), DangerSignal> {

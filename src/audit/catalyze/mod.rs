@@ -562,7 +562,7 @@ fn audit_single_file(
                         record_tcb_cert(&mut rep, cert, weight, tc.has_unsafe_or_raw);
                     }
                     Err((bk, spills, detail)) => {
-                        // Fail-closed lowering invariant: a zero-fe RVSDG rejected by zero-opt/asm/tcb
+                        // Polly Matzinger law: a zero-fe RVSDG rejected by zero-opt/asm/tcb
                         // stays censored -- NO fallback to another tier or to prover.rs.
                         record_censored(
                             &mut rep,

@@ -9,7 +9,7 @@ use zero::cli::cargo_wrap::bridge::BridgeFnSpec;
 use zero::cli::cargo_wrap::bridge_emit::emit_hybrid_body;
 use zero::cli::cargo_wrap::epilogue::factor_post_epilogue;
 use zero::cli::offload_tier::{
-    compile_and_classify_native_elf, compute_0d_dispatch_cost, compute_hybrid_cutoff_elems,
+    compile_and_classify_native_elf, compute_0d_vacuum_cost, compute_hybrid_cutoff_elems,
     hybrid_cutoff_elems_decoupled,
 };
 use zero::fe::mir_bridge::parse_mir_crate_text;
@@ -425,7 +425,7 @@ pub fn xor_popcnt_u64(v1: &[u64], v2: &[u64]) -> usize {
         .position(|f| f.name.ends_with("is_alphanumeric"))
         .expect("is_alphanumeric");
     let alpha_f = prep(&rmod, alpha_fid);
-    let alpha_vc = compute_0d_dispatch_cost(&alpha_f, false, true);
+    let alpha_vc = compute_0d_vacuum_cost(&alpha_f, false, true);
     let alpha_c = cutoff_of("is_alphanumeric", None);
     assert!(
         alpha_vc.c0d_scalar >= 450 && alpha_f.return_tys.contains(&ElemTy::Bool),
@@ -439,7 +439,7 @@ pub fn xor_popcnt_u64(v1: &[u64], v2: &[u64]) -> usize {
         .position(|f| f.name.ends_with("is_snake_case"))
         .expect("is_snake_case");
     let snake_f = prep(&rmod, snake_fid);
-    let snake_vc = compute_0d_dispatch_cost(&snake_f, false, true);
+    let snake_vc = compute_0d_vacuum_cost(&snake_f, false, true);
     let snake_c = cutoff_of("is_snake_case", None);
     assert!(
         snake_vc.c0d_scalar < 450,

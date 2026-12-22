@@ -16,7 +16,7 @@ use super::lattice::{
 
 /// Exact SHA-256 hex digest of `lean/ZeroStorageLatticeSpec.lean`.
 pub const LEAN_STORAGE_LATTICE_SPEC_SHA256: &str =
-    "6857f2687276e8906ca799173a6df19ca30580ea8004f2a24f0869364125350c";
+    "456545d7420f31c63f3c2ba988d8e4c008568913e252fe47fe0967242f179e00";
 
 const BANNED_LEAN_TOKENS: [&str; 8] = [
     "sorry",

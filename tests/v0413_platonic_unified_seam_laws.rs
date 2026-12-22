@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Gate `v0.4.13` I3: Unified witness-first seam (`W13_B -> W13_C` witness-first TV).
+//! Gate `v0.4.13` I3: Platonic unified seam (`W13_B -> W13_C` witness-first TV).
 //!
 //! Law 1: unmodified zero-`build.rs` crate under `zero cargo run --release --offline`.
 //! Law 2: witness-first telemetry in `zero_wrap_manifest.json`.

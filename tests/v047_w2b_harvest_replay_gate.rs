@@ -1,4 +1,4 @@
-//! Gate `G-HARV`: Dual SHA-256 Exclusion Membrane, Symmetric `call reg`
+//! Gate `G-HARV`: Dual SHA-256 Anti-Goodhart Exclusion Membrane, Symmetric `call reg`
 //! Harvester, Side-by-Side `J_legacy` vs `J_cal` Replay Bench, and 4 Mandatory `assert_ne!`
 //! Negative Knockouts.
 

@@ -3,4 +3,5 @@
 *.elf
 *.o
 *.wasm
+*.agdai
 .DS_Store

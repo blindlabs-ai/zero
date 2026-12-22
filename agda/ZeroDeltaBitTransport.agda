@@ -5,10 +5,11 @@ open import Cubical.Foundations.Prelude
 open import Cubical.Foundations.Isomorphism
 open import Cubical.Foundations.Univalence
 
--- Pure 7-bit ASCII Cubical Agda proof of the Bit-Parallel Bounded-Delta
+-- Pure 7-bit ASCII Cubical Agda proof of the Higher-Dimensional Representation
 -- Transport Primitive (`RepSpace` via `isoToPath` univalence):
 --   1. General univalent transport functor `(S ~= W) -> (S -> S) -> (W -> W)`
---      with n-step iteration invariance and 2-stage equivalence composition (`S ~= W ~= V`).
+--      with n-step iteration invariance and 2-stage tower composition (`S ~= W ~= V`,
+--      matching the Lean-4-certified `symplectic-swarm` theorem `u_lem_13`).
 --   2. Exact 1-Lipschitz bounded-delta isomorphism `Delta3 ~= BitPlane3`
 --      (`isoToPath`) encoding `{-1, 0, +1}` into disjoint `(vp, vn)` bit-planes.
 --   3. Constructive bit-for-bit proof that Myers carry-lookahead addition
@@ -21,7 +22,7 @@ open import Cubical.Foundations.Univalence
 --   5. Second instance of the same primitive: `Delta2 ~= Bool` for unit-cost
 --      LCS 5-op bit-parallel carry transport (`S = (!V) + ((!V) & eq); V' = (!S) & (V | eq)`),
 --      plus arbitrary-length LCS column induction (`thm-lcs-col-exact`).
---   6. Negative test proving invalid `(vp=true, vn=true)` violates disjointness.
+--   6. Negative-control knockout proving invalid `(vp=true, vn=true)` violates disjointness.
 -- Zero postulates, zero trustMe, --cubical --safe verified.
 
 compPath : {A : Type} {x y z : A} -> Path A x y -> Path A y z -> Path A x z
@@ -72,7 +73,7 @@ append nil ys = ys
 append (cons x xs) ys = cons x (append xs ys)
 
 -- ============================================================================
--- 1. Univalent Representation Transport
+-- 1. Higher-Dimensional Primitive: Univalent Representation Transport
 -- ============================================================================
 
 record RepSpace (S W : Type) : Type where
@@ -555,7 +556,7 @@ thm-lcs-col-exact (cons (mkPair eq dv) rows) hin =
   in \ i -> mkPair (cons (hdEq i) (fstP (recEq i))) (sndP (recEq i))
 
 -- ============================================================================
--- 6. Negative Test (Invalid Corrupted (vp=true, vn=true) State)
+-- 6. Negative-Control Knockout (Invalid Corrupted (vp=true, vn=true) State)
 -- ============================================================================
 
 corruptedDisjointCheck : Bool

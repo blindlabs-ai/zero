@@ -12,13 +12,13 @@ use std::time::SystemTime;
 
 use super::batch::fnv1a_bytes;
 use crate::fe::FrontendError;
-pub(super) use build_script::tool_command_for_dir;
+pub(crate) use build_script::tool_command_for_dir;
 use build_script::{BuildScriptOutput, run_build_script};
 use manifest::{
     DepSpec, ManifestInfo, cfg_matches_host, manifest_has_package, parse_manifest,
     parse_semver_tuple, version_matches_req,
 };
-pub(super) use manifest::{find_manifest, parse_crate_edition};
+pub(super) use manifest::{find_manifest, parse_crate_edition, parse_crate_edition_or};
 
 pub(super) fn resolve_crate_mir(manifest: &Path, fp: u64) -> Result<String, FrontendError> {
     let info = parse_manifest(manifest)?;
@@ -554,6 +554,7 @@ fn compile_dep_artifact_recursive(
         .as_ref()
         .map(|p| canon.join(p))
         .filter(|p| p.exists())
+        .or_else(|| crate::fe::rattle::resolve_crate_entry_with_rattle(&canon, "src/lib.rs", "src/lib.rt"))
         .unwrap_or_else(|| canon.join("src/lib.rs"));
     if !entry_rs.exists() {
         ctx.stack.remove(&canon);
@@ -563,6 +564,7 @@ fn compile_dep_artifact_recursive(
             entry_rs.display()
         )));
     }
+    let entry_rs = crate::fe::rattle::stage_path_if_rattle(&entry_rs)?;
     let meta = feat_hash_tag(&canon, &efeats);
     let (ctype, art_name) = if info.lib_proc_macro {
         (
@@ -774,6 +776,9 @@ fn find_dep_dir(crate_dir: &Path, dep: &DepSpec, registry_roots: &[PathBuf]) -> 
         .map(|d| d.join("vendor"))
         .filter(|v| v.is_dir())
         .collect();
+    if dep.pkg_name.contains("..") || dep.pkg_name.contains('/') || dep.pkg_name.contains('\\') {
+        return None;
+    }
     let pkg_ident = dep.pkg_name.replace('-', "_");
     for vroot in &vendor_roots {
         for cand in [vroot.join(&dep.pkg_name), vroot.join(&pkg_ident)] {
@@ -847,8 +852,9 @@ fn select_entry_target(
     {
         return Some((ltype, info.lib_ident(), full));
     }
-    let def_lib = crate_dir.join("src/lib.rs");
-    if def_lib.exists() {
+    if let Some(def_lib) =
+        crate::fe::rattle::resolve_crate_entry_with_rattle(crate_dir, "src/lib.rs", "src/lib.rt")
+    {
         return Some((ltype, info.lib_ident(), def_lib));
     }
     for (bname, bpath) in &info.bins {
@@ -857,10 +863,8 @@ fn select_entry_target(
             return Some(("bin", bname.replace('-', "_"), full));
         }
     }
-    let def_bin = crate_dir.join("src/main.rs");
-    def_bin
-        .exists()
-        .then(|| ("bin", info.crate_ident(), def_bin))
+    crate::fe::rattle::resolve_crate_entry_with_rattle(crate_dir, "src/main.rs", "src/main.rt")
+        .map(|def_bin| ("bin", info.crate_ident(), def_bin))
 }
 
 fn apply_pkg_env(cmd: &mut Command, crate_dir: &Path, info: &ManifestInfo) {

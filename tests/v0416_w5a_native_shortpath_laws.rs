@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Wave `v0.4.16` Lane W5A (`O_W5A`) Native ELF Short-Path Laws:
+//! Wave `v0.4.16` Lane W5A (`O_W5A`) Platonic Native ELF Short-Path Laws:
 //! - Sin A: 0 YMM instructions before `cmp < 32` / on the `len < 32` path across
 //!   `NibbleLut`, `ConstSet`, `Range`, `DynamicEq`/needle, and `TwoBufScan`.
 //! - Sin B: 0 `vzeroupper` on the `len < 32` path, and `<= 1` `vzeroupper` on

@@ -8,12 +8,12 @@ open import Cubical.Foundations.Prelude
 --   1. Join-semilattice commutativity, associativity, and idempotence.
 --   2. Per-edge `default-features = false` gating (`soma-kvm -> sha2 -> digest`
 --      never activates `default -> oid -> dep:const-oid` when gated off).
---   3. Single-pass order-dependence of weak `d?/g` vs `dep:d`, and
+--   3. Non-commutativity knockout of single-pass weak `d?/g` vs `dep:d`, and
 --      exact fixed-point commutativity under monotone iteration `lfpStep`.
 --   4. Inductive `cfg(...)` Boolean evaluator (`all`, `any`, `not`, `atom`)
 --      with De Morgan laws and dead-target elimination (`aarch64` on `x86_64`).
 --   5. Active-edge `--extern` link coherence eliminating E0432 unresolved deps.
---   6. Workspace `-p` cone projection idempotence and exclusion tests.
+--   6. Workspace `-p` cone projection idempotence and counterfactual knockouts.
 -- Constructive --cubical --safe proof with zero axioms.
 
 data Bool : Type where
@@ -145,7 +145,7 @@ applyStrongFeat _ = mkS true true
 applyWeakFeat : DepState -> DepState
 applyWeakFeat (mkS d f) = mkS d (orB f d)
 
--- Single-pass order-dependence test:
+-- Single-pass non-commutativity knockout:
 --   Order 1 (`d?/g` then `dep:d`): `mkS true false`
 --   Order 2 (`dep:d` then `d?/g`): `mkS true true`
 data Empty : Type where
@@ -212,14 +212,14 @@ thm-lfp-idempotent true  true  true  false true  = refl
 thm-lfp-idempotent true  true  true  true  false = refl
 thm-lfp-idempotent true  true  true  true  true  = refl
 
--- Order-independent fixed-point equivalence: both pass orderings reach `mkS true true`:
+-- Weakly commutative fixed-point equivalence: both pass orderings reach `mkS true true`:
 thm-fixpoint-weak-commutes :
   Path DepState
     (lfpStep true false true (applyDepAct (applyWeakFeat (mkS false false))))
     (lfpStep true false true (applyWeakFeat (applyDepAct (mkS false false))))
 thm-fixpoint-weak-commutes = refl
 
--- Weak-only isolation test: `d?/g` alone NEVER activates optional dep `d`:
+-- Weak-only knockout: `d?/g` alone NEVER activates optional dep `d`:
 thm-weak-alone-no-dep :
   Path DepState (lfpStep false false true (mkS false false)) (mkS false false)
 thm-weak-alone-no-dep = refl
@@ -258,7 +258,7 @@ thm-cfg-demorgan-any : (a b : CfgExpr)
   -> Path Bool (evalCfg (cfgNot (cfgAny a b))) (evalCfg (cfgAll (cfgNot a) (cfgNot b)))
 thm-cfg-demorgan-any a b = demorgan-or (evalCfg a) (evalCfg b)
 
--- Target filter exclusion test: `all(linux, aarch64)` is false on `x86_64`:
+-- Concrete SOMA target knockout: `all(linux, aarch64)` is false on `x86_64`:
 thm-soma-aarch64-excluded-on-x86 :
   Path Bool (evalCfg (cfgAll (cfgAtom true) (cfgAtom false))) false
 thm-soma-aarch64-excluded-on-x86 = refl
@@ -282,7 +282,7 @@ thm-dead-cfg-never-linked : (isOpt optAct : Bool)
   -> Path Bool (linkExtern false isOpt optAct) false
 thm-dead-cfg-never-linked _ _ = refl
 
--- 5. Workspace `-p` package cone projection & exclusion test
+-- 5. Workspace `-p` package cone projection & negative knockout
 
 inCone : Bool -> Bool -> Bool
 inCone isSelected reachesSelected = orB isSelected reachesSelected
@@ -290,6 +290,6 @@ inCone isSelected reachesSelected = orB isSelected reachesSelected
 thm-cone-idempotent : (s : Bool) -> Path Bool (inCone s s) s
 thm-cone-idempotent = orB-idem
 
-thm-cone-exclude-unselected :
+thm-cone-knockout-unselected :
   Path Bool (inCone true false) (inCone false false) -> Empty
-thm-cone-exclude-unselected p = true-neq-false p
+thm-cone-knockout-unselected p = true-neq-false p

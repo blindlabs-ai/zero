@@ -46,11 +46,7 @@ impl SplitMix64x8 {
     }
 
     fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            0
-        } else {
-            (self.next_u64() as usize) % bound
-        }
+        ((u128::from(self.next_u64()) * u128::from(bound as u64)) >> 64) as usize
     }
 }
 
@@ -206,6 +202,10 @@ fn sample_candidate(
     prng: &mut SplitMix64x8,
     attempt: usize,
 ) -> (Vec<i64>, Vec<Vec<i64>>) {
+    let seed_len = seeds.len();
+    let seed_start = attempt % seed_len;
+    let scalar_step = 3 % seed_len;
+    let attempt_div3 = attempt % 3 == 0;
     let mut bufs = Vec::with_capacity(func.bufs.len());
     for decl in &func.bufs {
         let len = if let Some(st) = decl.static_len {
@@ -228,9 +228,15 @@ fn sample_candidate(
             }
         };
         let mut arr = Vec::with_capacity(len);
-        for j in 0..len {
+        let mut seed_idx = seed_start;
+        for _ in 0..len {
             let raw = if attempt < 16 {
-                seeds[(attempt + j) % seeds.len()]
+                let s = seeds[seed_idx];
+                seed_idx += 1;
+                if seed_idx == seed_len {
+                    seed_idx = 0;
+                }
+                s
             } else {
                 prng.next_u64() as i64
             };
@@ -240,12 +246,17 @@ fn sample_candidate(
     }
 
     let mut scalars = Vec::with_capacity(scalar_tys.len());
-    for (s_i, &ty) in scalar_tys.iter().enumerate() {
-        let v = if attempt < seeds.len() {
-            let idx = (attempt + s_i * 3) % seeds.len();
-            ty.cast_i64(seeds[idx])
-        } else if attempt % 3 == 0 {
-            let idx = prng.next_usize(seeds.len());
+    let mut s_seed_idx = seed_start;
+    for &ty in scalar_tys {
+        let v = if attempt < seed_len {
+            let val = ty.cast_i64(seeds[s_seed_idx]);
+            s_seed_idx += scalar_step;
+            if s_seed_idx >= seed_len {
+                s_seed_idx -= seed_len;
+            }
+            val
+        } else if attempt_div3 {
+            let idx = prng.next_usize(seed_len);
             ty.cast_i64(seeds[idx])
         } else {
             ty.cast_i64(prng.next_u64() as i64)

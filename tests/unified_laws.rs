@@ -1,4 +1,4 @@
-//! End-to-end verification, TCB integrity, and negative control laws
+//! End-to-end verification, TCB integrity, and counterfactual knockout laws
 //! for the unified `zero` architecture.
 
 #![forbid(unsafe_code)]

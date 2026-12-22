@@ -6,7 +6,7 @@
   - Zero external packages (Lean 4 Init only).
   - Pure constructive/standard proofs only: zero proof placeholders, zero custom
     postulates, and zero kernel-reduction shortcuts.
-  - Pure 7-bit ASCII, standard compiler and formal-verification terminology.
+  - Pure 7-bit ASCII, classical CS / formal-verification terminology.
 
   Theorem families:
   1. Unsigned and Signed Barrett Division Exactness (`BarrettUnsigned`, `BarrettSigned`)
@@ -25,10 +25,10 @@
   9. HostEffect Barrier Soundness (`host_effect_barrier_sound`)
   10. Strip-Mined Counted Theta Loop Soundness (`strip_mine_theta_sound`)
   11. Declarative ISLE Cost-Modeled Basis Soundness (`isle_basis_cost_sound`)
-  12. Algebraic & Signed-Division Theorems (`barrett_signed_branchless_eq_tdiv`,
+  12. Wave-6 Universal Theorems (`barrett_signed_branchless_eq_tdiv`,
       `bv64_mul_small_const_shift_add`, `audit_fast_identity_sound`,
       `sgemm_tile_bounds_safe`)
-  13. Carrier, Host-Barrier & Buffer Soundness (`u64_i128_carrier_sound`,
+  13. Wave-7 Four-Seam Soundness (`u64_i128_carrier_sound`,
       `u64_signed_i64_wrap_unsound`, `host_effect_top_galois_sound`,
       `const_zero_default_unsound`, `sgemm_f32_float_tier_non_bitexact`)
 -/
@@ -1428,7 +1428,7 @@ theorem isle_basis_cost_sound
   . exact h_tail _ h_in env
 
 -- ============================================================================
--- 12. Algebraic & Signed-Division Theorems: Branchless Signed Barrett, Small-Const Mul,
+-- 12. Wave-6 Universal Theorems: Branchless Signed Barrett, Small-Const Mul,
 --     Fast-Audit Identity + DBM Pruning, and 2D SGEMM Tile Bounds
 -- ============================================================================
 
@@ -1730,7 +1730,7 @@ theorem sgemm_tile_bounds_safe
       _ <= m * n := Nat.mul_le_mul_right n hi_lt
 
 -- ============================================================================
--- 13. Carrier, Host-Barrier & Buffer Soundness: U64 i128 Carrier, HostEffect Top Galois,
+-- 13. Wave-7 Four-Seam Soundness: U64 i128 Carrier, HostEffect Top Galois,
 --     and FloatApproxSafety vs BitExactQFBV Tier Separation
 -- ============================================================================
 
@@ -2009,7 +2009,7 @@ theorem sgemm_f32_float_tier_non_bitexact :
     (And.intro h_disjoint (And.intro h_sat_float h_not_bitexact))))
 
 -- ============================================================================
--- 14. Batch-Lift & Register-Zeroing Laws: 0D->1D Batch Lift, Zero-XOR Equiv,
+-- 14. Wave-8 Soundness Laws: 0D->1D Batch Lift, Zero-XOR Equiv,
 --     SGEMM MR=6 x NR=16 x KC=64 Tile + B_pack Bounds, EVEX Int & FP FMA
 -- ============================================================================
 

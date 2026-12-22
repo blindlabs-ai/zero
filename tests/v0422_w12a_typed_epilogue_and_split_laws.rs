@@ -177,17 +177,17 @@ fn law1_typed_post_epilogue_kind_and_counterfactual_knockout() {
     assert_ne!(
         opt_rlib.contains("#[cold]"),
         cos_rlib.contains("#[cold]"),
-        "negative control: Option<usize> vs ZeroCos3 bridge #[cold] extern C"
+        "counterfactual knockout: Option<usize> vs ZeroCos3 bridge #[cold] extern C"
     );
     assert_ne!(
         opt_unsafe.contains("#[cold]"),
         cos_unsafe.contains("#[cold]"),
-        "negative control: Option<usize> vs ZeroCos3 unsafe #[cold] extern C"
+        "counterfactual knockout: Option<usize> vs ZeroCos3 unsafe #[cold] extern C"
     );
     assert_ne!(
         opt_safe.contains("if __zw_n == 0"),
         cos_safe.contains("if __zw_n == 0"),
-        "negative control: Option<usize> vs ZeroCos3 zero_d0"
+        "counterfactual knockout: Option<usize> vs ZeroCos3 zero_d0"
     );
 }
 

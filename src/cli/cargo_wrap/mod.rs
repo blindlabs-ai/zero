@@ -1,4 +1,4 @@
-//! Drop-in zero-`build.rs` `RUSTC_WRAPPER` + `zero cargo` engine.
+//! Platonic zero-`build.rs` drop-in `RUSTC_WRAPPER` + `zero cargo` engine.
 
 #![forbid(unsafe_code)]
 
@@ -17,13 +17,14 @@ pub mod epilogue;
 pub mod impl_match;
 pub mod impl_scan;
 pub mod lex;
+pub mod nibble_lut_wrap;
 pub mod profit;
 pub mod receiver;
 mod rmeta_stream;
 pub mod splice;
 pub mod struct_receiver;
 mod stub_mir;
-pub mod transport_wrap;
+mod transport_wrap;
 pub mod tv_cache;
 pub mod tv_seam;
 pub mod type_alias;
