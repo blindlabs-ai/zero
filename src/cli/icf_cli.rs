@@ -3,19 +3,20 @@
 
 //! CLI helper and in-memory verifier for `zero verify-icf`.
 //!
-//! Auto-detects proof-carrying `ELF64` (`.note.zero.icf` + `ZICF` trailer) and
-//! `Wasm32` (`"zero.icf"` custom section) binaries, verifies the embedded
-//! `IsCompiledFromCert` and unbundled `binary_sha256` unconditionally, and
-//! runs full `verify_binary_against_cert` when `--source` is provided.
+//! Auto-detects proof-carrying `ELF64` (`.note.zero.icf` + `ZICF` trailer),
+//! `Wasm32` (`"zero.icf"` custom section), `Mach-O ARM64` (`ZICF` trailer),
+//! and `Metal ZMTL` (`ZMTL0001` + `ZICF` trailer) binaries, verifies the
+//! embedded `IsCompiledFromCert` and unbundled `binary_sha256` unconditionally,
+//! and runs full `verify_binary_against_cert` when `--source` is provided.
 
 use crate::tv::arm64_machine::{MACHO_CPU_TYPE_ARM64, MACHO_MAGIC_64, MACHO_MIN_HDR_LEN};
 use crate::tv::is_compiled_from::{
-    ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget, WASM_MAGIC, ct_eq_32, extract_elf64_icf_note,
-    extract_macho_icf_trailer, extract_wasm_icf_section, extract_zmtl_icf_trailer, sha256_bytes,
-    strip_elf64_icf_note, strip_macho_icf_trailer, strip_wasm_icf_section,
-    strip_zmtl_icf_trailer, verify_binary_against_cert,
+    ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget, IsCompiledFromCert, WASM_MAGIC, ct_eq_32,
+    extract_elf64_icf_note, extract_macho_icf_trailer, extract_wasm_icf_section,
+    extract_zmtl_icf_trailer, sha256_bytes, strip_elf64_icf_note, strip_macho_icf_trailer,
+    strip_wasm_icf_section, strip_zmtl_icf_trailer, verify_binary_against_cert,
 };
-use crate::tv::metal_machine::ZMTL_MAGIC;
+use crate::tv::metal_machine::{ZMTL_HEADER_LEN, ZMTL_MAGIC};
 
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
@@ -54,7 +55,8 @@ impl IcfContainer {
     }
 }
 
-/// Verified summary extracted from a bundled `ELF64` or `Wasm32` artifact.
+/// Verified summary extracted from a bundled `ELF64`, `Wasm32`, `Mach-O ARM64`,
+/// or `Metal ZMTL` artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IcfVerifySummary {
     pub container: IcfContainer,
@@ -164,6 +166,9 @@ fn check_container_target_bijection(
             Ok(())
         }
         IcfContainer::MetalZmtl => {
+            if stripped.len() < ZMTL_HEADER_LEN {
+                return Err("metal-zmtl stripped binary shorter than 16-byte header".to_string());
+            }
             if target != IcfTarget::MetalAir {
                 return Err(format!(
                     "container/target mismatch: metal-zmtl container cannot carry target `{}`",
@@ -255,15 +260,18 @@ fn detect_container(bytes: &[u8]) -> Result<IcfContainer, String> {
     Err("unsupported binary container format (expected ELF64, Wasm32, Mach-O ARM64, or Metal ZMTL)".to_string())
 }
 
-/// Pure in-memory verifier for bundled `ELF64`, `Wasm32`, `Mach-O ARM64`, and `Metal ZMTL` artifacts.
+/// Single-source-of-truth in-memory verifier for bundled `ELF64`, `Wasm32`,
+/// `Mach-O ARM64`, and `Metal ZMTL` artifacts returning both the summary and
+/// the validated [`IsCompiledFromCert`].
 ///
-/// Always extracts and validates the certificate and checks
-/// `sha256_bytes(&stripped) == cert.binary_sha256`. When `source_bytes` is
-/// `Some`, additionally enforces `verify_binary_against_cert`.
-pub fn verify_icf_bytes(
+/// Always extracts and validates the certificate, checks
+/// `sha256_bytes(&stripped) == cert.binary_sha256`, and enforces exact
+/// container-to-target bijection. When `source_bytes` is `Some`, additionally
+/// enforces `verify_binary_against_cert`.
+pub fn verify_icf_bytes_with_cert(
     binary_bytes: &[u8],
     source_bytes: Option<&[u8]>,
-) -> Result<IcfVerifySummary, String> {
+) -> Result<(IcfVerifySummary, IsCompiledFromCert), String> {
     let container = detect_container(binary_bytes)?;
     let (cert, stripped) = match container {
         IcfContainer::Elf64 => (
@@ -299,7 +307,7 @@ pub fn verify_icf_bytes(
         None => false,
     };
 
-    Ok(IcfVerifySummary {
+    let summary = IcfVerifySummary {
         container,
         target: cert.target,
         smt2_bytes: cert.smt2_bytes,
@@ -308,7 +316,19 @@ pub fn verify_icf_bytes(
         source_sha256: cert.source_sha256,
         source_checked,
         cert_sha256: cert.cert_sha256,
-    })
+    };
+    Ok((summary, cert))
+}
+
+/// Pure in-memory verifier for bundled `ELF64`, `Wasm32`, `Mach-O ARM64`, and
+/// `Metal ZMTL` artifacts.
+///
+/// Delegates directly to [`verify_icf_bytes_with_cert`].
+pub fn verify_icf_bytes(
+    binary_bytes: &[u8],
+    source_bytes: Option<&[u8]>,
+) -> Result<IcfVerifySummary, String> {
+    verify_icf_bytes_with_cert(binary_bytes, source_bytes).map(|(summary, _)| summary)
 }
 
 /// Render a 100% 7-bit ASCII verification report in `text` or `json` format.

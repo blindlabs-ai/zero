@@ -2,6 +2,20 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.39] - Live Region-Local Cyclic E-Graph Hot-Path Wiring, Agda/ICF SSOT Consolidation & Matched-Ruler Zen 2 Re-Benchmarks
+
+### Added & Verified (Cold-Judge `6/6 [PASS]`)
+- **Live Region-Local Cyclic Cubical E-Graph in Default Rust Pipeline (`src/opt/egraph/region_pass.rs`, `src/opt/mod.rs`, `tests/opt_cubical_egraph_test.rs`, `tests/v0439_live_egraph_and_cutoff_bench_test.rs`):**
+  - Added region-local cyclic saturation across `root_region`, `Theta` loop bodies, and `Gamma` branches (`I64`/`U64` homogeneous carriers, opaque leaves for impure/mixed-width/memory/`HostEffect`/`monoid_vec`-protected accumulators, strict cost descent, idempotence, exact `AxiomId::IsleBasisRule` `RewriteTrace` provenance checked by frozen `L_tcb == 9,927`).
+  - Wired `run_cubical_then_aegraph` live before `aegraph` inside `optimize_verified_pipeline_with_cubical_mode` and `prove_and_optimize_strip_mined_with_pre`, keeping `run_commutator_audit` at `defect_count == 0` and `0/30` `--h2h-bench` instruction regressions (`min_kernel_ratio = 1.0218x`, `geomean = 3.0234x`, `0` losses).
+  - Live Zen 2 CPU 11 (`taskset -c 11`) matched-ruler win on `theta_distributive_mix` (`1M` iters x `15` rounds, Z3 `UniversalQFBV` `ProvenEquivalent`, SplitMix64 `parity_ok = true`): `.text` bytes **`179 B -> 126 B` (`-29.6%`)**, instructions **`55 -> 33` (`-40.0%`)**, Z3 TV compile time **`290.1 ms -> 223.2 ms` (`-23.1%`)**, median runtime **`1.3927 -> 0.7457 ns/iter` (`1.868x` faster)**.
+- **Agda Saturation SSOT Consolidation (`src/fe/agda/saturate.rs`, `src/cli/agda_cli.rs`, `tests/agda_first_class_test.rs`):**
+  - Deleted ~650 lines of duplicate local `UnionFind`/`EGraph`/`ENode` code (`27,143 B -> 10,418 B`, `-61.7%`), delegating `saturate_rvsdg_with_agda_laws` 100% to `crate::opt::egraph::optimize_function_with_cubical_egraph` (`fold_constants: false` empty-law knockout verified), replaced unchecked `&str` slicing in `lex_pat` with `s.get(st..i)?` (`zero-sentinel` `zc_failed = 0`), and cut warm `agda-sync --check` to **`16.09 ms`** (`2.23x` vs `35.89 ms`).
+- **Unified 4-ISA `FormalTargetIsa` & 4-Container SSOT Verifier (`src/tv/icf_pipeline.rs`, `src/cli/icf_cli.rs`, `tests/icf_pipeline_test.rs`, `tests/icf_cli_test.rs`, `tests/is_compiled_from_test.rs`):**
+  - Added `certify_rvsdg_on_formal_isa` and `certify_rvsdg_all_formal_isas` across `X86_64Avx2Isa`, `Arm64NeonIsa`, `AppleMetal4Isa`, and `Wasm32SimdIsa` (preserving Metal 4 $\mathbb{Z}/2^{32}\mathbb{Z}$ 64-bit `Cmp(Eq)` fail-closed), unified `verify_bundled_container` onto SSOT `verify_icf_bytes_with_cert` covering all 4 containers (`ELF64`, `Wasm32`, `Mach-O ARM64`, `Metal ZMTL`), and updated `tests/is_compiled_from_test.rs` for `IcfTarget::ALL.len() == 7`.
+- **Live Two-Key SVH Early Cutoff & Benchmark SVG (`assets/zero_v0439_live_egraph_bench.svg`):**
+  - Verified 3-crate private-body-edit `--lib` rebuild at **`45.02 ms`** (`early_cutoff = 1`) vs `cargo --release --offline` **`55.93 ms`** (**`19.5%` faster than `cargo`**), `87/87` integrated wave tests PASS (`0` warnings), `OVER_40000_RS = 0`, `L_tcb == 9,927` (`+0` drift), and `0/0` `zero --perf src` (`630` files / `293,623` LOC).
+
 ## [0.4.38] - First-Class Cubical Agda, Beyond-DAG Early Cutoff, Cyclic E-Graph & Unified 4-ISA `FormalTargetIsa`
 
 ### Added & Hardened

@@ -455,12 +455,60 @@ fn agda_cubical_path_law_egraph_saturation_flywheel() {
     let (opt_fn, rec) =
         saturate_rvsdg_with_agda_laws(func, &laws, 16, 4096).expect("egraph saturate");
     assert!(rec.converged, "E-Graph saturation must reach fixed point");
+    assert!(
+        rec.merges_applied > 0,
+        "Cubical E-Graph saturation with Agda laws must apply merges"
+    );
+    assert!(
+        !rec.applied_laws.is_empty(),
+        "saturation receipt must record applied Agda path laws"
+    );
     assert_eq!(rec.cost_before, 16, "unoptimized poly cost should be 16 (4 Mul + 4 Add)");
     assert!(
         rec.cost_after <= 6,
         "Cubical E-Graph saturation must drop cost from 16 -> <= 6, got {}",
         rec.cost_after
     );
+
+    // 2b. Counterfactual knockout: empty Agda law slice must perform 0 merges and preserve cost
+    let (ko_fn, ko_rec) =
+        saturate_rvsdg_with_agda_laws(func, &[], 16, 4096).expect("egraph knockout");
+    assert_eq!(ko_rec.rules_loaded, 0);
+    assert!(ko_rec.converged, "empty-law saturation must converge in 1 iter");
+    assert_eq!(
+        ko_rec.merges_applied, 0,
+        "empty Agda law slice must apply 0 merges (fold_constants disabled)"
+    );
+    assert_eq!(
+        ko_rec.cost_after, ko_rec.cost_before,
+        "empty Agda law slice must preserve cost"
+    );
+    assert!(ko_rec.applied_laws.is_empty());
+    assert_eq!(
+        eval_rvsdg_scalar_i64(&ko_fn, &[3, 5]).expect("eval knockout rvsdg"),
+        eval_rvsdg_scalar_i64(func, &[3, 5]).expect("eval input rvsdg"),
+        "empty-law knockout must preserve scalar semantics"
+    );
+    assert_ne!(
+        rec.cost_after, ko_rec.cost_after,
+        "saturation with Agda laws must strictly diverge from empty-law knockout"
+    );
+    assert_ne!(
+        rec.merges_applied, ko_rec.merges_applied,
+        "merges_applied with Agda laws must differ from empty-law knockout"
+    );
+
+    // 2c. SSOT by construction: saturate.rs must not duplicate local E-Graph definitions
+    let sat_src = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fe/agda/saturate.rs"),
+    )
+    .expect("read src/fe/agda/saturate.rs");
+    for banned in ["struct UnionFind", "struct EGraph", "enum ENode"] {
+        assert!(
+            !sat_src.contains(banned),
+            "src/fe/agda/saturate.rs must delegate to crate::opt::egraph, found `{banned}`"
+        );
+    }
 
     // 3. Single-Axiom Oracle Parity: Agda normalizer == RVSDG before == RVSDG saturated
     for (a, b) in [(0u64, 0u64), (3, 5), (11, 17)] {

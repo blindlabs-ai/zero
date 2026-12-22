@@ -628,8 +628,13 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if json {
+        let applied_json: Vec<String> = rec
+            .applied_laws
+            .iter()
+            .map(|nm| format!("\"{}\"", json_escape(nm)))
+            .collect();
         println!(
-            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
+            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"applied_laws\":[{}],\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
             json_escape(&opt_fn.name),
             rec.rules_loaded,
             rec.iterations,
@@ -639,6 +644,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             rec.merges_applied,
             rec.cost_before,
             rec.cost_after,
+            applied_json.join(","),
             x86_bytes,
             arm64_bytes,
             metal_bytes,
@@ -648,7 +654,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
         );
     } else {
         println!(
-            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} x86={} arm64={} metal={} wasm32={} z3_icf={} elapsed_ms={}",
+            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} applied_laws={} x86={} arm64={} metal={} wasm32={} z3_icf={} elapsed_ms={}",
             opt_fn.name,
             rec.rules_loaded,
             rec.iterations,
@@ -658,6 +664,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             rec.merges_applied,
             rec.cost_before,
             rec.cost_after,
+            rec.applied_laws.join(","),
             x86_bytes,
             arm64_bytes,
             metal_bytes,

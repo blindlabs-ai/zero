@@ -14,13 +14,16 @@
 
 use std::collections::BTreeMap;
 
+use crate::cli::icf_cli::verify_icf_bytes_with_cert;
 use crate::ir::{ElemTy, Function, NodeId, Op, RegionKind};
 use crate::tv::aarch64_tv::{emit_aarch64_tv_smt2, verify_aarch64_bytes_z3};
+use crate::tv::formal_isa::{
+    AppleMetal4Isa, Arm64NeonIsa, CertifiedIsaReceipt, FormalTargetIsa, Wasm32SimdIsa,
+    X86_64Avx2Isa, certify_function_on_isa,
+};
 use crate::tv::is_compiled_from::{
-    ELF64_CLASS_64, ELF64_DATA_LSB, ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget,
-    IsCompiledFromCert, VerifiedZ3Witness, WASM_MAGIC, append_elf64_icf_note,
-    append_wasm_icf_section, ct_eq_32, extract_elf64_icf_note, extract_wasm_icf_section,
-    sha256_bytes, strip_elf64_icf_note, strip_wasm_icf_section, verify_binary_against_cert,
+    ELF64_CLASS_64, ELF64_DATA_LSB, ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget, IsCompiledFromCert,
+    VerifiedZ3Witness, append_elf64_icf_note, append_wasm_icf_section, ct_eq_32, sha256_bytes,
 };
 use crate::tv::wasm32_tv::{
     TvVerdict as WasmTvVerdict, decode_wasm32_body, emit_wasm32_tv_smt2, verify_wasm32_bytes_z3,
@@ -546,40 +549,61 @@ pub fn certify_wasm32_from_rvsdg(
     })
 }
 
-/// Auto-detect `ELF64` (`\x7fELF`) vs `Wasm32` (`\0asm\x01\0\0\0`), extract
-/// and validate the embedded `IsCompiledFromCert`, strip the note/section to
-/// recover exact original container bytes, and run `verify_binary_against_cert`
-/// fail-closed.
+/// Certify a pure scalar RVSDG function on a single [`FormalTargetIsa`]
+/// adapter via the unified `compile_scalar -> live_eval_parity -> verify_z3_tv
+/// -> seal_icf -> verify_icf_bytes` pipeline.
+pub fn certify_rvsdg_on_formal_isa<T: FormalTargetIsa>(
+    isa: &T,
+    func: &Function,
+    source_bytes: &[u8],
+    probes: &[Vec<u64>],
+) -> Result<CertifiedIsaReceipt, String> {
+    certify_function_on_isa(isa, func, source_bytes, probes)
+}
+
+/// Certify a pure scalar RVSDG function across all four silicon
+/// [`FormalTargetIsa`] adapters (`X86_64Avx2Isa`, `Arm64NeonIsa`,
+/// `AppleMetal4Isa`, `Wasm32SimdIsa`), returning per-target results without
+/// aborting sibling targets when a narrower carrier (such as Metal `Z/2^32`)
+/// fails closed.
+pub fn certify_rvsdg_all_formal_isas(
+    func: &Function,
+    source_bytes: &[u8],
+    probes: &[Vec<u64>],
+) -> Vec<(IcfTarget, Result<CertifiedIsaReceipt, String>)> {
+    let x86 = X86_64Avx2Isa;
+    let arm64 = Arm64NeonIsa;
+    let metal = AppleMetal4Isa;
+    let wasm32 = Wasm32SimdIsa;
+    vec![
+        (
+            x86.icf_target(),
+            certify_rvsdg_on_formal_isa(&x86, func, source_bytes, probes),
+        ),
+        (
+            arm64.icf_target(),
+            certify_rvsdg_on_formal_isa(&arm64, func, source_bytes, probes),
+        ),
+        (
+            metal.icf_target(),
+            certify_rvsdg_on_formal_isa(&metal, func, source_bytes, probes),
+        ),
+        (
+            wasm32.icf_target(),
+            certify_rvsdg_on_formal_isa(&wasm32, func, source_bytes, probes),
+        ),
+    ]
+}
+
+/// Auto-detect `ELF64`, `Wasm32`, `Mach-O ARM64`, or `Metal ZMTL`, extract and
+/// validate the embedded `IsCompiledFromCert`, enforce exact container-to-target
+/// bijection, strip the note/section/trailer to recover exact original
+/// container bytes, and verify via the unified SSOT verifier
+/// (`verify_icf_bytes_with_cert`) fail-closed.
 pub fn verify_bundled_container(
     source_bytes: &[u8],
     bundled_bytes: &[u8],
 ) -> Result<IsCompiledFromCert, String> {
-    if bundled_bytes.starts_with(&ELF64_MAGIC) {
-        let cert = extract_elf64_icf_note(bundled_bytes)?;
-        if matches!(
-            cert.target,
-            IcfTarget::Wasm32Simd128 | IcfTarget::MachoArm64 | IcfTarget::MetalAir
-        ) {
-            return Err(format!(
-                "ELF64 container carries incompatible IcfTarget {:?}",
-                cert.target
-            ));
-        }
-        let stripped = strip_elf64_icf_note(bundled_bytes)?;
-        verify_binary_against_cert(source_bytes, &stripped, &cert)?;
-        Ok(cert)
-    } else if bundled_bytes.starts_with(&WASM_MAGIC) {
-        let cert = extract_wasm_icf_section(bundled_bytes)?;
-        if cert.target != IcfTarget::Wasm32Simd128 {
-            return Err(format!(
-                "Wasm32 container carries incompatible IcfTarget {:?}",
-                cert.target
-            ));
-        }
-        let stripped = strip_wasm_icf_section(bundled_bytes)?;
-        verify_binary_against_cert(source_bytes, &stripped, &cert)?;
-        Ok(cert)
-    } else {
-        Err("unrecognized container magic (expected ELF64 or Wasm32)".to_string())
-    }
+    let (_, cert) = verify_icf_bytes_with_cert(bundled_bytes, Some(source_bytes))?;
+    Ok(cert)
 }

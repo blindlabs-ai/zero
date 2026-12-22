@@ -10,13 +10,18 @@
 
 use std::path::PathBuf;
 
+use zero::asm::{compile_x86_64_object, select_function};
 use zero::cli::icf_cli::verify_icf_bytes;
 use zero::fe::agda::{AgdaCheckOptions, lower_agda_file_to_rvsdg};
-use zero::ir::{CmpKind, ElemTy, Function, NodeId, Op, ValueDomain};
+use zero::ir::{
+    ArchProfile, CmpKind, ElemTy, Function, NodeId, Op, RegionKind, RvsdgModule, ValueDomain,
+};
 use zero::opt::egraph::{
     CubicalEGraphConfig, builtin_cubical_laws, optimize_function_with_agda_file,
-    optimize_function_with_cubical_egraph,
+    optimize_function_with_cubical_egraph, optimize_regions_with_cubical_egraph, rvsdg_dag_cost,
 };
+use zero::opt::{prove_and_optimize, prove_and_optimize_with_cubical, run_commutator_audit};
+use zero::tcb::verify_all;
 use zero::tv::universal_compiler::{certify_rvsdg_all_targets, eval_rvsdg_scalar_i64};
 
 struct SplitMix64 {
@@ -451,4 +456,312 @@ fn cubical_egraph_counterfactual_rule_knockout_and_agda_file() {
         let after = eval_rvsdg_scalar_i64(&poly_opt, &[a, b]).expect("eval poly after");
         assert_eq!(before, after, "agdaUnoptPoly mismatch on ({a}, {b})");
     }
+}
+
+/// Builds a Theta-loop + Gamma-branch function with homogeneous `U64` and `I64`
+/// distributive/associative `x*c + y*c` expressions and bitwise cancellations.
+fn build_theta_gamma_cubical_fn(ty: ElemTy) -> Function {
+    let mut f = Function::new("theta_gamma_cubical");
+    let a = f.add_param("a", ty, ValueDomain::top());
+    let b = f.add_param("b", ty, ValueDomain::top());
+    let n_param = f.add_param("n", ElemTy::I64, ValueDomain::range(1, 16));
+    let root = f.root_region;
+    let c0_i64 = f.push_node(root, ElemTy::I64, Op::ConstInt(0));
+    let c0_ty = f.push_node(root, ty, Op::ConstInt(0));
+
+    let body = f.new_region(root, RegionKind::ThetaBody { theta_node: 0 });
+    let iv = f.add_region_arg(body, ElemTy::I64, Some(ValueDomain::range(0, 16)));
+    let acc = f.add_region_arg(body, ty, None);
+    let ba = f.add_region_arg(body, ty, None);
+    let bb = f.add_region_arg(body, ty, None);
+    let bn = f.add_region_arg(body, ElemTy::I64, Some(ValueDomain::range(1, 16)));
+
+    let c1 = f.push_node(body, ElemTy::I64, Op::ConstInt(1));
+    let c3 = f.push_node(body, ty, Op::ConstInt(3));
+    let c4 = f.push_node(body, ty, Op::ConstInt(4));
+    let c0_b = f.push_node(body, ty, Op::ConstInt(0));
+    let c5_b = f.push_node(body, ty, Op::ConstInt(5));
+
+    // Branch predicate: (iv & 1) != 0
+    let mask = f.push_node(body, ElemTy::I64, Op::BitAnd(iv, c1));
+    let pred = f.push_node(body, ElemTy::Bool, Op::Cmp(CmpKind::Ne, mask, c0_i64));
+
+    let br_then = f.new_region(
+        body,
+        RegionKind::GammaBranch {
+            gamma_node: 0,
+            branch_idx: 0,
+        },
+    );
+    let t_acc = f.add_region_arg(br_then, ty, None);
+    let t_a = f.add_region_arg(br_then, ty, None);
+    let t_b = f.add_region_arg(br_then, ty, None);
+    let tc3 = f.push_node(br_then, ty, Op::ConstInt(3));
+    let tc4 = f.push_node(br_then, ty, Op::ConstInt(4));
+    let t_a3 = f.push_node(br_then, ty, Op::Mul(t_a, tc3));
+    let t_b3 = f.push_node(br_then, ty, Op::Mul(t_b, tc3));
+    let t_sum = f.push_node(br_then, ty, Op::Add(t_a3, t_b3));
+    let t_scaled = f.push_node(br_then, ty, Op::Mul(t_sum, tc4));
+    let t_cancel = f.push_node(br_then, ty, Op::BitXor(t_a, t_a));
+    let t_or = f.push_node(br_then, ty, Op::BitOr(t_scaled, t_cancel));
+    let t_out = f.push_node(br_then, ty, Op::Add(t_acc, t_or));
+    f.set_results(br_then, vec![t_out]);
+
+    let br_else = f.new_region(
+        body,
+        RegionKind::GammaBranch {
+            gamma_node: 0,
+            branch_idx: 1,
+        },
+    );
+    let e_acc = f.add_region_arg(br_else, ty, None);
+    let e_a = f.add_region_arg(br_else, ty, None);
+    let e_b = f.add_region_arg(br_else, ty, None);
+    let ec5 = f.push_node(br_else, ty, Op::ConstInt(5));
+    let ec0 = f.push_node(br_else, ty, Op::ConstInt(0));
+    let e_a5 = f.push_node(br_else, ty, Op::Mul(e_a, ec5));
+    let e_b5 = f.push_node(br_else, ty, Op::Mul(e_b, ec5));
+    let e_p = f.push_node(br_else, ty, Op::Add(e_a5, e_b5));
+    let e_sub = f.push_node(br_else, ty, Op::Sub(e_a, e_a));
+    let e_z = f.push_node(br_else, ty, Op::BitXor(e_sub, ec0));
+    let e_tot = f.push_node(br_else, ty, Op::Add(e_p, e_z));
+    let e_out = f.push_node(br_else, ty, Op::Add(e_acc, e_tot));
+    f.set_results(br_else, vec![e_out]);
+
+    let gamma = f.push_node(
+        body,
+        ty,
+        Op::Gamma {
+            pred,
+            inputs: vec![acc, ba, bb],
+            branches: vec![br_then, br_else],
+            output_tys: vec![ty],
+        },
+    );
+    let g_val = f.push_node(
+        body,
+        ty,
+        Op::Project {
+            owner: gamma,
+            index: 0,
+        },
+    );
+
+    // Body-level distributive + cancellation terms using outer/arg nodes
+    let b_a3 = f.push_node(body, ty, Op::Mul(ba, c3));
+    let b_b3 = f.push_node(body, ty, Op::Mul(bb, c3));
+    let b_sum = f.push_node(body, ty, Op::Add(b_a3, b_b3));
+    let b_sh = f.push_node(body, ty, Op::Mul(b_sum, c4));
+    let b_xor = f.push_node(body, ty, Op::BitXor(bb, bb));
+    let b_and = f.push_node(body, ty, Op::BitAnd(b_sh, b_sh));
+    let b_mix = f.push_node(body, ty, Op::BitOr(b_and, b_xor));
+    let b_a5 = f.push_node(body, ty, Op::Mul(ba, c5_b));
+    let b_b5 = f.push_node(body, ty, Op::Mul(bb, c5_b));
+    let b_d5 = f.push_node(body, ty, Op::Add(b_a5, b_b5));
+    let b_id = f.push_node(body, ty, Op::BitXor(b_d5, c0_b));
+    let b_step = f.push_node(body, ty, Op::Add(b_mix, b_id));
+    let next_acc = f.push_node(body, ty, Op::Add(g_val, b_step));
+
+    let next_iv = f.push_node(body, ElemTy::I64, Op::Add(iv, c1));
+    let cont = f.push_node(body, ElemTy::Bool, Op::Cmp(CmpKind::Lt, next_iv, bn));
+    f.set_results(body, vec![cont, next_iv, next_acc, ba, bb, bn]);
+
+    let theta = f.push_node(
+        root,
+        ty,
+        Op::Theta {
+            inputs: vec![c0_i64, c0_ty, a, b, n_param],
+            body,
+            output_tys: vec![ElemTy::I64, ty, ty, ty, ElemTy::I64],
+        },
+    );
+    let res = f.push_node(
+        root,
+        ty,
+        Op::Project {
+            owner: theta,
+            index: 1,
+        },
+    );
+    f.return_tys = vec![ty];
+    f.set_results(root, vec![res]);
+    f.validate().expect("theta_gamma_cubical must validate");
+    f
+}
+
+fn total_region_arith_cost(func: &Function) -> u64 {
+    func.nodes
+        .iter()
+        .map(|n| match n.op {
+            Op::Add(..)
+            | Op::Sub(..)
+            | Op::BitXor(..)
+            | Op::BitAnd(..)
+            | Op::BitOr(..)
+            | Op::Shl(..)
+            | Op::Ushr(..)
+            | Op::Cmp(..) => 1u64,
+            Op::Select { .. } => 2u64,
+            Op::Mul(..) => 3u64,
+            _ => 0u64,
+        })
+        .sum()
+}
+
+fn verify_live_pipeline_cubical_ab(func: &Function, inputs: &[[i64; 3]]) {
+    let arch = ArchProfile::X86_64Avx2;
+    let opt_on = prove_and_optimize(func, arch).expect("prove_and_optimize (cubical ON)");
+    let opt_off = prove_and_optimize_with_cubical(func, arch, false)
+        .expect("prove_and_optimize_with_cubical (OFF)");
+
+    let cost_on = total_region_arith_cost(&opt_on.optimized.func);
+    let cost_off = total_region_arith_cost(&opt_off.optimized.func);
+    assert!(
+        cost_on < cost_off,
+        "{}: cubical ON cost ({cost_on}) must be strictly less than OFF ({cost_off})",
+        func.name
+    );
+    assert_ne!(
+        opt_on.optimized.func.nodes, opt_off.optimized.func.nodes,
+        "{}: IR must strictly differ between cubical ON and OFF",
+        func.name
+    );
+
+    // Verify full TCB pipeline including frozen check_rewrites.
+    let low = select_function(
+        &opt_on.optimized.func,
+        Some(&opt_on.post_fixpoint.witness),
+        Some(&opt_on.reg_map),
+        arch,
+    )
+    .expect("select_function");
+    let obj = compile_x86_64_object(&low).expect("compile_x86_64_object");
+    let in_mod = RvsdgModule::single(func.clone());
+    let opt_mod = RvsdgModule::single(opt_on.optimized.func.clone());
+    let proof = verify_all(
+        &in_mod,
+        &opt_mod,
+        &opt_on.pre_fixpoint.witness,
+        &opt_on.trace,
+        &obj.witness,
+    )
+    .expect("tcb::verify_all must pass with cubical ON");
+    assert!(
+        proof.rewrite_steps_checked > 0,
+        "{}: expected rewrite_steps_checked > 0, got 0",
+        func.name
+    );
+
+    // SplitMix64 differential evaluation parity between ON, OFF, and input.
+    let mut saw_distinct = false;
+    let mut first_val: Option<i64> = None;
+    for args in inputs {
+        let mut b0 = Vec::new();
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        let v_in = func.eval(args, &mut b0).expect("eval input")[0];
+        let v_on = opt_on
+            .optimized
+            .func
+            .eval(args, &mut b1)
+            .expect("eval ON")[0];
+        let v_off = opt_off
+            .optimized
+            .func
+            .eval(args, &mut b2)
+            .expect("eval OFF")[0];
+        assert_eq!(v_on, v_off, "{}: ON vs OFF mismatch on {args:?}", func.name);
+        assert_eq!(v_on, v_in, "{}: ON vs input mismatch on {args:?}", func.name);
+        if let Some(fv) = first_val {
+            if v_on != fv {
+                saw_distinct = true;
+            }
+        } else {
+            first_val = Some(v_on);
+        }
+    }
+    assert!(saw_distinct, "{}: outputs were constant", func.name);
+}
+
+#[test]
+fn live_pipeline_cubical_straight_line_and_theta_gamma_and_idempotence() {
+    let mut rng = SplitMix64::new(0xC0B1_CA10_2026_0001);
+    let mut inputs = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let a = rng.next_u64() as i64;
+        let b = rng.next_u64() as i64;
+        let n = 1 + (rng.next_u64() % 12) as i64;
+        inputs.push([a, b, n]);
+    }
+
+    // 1. Straight-line complex function via default prove_and_optimize.
+    let sl = build_complex_scalar_bitwise_select_fn();
+    let arch = ArchProfile::X86_64Avx2;
+    let sl_on = prove_and_optimize(&sl, arch).expect("sl ON");
+    let sl_off = prove_and_optimize_with_cubical(&sl, arch, false).expect("sl OFF");
+    let sl_r_on = sl_on.optimized.func.regions[sl_on.optimized.func.root_region].results[0];
+    let sl_r_off = sl_off.optimized.func.regions[sl_off.optimized.func.root_region].results[0];
+    assert!(
+        rvsdg_dag_cost(&sl_on.optimized.func, sl_r_on)
+            < rvsdg_dag_cost(&sl_off.optimized.func, sl_r_off),
+        "straight-line cubical ON must strictly reduce cost vs OFF"
+    );
+    assert_ne!(sl_on.optimized.func.nodes, sl_off.optimized.func.nodes);
+    let sl_low = select_function(
+        &sl_on.optimized.func,
+        Some(&sl_on.post_fixpoint.witness),
+        Some(&sl_on.reg_map),
+        arch,
+    )
+    .expect("sl select_function");
+    let sl_obj = compile_x86_64_object(&sl_low).expect("sl compile");
+    let sl_proof = verify_all(
+        &RvsdgModule::single(sl.clone()),
+        &RvsdgModule::single(sl_on.optimized.func.clone()),
+        &sl_on.pre_fixpoint.witness,
+        &sl_on.trace,
+        &sl_obj.witness,
+    )
+    .expect("sl verify_all");
+    assert!(sl_proof.rewrite_steps_checked > 0);
+    for args in &inputs {
+        let pair = [args[0] as u64, args[1] as u64];
+        let v_on = eval_rvsdg_scalar_i64(&sl_on.optimized.func, &pair).expect("eval sl ON");
+        let v_off = eval_rvsdg_scalar_i64(&sl_off.optimized.func, &pair).expect("eval sl OFF");
+        assert_eq!(v_on, v_off);
+    }
+
+    // 2. Theta-loop + Gamma-branch functions (both I64 and U64 carriers).
+    let tg_i64 = build_theta_gamma_cubical_fn(ElemTy::I64);
+    verify_live_pipeline_cubical_ab(&tg_i64, &inputs);
+    let tg_u64 = build_theta_gamma_cubical_fn(ElemTy::U64);
+    verify_live_pipeline_cubical_ab(&tg_u64, &inputs);
+
+    // 3. Idempotence: re-running region pass performs 0 splices.
+    let laws = builtin_cubical_laws();
+    let cfg = CubicalEGraphConfig::default();
+    let pass1 = optimize_regions_with_cubical_egraph(&tg_i64, &laws, &cfg).expect("pass1");
+    assert!(pass1.changed);
+    assert!(pass1.cost_after < pass1.cost_before);
+    assert!(pass1.regions_rewritten >= 2);
+    let pass2 = optimize_regions_with_cubical_egraph(&pass1.func, &laws, &cfg).expect("pass2");
+    assert!(!pass2.changed, "region pass must be idempotent");
+    assert!(pass2.trace.steps.is_empty(), "idempotent pass must emit 0 steps");
+    assert_eq!(pass2.regions_rewritten, 0);
+
+    // Verify U64 carrier preservation across rewritten nodes.
+    let u64_p1 = optimize_regions_with_cubical_egraph(&tg_u64, &laws, &cfg).expect("u64 pass1");
+    assert!(u64_p1.changed);
+    for step in &u64_p1.trace.steps {
+        assert_eq!(
+            tg_u64.nodes[step.before_node].ty,
+            u64_p1.func.nodes[step.after_node].ty
+        );
+        assert_eq!(u64_p1.func.nodes[step.after_node].ty, ElemTy::U64);
+    }
+
+    // 4. Commutator audit safety.
+    let report = run_commutator_audit(0x5EED_CAFE_0438);
+    assert_eq!(report.defect_count, 0, "commutator audit defects: {report:?}");
+    assert!(report.pass, "commutator audit must pass: {report:?}");
 }
