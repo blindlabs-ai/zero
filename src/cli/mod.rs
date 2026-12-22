@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agda_cli;
 pub mod agda_fuzzer_gen;
 pub mod agda_sync;
 pub mod archive;

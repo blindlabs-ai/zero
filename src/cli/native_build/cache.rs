@@ -83,11 +83,24 @@ pub fn hash_crate_source_tree(
     Ok(sha256_hex(acc.as_bytes()))
 }
 
+/// Deterministic SHA-256 over direct dependencies' `.rmeta` / SVH digests.
+#[must_use]
+pub fn compute_dep_svh_key(dep_rmetas: &[(String, String)]) -> String {
+    let mut deps = dep_rmetas.to_vec();
+    deps.sort();
+    let mut buf = String::with_capacity(deps.len() * 80);
+    for (alias, h) in &deps {
+        let _ = writeln!(buf, "svh:{alias}={h}");
+    }
+    sha256_hex(buf.as_bytes())
+}
+
 /// Complete key material identifying one compiled crate target artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheKeyInputs {
     pub target_tag: String,
     pub source_tree_sha256: String,
+    pub dep_mode: String,
     pub dep_rlib_sha256s: Vec<(String, String)>,
     pub rustc_version_hash: String,
     pub zero_version: String,
@@ -110,6 +123,7 @@ impl CacheKeyInputs {
         let mut buf = String::with_capacity(512);
         let _ = writeln!(buf, "tag={}", self.target_tag);
         let _ = writeln!(buf, "src={}", self.source_tree_sha256);
+        let _ = writeln!(buf, "mode={}", self.dep_mode);
         for (alias, h) in &deps {
             let _ = writeln!(buf, "dep:{alias}={h}");
         }
@@ -131,6 +145,9 @@ pub struct CachedArtifact {
     pub key: String,
     pub artifact_path: PathBuf,
     pub artifact_sha256: String,
+    pub iface_sha256: String,
+    pub rmeta_sha256: String,
+    pub dep_svh_key: String,
     pub zero_wrapped: bool,
 }
 
@@ -180,6 +197,9 @@ pub fn lookup_cached(
     let mut key = None;
     let mut art_path = None;
     let mut art_sha = None;
+    let mut iface_sha = String::new();
+    let mut rmeta_sha = String::new();
+    let mut dep_svh_key = String::new();
     let mut art_size = None;
     let mut art_mtime = None;
     let mut wrapped = false;
@@ -189,6 +209,9 @@ pub fn lookup_cached(
                 "key" => key = Some(v.to_owned()),
                 "artifact_path" => art_path = Some(PathBuf::from(v)),
                 "artifact_sha256" => art_sha = Some(v.to_owned()),
+                "iface_sha256" => iface_sha = v.to_owned(),
+                "rmeta_sha256" => rmeta_sha = v.to_owned(),
+                "dep_svh_key" => dep_svh_key = v.to_owned(),
                 "artifact_size" => art_size = v.parse::<u64>().ok(),
                 "artifact_mtime_ns" => art_mtime = v.parse::<u128>().ok(),
                 "zero_wrapped" => wrapped = v == "true",
@@ -212,10 +235,16 @@ pub fn lookup_cached(
             return None;
         }
     }
+    if rmeta_sha.is_empty() {
+        rmeta_sha = expected_sha.clone();
+    }
     Some(CachedArtifact {
         key: k,
         artifact_path: path,
         artifact_sha256: expected_sha,
+        iface_sha256: iface_sha,
+        rmeta_sha256: rmeta_sha,
+        dep_svh_key,
         zero_wrapped: wrapped,
     })
 }
@@ -227,14 +256,24 @@ pub fn store_cached(
     target_tag: &str,
     entry: &CachedArtifact,
 ) -> Result<(), String> {
-    fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir cache dir: {e}"))?;
+    let mut db = fs::DirBuilder::new();
+    db.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        db.mode(0o700);
+    }
+    db.create(cache_dir).map_err(|e| format!("mkdir cache dir: {e}"))?;
     let (sz, mt) = file_sig(&entry.artifact_path).unwrap_or((0, 0));
     let rp = receipt_path(cache_dir, crate_id, target_tag);
     let body = format!(
-        "key={}\nartifact_path={}\nartifact_sha256={}\nartifact_size={sz}\nartifact_mtime_ns={mt}\nzero_wrapped={}\n",
+        "key={}\nartifact_path={}\nartifact_sha256={}\niface_sha256={}\nrmeta_sha256={}\ndep_svh_key={}\nartifact_size={sz}\nartifact_mtime_ns={mt}\nzero_wrapped={}\n",
         entry.key,
         entry.artifact_path.display(),
         entry.artifact_sha256,
+        entry.iface_sha256,
+        entry.rmeta_sha256,
+        entry.dep_svh_key,
         entry.zero_wrapped
     );
     let pid = std::process::id();

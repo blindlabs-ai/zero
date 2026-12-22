@@ -1,23 +1,20 @@
 //! Direct `rustc` + `zero` per-target compilation driver (zero `cargo` subprocesses).
 
-use std::env;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use crate::audit::dep_graph::DepOrigin;
-use crate::cli::cargo_wrap::args::RustcInvocation;
-use crate::cli::cargo_wrap::profit;
-use crate::cli::cargo_wrap::wrap_driver::{
-    WrapPipelineHooks, run_rustc_streamed, wrap_and_compile_with_hooks,
-};
 use crate::cli::fp_contract::FpContractMode;
 
 use super::build_script::{RustcToolchain, crate_pkg_envs};
 use super::cache::{
-    BuildScriptDirectives, CacheKeyInputs, CachedArtifact, hash_crate_source_tree, lookup_cached,
-    sha256_file, store_cached,
+    BuildScriptDirectives, CacheKeyInputs, CachedArtifact, compute_dep_svh_key,
+    hash_crate_source_tree, lookup_cached, sha256_file, store_cached,
 };
+use super::compile_tests::invoke_rustc_or_zero;
+use super::iface_quotient::compute_rust_pub_interface_sha256;
 use super::plan::{BuildPlan, BuildPlanNode, ProfileSettings};
 
 /// Result of compiling or reusing one crate target.
@@ -25,8 +22,11 @@ use super::plan::{BuildPlan, BuildPlanNode, ProfileSettings};
 pub struct BuiltTarget {
     pub artifact_path: PathBuf,
     pub artifact_sha256: String,
+    pub iface_sha256: String,
+    pub rmeta_sha256: String,
     pub cache_key: String,
     pub cached: bool,
+    pub early_cutoff: bool,
     pub zero_wrapped: bool,
 }
 
@@ -37,6 +37,8 @@ pub(super) struct DepExtern {
     pub link_path: PathBuf,
     pub meta_path: PathBuf,
     pub cache_key: String,
+    pub iface_sha256: String,
+    pub rmeta_sha256: String,
 }
 
 pub(super) struct BuildCtx<'a> {
@@ -50,6 +52,7 @@ pub(super) struct BuildCtx<'a> {
     pub prof: &'a ProfileSettings,
     pub prof_tag: &'a str,
     pub fp_contract: FpContractMode,
+    pub svh_link_needed: &'a BTreeSet<String>,
 }
 
 pub(super) struct TargetSpec<'a> {
@@ -62,11 +65,14 @@ pub(super) struct TargetSpec<'a> {
     pub host_override: bool,
 }
 
+pub(super) type RmetaReadyFn<'a> =
+    dyn Fn(PathBuf, PathBuf, String, String, String) + Sync + 'a;
+
 /// Optional pipelining callbacks for `compile_one_target`.
 #[derive(Default)]
 pub(super) struct CompileCallbacks<'a> {
-    /// Fired immediately when an `rlib` target finishes `.rmeta` emission (`(rmeta, rlib, key)`).
-    pub on_rmeta: Option<&'a (dyn Fn(PathBuf, PathBuf, String) + Sync)>,
+    /// Fired when an `rlib` emits `.rmeta`: `(rmeta, rlib, key, iface_sha, rmeta_sha)`.
+    pub on_rmeta: Option<&'a RmetaReadyFn<'a>>,
     /// Fired right before final `rustc` link for targets that started MIR early against `.rmeta`.
     pub before_link: Option<&'a (dyn Fn() -> Result<(), String> + Sync)>,
 }
@@ -88,6 +94,12 @@ pub(super) fn compile_one_target(
 ) -> Result<BuiltTarget, String> {
     let extra = (!spec.input_rs.starts_with(node.crate_dir.join("src"))).then_some(spec.input_rs);
     let src_sha = hash_crate_source_tree(&node.crate_dir, extra)?;
+    let use_meta_externs = spec.crate_type == "rlib" && !spec.is_test;
+    let self_iface_sha = if use_meta_externs {
+        compute_rust_pub_interface_sha256(&node.crate_dir, extra)?
+    } else {
+        src_sha.clone()
+    };
     let mut sorted_deps: Vec<&DepExtern> = deps.iter().collect();
     sorted_deps.sort_by(|a, b| {
         a.alias
@@ -96,8 +108,16 @@ pub(super) fn compile_one_target(
     });
     let dep_hashes = sorted_deps
         .iter()
-        .map(|d| (d.alias.clone(), d.cache_key.clone()))
+        .map(|d| {
+            let h = if use_meta_externs { &d.iface_sha256 } else { &d.cache_key };
+            (d.alias.clone(), h.clone())
+        })
         .collect();
+    let dep_svhs: Vec<(String, String)> = sorted_deps
+        .iter()
+        .map(|d| (d.alias.clone(), d.rmeta_sha256.clone()))
+        .collect();
+    let dep_svh_key = compute_dep_svh_key(&dep_svhs);
     let prof_key = if spec.host_override {
         format!("{}:host-override", ctx.prof_tag)
     } else {
@@ -106,6 +126,7 @@ pub(super) fn compile_one_target(
     let key_inputs = CacheKeyInputs {
         target_tag: spec.target_tag.to_owned(),
         source_tree_sha256: src_sha,
+        dep_mode: if use_meta_externs { "iface" } else { "full" }.to_owned(),
         dep_rlib_sha256s: dep_hashes,
         rustc_version_hash: ctx.tc.version_hash.clone(),
         zero_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -115,24 +136,38 @@ pub(super) fn compile_one_target(
         build_script_hash: bs_dirs.digest.clone(),
     };
     let cache_key = key_inputs.compute_key();
+    let must_relink = !use_meta_externs || ctx.svh_link_needed.contains(&node.id);
     if let Some(hit) = lookup_cached(ctx.cache_dir, &node.id, spec.target_tag, &cache_key) {
-        if let Some(cb) = cbs.on_rmeta {
-            cb(
-                hit.artifact_path.clone(),
-                hit.artifact_path.clone(),
-                cache_key.clone(),
-            );
+        let svh_ok = hit.dep_svh_key == dep_svh_key;
+        if svh_ok || !must_relink {
+            let rm_sha = if hit.rmeta_sha256.is_empty() {
+                hit.artifact_sha256.clone()
+            } else {
+                hit.rmeta_sha256
+            };
+            if let Some(cb) = cbs.on_rmeta {
+                cb(
+                    hit.artifact_path.clone(),
+                    hit.artifact_path.clone(),
+                    cache_key.clone(),
+                    self_iface_sha.clone(),
+                    rm_sha.clone(),
+                );
+            }
+            return Ok(BuiltTarget {
+                artifact_path: hit.artifact_path,
+                artifact_sha256: hit.artifact_sha256,
+                iface_sha256: self_iface_sha,
+                rmeta_sha256: rm_sha,
+                cache_key,
+                cached: true,
+                early_cutoff: !svh_ok,
+                zero_wrapped: hit.zero_wrapped,
+            });
         }
-        return Ok(BuiltTarget {
-            artifact_path: hit.artifact_path,
-            artifact_sha256: hit.artifact_sha256,
-            cache_key,
-            cached: true,
-            zero_wrapped: hit.zero_wrapped,
-        });
     }
 
-    let h8 = &cache_key[..8];
+    let h8 = cache_key.get(..8).unwrap_or(&cache_key);
     let pipeline_rmeta = spec.crate_type == "rlib" && cbs.on_rmeta.is_some();
     let mut args = vec![
         "--crate-name".to_owned(),
@@ -240,7 +275,6 @@ pub(super) fn compile_one_target(
         "-L".to_owned(),
         format!("dependency={}", ctx.deps_dir.display()),
     ]);
-    let use_meta_externs = spec.crate_type == "rlib" && !spec.is_test;
     let mut mir_overrides = Vec::new();
     for d in &sorted_deps {
         let chosen = if use_meta_externs {
@@ -285,9 +319,19 @@ pub(super) fn compile_one_target(
     let envs = crate_pkg_envs(node, ctx.tc, ctx.release, Some(bs_dirs));
     let out_for_cb = out_path.clone();
     let key_for_cb = cache_key.clone();
+    let iface_for_cb = self_iface_sha.clone();
+    let emitted_rmeta_sha = OnceLock::new();
     let rmeta_notifier = |rmeta_path: PathBuf| {
+        let rm_sha = sha256_file(&rmeta_path).unwrap_or_default();
+        let _ = emitted_rmeta_sha.set(rm_sha.clone());
         if let Some(cb) = cbs.on_rmeta {
-            cb(rmeta_path, out_for_cb.clone(), key_for_cb.clone());
+            cb(
+                rmeta_path,
+                out_for_cb.clone(),
+                key_for_cb.clone(),
+                iface_for_cb.clone(),
+                rm_sha,
+            );
         }
     };
     let on_rmeta_ref: Option<&(dyn Fn(PathBuf) + Sync)> =
@@ -304,6 +348,10 @@ pub(super) fn compile_one_target(
         ctx,
     )?;
     let art_sha = sha256_file(&out_path)?;
+    let rmeta_sha = emitted_rmeta_sha
+        .into_inner()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| art_sha.clone());
     store_cached(
         ctx.cache_dir,
         &node.id,
@@ -312,67 +360,20 @@ pub(super) fn compile_one_target(
             key: cache_key.clone(),
             artifact_path: out_path.clone(),
             artifact_sha256: art_sha.clone(),
+            iface_sha256: self_iface_sha.clone(),
+            rmeta_sha256: rmeta_sha.clone(),
+            dep_svh_key,
             zero_wrapped,
         },
     )?;
     Ok(BuiltTarget {
         artifact_path: out_path,
         artifact_sha256: art_sha,
+        iface_sha256: self_iface_sha,
+        rmeta_sha256: rmeta_sha,
         cache_key,
         cached: false,
+        early_cutoff: false,
         zero_wrapped,
     })
-}
-
-fn invoke_rustc_or_zero(
-    node: &BuildPlanNode,
-    spec: &TargetSpec<'_>,
-    args: &[String],
-    envs: &[(String, String)],
-    mir_overrides: &[(String, PathBuf)],
-    before_link: Option<&(dyn Fn() -> Result<(), String> + Sync)>,
-    on_rmeta: Option<&(dyn Fn(PathBuf) + Sync)>,
-    ctx: &BuildCtx<'_>,
-) -> Result<bool, String> {
-    let allow_wrap = spec.crate_type != "proc-macro"
-        && env::var("ZERO_WRAP").as_deref() != Ok("0")
-        && (node.origin != DepOrigin::RegistryCached || profit::wrap_all_enabled());
-    let mut zero_wrapped = false;
-
-    if allow_wrap {
-        let mut wrap_argv = Vec::with_capacity(args.len() + 2);
-        wrap_argv.push("zero".to_owned());
-        wrap_argv.push(ctx.tc.rustc_bin.to_string_lossy().into_owned());
-        wrap_argv.extend(args.iter().cloned());
-        if let Some(inv) = RustcInvocation::parse(&wrap_argv) {
-            let hooks = WrapPipelineHooks {
-                extra_envs: envs,
-                mir_extern_overrides: mir_overrides,
-                before_shadow_link: before_link,
-                on_rmeta,
-                span_transport_only: false,
-            };
-            match wrap_and_compile_with_hooks(&inv, &hooks) {
-                Ok(Some(code)) if code == ExitCode::SUCCESS => zero_wrapped = true,
-                Ok(Some(code)) => return Err(format!("zero wrap driver exited with {:?}", code)),
-                Ok(None) => {}
-                Err(e) if env::var("ZERO_WRAP_STRICT").as_deref() == Ok("1") => return Err(e),
-                Err(_) => {}
-            }
-        }
-    }
-
-    if !zero_wrapped {
-        if let Some(wait_fn) = before_link {
-            wait_fn()?;
-        }
-        run_rustc_streamed(&ctx.tc.rustc_bin, args, envs, on_rmeta).map_err(|e| {
-            format!(
-                "rustc failed for {} ({}):\n{e}",
-                spec.crate_name,
-                spec.input_rs.display()
-            )
-        })?;
-    }
-    Ok(zero_wrapped)
 }

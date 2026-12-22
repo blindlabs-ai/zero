@@ -90,9 +90,10 @@ const USAGE: &str = "Usage:\n  \
  zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
  zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
  zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
- zero verify <file.rs|file.rt> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero verify <file.rs|file.rt|file.agda> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
- zero compile <file.rs|file.rt> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
+ zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
  zero mir <file.rs|file.rt>\n  \
  zero audit <path> [--json]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
@@ -461,6 +462,14 @@ fn print_tv_tb(nm: &str, tv: Option<ByteTvReport>, tb: &TrustBoundary) {
 }
 
 fn load_mod(file: &Path, fe: FrontendMode) -> Result<RvsdgModule, String> {
+    if crate::fe::agda::is_agda_file(file) {
+        let (m, _) = crate::fe::agda::lower_agda_file_to_rvsdg(
+            file,
+            None,
+            &crate::fe::agda::AgdaCheckOptions::default(),
+        )?;
+        return Ok(m);
+    }
     let staged = crate::fe::stage_rattle_source(file)
         .map_err(|e| format!("rattle staging failed: {e}"))?;
     let m = match fe {
@@ -501,6 +510,9 @@ fn def_exec_spec(f: &Function, bench: bool) -> ExecSpec {
 }
 
 fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
+    if crate::fe::agda::is_agda_file(file) {
+        return super::agda_cli::run_verify_agda_file(file, tv);
+    }
     verify_workspace_lean_digests(&ws_root())?;
     for f in &load_mod(file, fe)?.functions {
         if let Err(sig) = crate::opt::prove_and_optimize(f, ArchProfile::X86_64Avx2) {
@@ -864,6 +876,12 @@ pub(super) fn main_entry() -> ExitCode {
     if let Some(res) = super::native_build::try_handle_native_build(&args) {
         return res.unwrap_or_else(|e| {
             eprintln!("native-build failed: {e}");
+            ExitCode::from(1)
+        });
+    }
+    if let Some(res) = super::agda_cli::try_handle_agda_cli(&args) {
+        return res.unwrap_or_else(|e| {
+            eprintln!("agda failed: {e}");
             ExitCode::from(1)
         });
     }

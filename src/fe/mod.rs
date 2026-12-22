@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agda;
 pub(crate) mod builder;
 pub mod flat_abi;
 pub mod kernel_fe;

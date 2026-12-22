@@ -7,6 +7,7 @@ pub mod aarch64_tv;
 pub mod alive_slice;
 pub mod arm64_machine;
 pub mod bisim;
+pub mod formal_isa;
 pub mod fuzz_rvsdg;
 pub mod icf_pipeline;
 pub mod inductive_loop;

@@ -188,6 +188,54 @@ pub fn compute_build_override_only(plan: &BuildPlan) -> BTreeSet<String> {
     host_reach.difference(&target_reach).cloned().collect()
 }
 
+/// Returns nodes whose `.rlib` must match upstream `rustc` SVH because a downstream
+/// `bin`, `test`, `proc-macro`, or `build.rs` target statically links them in this plan.
+pub(super) fn compute_svh_link_needed(
+    plan: &BuildPlan,
+    bin_tasks: &[RootBinTask],
+    build_tests: bool,
+) -> BTreeSet<String> {
+    let mut needed = BTreeSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    for bt in bin_tasks {
+        stack.push(bt.root_id.clone());
+        for (_, nid) in &bt.dep_specs {
+            stack.push(nid.clone());
+        }
+    }
+    for node in plan.nodes.values() {
+        if node.lib.as_ref().is_some_and(|l| l.proc_macro) {
+            for e in node.deps.iter().chain(node.build_deps.iter()) {
+                stack.push(e.node_id.clone());
+            }
+        }
+        for e in &node.build_deps {
+            stack.push(e.node_id.clone());
+        }
+    }
+    if build_tests {
+        for rid in &plan.root_ids {
+            stack.push(rid.clone());
+            if let Some(node) = plan.nodes.get(rid) {
+                for e in node.deps.iter().chain(node.dev_deps.iter()) {
+                    stack.push(e.node_id.clone());
+                }
+            }
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if !needed.insert(id.clone()) {
+            continue;
+        }
+        if let Some(node) = plan.nodes.get(&id) {
+            for e in node.deps.iter().chain(node.build_deps.iter()) {
+                stack.push(e.node_id.clone());
+            }
+        }
+    }
+    needed
+}
+
 /// Computes deterministic reverse critical-path height for every node in `plan`.
 /// Every dependency strictly dominates its dependent (`cp(dep) >= cp(node) + 1`).
 #[must_use]

@@ -13,6 +13,7 @@ mod cold_spill;
 pub mod commutator;
 pub mod delta_transport;
 pub mod effect_relax;
+pub mod egraph;
 pub mod fixpoint;
 pub mod frontier;
 pub mod guarded_bailout;
@@ -38,6 +39,12 @@ pub use commutator::{CommutatorAuditReport, run_commutator_audit};
 pub use effect_relax::{
     extract_callee_effect_summary, make_pure_read, remove_write_effect_disjoint,
     split_alias_mem_chains,
+};
+pub use egraph::{
+    CubicalEGraphConfig, CubicalOptReceipt, EGraph, ENode, EPat, RewriteRule,
+    agda_laws_to_rewrite_rules, builtin_cubical_laws, enode_hw_cost, from_agda_path_law,
+    optimize_function_with_agda_file, optimize_function_with_cubical_egraph, rvsdg_dag_cost,
+    rvsdg_tree_cost,
 };
 pub use fixpoint::{FunctionFixpoint, analyze_function, analyze_module};
 pub use frontier::*;

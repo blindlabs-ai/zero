@@ -18,7 +18,7 @@ use super::compile_tests::{
     merge_transitive_link_search, record_counts,
 };
 use super::plan::BuildPlan;
-use super::schedule::{BinState, DagSched, NextWork, pop_next_work};
+use super::schedule::{BinState, DagSched, NextWork, compute_svh_link_needed, pop_next_work};
 pub use super::schedule::{compute_build_override_only, compute_cp_heights};
 
 /// Output of executing all DAG crates and root targets for a build plan.
@@ -27,6 +27,7 @@ pub struct BuildExecSummary {
     pub total_crates: usize,
     pub compiled_crates: usize,
     pub skipped_cached: usize,
+    pub early_cutoff_crates: usize,
     pub zero_wrapped_crates: usize,
     pub built_binaries: Vec<PathBuf>,
     pub test_binaries: Vec<PathBuf>,
@@ -84,6 +85,8 @@ pub fn execute_build_plan_with_workers(
     let prof = if release { &plan.release_profile } else { &plan.dev_profile };
     let cpu_tag = target_cpu.unwrap_or("portable");
     let prof_tag = format!("{}:cpu={cpu_tag}", opt_profile_tag(release, prof));
+    let bin_tasks = collect_root_bin_tasks(plan, bin_filter, build_tests, lib_only);
+    let svh_link_needed = compute_svh_link_needed(plan, &bin_tasks, build_tests);
     let ctx = BuildCtx {
         plan,
         tc,
@@ -95,6 +98,7 @@ pub fn execute_build_plan_with_workers(
         prof,
         prof_tag: &prof_tag,
         fp_contract,
+        svh_link_needed: &svh_link_needed,
     };
 
     let host_overrides = compute_build_override_only(plan);
@@ -117,8 +121,6 @@ pub fn execute_build_plan_with_workers(
         let hb = cp_heights.get(b).copied().unwrap_or(0);
         hb.cmp(&ha).then_with(|| a.cmp(b))
     });
-
-    let bin_tasks = collect_root_bin_tasks(plan, bin_filter, build_tests);
 
     let bin_states: Vec<BinState> = (0..bin_tasks.len()).map(|_| BinState::Pending).collect();
     let total_tasks = lib_order.len() + bin_tasks.len();
@@ -196,12 +198,12 @@ pub fn execute_build_plan_with_workers(
         return Err(err);
     }
 
-    let (mut compiled, mut cached, mut wrapped) = (0, 0, 0);
+    let (mut compiled, mut cached, mut early_cutoff, mut wrapped) = (0, 0, 0, 0);
     let mut built_libs = BTreeMap::new();
     let mut lib_digests = BTreeMap::new();
     for (id, ls) in final_st.libs {
         if let LibState::Done(Some(bt)) = ls {
-            record_counts(&bt, &mut compiled, &mut cached, &mut wrapped);
+            record_counts(&bt, &mut compiled, &mut cached, &mut early_cutoff, &mut wrapped);
             lib_digests.insert(id.clone(), bt.artifact_sha256.clone());
             built_libs.insert(id, bt);
         }
@@ -209,13 +211,13 @@ pub fn execute_build_plan_with_workers(
     let mut built_binaries = Vec::new();
     for bs in final_st.bins {
         if let BinState::Done(bt) = bs {
-            record_counts(&bt, &mut compiled, &mut cached, &mut wrapped);
+            record_counts(&bt, &mut compiled, &mut cached, &mut early_cutoff, &mut wrapped);
             built_binaries.push(bt.artifact_path);
         }
     }
     let mut test_binaries = Vec::new();
     if build_tests {
-        let counts = (&mut compiled, &mut cached, &mut wrapped);
+        let counts = (&mut compiled, &mut cached, &mut early_cutoff, &mut wrapped);
         build_root_tests(
             plan,
             &built_libs,
@@ -232,6 +234,7 @@ pub fn execute_build_plan_with_workers(
             total_crates: plan.nodes.len(),
             compiled_crates: compiled,
             skipped_cached: cached,
+            early_cutoff_crates: early_cutoff,
             zero_wrapped_crates: wrapped,
             built_binaries,
             test_binaries,
@@ -282,15 +285,28 @@ fn compile_lib_pipelined(
         host_override: host_override && ctx.release,
     };
     let id_owned = id.to_owned();
-    let on_rmeta_cb = |rmeta_path: PathBuf, rlib_path: PathBuf, cache_key: String| {
+    let on_rmeta_cb = |rmeta_path: PathBuf,
+                       rlib_path: PathBuf,
+                       cache_key: String,
+                       iface_sha256: String,
+                       rmeta_sha256: String| {
         let mut g = sched.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(g.libs.get(&id_owned), Some(LibState::Running)) {
-            g.libs.insert(id_owned.clone(), LibState::MetaReady { rmeta_path, rlib_path, cache_key });
+            g.libs.insert(
+                id_owned.clone(),
+                LibState::MetaReady {
+                    rmeta_path,
+                    rlib_path,
+                    cache_key,
+                    iface_sha256,
+                    rmeta_sha256,
+                },
+            );
             sched.1.notify_all();
         }
     };
     let cbs = CompileCallbacks {
-        on_rmeta: (!lib.proc_macro).then_some(&on_rmeta_cb as &(dyn Fn(PathBuf, PathBuf, String) + Sync)),
+        on_rmeta: (!lib.proc_macro).then_some(&on_rmeta_cb as &super::compile::RmetaReadyFn<'_>),
         before_link: None,
     };
     compile_one_target(node, &spec, deps, &bs_dirs, ctx, &cbs)
