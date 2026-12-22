@@ -275,7 +275,10 @@ pub(super) fn discover_and_prove_cutpoints(
         sorted.sort_by_key(|&bi| {
             let compat = usize::from(script.zext_bits[bi] < ir_zb);
             let iter_band = if expanded {
-                script.def_rank[bi].saturating_sub(b_base).abs_diff(ir_rel) / 35
+                // Exact Granlund-Montgomery reciprocal for / 35 over all u64: ceil(2^70 / 35).
+                const INV_35_M: u128 = 0x1_d41d_41d4_1d41_d41e;
+                let diff = script.def_rank[bi].saturating_sub(b_base).abs_diff(ir_rel);
+                ((diff as u128 * INV_35_M) >> 70) as usize
             } else {
                 0
             };

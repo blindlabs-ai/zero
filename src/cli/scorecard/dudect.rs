@@ -92,8 +92,8 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// All 17 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 17] = [
+/// All 20 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 20] = [
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -162,6 +162,18 @@ pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 17] = [
         "ZeroMultiTargetIsCompiledFrom.agda",
         "29d9b0594aca0fa3c920470fb189642b6044adb3b150c666a60eecfaf6189a70",
     ),
+    (
+        "ZeroArm64MetalMachine.agda",
+        "10b24452c611f47a5cf2c484deccd6d3143d6004d36d9569b80b348ab01ef990",
+    ),
+    (
+        "ZeroWasm32Machine.agda",
+        "3ac5e8feea13cb048434110524e1b5a995156939027c4ee1d7001be05038224a",
+    ),
+    (
+        "ZeroUniversalMachineQuotient.agda",
+        "9d86b6e869f2ff5d06c232ebd0b1d21fdf79712eb8d9385504ab905f10be810b",
+    ),
 ];
 
 /// SHA-256 locks for Rust TCB/ISLE/fuzzer modules extracted directly by
@@ -196,7 +208,7 @@ fn verify_workspace_spec_digests(
                 .map_err(|e| format!("Lean digest mismatch: {e}"))?;
         }
         let digest = crate::tcb::sha256_hex(&bytes);
-        if digest != expected {
+        if !crate::tv::is_compiled_from::ct_eq_bytes(digest.as_bytes(), expected.as_bytes()) {
             return Err(format!(
                 "{file_name} digest mismatch: expected {expected}, got {digest}"
             ));

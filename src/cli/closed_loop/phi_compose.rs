@@ -778,7 +778,7 @@ pub fn verify_subspace_linked_dominance(
             sum_f64 += z_ns;
         }
         let ratio = if z_ns.is_finite() && z_ns > 0.0 && r_ns.is_finite() && r_ns > 0.0 {
-            r_ns / z_ns
+            r_ns * z_ns.recip()
         } else {
             0.0
         };

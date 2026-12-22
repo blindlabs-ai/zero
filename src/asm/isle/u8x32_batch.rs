@@ -816,7 +816,11 @@ fn recolor_chunk_above_stride(
     for (d, v) in intervals {
         let lu = last_use_idx[&v];
         let chosen = (0..avail)
-            .map(|i| usize::from(base_vec) + (i + rot) % avail)
+            .map(|i| {
+                let sum = i + rot;
+                let idx = if sum >= avail { sum - avail } else { sum };
+                usize::from(base_vec) + idx
+            })
             .find(|&p| free_instr[p] <= d)?;
         free_instr[chosen] = lu;
         remap.insert(v, chosen as u8);

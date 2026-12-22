@@ -157,8 +157,11 @@ pub const H2H_BENCH_KERNELS: &[BenchKernelSpec] = &[
 ];
 
 pub fn ref_backward_deque_idx(a: &[u64; 8], b: &[u64; 8], out: &mut [u64; 8]) {
+    const MERSENNE_63: u64 = (1u64 << 63) - 1;
     for k in 0..8 {
-        out[k] = b[k].wrapping_sub(a[k]) % 9_223_372_036_854_775_807u64;
+        let x = b[k].wrapping_sub(a[k]);
+        let s = (x & MERSENNE_63) + (x >> 63);
+        out[k] = if s >= MERSENNE_63 { s - MERSENNE_63 } else { s };
     }
 }
 

@@ -11,7 +11,8 @@ use crate::opt::ir_util::remap_op_ids;
 use super::detect::detect_strided_aos;
 use super::types::{
     AffineFieldAccess, AoSBufPlan, SoaBufferSplit, SoaDetectionReport, SoaLayoutPlan,
-    SoaRewriteResult, SoaThetaPlan, StructSoaReport, count_value_uses, is_mem_token_result_slot,
+    SoaRewriteResult, SoaThetaPlan, StructSoaReport, count_value_uses, div_floor_zero,
+    is_mem_token_result_slot,
 };
 
 fn bypass_mem_node(func: &mut Function, region: RegionId, target: NodeId, replacement_mem: NodeId) {
@@ -204,7 +205,9 @@ fn split_eligible_buffers(
         }
 
         let orig_decl = func.bufs[usize::from(buf)].clone();
-        let col_static_len = orig_decl.static_len.map(|n| n / usize::from(stride));
+        let col_static_len = orig_decl
+            .static_len
+            .map(|n| div_floor_zero(n, usize::from(stride)));
         let mut field_to_col_buf = Vec::with_capacity(live_fields.len());
 
         for (idx, &f_off) in live_fields.iter().enumerate() {

@@ -86,6 +86,24 @@ pub struct SoaLayoutPlan {
     pub new_buf_count: usize,
 }
 
+#[inline]
+pub(super) fn div_floor_zero(n: usize, d: usize) -> usize {
+    if d == 0 {
+        return 0;
+    }
+    let tz = d.trailing_zeros();
+    let odd = d >> tz;
+    let shifted = n >> tz;
+    if odd == 1 {
+        shifted
+    } else if odd == 3 {
+        // Exact Granlund-Montgomery quotient for all u64: ceil(2^65 / 3) = 0xAAAA_AAAA_AAAA_AAAB.
+        ((u128::from(shifted as u64) * 0xAAAA_AAAA_AAAA_AAABu128) >> 65) as usize
+    } else {
+        shifted / odd
+    }
+}
+
 fn pack_aos_generic<T: Copy>(
     plan: &SoaLayoutPlan,
     aos_bufs: &[Vec<T>],
@@ -104,11 +122,7 @@ fn pack_aos_generic<T: Copy>(
             .unwrap_or(&[]);
         let units = elem_units(split).max(1);
         let struct_units = usize::from(split.stride) * units;
-        let n_structs = if struct_units == 0 {
-            0
-        } else {
-            src.len() / struct_units
-        };
+        let n_structs = div_floor_zero(src.len(), struct_units);
         for &(field_off, col_buf) in &split.field_to_col_buf {
             let f = usize::from(field_off);
             let mut col = Vec::with_capacity(n_structs * units);
@@ -145,7 +159,7 @@ impl SoaLayoutPlan {
                 continue;
             };
             let stride = usize::from(split.stride);
-            let n_structs = if stride == 0 { 0 } else { dst.len() / stride };
+            let n_structs = div_floor_zero(dst.len(), stride);
             for &(field_off, col_buf) in &split.field_to_col_buf {
                 let f = usize::from(field_off);
                 let Some(col) = soa_bufs.get(usize::from(col_buf)) else {
@@ -176,6 +190,34 @@ pub struct StructSoaReport {
     pub split_buffers: usize,
     pub rejected: Vec<(NodeId, SoaRejectReason)>,
     pub changed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::div_floor_zero;
+
+    #[test]
+    fn div_floor_zero_exact_boundaries() {
+        assert_eq!(div_floor_zero(123, 0), 0);
+        for d in [1usize, 2, 3, 4, 5, 6, 8, 12, 16, 24] {
+            for n in [
+                0usize,
+                1,
+                2,
+                3,
+                4,
+                d - 1,
+                d,
+                d + 1,
+                1000,
+                usize::MAX - 1,
+                usize::MAX,
+            ] {
+                assert_eq!(div_floor_zero(n, d), n / d, "n={n} d={d}");
+            }
+        }
+        assert_ne!(div_floor_zero(12, 3), div_floor_zero(11, 3));
+    }
 }
 
 /// Result of standalone AoS-to-SoA layout transformation.

@@ -19,8 +19,8 @@ use crate::tv::aarch64_tv::{emit_aarch64_tv_smt2, verify_aarch64_bytes_z3};
 use crate::tv::is_compiled_from::{
     ELF64_CLASS_64, ELF64_DATA_LSB, ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget,
     IsCompiledFromCert, VerifiedZ3Witness, WASM_MAGIC, append_elf64_icf_note,
-    append_wasm_icf_section, extract_elf64_icf_note, extract_wasm_icf_section, sha256_bytes,
-    strip_elf64_icf_note, strip_wasm_icf_section, verify_binary_against_cert,
+    append_wasm_icf_section, ct_eq_32, extract_elf64_icf_note, extract_wasm_icf_section,
+    sha256_bytes, strip_elf64_icf_note, strip_wasm_icf_section, verify_binary_against_cert,
 };
 use crate::tv::wasm32_tv::{
     TvVerdict as WasmTvVerdict, decode_wasm32_body, emit_wasm32_tv_smt2, verify_wasm32_bytes_z3,
@@ -433,14 +433,14 @@ fn seal_verified_witness(
     let smt2_raw = smt2_text.as_bytes();
     let expected_digest = sha256_bytes(smt2_raw);
     let witness = VerifiedZ3Witness::from_live_verdict(smt2_raw, true)?;
-    if witness.smt2_sha256() != expected_digest {
+    if !ct_eq_32(&witness.smt2_sha256(), &expected_digest) {
         return Err("LCF witness smt2_sha256 mismatch".to_string());
     }
     if usize::try_from(witness.smt2_bytes()).ok() != Some(smt2_raw.len()) {
         return Err("LCF witness smt2_bytes length mismatch".to_string());
     }
     let cert = IsCompiledFromCert::seal_with_witness(target, source_bytes, container_bytes, &witness)?;
-    if cert.smt2_sha256 != expected_digest {
+    if !ct_eq_32(&cert.smt2_sha256, &expected_digest) {
         return Err("sealed cert smt2_sha256 mismatch".to_string());
     }
     Ok(cert)
@@ -558,7 +558,7 @@ pub fn verify_bundled_container(
         let cert = extract_elf64_icf_note(bundled_bytes)?;
         if matches!(
             cert.target,
-            IcfTarget::Wasm32Simd128 | IcfTarget::MachoArm64
+            IcfTarget::Wasm32Simd128 | IcfTarget::MachoArm64 | IcfTarget::MetalAir
         ) {
             return Err(format!(
                 "ELF64 container carries incompatible IcfTarget {:?}",

@@ -2,8 +2,12 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
+
+static RECEIPT_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 use crate::ir::util::sha256_hex;
 
@@ -233,9 +237,29 @@ pub fn store_cached(
         entry.artifact_sha256,
         entry.zero_wrapped
     );
-    let tmp = rp.with_extension("receipt.tmp");
-    fs::write(&tmp, body).map_err(|e| format!("write cache receipt: {e}"))?;
-    fs::rename(&tmp, &rp).map_err(|e| format!("commit cache receipt: {e}"))?;
+    let pid = std::process::id();
+    let seq = RECEIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = rp.with_extension(format!("receipt.tmp.{pid}.{seq}"));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create cache receipt temp: {e}"))?;
+    if let Err(e) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write cache receipt: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, &rp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit cache receipt: {e}"));
+    }
     Ok(())
 }
 

@@ -5,13 +5,14 @@ mod extract;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::batch::{cached_by_fp, fnv1a_bytes};
 use super::parse_mir_crate_text;
-use super::resolve::{parse_crate_edition, tool_command_for_dir};
+use super::resolve::{parse_crate_edition_or, tool_command_for_dir};
 use crate::fe::FrontendError;
 use crate::ir::Function;
 use extract::{SynthItem, extract_file_items, is_impl_start};
@@ -78,16 +79,48 @@ fn fingerprint_files(root: &Path, files: &[(String, String)]) -> u64 {
     h
 }
 
+struct StandaloneTempDir(PathBuf);
+
+impl StandaloneTempDir {
+    fn create(base: &Path, stem: &str) -> Result<Self, FrontendError> {
+        for _ in 0..64 {
+            let seq = STANDALONE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("{stem}_dir_{seq}"));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(FrontendError::new(format!(
+                        "create standalone temp dir {}: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(FrontendError::new(
+            "failed to allocate unique standalone temp dir after retries",
+        ))
+    }
+}
+
+impl Drop for StandaloneTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn compile_standalone_uncached(
     canon_root: &Path,
     files: &[(String, String)],
 ) -> Result<Vec<(String, Function)>, FrontendError> {
     let manifest = canon_root.join("Cargo.toml");
-    let edition = if manifest.exists() {
-        parse_crate_edition(&manifest)
-    } else {
-        "2024".to_owned()
-    };
+    let edition = parse_crate_edition_or(&manifest, "2024");
     let mut items = Vec::new();
     for (path_str, src) in files {
         let p = Path::new(path_str);
@@ -106,9 +139,10 @@ fn compile_standalone_uncached(
 
     let id = STANDALONE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let stem = format!("zero_sa_{}_{id}", std::process::id());
+    let tmp_guard = StandaloneTempDir::create(&std::env::temp_dir(), &stem)?;
     let rs_name = format!("{stem}.rs");
-    let rs_path = std::env::temp_dir().join(&rs_name);
-    let mir_path = std::env::temp_dir().join(format!("{stem}.mir"));
+    let rs_path = tmp_guard.0.join(&rs_name);
+    let mir_path = tmp_guard.0.join(format!("{stem}.mir"));
 
     let mut mir_result = None;
     for _pass in 0..16 {
@@ -116,8 +150,28 @@ fn compile_standalone_uncached(
         if spans.is_empty() {
             break;
         }
-        fs::write(&rs_path, &synth_src)
-            .map_err(|e| FrontendError::new(format!("write standalone rs: {e}")))?;
+        let tmp_seq = STANDALONE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let rs_tmp = tmp_guard.0.join(format!("{stem}.tmp.{tmp_seq}.rs"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&rs_tmp)
+            .map_err(|e| FrontendError::new(format!("create standalone rs: {e}")))?;
+        if let Err(e) = f.write_all(synth_src.as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(&rs_tmp);
+            return Err(FrontendError::new(format!("write standalone rs: {e}")));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&rs_tmp, &rs_path) {
+            let _ = fs::remove_file(&rs_tmp);
+            return Err(FrontendError::new(format!("rename standalone rs: {e}")));
+        }
         let out = tool_command_for_dir(false, canon_root)
             .args([
                 "--crate-type",
@@ -163,8 +217,7 @@ fn compile_standalone_uncached(
             break;
         }
     }
-    let _ = fs::remove_file(&rs_path);
-    let _ = fs::remove_file(&mir_path);
+    drop(tmp_guard);
     let mir_text = mir_result.ok_or_else(|| {
         FrontendError::new("standalone pure-item MIR compilation failed after pruning")
     })?;

@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::tv::smt2::resolve_z3_executable;
+
 const MASK_REG3: u32 = 0xFFE0_FC00;
 const OP_ADD_REG: u32 = 0x8B00_0000;
 const OP_SUB_REG: u32 = 0xCB00_0000;
@@ -545,9 +547,69 @@ fn z3_candidates() -> Vec<String> {
             out.push(trimmed.to_string());
         }
     }
-    out.push("z3".to_string());
+    out.push(resolve_z3_executable().to_string());
     out.push("/usr/bin/z3".to_string());
     out
+}
+
+/// Execute live Z3 over `smt2` returning `(first_line_verdict, raw_stdout, z3_bin)`.
+pub(crate) fn run_z3_raw(
+    smt2: &str,
+    timeout_secs: Option<u32>,
+) -> Result<(String, String, String), String> {
+    let candidates = z3_candidates();
+    let mut errors = Vec::new();
+    for bin in &candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(["-in", "-smt2"]);
+        if let Some(secs) = timeout_secs {
+            cmd.arg(format!("-T:{secs}"));
+        }
+        let mut child = match cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                errors.push(format!("{bin}: {e}"));
+                continue;
+            }
+        };
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("failed to open stdin pipe for {bin}"))?;
+        stdin
+            .write_all(smt2.as_bytes())
+            .map_err(|e| format!("failed writing SMT2 to {bin}: {e}"))?;
+        drop(stdin);
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting on {bin}: {e}"))?;
+        let raw_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() {
+            return Err(format!(
+                "z3 ({bin}) failed with status {}: stdout={:?} stderr={stderr:?}",
+                output.status,
+                raw_stdout.trim()
+            ));
+        }
+        let verdict = raw_stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .ok_or_else(|| format!("z3 ({bin}) produced empty output"))?
+            .to_string();
+        return Ok((verdict, raw_stdout, bin.clone()));
+    }
+    Err(format!(
+        "unable to execute z3 solver (tried {}): {}",
+        candidates.join(", "),
+        errors.join("; ")
+    ))
 }
 
 /// Decode `code`, generate `QF_BV` SMT-LIB2, and execute live Z3.
@@ -555,71 +617,16 @@ pub fn verify_aarch64_bytes_z3(code: &[u8], spec_expr: &str) -> Result<Aarch64Tv
     let insns = decode_aarch64_program(code)?;
     let smt2 = emit_aarch64_tv_smt2(code, spec_expr)?;
     let smt2_bytes = smt2.len();
-
-    let mut errors = Vec::new();
-    for bin in z3_candidates() {
-        let spawned = Command::new(&bin)
-            .arg("-in")
-            .arg("-smt2")
-            .arg("-T:5")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-
-        let mut child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                errors.push(format!("{bin}: {e}"));
-                continue;
-            }
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(smt2.as_bytes()) {
-                return Err(format!("failed writing SMT2 to {bin}: {e}"));
-            }
-        } else {
-            return Err(format!("failed to open stdin pipe for {bin}"));
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting on {bin}: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-        if !output.status.success() {
-            return Err(format!(
-                "z3 ({bin}) failed with status {}: stdout={stdout:?} stderr={stderr:?}",
-                output.status
-            ));
-        }
-
-        let verdict = stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("")
-            .to_string();
-        if verdict != "unsat" && verdict != "sat" && verdict != "unknown" {
-            return Err(format!(
-                "unexpected z3 ({bin}) output: stdout={stdout:?} stderr={stderr:?}"
-            ));
-        }
-
-        return Ok(Aarch64TvReceipt {
-            verdict,
-            insn_count: insns.len(),
-            smt2_bytes,
-            z3_bin: bin,
-            raw_output: stdout,
-        });
+    let (verdict, raw_stdout, z3_bin) = run_z3_raw(&smt2, Some(5))?;
+    let stdout = raw_stdout.trim().to_string();
+    if verdict != "unsat" && verdict != "sat" && verdict != "unknown" {
+        return Err(format!("unexpected z3 ({z3_bin}) output: stdout={stdout:?}"));
     }
-
-    Err(format!(
-        "unable to execute z3 solver (tried {}): {}",
-        z3_candidates().join(", "),
-        errors.join("; ")
-    ))
+    Ok(Aarch64TvReceipt {
+        verdict,
+        insn_count: insns.len(),
+        smt2_bytes,
+        z3_bin,
+        raw_output: stdout,
+    })
 }

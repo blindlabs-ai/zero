@@ -18,7 +18,7 @@ use manifest::{
     DepSpec, ManifestInfo, cfg_matches_host, manifest_has_package, parse_manifest,
     parse_semver_tuple, version_matches_req,
 };
-pub(super) use manifest::{find_manifest, parse_crate_edition};
+pub(super) use manifest::{find_manifest, parse_crate_edition, parse_crate_edition_or};
 
 pub(super) fn resolve_crate_mir(manifest: &Path, fp: u64) -> Result<String, FrontendError> {
     let info = parse_manifest(manifest)?;
@@ -776,6 +776,9 @@ fn find_dep_dir(crate_dir: &Path, dep: &DepSpec, registry_roots: &[PathBuf]) -> 
         .map(|d| d.join("vendor"))
         .filter(|v| v.is_dir())
         .collect();
+    if dep.pkg_name.contains("..") || dep.pkg_name.contains('/') || dep.pkg_name.contains('\\') {
+        return None;
+    }
     let pkg_ident = dep.pkg_name.replace('-', "_");
     for vroot in &vendor_roots {
         for cand in [vroot.join(&dep.pkg_name), vroot.join(&pkg_ident)] {

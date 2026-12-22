@@ -8,11 +8,14 @@
 //! `IsCompiledFromCert` and unbundled `binary_sha256` unconditionally, and
 //! runs full `verify_binary_against_cert` when `--source` is provided.
 
+use crate::tv::arm64_machine::{MACHO_CPU_TYPE_ARM64, MACHO_MAGIC_64, MACHO_MIN_HDR_LEN};
 use crate::tv::is_compiled_from::{
-    ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget, WASM_MAGIC, extract_elf64_icf_note,
-    extract_wasm_icf_section, sha256_bytes, strip_elf64_icf_note, strip_wasm_icf_section,
-    verify_binary_against_cert,
+    ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget, WASM_MAGIC, ct_eq_32, extract_elf64_icf_note,
+    extract_macho_icf_trailer, extract_wasm_icf_section, extract_zmtl_icf_trailer, sha256_bytes,
+    strip_elf64_icf_note, strip_macho_icf_trailer, strip_wasm_icf_section,
+    strip_zmtl_icf_trailer, verify_binary_against_cert,
 };
+use crate::tv::metal_machine::ZMTL_MAGIC;
 
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
@@ -35,6 +38,8 @@ pub struct VerifyIcfOptions {
 pub enum IcfContainer {
     Elf64,
     Wasm32,
+    MachoArm64,
+    MetalZmtl,
 }
 
 impl IcfContainer {
@@ -43,6 +48,8 @@ impl IcfContainer {
         match self {
             Self::Elf64 => "elf64",
             Self::Wasm32 => "wasm32",
+            Self::MachoArm64 => "macho-arm64",
+            Self::MetalZmtl => "metal-zmtl",
         }
     }
 }
@@ -69,17 +76,8 @@ pub const fn icf_target_name(target: IcfTarget) -> &'static str {
         IcfTarget::Wasm32Simd128 => "wasm32-simd128",
         IcfTarget::SbpfV2 => "sbpf-v2",
         IcfTarget::BareMetalNone => "bare-metal-none",
+        IcfTarget::MetalAir => "metal-air",
     }
-}
-
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
 }
 
 fn hex_sha256(digest: &[u8; 32]) -> String {
@@ -142,11 +140,33 @@ fn check_container_target_bijection(
                 IcfTarget::Aarch64Neon => e_machine == EM_AARCH64,
                 IcfTarget::SbpfV2 => e_machine == EM_SBPF || e_machine == EM_BPF,
                 IcfTarget::BareMetalNone => e_machine == EM_X86_64 || e_machine == EM_AARCH64,
-                IcfTarget::Wasm32Simd128 | IcfTarget::MachoArm64 => false,
+                IcfTarget::Wasm32Simd128 | IcfTarget::MachoArm64 | IcfTarget::MetalAir => false,
             };
             if !ok {
                 return Err(format!(
                     "container/target mismatch: elf64 e_machine={e_machine} cannot carry target `{}`",
+                    icf_target_name(target)
+                ));
+            }
+            Ok(())
+        }
+        IcfContainer::MachoArm64 => {
+            if stripped.len() < MACHO_MIN_HDR_LEN {
+                return Err("macho64 stripped binary shorter than 32-byte header".to_string());
+            }
+            let cputype = u32::from_le_bytes([stripped[4], stripped[5], stripped[6], stripped[7]]);
+            if cputype != MACHO_CPU_TYPE_ARM64 || target != IcfTarget::MachoArm64 {
+                return Err(format!(
+                    "container/target mismatch: macho cputype=0x{cputype:x} cannot carry target `{}`",
+                    icf_target_name(target)
+                ));
+            }
+            Ok(())
+        }
+        IcfContainer::MetalZmtl => {
+            if target != IcfTarget::MetalAir {
+                return Err(format!(
+                    "container/target mismatch: metal-zmtl container cannot carry target `{}`",
                     icf_target_name(target)
                 ));
             }
@@ -226,10 +246,16 @@ fn detect_container(bytes: &[u8]) -> Result<IcfContainer, String> {
     if bytes.len() >= WASM_MAGIC.len() && bytes[..WASM_MAGIC.len()] == WASM_MAGIC {
         return Ok(IcfContainer::Wasm32);
     }
-    Err("unsupported binary container format (expected ELF64 or Wasm32)".to_string())
+    if bytes.len() >= MACHO_MAGIC_64.len() && bytes[..MACHO_MAGIC_64.len()] == MACHO_MAGIC_64 {
+        return Ok(IcfContainer::MachoArm64);
+    }
+    if bytes.len() >= ZMTL_MAGIC.len() && bytes[..ZMTL_MAGIC.len()] == ZMTL_MAGIC {
+        return Ok(IcfContainer::MetalZmtl);
+    }
+    Err("unsupported binary container format (expected ELF64, Wasm32, Mach-O ARM64, or Metal ZMTL)".to_string())
 }
 
-/// Pure in-memory verifier for bundled `ELF64` and `Wasm32` artifacts.
+/// Pure in-memory verifier for bundled `ELF64`, `Wasm32`, `Mach-O ARM64`, and `Metal ZMTL` artifacts.
 ///
 /// Always extracts and validates the certificate and checks
 /// `sha256_bytes(&stripped) == cert.binary_sha256`. When `source_bytes` is
@@ -247,6 +273,14 @@ pub fn verify_icf_bytes(
         IcfContainer::Wasm32 => (
             extract_wasm_icf_section(binary_bytes)?,
             strip_wasm_icf_section(binary_bytes)?,
+        ),
+        IcfContainer::MachoArm64 => (
+            extract_macho_icf_trailer(binary_bytes)?,
+            strip_macho_icf_trailer(binary_bytes)?,
+        ),
+        IcfContainer::MetalZmtl => (
+            extract_zmtl_icf_trailer(binary_bytes)?,
+            strip_zmtl_icf_trailer(binary_bytes)?,
         ),
     };
 

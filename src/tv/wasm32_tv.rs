@@ -8,8 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use crate::tv::aarch64_tv::run_z3_raw;
 
 /// Wasm32 MVP binary header: magic `\0asm` followed by little-endian version `1`.
 pub const WASM_MAGIC_VERSION: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
@@ -668,72 +667,6 @@ pub fn emit_wasm32_tv_smt2(wasm_bytes: &[u8], spec_expr: &str) -> Result<String,
     Ok(smt2)
 }
 
-fn z3_candidates() -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
-    if let Ok(env_bin) = std::env::var("Z3_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-    }
-    out.push("z3".to_string());
-    out.push("/usr/bin/z3".to_string());
-    out
-}
-
-fn run_z3_smt2(smt2: &str) -> Result<(TvVerdict, String, String), String> {
-    let mut last_err = String::new();
-    for bin in z3_candidates() {
-        let spawn = Command::new(&bin)
-            .args(["-smt2", "-in"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match spawn {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                last_err = format!("{} not found", bin);
-                continue;
-            }
-            Err(e) => return Err(format!("failed to spawn {}: {}", bin, e)),
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(smt2.as_bytes())
-                .map_err(|e| format!("failed writing SMT-LIB2 to {}: {}", bin, e))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting for {}: {}", bin, e))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            return Err(format!(
-                "z3 ({}) exited {}: stderr={} stdout={}",
-                bin,
-                output.status,
-                stderr.trim(),
-                stdout.trim()
-            ));
-        }
-
-        let first_line = stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .ok_or_else(|| format!("z3 ({}) produced empty output", bin))?;
-        let verdict = match first_line {
-            "unsat" => TvVerdict::Unsat,
-            "sat" => TvVerdict::Sat,
-            other => return Err(format!("unexpected z3 verdict: {}", other)),
-        };
-        return Ok((verdict, stdout, bin));
-    }
-    Err(format!("no usable z3 executable found ({})", last_err))
-}
-
 /// Byte-decode a Wasm32 MVP module and verify equivalence against `spec_expr` via live Z3.
 pub fn verify_wasm32_bytes_z3(
     wasm_bytes: &[u8],
@@ -742,7 +675,12 @@ pub fn verify_wasm32_bytes_z3(
     let decoded = decode_wasm32_body(wasm_bytes)?;
     let smt2 = emit_wasm32_tv_smt2(wasm_bytes, spec_expr)?;
     let smt2_bytes = smt2.len();
-    let (verdict, raw_output, z3_bin) = run_z3_smt2(&smt2)?;
+    let (first_line, raw_output, z3_bin) = run_z3_raw(&smt2, None)?;
+    let verdict = match first_line.as_str() {
+        "unsat" => TvVerdict::Unsat,
+        "sat" => TvVerdict::Sat,
+        other => return Err(format!("unexpected z3 verdict: {other}")),
+    };
     Ok(Wasm32TvReceipt {
         verdict,
         raw_output,

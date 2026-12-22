@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
@@ -347,30 +348,47 @@ pub fn compile_rattle_for_target(
     }
     let work_dir = src_path
         .parent()
-        .filter(|p| p.is_dir())
+        .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(env::temp_dir);
-    let tmp_dir_guard = if out_path.is_none() {
-        let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir_guard = {
         let parent = output_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let tmp_dir = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
-        fs::create_dir_all(&tmp_dir)
-            .map_err(|e| FrontendError::new(format!("mkdir {}: {e}", tmp_dir.display())))?;
-        Some(TempDirCleanup(tmp_dir))
-    } else {
-        None
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_dir = parent.join(format!(".tmp.{}.{seq}", std::process::id()));
+            let mut dir_builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            match dir_builder.create(&tmp_dir) {
+                Ok(()) => {
+                    created = Some(TempDirCleanup(tmp_dir));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(FrontendError::new(format!(
+                        "mkdir {}: {e}",
+                        tmp_dir.display()
+                    )));
+                }
+            }
+        }
+        created.ok_or_else(|| {
+            FrontendError::new("failed to allocate unique rattle temp dir after retries")
+        })?
     };
-    let compile_out_path = match &tmp_dir_guard {
-        Some(g) => g.0.join(
-            output_path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("out.rlib")),
-        ),
-        None => output_path.clone(),
-    };
+    let compile_out_path = tmp_dir_guard.0.join(
+        output_path
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("out.rlib")),
+    );
     let mut cmd = super::mir_bridge::tool_command_for_dir(false, &work_dir);
     cmd.args([
         "--edition",
@@ -400,9 +418,7 @@ pub fn compile_rattle_for_target(
     }
     let bytes = fs::read(&compile_out_path)
         .map_err(|e| FrontendError::new(format!("read {}: {e}", compile_out_path.display())))?;
-    if tmp_dir_guard.is_some()
-        && let Err(e) = fs::rename(&compile_out_path, &output_path)
-    {
+    if let Err(e) = fs::rename(&compile_out_path, &output_path) {
         return Err(FrontendError::new(format!(
             "rename {} -> {}: {e}",
             compile_out_path.display(),
@@ -525,10 +541,7 @@ fn save_tree_stamp(path: &Path, entries: &HashMap<String, FileStamp>) -> Result<
 }
 
 fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<bool, FrontendError> {
-    if let Ok(meta) = fs::symlink_metadata(dst)
-        && meta.is_file()
-        && meta.len() == bytes.len() as u64
-        && let Ok(existing) = fs::read(dst)
+    if let Ok(existing) = fs::read(dst)
         && existing == bytes
     {
         return Ok(false);
@@ -541,8 +554,22 @@ fn write_atomic_if_changed(dst: &Path, bytes: &[u8]) -> Result<bool, FrontendErr
         .map_err(|e| FrontendError::new(format!("mkdir {}: {e}", parent.display())))?;
     let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".rattle_tmp_{}_{seq}", std::process::id()));
-    fs::write(&tmp, bytes)
-        .map_err(|e| FrontendError::new(format!("write {}: {e}", tmp.display())))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| FrontendError::new(format!("create {}: {e}", tmp.display())))?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(FrontendError::new(format!("write {}: {e}", tmp.display())));
+    }
+    drop(f);
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(FrontendError::new(format!(

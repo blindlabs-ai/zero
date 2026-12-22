@@ -512,7 +512,7 @@ pub fn build_harvest_report(
         let valid =
             !m.timed_out && !m.constant_output && m.parity_failures == 0 && m.alloc_bytes == 0;
         let speedup = if valid {
-            m.rustc_ns / m.zero_ns.max(1e-6)
+            m.rustc_ns * m.zero_ns.max(1e-6).recip()
         } else {
             0.0
         };

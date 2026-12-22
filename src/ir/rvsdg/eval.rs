@@ -64,7 +64,8 @@ fn encode_bufs_to_bytes(buf_decls: &[BufDecl], buf_data: &[Vec<i64>]) -> Vec<Vec
 fn decode_bytes_to_bufs(buf_decls: &[BufDecl], byte_bufs: &[Vec<u8>], buf_data: &mut [Vec<i64>]) {
     for (i, (bytes, arr)) in byte_bufs.iter().zip(buf_data.iter_mut()).enumerate() {
         let (ty, w) = elem_byte_width(buf_decls, i);
-        arr.resize(bytes.len() / w, 0);
+        debug_assert!(w.is_power_of_two());
+        arr.resize(bytes.len() >> w.trailing_zeros(), 0);
         for (slot, chunk) in arr.iter_mut().zip(bytes.chunks_exact(w)) {
             let mut raw = [0u8; 8];
             raw[..w].copy_from_slice(chunk);

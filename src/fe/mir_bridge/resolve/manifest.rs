@@ -364,8 +364,15 @@ fn parse_workspace_deps_table(text: &str) -> BTreeMap<String, DepSpec> {
     out
 }
 
+pub(in crate::fe::mir_bridge) fn parse_crate_edition_or(
+    manifest: &Path,
+    default_edition: &str,
+) -> String {
+    parse_manifest(manifest).map_or_else(|_| default_edition.to_owned(), |info| info.edition)
+}
+
 pub(in super::super) fn parse_crate_edition(manifest: &Path) -> String {
-    parse_manifest(manifest).map_or_else(|_| "2021".to_owned(), |info| info.edition)
+    parse_crate_edition_or(manifest, "2021")
 }
 
 fn parse_inline_workspace_flag(val: &str) -> Option<bool> {

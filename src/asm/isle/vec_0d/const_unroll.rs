@@ -857,7 +857,8 @@ pub(super) fn emit_const_unroll(
 
         let total = i32::from(step.total_bytes);
         let vec_bytes: i32 = if total >= 32 { 32 } else { 16 };
-        let vec_lanes = (vec_bytes as u8) / step.elem_ty.bytes();
+        let elem_shift = step.elem_ty.scale_shift();
+        let vec_lanes = (vec_bytes as u8) >> elem_shift;
         let class = class_for_elem_ty(step.elem_ty)?;
         if j == 0 || vec_bytes > i32::from(primary_lanes * step.elem_ty.bytes()) {
             primary_class = class;
@@ -939,7 +940,7 @@ pub(super) fn emit_const_unroll(
         let mut pending_stores: Vec<(u8, i32, PhysReg, u8)> =
             Vec::with_capacity(step.stores.len() * chunks.len());
         for &(chunk_off, chunk_bytes) in &chunks {
-            let chunk_lanes = (chunk_bytes as u8) / step.elem_ty.bytes();
+            let chunk_lanes = (chunk_bytes as u8) >> elem_shift;
             for st in &step.stores {
                 let mut temp_cursor = out_reg_base;
                 let res_v = eval_dag_node(

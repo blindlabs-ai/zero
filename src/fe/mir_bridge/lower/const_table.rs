@@ -193,6 +193,9 @@ pub(super) fn eval_const_table_index(
 
     if supports_const_table_get(elem, len, bytes.len()) {
         let elems_per_word = 8 / sz;
+        let word_shift = elems_per_word.trailing_zeros();
+        let lane_mask = elems_per_word - 1;
+        let bit_shift_mul = (sz * 8).trailing_zeros();
         let n_words = len.div_ceil(elems_per_word);
         let mut words = vec![0u64; n_words];
         for (i, chunk) in bytes.chunks_exact(sz).enumerate() {
@@ -200,16 +203,15 @@ pub(super) fn eval_const_table_index(
             for (b_idx, &byte) in chunk.iter().enumerate() {
                 raw |= u64::from(byte) << (b_idx * 8);
             }
-            words[i / elems_per_word] |= raw << ((i % elems_per_word) * sz * 8);
+            words[i >> word_shift] |= raw << ((i & lane_mask) << bit_shift_mul);
         }
         let word = if n_words == 1 {
             func.ci(region, ElemTy::U64, words[0] as i64)
         } else {
-            let word_shift = elems_per_word.trailing_zeros() as i64;
             let word_idx = if word_shift == 0 {
                 checked
             } else {
-                let sh = func.ci(region, ElemTy::U64, word_shift);
+                let sh = func.ci(region, ElemTy::U64, i64::from(word_shift));
                 func.op(region, ElemTy::U64, Op::Ushr(checked, sh))
             };
             select_u64_words(func, region, word_idx, &words)
@@ -218,9 +220,9 @@ pub(super) fn eval_const_table_index(
             let res = coerce_node(func, region, word, elem);
             return Some(MirVal::Scalar(res, elem));
         }
-        let lane_mask = func.ci(region, ElemTy::U64, (elems_per_word - 1) as i64);
-        let lane_idx = func.op(region, ElemTy::U64, Op::BitAnd(checked, lane_mask));
-        let bit_mul = func.ci(region, ElemTy::U64, i64::from((sz * 8).trailing_zeros()));
+        let lane_mask_node = func.ci(region, ElemTy::U64, lane_mask as i64);
+        let lane_idx = func.op(region, ElemTy::U64, Op::BitAnd(checked, lane_mask_node));
+        let bit_mul = func.ci(region, ElemTy::U64, i64::from(bit_shift_mul));
         let bit_shift = func.op(region, ElemTy::U64, Op::Shl(lane_idx, bit_mul));
         let shifted = func.op(region, ElemTy::U64, Op::Ushr(word, bit_shift));
         let elem_mask = func.ci(region, ElemTy::U64, ((1u64 << (sz * 8)) - 1) as i64);

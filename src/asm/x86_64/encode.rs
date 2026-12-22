@@ -1048,9 +1048,25 @@ impl X86Builder {
         order.sort_by(|&a, &b| self.const_pool[b].align.cmp(&self.const_pool[a].align));
         for idx in order {
             let align = self.const_pool[idx].align.max(1);
-            let rem = self.code.len() % align;
-            if rem != 0 {
-                self.code.resize(self.code.len() + (align - rem), 0xCC);
+            let cur_len = self.code.len();
+            let pad = if align.is_power_of_two() {
+                align.wrapping_sub(cur_len) & (align - 1)
+            } else {
+                let mut rem = cur_len;
+                if rem >= align {
+                    let max_shift = align.leading_zeros() - rem.leading_zeros();
+                    let mut sa = align << max_shift;
+                    for _ in 0..=max_shift {
+                        if rem >= sa {
+                            rem -= sa;
+                        }
+                        sa >>= 1;
+                    }
+                }
+                if rem == 0 { 0 } else { align - rem }
+            };
+            if pad != 0 {
+                self.code.resize(cur_len + pad, 0xCC);
             }
             entry_rel[idx] = self.code.len();
             self.code.extend_from_slice(&self.const_pool[idx].bytes);

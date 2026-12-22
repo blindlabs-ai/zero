@@ -685,8 +685,7 @@ pub(super) fn try_verify_phase_factored(
     let probe_arm_st = &back_arms[0].1;
     for (ai, &si) in plan.shape.acc_slots.iter().enumerate() {
         let ty = plan.cp.carry_slots[si].elem_ty;
-        let lane_bits: u16 = if ty.bits() == 32 { 32 } else { 64 };
-        let n_lanes = usize::from(256 / lane_bits);
+        let n_lanes: usize = if ty.bits() == 32 { 8 } else { 4 };
         let active_ymms: Vec<u8> = plan.phase_accs[pk].slot_regs[ai]
             .1
             .iter()
@@ -694,8 +693,28 @@ pub(super) fn try_verify_phase_factored(
             .filter(|&y| (phase.written_ymms & (1 << y)) != 0)
             .collect();
         let ordered_ymms = order_ymms_by_mem_offset(&b_hw_base, ri_bv, probe_arm_st, &active_ymms);
-        let chunk_len = stride_u / ordered_ymms.len();
-        let can_split_lanes = n_lanes > 1 && chunk_len % n_lanes == 0;
+        let n_ymms = ordered_ymms.len();
+        if n_ymms == 0 {
+            return Ok(None);
+        }
+        let chunk_len = if n_ymms.is_power_of_two() {
+            stride_u >> n_ymms.trailing_zeros()
+        } else {
+            let mut rem = stride_u;
+            let mut q = 0usize;
+            while rem >= n_ymms {
+                let mut d = n_ymms;
+                let mut bit = 1usize;
+                while d <= (rem >> 1) {
+                    d <<= 1;
+                    bit <<= 1;
+                }
+                rem -= d;
+                q += bit;
+            }
+            q
+        };
+        let can_split_lanes = n_lanes > 1 && (chunk_len & (n_lanes - 1)) == 0;
         let reg_timeout = if can_split_lanes {
             timeout_ms.min(PER_REG_SOFT_TIMEOUT_MS)
         } else {

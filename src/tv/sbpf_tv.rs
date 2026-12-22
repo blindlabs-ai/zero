@@ -11,8 +11,8 @@
 //! the upper 32 bits in `imm`.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+
+use crate::tv::aarch64_tv::run_z3_raw;
 
 const SBPF_CLASS_MASK: u8 = 0x07;
 const SBPF_ALU64: u8 = 0x07;
@@ -480,19 +480,6 @@ fn build_smt2_from_insns(insns: &[SbpfTvInsn], spec_expr: &str) -> Result<String
     Ok(smt)
 }
 
-fn z3_candidates() -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
-    if let Ok(val) = std::env::var("Z3_BIN") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-    }
-    out.push("z3".to_string());
-    out.push("/usr/bin/z3".to_string());
-    out
-}
-
 /// Decode `code`, generate `QF_BV` SMT-LIB2, and execute live Z3.
 pub fn verify_sbpf_bytes_z3(code: &[u8], spec_expr: &str) -> Result<SbpfTvReceipt, String> {
     if spec_expr.trim().is_empty() {
@@ -501,71 +488,16 @@ pub fn verify_sbpf_bytes_z3(code: &[u8], spec_expr: &str) -> Result<SbpfTvReceip
     let insns = decode_sbpf_program(code)?;
     let smt2 = build_smt2_from_insns(&insns, spec_expr)?;
     let smt2_bytes = smt2.len();
-
-    let mut errors = Vec::new();
-    for bin in z3_candidates() {
-        let spawned = Command::new(&bin)
-            .arg("-in")
-            .arg("-smt2")
-            .arg("-T:5")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-
-        let mut child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                errors.push(format!("{bin}: {e}"));
-                continue;
-            }
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(smt2.as_bytes()) {
-                return Err(format!("failed writing SMT2 to {bin}: {e}"));
-            }
-        } else {
-            return Err(format!("failed to open stdin pipe for {bin}"));
-        }
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting on {bin}: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-        if !output.status.success() {
-            return Err(format!(
-                "z3 ({bin}) failed with status {}: stdout={stdout:?} stderr={stderr:?}",
-                output.status
-            ));
-        }
-
-        let verdict = stdout
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("")
-            .to_string();
-        if verdict != "unsat" && verdict != "sat" && verdict != "unknown" {
-            return Err(format!(
-                "unexpected z3 ({bin}) output: stdout={stdout:?} stderr={stderr:?}"
-            ));
-        }
-
-        return Ok(SbpfTvReceipt {
-            verdict,
-            insn_count: insns.len(),
-            smt2_bytes,
-            z3_bin: bin,
-            raw_output: stdout,
-        });
+    let (verdict, raw_stdout, z3_bin) = run_z3_raw(&smt2, Some(5))?;
+    let stdout = raw_stdout.trim().to_string();
+    if verdict != "unsat" && verdict != "sat" && verdict != "unknown" {
+        return Err(format!("unexpected z3 ({z3_bin}) output: stdout={stdout:?}"));
     }
-
-    Err(format!(
-        "unable to execute z3 solver (tried {}): {}",
-        z3_candidates().join(", "),
-        errors.join("; ")
-    ))
+    Ok(SbpfTvReceipt {
+        verdict,
+        insn_count: insns.len(),
+        smt2_bytes,
+        z3_bin,
+        raw_output: stdout,
+    })
 }

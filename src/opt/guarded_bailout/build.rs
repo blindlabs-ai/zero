@@ -433,14 +433,20 @@ pub(super) fn isqrt_u128(n: u128) -> u128 {
     if n < 2 {
         return n;
     }
-    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let y = (x + n / x) >> 1;
-        if y >= x {
-            return x;
+    let mut rem = n;
+    let mut res = 0u128;
+    let mut bit = 1u128 << ((127 - n.leading_zeros()) & !1);
+    while bit != 0 {
+        let trial = res + bit;
+        if rem >= trial {
+            rem -= trial;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
         }
-        x = y;
+        bit >>= 2;
     }
+    res
 }
 
 fn emit_const_factor_mul_guard(
@@ -475,6 +481,39 @@ fn emit_const_factor_mul_guard(
     }
 }
 
+fn try_emit_bounded_mul_guard(
+    mat: &mut RootMatCtx<'_>,
+    rx: NodeId,
+    dx: ValueDomain,
+    d_self: ValueDomain,
+    s: i128,
+    nat_hi: i128,
+    ty: ElemTy,
+    guards: &mut Vec<NodeId>,
+) -> bool {
+    let max_abs = d_self.lo.abs().max(d_self.hi.abs());
+    if max_abs <= 0 || max_abs > s {
+        return false;
+    }
+    let lim = nat_hi / max_abs;
+    if ty.is_unsigned() {
+        let ch = mat.push_const(ty, (lim as u64) as i64);
+        guards.push(mat.push_cmp(CmpKind::Ule, rx, ch));
+    } else {
+        let (cl, ch) = (
+            mat.push_const(ty, (-lim) as i64),
+            mat.push_const(ty, lim as i64),
+        );
+        if dx.lo < -lim {
+            guards.push(mat.push_cmp(CmpKind::Ge, rx, cl));
+        }
+        if dx.hi > lim {
+            guards.push(mat.push_cmp(CmpKind::Le, rx, ch));
+        }
+    }
+    true
+}
+
 fn emit_mul_guard(
     mat: &mut RootMatCtx<'_>,
     (ra, rb): (NodeId, NodeId),
@@ -494,27 +533,10 @@ fn emit_mul_guard(
     }
     let s = isqrt_u128(nat.hi as u128) as i128;
     let bound = i64::try_from(s).map_err(|_| ())?;
-    for (rx, dx, d_self) in [(rb, db, da), (ra, da, db)] {
-        let max_abs = d_self.lo.abs().max(d_self.hi.abs());
-        if max_abs > 0 && max_abs <= s {
-            let lim = nat.hi / max_abs;
-            if ty.is_unsigned() {
-                let ch = mat.push_const(ty, (lim as u64) as i64);
-                guards.push(mat.push_cmp(CmpKind::Ule, rx, ch));
-            } else {
-                let (cl, ch) = (
-                    mat.push_const(ty, (-lim) as i64),
-                    mat.push_const(ty, lim as i64),
-                );
-                if dx.lo < -lim {
-                    guards.push(mat.push_cmp(CmpKind::Ge, rx, cl));
-                }
-                if dx.hi > lim {
-                    guards.push(mat.push_cmp(CmpKind::Le, rx, ch));
-                }
-            }
-            return Ok(());
-        }
+    if try_emit_bounded_mul_guard(mat, rb, db, da, s, nat.hi, ty, guards)
+        || try_emit_bounded_mul_guard(mat, ra, da, db, s, nat.hi, ty, guards)
+    {
+        return Ok(());
     }
     let z = mat.push_const(ty, 0);
     let (a0, b0) = (
@@ -589,4 +611,59 @@ fn emit_signed_box_guard(
     let mid = mat.push_and(am, bm);
     let q12 = mat.push_or(q1, q2);
     mat.push_or(q12, mid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::isqrt_u128;
+
+    fn assert_isqrt_exact(n: u128, expected: u128) {
+        let r = isqrt_u128(n);
+        assert_eq!(r, expected, "isqrt_u128({n})");
+        assert!(r.checked_mul(r).is_some_and(|sq| sq <= n));
+        if let Some(rp1) = r.checked_add(1) {
+            if let Some(sq1) = rp1.checked_mul(rp1) {
+                assert!(n < sq1);
+            }
+        }
+    }
+
+    #[test]
+    fn isqrt_u128_boundary_exact() {
+        assert_isqrt_exact(0, 0);
+        assert_isqrt_exact(1, 1);
+        assert_isqrt_exact(2, 1);
+        assert_isqrt_exact(3, 1);
+        assert_isqrt_exact(4, 2);
+        assert_isqrt_exact(u128::from(u64::MAX), u128::from(u32::MAX));
+        assert_isqrt_exact(u128::MAX, u128::from(u64::MAX));
+        assert_ne!(isqrt_u128(10_000), isqrt_u128(9_999));
+
+        for shift in 1..64u32 {
+            let k = 1u128 << shift;
+            let sq = k * k;
+            assert_isqrt_exact(sq - 1, k - 1);
+            assert_isqrt_exact(sq, k);
+            assert_isqrt_exact(sq + 1, k);
+        }
+        let max_k = u128::from(u64::MAX);
+        let max_sq = max_k * max_k;
+        assert_isqrt_exact(max_sq - 1, max_k - 1);
+        assert_isqrt_exact(max_sq, max_k);
+        assert_isqrt_exact(max_sq + 1, max_k);
+        for k in [
+            3u128,
+            17,
+            65_535,
+            65_537,
+            u128::from(u32::MAX),
+            u128::from(u32::MAX) + 1,
+            0x0123_4567_89AB_CDEF,
+        ] {
+            let sq = k * k;
+            assert_isqrt_exact(sq - 1, k - 1);
+            assert_isqrt_exact(sq, k);
+            assert_isqrt_exact(sq + 1, k);
+        }
+    }
 }

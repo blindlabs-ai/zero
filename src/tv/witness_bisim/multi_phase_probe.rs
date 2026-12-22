@@ -361,10 +361,18 @@ fn hsum_ymm_expr(
     if ymms.is_empty() {
         return bv_u64(0, 64);
     }
+    let n_lanes = if lane_bits == 32 {
+        8
+    } else if lane_bits == 64 {
+        4
+    } else if lane_bits > 0 {
+        256 / lane_bits
+    } else {
+        return bv_u64(0, 64);
+    };
     let mut acc_y = st.ymms[usize::from(ymms[0])].clone();
     for &y in &ymms[1..] {
         let mut lanes = Vec::new();
-        let n_lanes = 256 / lane_bits;
         for li in 0..n_lanes {
             let lo = li * lane_bits;
             let hi = lo + lane_bits - 1;
@@ -379,7 +387,6 @@ fn hsum_ymm_expr(
         }
         acc_y = b.define_bv(&format!("{tag}_ysum"), 256, &cur);
     }
-    let n_lanes = 256 / lane_bits;
     let mut tree: Vec<String> = (0..n_lanes)
         .map(|li| {
             let lo = li * lane_bits;
@@ -879,8 +886,8 @@ pub(super) fn discover_phase_accs(
                     .into_iter()
                     .map(|r| b.normalize_term(&r, Some(64)))
                     .collect();
-                for (ai, sig) in ir_sigs.iter().enumerate() {
-                    if hw_rets == *sig {
+                for (ai, expected_rets) in ir_sigs.iter().enumerate() {
+                    if hw_rets == *expected_rets {
                         matched = Some(ai);
                         break 'arm_loop;
                     }
@@ -924,8 +931,29 @@ pub(super) fn build_multi_phase_plan<'a>(
 
     let mut phase_shifts = Vec::with_capacity(cfg.phases.len());
     let mut phase_strides = Vec::with_capacity(cfg.phases.len());
+    let eb = u64::from(shape.elem_bytes).max(1);
+    let eb_pow2 = eb.is_power_of_two();
+    let eb_shift = eb.trailing_zeros();
     for p in &cfg.phases {
-        let ratio = (u64::from(p.mem_scale) / u64::from(shape.elem_bytes)).max(1);
+        let scale = u64::from(p.mem_scale);
+        let ratio = (if eb_pow2 {
+            scale >> eb_shift
+        } else {
+            let mut rem = scale;
+            let mut q = 0u64;
+            while rem >= eb {
+                let mut d = eb;
+                let mut bit = 1u64;
+                while d <= (rem >> 1) {
+                    d <<= 1;
+                    bit <<= 1;
+                }
+                rem -= d;
+                q += bit;
+            }
+            q
+        })
+        .max(1);
         let sh = ratio.trailing_zeros();
         phase_shifts.push(sh);
         phase_strides.push(p.hw_step * ratio);

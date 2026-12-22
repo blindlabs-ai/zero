@@ -760,6 +760,7 @@ pub fn run_soma_native_exec(dir: &Path) -> Result<SomaExecReport, String> {
         executed_samples: Vec::new(),
     };
     let mut blockers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut next_theta_progress = 25usize;
 
     for (file, src) in &sources {
         let (canon, mir, masked) = mir_map.file_context(file, src);
@@ -783,7 +784,8 @@ pub fn run_soma_native_exec(dir: &Path) -> Result<SomaExecReport, String> {
                 continue;
             }
             report.theta_fns += 1;
-            if report.theta_fns % 25 == 0 {
+            if report.theta_fns == next_theta_progress {
+                next_theta_progress += 25;
                 eprintln!(
                     "[soma-exec] progress theta_fns={} tcb={} exec={} monoid={} mismatches={} elapsed_ms={}",
                     report.theta_fns,

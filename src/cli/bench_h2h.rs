@@ -20,6 +20,7 @@ use crate::ir::{ArchProfile, ElemTy, Function, ProofTier};
 use crate::opt::batch_lift_0d_to_1d;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -479,7 +480,31 @@ fn execute_h2h_bench_with_mode(zero_cc_bin: Option<&Path>, w8: bool) -> Result<H
     let (has_zcc, ob_path) = (!zobjs.is_empty(), resolve_openblas_lib_path());
     let (c_path, exe) = (dir.join("h2h_driver.c"), dir.join("h2h_driver"));
     let c_src = build_c_driver_source(has_zcc, ob_path.as_deref(), w8);
-    fs::write(&c_path, c_src).map_err(|e| format!("write c: {e}"))?;
+    let c_tmp = dir.join(format!(
+        "h2h_driver.c.tmp.{}.{}",
+        std::process::id(),
+        H2H_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut c_opts = fs::OpenOptions::new();
+    c_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        c_opts.mode(0o600);
+    }
+    let mut c_file = c_opts
+        .open(&c_tmp)
+        .map_err(|e| format!("create c temp: {e}"))?;
+    if let Err(e) = c_file.write_all(c_src.as_bytes()) {
+        drop(c_file);
+        let _ = fs::remove_file(&c_tmp);
+        return Err(format!("write c: {e}"));
+    }
+    drop(c_file);
+    if let Err(e) = fs::rename(&c_tmp, &c_path) {
+        let _ = fs::remove_file(&c_tmp);
+        return Err(format!("commit c driver: {e}"));
+    }
     let cc = Command::new("cc")
         .args(["-O3", "-march=native"])
         .arg(&c_path)
@@ -665,25 +690,25 @@ pub fn format_h2h_report(rep: &H2hReport, format: H2hFormat) -> String {
          |---|---|---:|---:|---:|---:|---|---|---:|---:|:---:|---:|\n"
     );
     for r in &rep.rows {
-        let spd = r.rustc_ns / r.zero_ns.max(0.001);
+        let spd = r.rustc_ns * r.zero_ns.max(0.001).recip();
         let zcs = r
             .zero_cc_ns
             .map_or_else(|| r.zero_cc_note.clone(), |v| format!("{v:.3}"));
         let met = if r.category == "2D" {
             let d = (r.elems as f64).sqrt().round();
             let fl = 2.0 * d * d * d;
-            let (gz, gr) = (fl / r.zero_ns.max(1.0), fl / r.rustc_ns.max(1.0));
+            let inv_z = r.zero_ns.max(1.0).recip();
+            let inv_r = r.rustc_ns.max(1.0).recip();
+            let (gz, gr) = (fl * inv_z, fl * inv_r);
             if let (Some(ob), Some(fg)) = (r.openblas_ns, r.f_meas_ghz) {
-                let (pk, vo) = (100.0 * gz / (32.0 * fg).max(1.0), ob / r.zero_ns.max(1.0));
+                let (pk, vo) = ((100.0 * gz) * (32.0 * fg).max(1.0).recip(), ob * inv_z);
                 format!("{gz:.2} vs {gr:.2} GF/s ({vo:.3}x OB, {pk:.1}% Peak)")
             } else {
                 format!("{gz:.2} vs {gr:.2} GF/s")
             }
         } else if r.category.starts_with("1D") {
-            let (zc, rc) = (
-                (r.zero_ns * ng) / r.elems as f64,
-                (r.rustc_ns * ng) / r.elems as f64,
-            );
+            let inv_e = (r.elems as f64).recip();
+            let (zc, rc) = ((r.zero_ns * ng) * inv_e, (r.rustc_ns * ng) * inv_e);
             format!("{zc:.3} vs {rc:.3} c/e")
         } else {
             "BIT-EXACT".to_owned()
@@ -716,20 +741,28 @@ pub fn format_h2h_report(rep: &H2hReport, format: H2hFormat) -> String {
         for r in sg {
             let d = (r.elems as f64).sqrt().round();
             let fl = 2.0 * d * d * d;
-            let (zm, zb) = (
-                fl / r.zero_ns.max(1.0),
-                fl / r.zero_best_ns.unwrap_or(r.zero_ns).max(1.0),
-            );
-            let (om, ob) = (
-                fl / r.openblas_ns.unwrap_or(r.zero_ns).max(1.0),
-                fl / r.openblas_best_ns.unwrap_or(r.zero_ns).max(1.0),
-            );
-            let (rm, fg) = (fl / r.rustc_ns.max(1.0), r.f_meas_ghz.unwrap_or(ng));
+            let inv_z = r.zero_ns.max(1.0).recip();
+            let inv_zb = match r.zero_best_ns {
+                Some(v) => v.max(1.0).recip(),
+                None => inv_z,
+            };
+            let inv_om = match r.openblas_ns {
+                Some(v) => v.max(1.0).recip(),
+                None => inv_z,
+            };
+            let inv_ob = match r.openblas_best_ns {
+                Some(v) => v.max(1.0).recip(),
+                None => inv_z,
+            };
+            let inv_r = r.rustc_ns.max(1.0).recip();
+            let (zm, zb) = (fl * inv_z, fl * inv_zb);
+            let (om, ob) = (fl * inv_om, fl * inv_ob);
+            let (rm, fg) = (fl * inv_r, r.f_meas_ghz.unwrap_or(ng));
             let (pk, me) = (32.0 * fg, r.max_err.unwrap_or(0.0));
             let (pc, mo, bo, di) = (
-                100.0 * zm / pk.max(1.0),
-                zm / om.max(0.001),
-                zb / ob.max(0.001),
+                (100.0 * zm) * pk.max(1.0).recip(),
+                zm * om.max(0.001).recip(),
+                zb * ob.max(0.001).recip(),
                 d as usize,
             );
             let _ = writeln!(

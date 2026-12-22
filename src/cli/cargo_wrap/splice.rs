@@ -221,6 +221,17 @@ pub fn write_shadow_tree_with_spans(
         let Some(ref sh_path) = shadow_paths[idx] else {
             continue;
         };
+        if !sh_path.starts_with(&shadow_src_root)
+            || sh_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!(
+                "shadow path escapes root {}: {}",
+                shadow_src_root.display(),
+                sh_path.display()
+            ));
+        }
         if let Some(parent) = sh_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir shadow: {e}"))?;
         }

@@ -585,7 +585,7 @@ pub fn score_compiled_plan(
         } else {
             c_pro_epi_mc
         };
-        let c_b = iter_per_elem_mc.saturating_add(pro / n_b);
+        let c_b = iter_per_elem_mc.saturating_add(div_u64_exact(pro, n_b));
         expected_mc_zipf = expected_mc_zipf.saturating_add(u64::from(weight).saturating_mul(c_b));
         worst_bucket_mc = worst_bucket_mc.max(c_b);
     }
@@ -601,4 +601,32 @@ pub fn score_compiled_plan(
         peak_gprs: lf.reg_map.peak_gprs.min(usize::from(u8::MAX)) as u8,
         canonical_op_digest: canonical_op_digest(lf),
     }
+}
+
+fn div_u64_exact(num: u64, den: u64) -> u64 {
+    debug_assert!(den > 0);
+    let tz = den.trailing_zeros();
+    let mut rem = num >> tz;
+    let d = den >> tz;
+    if d == 1 {
+        return rem;
+    }
+    if d == 3 {
+        return (((rem as u128) * 0xAAAA_AAAA_AAAA_AAABu128) >> 65) as u64;
+    }
+    if rem < d {
+        return 0;
+    }
+    let max_shift = d.leading_zeros() - rem.leading_zeros();
+    let mut q = 0u64;
+    let mut shifted_d = d << max_shift;
+    for _ in 0..=max_shift {
+        q <<= 1;
+        if rem >= shifted_d {
+            rem -= shifted_d;
+            q |= 1;
+        }
+        shifted_d >>= 1;
+    }
+    q
 }

@@ -474,7 +474,9 @@ pub fn verify_elf64_object(bytes: &[u8]) -> Result<ElfObjectSummary, DangerSigna
             ".text" if s.ty == SHT_PROGBITS && (s.flags & SHF_EXECINSTR) != 0 => {
                 text_size = sz as u64
             }
-            ".rela.text" if s.ty == SHT_RELA && sz.is_multiple_of(24) => rela_count = sz / 24,
+            ".rela.text" if s.ty == SHT_RELA && sz.is_multiple_of(24) => {
+                rela_count = (((sz as u64) as u128 * 0xAAAA_AAAA_AAAA_AAABu128) >> 68) as usize;
+            }
             ".note.GNU-stack" if (s.flags & SHF_EXECINSTR) == 0 => has_nx = true,
             ".symtab" if s.ty == SHT_SYMTAB && sz.is_multiple_of(24) => sym_s = s.slice,
             ".strtab" if s.ty == SHT_STRTAB => str_s = s.slice,

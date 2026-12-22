@@ -155,10 +155,23 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     let mut i = 0usize;
     while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < a.len() {
         diff |= a[i] ^ b[i];
         i += 1;
     }
@@ -175,16 +188,18 @@ pub enum IcfTarget {
     Wasm32Simd128 = 4,
     SbpfV2 = 5,
     BareMetalNone = 6,
+    MetalAir = 7,
 }
 
 impl IcfTarget {
-    pub const ALL: [IcfTarget; 6] = [
+    pub const ALL: [IcfTarget; 7] = [
         IcfTarget::X86_64Avx2,
         IcfTarget::Aarch64Neon,
         IcfTarget::MachoArm64,
         IcfTarget::Wasm32Simd128,
         IcfTarget::SbpfV2,
         IcfTarget::BareMetalNone,
+        IcfTarget::MetalAir,
     ];
 
     pub const fn to_u8(self) -> u8 {
@@ -199,6 +214,7 @@ impl IcfTarget {
             4 => Some(IcfTarget::Wasm32Simd128),
             5 => Some(IcfTarget::SbpfV2),
             6 => Some(IcfTarget::BareMetalNone),
+            7 => Some(IcfTarget::MetalAir),
             _ => None,
         }
     }
@@ -763,4 +779,89 @@ pub fn strip_elf64_icf_note(elf: &[u8]) -> Result<Vec<u8>, String> {
         return Err("nonzero alignment padding in .note.zero.icf desc".to_string());
     }
     Ok(elf[..note_start].to_vec())
+}
+
+const GENERIC_TRAILER_TOTAL_LEN: usize = ICF_CERT_LEN + ELF64_ICF_TRAILER_LEN;
+
+fn append_zicf_raw_trailer(
+    payload: &[u8],
+    min_hdr: usize,
+    cert: &IsCompiledFromCert,
+) -> Result<Vec<u8>, String> {
+    if payload.len() < min_hdr {
+        return Err("container shorter than minimum header".to_string());
+    }
+    let cert_bytes = cert.encode();
+    let _ = IsCompiledFromCert::decode(&cert_bytes)?;
+    let mut out = Vec::with_capacity(payload.len() + GENERIC_TRAILER_TOTAL_LEN);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&cert_bytes);
+    out.extend_from_slice(&ELF64_ICF_TRAILER_MAGIC);
+    out.extend_from_slice(&(ICF_CERT_LEN as u32).to_le_bytes());
+    Ok(out)
+}
+
+fn split_zicf_raw_trailer(bytes: &[u8], min_hdr: usize) -> Result<(&[u8], IsCompiledFromCert), String> {
+    if bytes.len() < min_hdr + GENERIC_TRAILER_TOTAL_LEN {
+        return Err("missing ZICF certificate trailer".to_string());
+    }
+    let tr_off = bytes.len() - ELF64_ICF_TRAILER_LEN;
+    if bytes[tr_off..tr_off + 4] != ELF64_ICF_TRAILER_MAGIC {
+        return Err("missing ZICF trailer magic".to_string());
+    }
+    let clen = u32::from_le_bytes([bytes[tr_off + 4], bytes[tr_off + 5], bytes[tr_off + 6], bytes[tr_off + 7]]) as usize;
+    if clen != ICF_CERT_LEN {
+        return Err(format!("invalid ZICF cert length: {clen}"));
+    }
+    let cert_off = tr_off - ICF_CERT_LEN;
+    let cert = IsCompiledFromCert::decode(&bytes[cert_off..tr_off])?;
+    Ok((&bytes[..cert_off], cert))
+}
+
+/// Append a fail-closed `ZICF0001` trailer to a Mach-O ARM64 (`MH_MAGIC_64`) image.
+pub fn append_macho_icf_trailer(macho: &[u8], cert: &IsCompiledFromCert) -> Result<Vec<u8>, String> {
+    if macho.len() < 32 || macho[..4] != [0xCF, 0xFA, 0xED, 0xFE] {
+        return Err("invalid Mach-O 64-bit little-endian header".to_string());
+    }
+    append_zicf_raw_trailer(macho, 32, cert)
+}
+
+/// Extract the verified `IsCompiledFromCert` from a bundled Mach-O ARM64 image.
+pub fn extract_macho_icf_trailer(macho: &[u8]) -> Result<IsCompiledFromCert, String> {
+    if macho.len() < 32 || macho[..4] != [0xCF, 0xFA, 0xED, 0xFE] {
+        return Err("invalid Mach-O 64-bit little-endian header".to_string());
+    }
+    Ok(split_zicf_raw_trailer(macho, 32)?.1)
+}
+
+/// Strip the `ZICF0001` trailer from a bundled Mach-O ARM64 image.
+pub fn strip_macho_icf_trailer(macho: &[u8]) -> Result<Vec<u8>, String> {
+    if macho.len() < 32 || macho[..4] != [0xCF, 0xFA, 0xED, 0xFE] {
+        return Err("invalid Mach-O 64-bit little-endian header".to_string());
+    }
+    Ok(split_zicf_raw_trailer(macho, 32)?.0.to_vec())
+}
+
+/// Append a fail-closed `ZICF0001` trailer to an Apple Metal `ZMTL0001` container.
+pub fn append_zmtl_icf_trailer(zmtl: &[u8], cert: &IsCompiledFromCert) -> Result<Vec<u8>, String> {
+    if zmtl.len() < 16 || zmtl[..8] != *b"ZMTL0001" {
+        return Err("invalid ZMTL0001 header".to_string());
+    }
+    append_zicf_raw_trailer(zmtl, 16, cert)
+}
+
+/// Extract the verified `IsCompiledFromCert` from a bundled `ZMTL0001` container.
+pub fn extract_zmtl_icf_trailer(zmtl: &[u8]) -> Result<IsCompiledFromCert, String> {
+    if zmtl.len() < 16 || zmtl[..8] != *b"ZMTL0001" {
+        return Err("invalid ZMTL0001 header".to_string());
+    }
+    Ok(split_zicf_raw_trailer(zmtl, 16)?.1)
+}
+
+/// Strip the `ZICF0001` trailer from a bundled `ZMTL0001` container.
+pub fn strip_zmtl_icf_trailer(zmtl: &[u8]) -> Result<Vec<u8>, String> {
+    if zmtl.len() < 16 || zmtl[..8] != *b"ZMTL0001" {
+        return Err("invalid ZMTL0001 header".to_string());
+    }
+    Ok(split_zicf_raw_trailer(zmtl, 16)?.0.to_vec())
 }

@@ -113,10 +113,10 @@ impl X86Builder {
                 });
             }
             if lf.buf_dyn_len.get(b_idx).copied().unwrap_or(false) {
-                let eb = usize::from(lf.buf_elems[b_idx].bytes()).max(1);
+                let eb_shift = lf.buf_elems[b_idx].scale_shift();
                 out.push(ExecAbiArg {
                     abi_reg: next_abi(),
-                    val: (buf_lens[b_idx] / eb) as i64,
+                    val: (buf_lens[b_idx] >> eb_shift) as i64,
                     stride_bytes: 0,
                     is_vaddr: false,
                 });
@@ -572,12 +572,13 @@ pub fn compile_x86_64_exec_with_hosts_and_layout(
         Vec::with_capacity(lf.buf_count),
     );
     for idx in 0..lf.buf_count {
-        let eb = usize::from(lf.buf_elems[idx].bytes()).max(1);
+        let eb_shift = lf.buf_elems[idx].scale_shift();
+        let eb = 1usize << eb_shift;
         let is_dyn = lf.buf_dyn_len.get(idx).copied().unwrap_or(false);
         let opt_raw = spec.buf_inputs.get(idx).map(Vec::as_slice);
         let raw = opt_raw.unwrap_or(&[]);
         let len_elems = match opt_raw {
-            Some(r) if is_dyn || !r.is_empty() => r.len() / eb,
+            Some(r) if is_dyn || !r.is_empty() => r.len() >> eb_shift,
             _ => usize::from(lf.buf_lanes[idx]).max(1),
         };
         let min_bytes = len_elems * eb;

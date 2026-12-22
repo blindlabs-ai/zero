@@ -74,6 +74,67 @@ fn accumulate_report(
     rep.tiers_conserved()
 }
 
+struct FastPermille {
+    denom: u64,
+    mul: u128,
+    shift: u32,
+    is_pow2: bool,
+}
+
+#[cold]
+fn permille_slow(w: u64, denom: u64) -> u32 {
+    ((u128::from(w) * 1000) / u128::from(denom)) as u32
+}
+
+impl FastPermille {
+    fn new(total_w: u64) -> Self {
+        if total_w == 0 {
+            return Self {
+                denom: 0,
+                mul: 0,
+                shift: 0,
+                is_pow2: true,
+            };
+        }
+        if total_w.is_power_of_two() {
+            return Self {
+                denom: total_w,
+                mul: 0,
+                shift: total_w.trailing_zeros(),
+                is_pow2: true,
+            };
+        }
+        let s = total_w.leading_zeros();
+        let d_n = total_w << s;
+        let mul = (1000u128 << 116) / u128::from(d_n);
+        Self {
+            denom: total_w,
+            mul,
+            shift: s,
+            is_pow2: false,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, w: u64) -> u32 {
+        if self.denom == 0 {
+            return 0;
+        }
+        if self.is_pow2 {
+            return ((u128::from(w) * 1000) >> self.shift) as u32;
+        }
+        if w > self.denom {
+            return permille_slow(w, self.denom);
+        }
+        let w_n = u128::from(w << self.shift);
+        let mut q = (w_n * self.mul) >> 116;
+        if (q + 1) * u128::from(self.denom) <= u128::from(w) * 1000 {
+            q += 1;
+        }
+        q as u32
+    }
+}
+
 fn finalize_buckets(
     map: BTreeMap<String, BucketAccum>,
     total_w: u64,
@@ -87,7 +148,7 @@ fn finalize_buckets(
             .then_with(|| ka.cmp(kb))
     });
     let total_buckets = list.len();
-    let denom = total_w.max(1) as u128;
+    let pm = FastPermille::new(total_w);
     let mut running_w = 0u64;
     let mut out = Vec::new();
     for (idx, (key, acc)) in list.into_iter().enumerate() {
@@ -95,16 +156,8 @@ fn finalize_buckets(
         if top_k > 0 && idx >= top_k {
             continue;
         }
-        let share_permille = if total_w > 0 {
-            ((acc.total_weight as u128 * 1000) / denom) as u32
-        } else {
-            0
-        };
-        let cum_permille = if total_w > 0 {
-            ((running_w as u128 * 1000) / denom) as u32
-        } else {
-            0
-        };
+        let share_permille = pm.eval(acc.total_weight);
+        let cum_permille = pm.eval(running_w);
         out.push(ZipfBucket {
             rank: idx + 1,
             key,
@@ -223,4 +276,39 @@ pub fn collect_zipf_profile(
     report.tail_files = tails;
     report.elapsed_us = t0.elapsed().as_micros() as u64;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FastPermille;
+
+    #[test]
+    fn fast_permille_exact_boundaries() {
+        assert_eq!(FastPermille::new(0).eval(42), 0);
+        for denom in [
+            1u64,
+            2,
+            3,
+            7,
+            19,
+            999,
+            1000,
+            1001,
+            65_535,
+            65_536,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let pm = FastPermille::new(denom);
+            for w in [0u64, 1, 2, denom / 2, denom.saturating_sub(1), denom] {
+                let expected = ((u128::from(w) * 1000) / u128::from(denom)) as u32;
+                assert_eq!(pm.eval(w), expected, "w={w} denom={denom}");
+            }
+        }
+        let pm = FastPermille::new(1000);
+        assert_ne!(pm.eval(100), pm.eval(101));
+    }
 }

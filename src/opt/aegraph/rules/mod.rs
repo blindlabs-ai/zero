@@ -199,7 +199,8 @@ const MAX_REWRITE_ACTIONS_PER_ROUND: usize = 2048;
 fn shuffle_slice<T>(rng: &mut SplitMix64, items: &mut [T]) {
     let len = items.len();
     for i in (1..len).rev() {
-        let j = (rng.next_u64() as usize) % (i + 1);
+        let bound = (i + 1) as u64;
+        let j = ((u128::from(rng.next_u64()) * u128::from(bound)) >> 64) as usize;
         items.swap(i, j);
     }
 }

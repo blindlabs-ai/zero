@@ -798,6 +798,55 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
     })
 }
 
+fn try_handle_sentinel(args: &[String]) -> Option<ExitCode> {
+    if args.get(1).map(String::as_str) != Some("sentinel") {
+        return None;
+    }
+    let sibling = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("zero-sentinel")))
+        .filter(|p| p.is_file());
+    let bin = sibling.unwrap_or_else(|| PathBuf::from("zero-sentinel"));
+    let mut fwd: Vec<String> = Vec::new();
+    let mut no_fail = false;
+    let mut has_target = false;
+    let mut expect_val = false;
+    for a in args.iter().skip(2) {
+        if a == "--no-fail" {
+            no_fail = true;
+            continue;
+        }
+        if expect_val {
+            expect_val = false;
+            fwd.push(a.clone());
+            continue;
+        }
+        if matches!(a.as_str(), "--out" | "--mir" | "--max-findings" | "--e2e-url") {
+            expect_val = true;
+            fwd.push(a.clone());
+            continue;
+        }
+        if !a.starts_with('-') {
+            has_target = true;
+        }
+        fwd.push(a.clone());
+    }
+    if !no_fail && !fwd.iter().any(|a| a == "--fail-on-high" || a == "--help" || a == "-h") {
+        fwd.insert(0, "--fail-on-high".to_string());
+    }
+    if !has_target && !fwd.iter().any(|a| a == "--help" || a == "-h" || a == "--mir") {
+        fwd.push(".".to_string());
+    }
+    let st = match std::process::Command::new(&bin).args(&fwd).status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("zero sentinel failed spawning {}: {e}", bin.display());
+            return Some(ExitCode::from(1));
+        }
+    };
+    Some(ExitCode::from(st.code().unwrap_or(1) as u8))
+}
+
 pub(super) fn main_entry() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let (args, early_exit) = match super::fp_contract::handle_fp_contract_entry(&raw_args, || {
@@ -823,6 +872,9 @@ pub(super) fn main_entry() -> ExitCode {
             eprintln!("agda-sync failed: {e}");
             ExitCode::from(1)
         });
+    }
+    if let Some(code) = try_handle_sentinel(&args) {
+        return code;
     }
     if let Some(res) = super::cargo_wrap::try_handle_cargo_wrap(&args) {
         return res.unwrap_or_else(|e| {
