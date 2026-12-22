@@ -1,0 +1,25 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="154" viewBox="0 0 1280 154">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">Qdrant v1.20.3 Vector Search -- Bare zero build 1x1 (0 flags, 0 unsafe)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=158.43ms (1.094x vs unsafe AVX2) (total=196 samples @ 997 Hz; blue = [zero AVX2] compiled ELF64 kernel, 0 __zw_cold trampolines) (total=196 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (196 samples, 100.00%)</title><rect x="10.0" y="100.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="113.0" fill="#111">all</text></g>
+<g><title>__GI___libc_free (2 samples, 1.02%)</title><rect x="10.0" y="82.0" width="12.4" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>__GI___munmap (2 samples, 1.02%)</title><rect x="10.0" y="64.0" width="12.4" height="17" fill="rgb(205,152,23)" rx="1"/></g>
+<g><title>e2e_qdrant_safe::main (131 samples, 66.84%)</title><rect x="22.9" y="82.0" width="841.6" height="17" fill="rgb(210,118,40)" rx="1"/><text x="25.9" y="95.0" fill="#111">e2e_qdrant_safe::main</text></g>
+<g><title>[zero AVX2] dot_similarity_f32 (49 samples, 25.00%)</title><rect x="22.9" y="64.0" width="314.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="25.9" y="77.0" fill="#111">[zero AVX2] dot_similarity_f32</text></g>
+<g><title>[zero AVX2] euclid_similarity_f32 (49 samples, 25.00%)</title><rect x="337.9" y="64.0" width="314.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="340.9" y="77.0" fill="#111">[zero AVX2] euclid_similarity_f32</text></g>
+<g><title>[zero AVX2] xor_popcnt_u64 (10 samples, 5.10%)</title><rect x="652.9" y="64.0" width="63.8" height="17" fill="rgb(34,158,217)" rx="1"/><text x="655.9" y="77.0" fill="#111">[zero ..</text></g>
+<g><title>[zero AVX2] xor_popcnt_u8 (13 samples, 6.63%)</title><rect x="717.1" y="64.0" width="83.1" height="17" fill="rgb(34,158,217)" rx="1"/><text x="720.1" y="77.0" fill="#111">[zero AVX..</text></g>
+<g><title>qdrant_safe::dot_similarity_bytes (1 samples, 0.51%)</title><rect x="800.7" y="64.0" width="5.9" height="17" fill="rgb(214,169,49)" rx="1"/></g>
+<g><title>qdrant_safe::euclid_similarity_bytes (2 samples, 1.02%)</title><rect x="807.1" y="64.0" width="12.4" height="17" fill="rgb(235,73,28)" rx="1"/></g>
+<g><title>main (23 samples, 11.73%)</title><rect x="865.0" y="82.0" width="147.4" height="17" fill="rgb(224,153,45)" rx="1"/><text x="868.0" y="95.0" fill="#111">main</text></g>
+<g><title>e2e_qdrant_safe::main (23 samples, 11.73%)</title><rect x="865.0" y="64.0" width="147.4" height="17" fill="rgb(210,118,40)" rx="1"/><text x="868.0" y="77.0" fill="#111">e2e_qdrant_safe::main</text></g>
+<g><title>qdrant_safe::cosine_similarity_bytes (20 samples, 10.20%)</title><rect x="1012.9" y="82.0" width="128.1" height="17" fill="rgb(245,189,27)" rx="1"/><text x="1015.9" y="95.0" fill="#111">qdrant_safe::cos..</text></g>
+<g><title>[zero AVX2] cosine_similarity_bytes (18 samples, 9.18%)</title><rect x="1012.9" y="64.0" width="115.2" height="17" fill="rgb(34,158,217)" rx="1"/><text x="1015.9" y="77.0" fill="#111">[zero AVX2] co..</text></g>
+<g><title>qdrant_safe::dot_similarity_bytes (10 samples, 5.10%)</title><rect x="1141.4" y="82.0" width="63.8" height="17" fill="rgb(214,169,49)" rx="1"/><text x="1144.4" y="95.0" fill="#111">qdrant..</text></g>
+<g><title>[zero AVX2] dot_similarity_bytes (10 samples, 5.10%)</title><rect x="1141.4" y="64.0" width="63.8" height="17" fill="rgb(34,158,217)" rx="1"/><text x="1144.4" y="77.0" fill="#111">[zero ..</text></g>
+<g><title>qdrant_safe::euclid_similarity_bytes (10 samples, 5.10%)</title><rect x="1205.7" y="82.0" width="63.8" height="17" fill="rgb(235,73,28)" rx="1"/><text x="1208.7" y="95.0" fill="#111">qdrant..</text></g>
+<g><title>[zero AVX2] euclid_similarity_bytes (10 samples, 5.10%)</title><rect x="1205.7" y="64.0" width="63.8" height="17" fill="rgb(34,158,217)" rx="1"/><text x="1208.7" y="77.0" fill="#111">[zero ..</text></g>
+</svg>

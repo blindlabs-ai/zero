@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="440" viewBox="0 0 1160 440" role="img" aria-label="zero v0.4.31 sub-function AVX2 loop lifting on unmodified Zed and Meilisearch arroy">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+      .panel { fill: #f6f8fa; stroke: #d8dee4; stroke-width: 1; }
+      .title { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 17.5px; font-weight: 700; fill: #1f2328; }
+      .subtitle { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 400; fill: #57606a; }
+      .sec { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 13px; font-weight: 700; fill: #1f2328; }
+      .lbl { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 11.5px; font-weight: 700; fill: #1f2328; }
+      .sub { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10px; font-weight: 400; fill: #57606a; }
+      .val { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #24292f; }
+      .val-z { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #0550ae; }
+      .tick { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; fill: #57606a; }
+      .grid { stroke: #e1e6ec; stroke-width: 1; stroke-dasharray: 2 3; }
+      .axis { stroke: #afb8c1; stroke-width: 1; }
+      .bar-ref { fill: #8c959f; }
+      .bar-zero { fill: #0969da; }
+      .badge { fill: #dafbe1; stroke: #4ac26b; stroke-width: 1; }
+      .badge-t { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #116329; }
+      .foot { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10.5px; fill: #57606a; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="1158" height="438" rx="10" />
+  <text class="title" x="24" y="34">Sub-Function AVX2 Loop Lifting: Unmodified Zed streaming_diff &amp; Meilisearch arroy</text>
+  <text class="subtitle" x="24" y="53">Zen 2 Core 11 | Left: 4-lane Kogge-Stone max-plus DP (ZeroTropicalDpTransport.agda) | Right: 2x16-lane unaligned FMA (ZeroUnalignedAffineTransport.agda)</text>
+  <rect class="bar-ref" x="874" y="21" width="14" height="10" rx="2" />
+  <text class="sub" x="894" y="30">Stock rustc -O3</text>
+  <rect class="bar-zero" x="996" y="21" width="14" height="10" rx="2" />
+  <text class="sub" x="1016" y="30">zero v0.4.31 (safe)</text>
+  <rect class="panel" x="20" y="70" width="596" height="320" rx="8" />
+  <rect class="panel" x="632" y="70" width="508" height="320" rx="8" />
+  <text class="sec" x="34" y="94">A. Zed streaming_diff Criterion Suite (ms, lower = faster)</text>
+  <text class="sec" x="646" y="94">B. Meilisearch arroy v0.9.0 LMDB ANN Build (ms, lower = faster)</text>
+  <line class="grid" x1="228.0" y1="110" x2="228.0" y2="358" />
+  <text class="tick" x="228.0" y="374" text-anchor="middle">0</text>
+  <line class="grid" x1="300.5" y1="110" x2="300.5" y2="358" />
+  <text class="tick" x="300.5" y="374" text-anchor="middle">30</text>
+  <line class="grid" x1="373.0" y1="110" x2="373.0" y2="358" />
+  <text class="tick" x="373.0" y="374" text-anchor="middle">60</text>
+  <line class="grid" x1="445.5" y1="110" x2="445.5" y2="358" />
+  <text class="tick" x="445.5" y="374" text-anchor="middle">90</text>
+  <line class="grid" x1="518.0" y1="110" x2="518.0" y2="358" />
+  <text class="tick" x="518.0" y="374" text-anchor="middle">120</text>
+  <line class="axis" x1="228.0" y1="358" x2="518.0" y2="358" />
+  <text class="lbl" x="34" y="138">tiny_function_rewrite</text>
+  <text class="sub" x="34" y="153">1,510 chars</text>
+  <rect class="bar-ref" x="228.0" y="122" width="23.0" height="15" rx="3" />
+  <text class="val" x="257.0" y="133">9.52 ms</text>
+  <rect class="bar-zero" x="228.0" y="141" width="4.5" height="15" rx="3" />
+  <text class="val-z" x="238.5" y="152">1.85 ms</text>
+  <rect class="badge" x="540" y="130" width="64" height="22" rx="11" />
+  <text class="badge-t" x="572" y="145" text-anchor="middle">5.14x</text>
+  <text class="lbl" x="34" y="196">small_function_rewrite</text>
+  <text class="sub" x="34" y="211">3,353 chars</text>
+  <rect class="bar-ref" x="228.0" y="180" width="113.9" height="15" rx="3" />
+  <text class="val" x="347.9" y="191">47.15 ms</text>
+  <rect class="bar-zero" x="228.0" y="199" width="23.7" height="15" rx="3" />
+  <text class="val-z" x="257.7" y="210">9.80 ms</text>
+  <rect class="badge" x="540" y="188" width="64" height="22" rx="11" />
+  <text class="badge-t" x="572" y="203" text-anchor="middle">4.81x</text>
+  <text class="lbl" x="34" y="254">medium_many_small_changes</text>
+  <text class="sub" x="34" y="269">5,074 chars</text>
+  <rect class="bar-ref" x="228.0" y="238" width="258.5" height="15" rx="3" />
+  <text class="val" x="492.5" y="249">106.98 ms</text>
+  <rect class="bar-zero" x="228.0" y="257" width="58.1" height="15" rx="3" />
+  <text class="val-z" x="292.1" y="268">24.05 ms</text>
+  <rect class="badge" x="540" y="246" width="64" height="22" rx="11" />
+  <text class="badge-t" x="572" y="261" text-anchor="middle">4.45x</text>
+  <text class="lbl" x="34" y="312">medium_insertions</text>
+  <text class="sub" x="34" y="327">5,077 chars</text>
+  <rect class="bar-ref" x="228.0" y="296" width="241.9" height="15" rx="3" />
+  <text class="val" x="475.9" y="307">100.09 ms</text>
+  <rect class="bar-zero" x="228.0" y="315" width="55.1" height="15" rx="3" />
+  <text class="val-z" x="289.1" y="326">22.81 ms</text>
+  <rect class="badge" x="540" y="304" width="64" height="22" rx="11" />
+  <text class="badge-t" x="572" y="319" text-anchor="middle">4.39x</text>
+  <line class="grid" x1="810.0" y1="110" x2="810.0" y2="358" />
+  <text class="tick" x="810.0" y="374" text-anchor="middle">0</text>
+  <line class="grid" x1="871.0" y1="110" x2="871.0" y2="358" />
+  <text class="tick" x="871.0" y="374" text-anchor="middle">700</text>
+  <line class="grid" x1="932.0" y1="110" x2="932.0" y2="358" />
+  <text class="tick" x="932.0" y="374" text-anchor="middle">1400</text>
+  <line class="grid" x1="993.0" y1="110" x2="993.0" y2="358" />
+  <text class="tick" x="993.0" y="374" text-anchor="middle">2100</text>
+  <line class="grid" x1="1054.0" y1="110" x2="1054.0" y2="358" />
+  <text class="tick" x="1054.0" y="374" text-anchor="middle">2800</text>
+  <line class="axis" x1="810.0" y1="358" x2="1054.0" y2="358" />
+  <text class="lbl" x="646" y="138">384d Index Build</text>
+  <text class="sub" x="646" y="153">6,000 vecs, LMDB</text>
+  <rect class="bar-ref" x="810.0" y="122" width="104.9" height="15" rx="3" />
+  <text class="val" x="920.9" y="133">1203 ms</text>
+  <rect class="bar-zero" x="810.0" y="141" width="56.8" height="15" rx="3" />
+  <text class="val-z" x="872.8" y="152">652 ms</text>
+  <rect class="badge" x="1064" y="130" width="64" height="22" rx="11" />
+  <text class="badge-t" x="1096" y="145" text-anchor="middle">1.85x</text>
+  <text class="lbl" x="646" y="196">384d Total (Build+200 Q)</text>
+  <text class="sub" x="646" y="211">Recall@10 = 0.4125</text>
+  <rect class="bar-ref" x="810.0" y="180" width="116.1" height="15" rx="3" />
+  <text class="val" x="932.1" y="191">1333 ms</text>
+  <rect class="bar-zero" x="810.0" y="199" width="67.9" height="15" rx="3" />
+  <text class="val-z" x="883.9" y="210">779 ms</text>
+  <rect class="badge" x="1064" y="188" width="64" height="22" rx="11" />
+  <text class="badge-t" x="1096" y="203" text-anchor="middle">1.71x</text>
+  <text class="lbl" x="646" y="254">1536d Index Build</text>
+  <text class="sub" x="646" y="269">3,000 OpenAI vecs</text>
+  <rect class="bar-ref" x="810.0" y="238" width="185.6" height="15" rx="3" />
+  <text class="val" x="1001.6" y="249">2130 ms</text>
+  <rect class="bar-zero" x="810.0" y="257" width="120.4" height="15" rx="3" />
+  <text class="val-z" x="936.4" y="268">1382 ms</text>
+  <rect class="badge" x="1064" y="246" width="64" height="22" rx="11" />
+  <text class="badge-t" x="1096" y="261" text-anchor="middle">1.54x</text>
+  <text class="lbl" x="646" y="312">1536d Total (Build+200 Q)</text>
+  <text class="sub" x="646" y="327">Recall@10 = 0.9900</text>
+  <rect class="bar-ref" x="810.0" y="296" width="224.7" height="15" rx="3" />
+  <text class="val" x="1040.7" y="307">2579 ms</text>
+  <rect class="bar-zero" x="810.0" y="315" width="158.9" height="15" rx="3" />
+  <text class="val-z" x="974.9" y="326">1824 ms</text>
+  <rect class="badge" x="1064" y="304" width="64" height="22" rx="11" />
+  <text class="badge-t" x="1096" y="319" text-anchor="middle">1.41x</text>
+  <text class="foot" x="24" y="416">Zed streaming_diff .text shrank by -194 KiB (3,375,277 B -&gt; 3,181,153 B) and passed ITERATIONS=500 randomized diff tests (2/2). Meilisearch arroy matched Recall@10 exactly.</text>
+</svg>

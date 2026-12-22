@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-label="zero v0.4.31 unmodified Top-10 Rust E2E speedups and Cargo-free monorepo build scale">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+      .panel { fill: #f6f8fa; stroke: #d8dee4; stroke-width: 1; }
+      .title { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 18px; font-weight: 700; fill: #1f2328; }
+      .subtitle { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 11.5px; font-weight: 400; fill: #57606a; }
+      .sec { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 13px; font-weight: 700; fill: #1f2328; }
+      .lbl { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 12px; font-weight: 700; fill: #1f2328; }
+      .sub { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10px; font-weight: 400; fill: #57606a; }
+      .val { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #0550ae; }
+      .val-ctrl { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #57606a; }
+      .tick { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 400; fill: #57606a; }
+      .grid { stroke: #e1e6ec; stroke-width: 1; stroke-dasharray: 2 3; }
+      .axis { stroke: #afb8c1; stroke-width: 1; }
+      .refline { stroke: #8c959f; stroke-width: 1.2; stroke-dasharray: 4 3; }
+      .bar-win { fill: #0969da; }
+      .bar-ctrl { fill: #8c959f; }
+      .bar-cf { fill: #1a7f37; }
+      .badge-win { fill: #dafbe1; stroke: #4ac26b; stroke-width: 1; }
+      .badge-win-t { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #116329; }
+      .badge-ctrl { fill: #fff8c5; stroke: #d4a72c; stroke-width: 1; }
+      .badge-ctrl-t { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #6a4c00; }
+      .badge-cf { fill: #ddf4ff; stroke: #54aeff; stroke-width: 1; }
+      .badge-cf-t { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #0550ae; }
+      .foot { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10.5px; font-weight: 400; fill: #57606a; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="1198" height="538" rx="10" />
+  <text class="title" x="24" y="34">zero v0.4.31: Unmodified Top-10 Rust Speedups &amp; Cargo-Free Monorepo Builds</text>
+  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, AVX2+FMA3) | 0 source edits, 0 flags, 0 unsafe in zero | 13/13 --safe Cubical Agda + 8/8 Lean + Z3 TV</text>
+  <rect class="panel" x="20" y="72" width="572" height="416" rx="8" />
+  <rect class="panel" x="608" y="72" width="572" height="416" rx="8" />
+  <text class="sec" x="34" y="96">A. Unmodified E2E Speedup (higher = faster, 1.0x = stock baseline)</text>
+  <text class="sec" x="622" y="96">B. Cargo-Free zero build / test Scale (crates built without cargo)</text>
+  <line class="grid" x1="212.0" y1="112" x2="212.0" y2="454" />
+  <text class="tick" x="212.0" y="470" text-anchor="middle">0x</text>
+  <line class="refline" x1="261.1" y1="112" x2="261.1" y2="454" />
+  <text class="tick" x="261.1" y="470" text-anchor="middle">1x</text>
+  <line class="grid" x1="310.2" y1="112" x2="310.2" y2="454" />
+  <text class="tick" x="310.2" y="470" text-anchor="middle">2x</text>
+  <line class="grid" x1="359.3" y1="112" x2="359.3" y2="454" />
+  <text class="tick" x="359.3" y="470" text-anchor="middle">3x</text>
+  <line class="grid" x1="408.4" y1="112" x2="408.4" y2="454" />
+  <text class="tick" x="408.4" y="470" text-anchor="middle">4x</text>
+  <line class="grid" x1="457.5" y1="112" x2="457.5" y2="454" />
+  <text class="tick" x="457.5" y="470" text-anchor="middle">5x</text>
+  <line class="axis" x1="212.0" y1="454" x2="482.0" y2="454" />
+  <line class="grid" x1="796.0" y1="112" x2="796.0" y2="454" />
+  <text class="tick" x="796.0" y="470" text-anchor="middle">0</text>
+  <line class="grid" x1="861.0" y1="112" x2="861.0" y2="454" />
+  <text class="tick" x="861.0" y="470" text-anchor="middle">100</text>
+  <line class="grid" x1="926.0" y1="112" x2="926.0" y2="454" />
+  <text class="tick" x="926.0" y="470" text-anchor="middle">200</text>
+  <line class="grid" x1="991.0" y1="112" x2="991.0" y2="454" />
+  <text class="tick" x="991.0" y="470" text-anchor="middle">300</text>
+  <line class="grid" x1="1056.0" y1="112" x2="1056.0" y2="454" />
+  <text class="tick" x="1056.0" y="470" text-anchor="middle">400</text>
+  <line class="axis" x1="796.0" y1="454" x2="1056.0" y2="454" />
+  <text class="lbl" x="34" y="136">Zed streaming_diff</text>
+  <text class="sub" x="34" y="151">tiny_function_rewrite (1.5k)</text>
+  <rect class="bar-win" x="212.0" y="124" width="252.3" height="22" rx="4" />
+  <rect class="badge-win" x="500" y="124" width="78" height="22" rx="11" />
+  <text class="badge-win-t" x="539" y="139" text-anchor="middle">5.14x</text>
+  <text class="sub" x="220.0" y="139" style="fill:#ffffff;font-weight:700">9.52 -> 1.85 ms</text>
+  <text class="lbl" x="34" y="182">Zed streaming_diff</text>
+  <text class="sub" x="34" y="197">medium_many_changes (5.1k)</text>
+  <rect class="bar-win" x="212.0" y="170" width="218.5" height="22" rx="4" />
+  <rect class="badge-win" x="500" y="170" width="78" height="22" rx="11" />
+  <text class="badge-win-t" x="539" y="185" text-anchor="middle">4.45x</text>
+  <text class="sub" x="220.0" y="185" style="fill:#ffffff;font-weight:700">106.98 -> 24.05 ms</text>
+  <text class="lbl" x="34" y="228">Qdrant v1.20.3</text>
+  <text class="sub" x="34" y="243">batched Q*DB^T vs unsafe AVX2</text>
+  <rect class="bar-win" x="212.0" y="216" width="177.7" height="22" rx="4" />
+  <rect class="badge-win" x="500" y="216" width="78" height="22" rx="11" />
+  <text class="badge-win-t" x="539" y="231" text-anchor="middle">3.62x</text>
+  <text class="sub" x="220.0" y="231" style="fill:#ffffff;font-weight:700">173.36 -> 47.84 ms</text>
+  <text class="lbl" x="34" y="274">Meilisearch arroy</text>
+  <text class="sub" x="34" y="289">384d LMDB ANN index build</text>
+  <rect class="bar-win" x="212.0" y="262" width="90.8" height="22" rx="4" />
+  <rect class="badge-win" x="500" y="262" width="78" height="22" rx="11" />
+  <text class="badge-win-t" x="539" y="277" text-anchor="middle">1.85x</text>
+  <text class="val" x="308.8" y="277">1203 -> 652 ms</text>
+  <text class="lbl" x="34" y="320">Meilisearch arroy</text>
+  <text class="sub" x="34" y="335">1536d LMDB ANN index build</text>
+  <rect class="bar-win" x="212.0" y="308" width="75.6" height="22" rx="4" />
+  <rect class="badge-win" x="500" y="308" width="78" height="22" rx="11" />
+  <text class="badge-win-t" x="539" y="323" text-anchor="middle">1.54x</text>
+  <text class="val" x="293.6" y="323">2130 -> 1382 ms</text>
+  <text class="lbl" x="34" y="366">ripgrep 16.0.0</text>
+  <text class="sub" x="34" y="381">Amdahl control (75.5% VFS)</text>
+  <rect class="bar-ctrl" x="212.0" y="354" width="49.6" height="22" rx="4" />
+  <rect class="badge-ctrl" x="500" y="354" width="78" height="22" rx="11" />
+  <text class="badge-ctrl-t" x="539" y="369" text-anchor="middle">1.01x floor</text>
+  <text class="val-ctrl" x="267.6" y="369">1.01x parity</text>
+  <text class="lbl" x="34" y="412">freya + rust-skia</text>
+  <text class="sub" x="34" y="427">Amdahl control (~80% C++ Skia)</text>
+  <rect class="bar-ctrl" x="212.0" y="400" width="49.1" height="22" rx="4" />
+  <rect class="badge-ctrl" x="500" y="400" width="78" height="22" rx="11" />
+  <text class="badge-ctrl-t" x="539" y="415" text-anchor="middle">1.00x floor</text>
+  <text class="val-ctrl" x="267.1" y="415">1.00x (91/91 tests)</text>
+  <text class="lbl" x="622" y="136">typst 0.15.1</text>
+  <text class="sub" x="622" y="151">typst-cli 61 MiB bin (20 git + openssl)</text>
+  <rect class="bar-cf" x="796.0" y="124" width="234.7" height="22" rx="4" />
+  <text class="sub" x="804.0" y="139" style="fill:#ffffff;font-weight:700">361 crates</text>
+  <rect class="badge-cf" x="1074" y="124" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="139" text-anchor="middle">links + globs</text>
+  <text class="lbl" x="622" y="182">zed (zero test)</text>
+  <text class="sub" x="622" y="197">streaming_diff test DAG (2/2 pass)</text>
+  <rect class="bar-cf" x="796.0" y="170" width="130.0" height="22" rx="4" />
+  <text class="val" x="932.0" y="185" style="fill:#116329">200</text>
+  <rect class="badge-cf" x="1074" y="170" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="185" text-anchor="middle">zero_wrapped=2</text>
+  <text class="lbl" x="622" y="228">uv (uv-pep508)</text>
+  <text class="sub" x="622" y="243">workspace crates/* + exclude</text>
+  <rect class="bar-cf" x="796.0" y="216" width="76.0" height="22" rx="4" />
+  <text class="val" x="878.0" y="231" style="fill:#116329">117</text>
+  <rect class="badge-cf" x="1074" y="216" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="231" text-anchor="middle">28.7 s cold</text>
+  <text class="lbl" x="622" y="274">freya-engine</text>
+  <text class="sub" x="622" y="289">freya-skia-safe + wasm32 pruned</text>
+  <rect class="bar-cf" x="796.0" y="262" width="33.8" height="22" rx="4" />
+  <text class="val" x="835.8" y="277" style="fill:#116329">52</text>
+  <rect class="badge-cf" x="1074" y="262" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="277" text-anchor="middle">17.7 s cold</text>
+  <text class="lbl" x="622" y="320">uv (uv-pep440)</text>
+  <text class="sub" x="622" y="335">workspace crates/* + exclude</text>
+  <rect class="bar-cf" x="796.0" y="308" width="31.2" height="22" rx="4" />
+  <text class="val" x="833.2" y="323" style="fill:#116329">48</text>
+  <rect class="badge-cf" x="1074" y="308" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="323" text-anchor="middle">14.2 s cold</text>
+  <text class="lbl" x="622" y="366">ripgrep 16.0.0</text>
+  <text class="sub" x="622" y="381">ripgrep 11 MiB binary (default root)</text>
+  <rect class="bar-cf" x="796.0" y="354" width="25.4" height="22" rx="4" />
+  <text class="val" x="827.4" y="369" style="fill:#116329">39</text>
+  <rect class="badge-cf" x="1074" y="354" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="369" text-anchor="middle">9.75 s cold</text>
+  <text class="lbl" x="622" y="412">alacritty_terminal</text>
+  <text class="sub" x="622" y="427">headless terminal engine lib</text>
+  <rect class="bar-cf" x="796.0" y="400" width="21.4" height="22" rx="4" />
+  <text class="val" x="823.5" y="415" style="fill:#116329">33</text>
+  <rect class="badge-cf" x="1074" y="400" width="92" height="22" rx="11" />
+  <text class="badge-cf-t" x="1120" y="415" text-anchor="middle">9.70 s cold</text>
+  <text class="foot" x="24" y="514">All builds use unmodified upstream repositories. Panel A shows Core-11 medians + honest I/O and C++-FFI Amdahl controls (0 regressions).</text>
+  <text class="foot" x="24" y="530">Panel B compiles complete dependency DAGs with zero build / zero test without cargo (workspace globs, exclude, dotted keys, git checkouts, links DEP_*).</text>
+</svg>

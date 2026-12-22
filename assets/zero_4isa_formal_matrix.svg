@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-label="Unified FormalTargetIsa 4-Target Certification Matrix">
+  <rect x="0" y="0" width="960" height="440" rx="12" fill="#0d1117"/>
+  <rect x="16" y="16" width="928" height="408" rx="10" fill="#11161d" stroke="#30363d" stroke-width="1.5"/>
+
+  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">Unified FormalTargetIsa Narrow Waist (src/tv/formal_isa/)</text>
+  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">One generic certify_function_on_isa&lt;T: FormalTargetIsa&gt; driver across 4 silicon architectures</text>
+  <line x1="44" y1="92" x2="916" y2="92" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Matrix Table -->
+  <rect x="44" y="108" width="872" height="240" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
+    <text x="64" y="135" fill="#8b949e" font-weight="700">ISA ADAPTER</text>
+    <text x="220" y="135" fill="#8b949e" font-weight="700">CARRIER RING</text>
+    <text x="345" y="135" fill="#8b949e" font-weight="700">BYTE DECODER</text>
+    <text x="530" y="135" fill="#8b949e" font-weight="700">Z3 QF_BV ORACLE</text>
+    <text x="720" y="135" fill="#8b949e" font-weight="700">ZICF0001 SEAL</text>
+    <line x1="64" y1="146" x2="896" y2="146" stroke="#21262d" stroke-width="1"/>
+
+    <text x="64" y="182" fill="#79c0ff" font-weight="700">X86_64Avx2Isa</text>
+    <text x="220" y="182" fill="#e6edf3">Z / 2^64 Z</text>
+    <text x="345" y="182" fill="#c9d1d9">x86_decode + eval</text>
+    <text x="530" y="182" fill="#56d364">emitted_bytes UNSAT</text>
+    <text x="720" y="182" fill="#e3b341">ELF64 .note.zero.icf</text>
+    <line x1="64" y1="198" x2="896" y2="198" stroke="#21262d" stroke-width="1"/>
+
+    <text x="64" y="226" fill="#bc8cff" font-weight="700">Arm64NeonIsa</text>
+    <text x="220" y="226" fill="#e6edf3">Z / 2^64 Z</text>
+    <text x="345" y="226" fill="#c9d1d9">Arm64Machine</text>
+    <text x="530" y="226" fill="#56d364">arm64_machine UNSAT</text>
+    <text x="720" y="226" fill="#e3b341">Mach-O ZICF trailer</text>
+    <line x1="64" y1="242" x2="896" y2="242" stroke="#21262d" stroke-width="1"/>
+
+    <text x="64" y="270" fill="#ffa657" font-weight="700">AppleMetal4Isa</text>
+    <text x="220" y="270" fill="#e6edf3">Z / 2^32 Z</text>
+    <text x="345" y="270" fill="#c9d1d9">MetalGpuMachine</text>
+    <text x="530" y="270" fill="#56d364">ring_quotient UNSAT</text>
+    <text x="720" y="270" fill="#e3b341">ZMTL0001 + MSL 4.0</text>
+    <line x1="64" y1="286" x2="896" y2="286" stroke="#21262d" stroke-width="1"/>
+
+    <text x="64" y="314" fill="#56d364" font-weight="700">Wasm32SimdIsa</text>
+    <text x="220" y="314" fill="#e6edf3">Z / 2^64 Z</text>
+    <text x="345" y="314" fill="#c9d1d9">Wasm32Machine</text>
+    <text x="530" y="314" fill="#56d364">wasm32_machine UNSAT</text>
+    <text x="720" y="314" fill="#e3b341">W3C "zero.icf" sect</text>
+  </g>
+
+  <!-- Counterfactual Knockout Strip -->
+  <rect x="44" y="362" width="872" height="44" rx="6" fill="#0d1117" stroke="#2ea043"/>
+  <text x="64" y="388" fill="#56d364" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">Verified Knockouts: 1-bit cert tamper -&gt; Err | 1-byte insn flip -&gt; Z3 SAT | Cross-ISA swap -&gt; Err | Metal Ushr(2^32,1) -&gt; SAT</text>
+</svg>

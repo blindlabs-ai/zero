@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="154" viewBox="0 0 1280 154">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">qrcodegen-1.8.0 QR Batch -- Bare zero build (0 flags, 0 unsafe)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=73ms, 88.7x vs stock rustc -O3 (total=70 samples @ 997 Hz; blue = [zero AVX2] compiled ELF64 kernel, 0 __zw_cold trampolines) (total=70 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (70 samples, 100.00%)</title><rect x="10.0" y="100.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="113.0" fill="#111">all</text></g>
+<g><title>e2e_qrcode_batch::main (37 samples, 52.86%)</title><rect x="10.0" y="82.0" width="665.5" height="17" fill="rgb(233,118,60)" rx="1"/><text x="13.0" y="95.0" fill="#111">e2e_qrcode_batch::main</text></g>
+<g><title>[zero AVX2] is_alphanumeric (25 samples, 35.71%)</title><rect x="10.0" y="64.0" width="449.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="13.0" y="77.0" fill="#111">[zero AVX2] is_alphanumeric</text></g>
+<g><title>[zero AVX2] is_numeric (5 samples, 7.14%)</title><rect x="460.0" y="64.0" width="89.5" height="17" fill="rgb(34,158,217)" rx="1"/><text x="463.0" y="77.0" fill="#111">[zero AVX2..</text></g>
+<g><title>qrcodegen::QrCode::get_module (1 samples, 1.43%)</title><rect x="550.0" y="64.0" width="17.5" height="17" fill="rgb(250,68,46)" rx="1"/></g>
+<g><title>qrcodegen::QrSegment::is_alphanumeric (2 samples, 2.86%)</title><rect x="568.0" y="64.0" width="35.5" height="17" fill="rgb(222,100,43)" rx="1"/><text x="571.0" y="77.0" fill="#111">qr..</text></g>
+<g><title>qrcodegen::QrCode::apply_mask (7 samples, 10.00%)</title><rect x="676.0" y="82.0" width="125.5" height="17" fill="rgb(221,87,48)" rx="1"/><text x="679.0" y="95.0" fill="#111">qrcodegen::QrCod..</text></g>
+<g><title>qrcodegen::QrCode::encode_codewords (26 samples, 37.14%)</title><rect x="802.0" y="82.0" width="467.5" height="17" fill="rgb(249,184,31)" rx="1"/><text x="805.0" y="95.0" fill="#111">qrcodegen::QrCode::encode_codewords</text></g>
+</svg>

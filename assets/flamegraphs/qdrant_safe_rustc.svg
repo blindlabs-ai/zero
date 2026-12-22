@@ -1,0 +1,22 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="226" viewBox="0 0 1280 226">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">Qdrant v1.20.3 Vector Search -- Safe rustc -O3</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=631.8ms, 1x1 safe Rust baseline (total=1122 samples @ 997 Hz; blue = [zero AVX2] compiled ELF64 kernel, 0 __zw_cold trampolines) (total=1122 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (1122 samples, 100.00%)</title><rect x="10.0" y="172.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="185.0" fill="#111">all</text></g>
+<g><title>__GI___libc_free (2 samples, 0.18%)</title><rect x="10.0" y="154.0" width="1.7" height="17" fill="rgb(247,117,54)" rx="1"/></g>
+<g><title>__GI___munmap (2 samples, 0.18%)</title><rect x="10.0" y="136.0" width="1.7" height="17" fill="rgb(205,152,23)" rx="1"/></g>
+<g><title>main (1120 samples, 99.82%)</title><rect x="12.2" y="154.0" width="1257.3" height="17" fill="rgb(224,153,45)" rx="1"/><text x="15.2" y="167.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (1120 samples, 99.82%)</title><rect x="12.2" y="136.0" width="1257.3" height="17" fill="rgb(235,127,61)" rx="1"/><text x="15.2" y="149.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (1120 samples, 99.82%)</title><rect x="12.2" y="118.0" width="1257.3" height="17" fill="rgb(207,143,49)" rx="1"/><text x="15.2" y="131.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (1120 samples, 99.82%)</title><rect x="12.2" y="100.0" width="1257.3" height="17" fill="rgb(210,122,22)" rx="1"/><text x="15.2" y="113.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_qdrant_safe::main (1120 samples, 99.82%)</title><rect x="12.2" y="82.0" width="1257.3" height="17" fill="rgb(210,118,40)" rx="1"/><text x="15.2" y="95.0" fill="#111">e2e_qdrant_safe::main</text></g>
+<g><title>qdrant_safe::cosine_similarity_bytes (102 samples, 9.09%)</title><rect x="12.2" y="64.0" width="114.0" height="17" fill="rgb(245,189,27)" rx="1"/><text x="15.2" y="77.0" fill="#111">qdrant_safe::c..</text></g>
+<g><title>qdrant_safe::dot_similarity_bytes (48 samples, 4.28%)</title><rect x="126.8" y="64.0" width="53.4" height="17" fill="rgb(214,169,49)" rx="1"/><text x="129.8" y="77.0" fill="#111">qdran..</text></g>
+<g><title>qdrant_safe::dot_similarity_f32 (224 samples, 19.96%)</title><rect x="180.7" y="64.0" width="251.1" height="17" fill="rgb(253,134,57)" rx="1"/><text x="183.7" y="77.0" fill="#111">qdrant_safe::dot_similarity_f32</text></g>
+<g><title>qdrant_safe::euclid_similarity_bytes (89 samples, 7.93%)</title><rect x="432.2" y="64.0" width="99.4" height="17" fill="rgb(235,73,28)" rx="1"/><text x="435.2" y="77.0" fill="#111">qdrant_safe:..</text></g>
+<g><title>qdrant_safe::euclid_similarity_f32 (225 samples, 20.05%)</title><rect x="532.2" y="64.0" width="252.2" height="17" fill="rgb(210,184,53)" rx="1"/><text x="535.2" y="77.0" fill="#111">qdrant_safe::euclid_similarity_f32</text></g>
+<g><title>qdrant_safe::xor_popcnt_u64 (36 samples, 3.21%)</title><rect x="784.9" y="64.0" width="39.9" height="17" fill="rgb(223,89,55)" rx="1"/><text x="787.9" y="77.0" fill="#111">qdr..</text></g>
+<g><title>qdrant_safe::xor_popcnt_u8 (355 samples, 31.64%)</title><rect x="825.3" y="64.0" width="398.2" height="17" fill="rgb(250,136,63)" rx="1"/><text x="828.3" y="77.0" fill="#111">qdrant_safe::xor_popcnt_u8</text></g>
+</svg>

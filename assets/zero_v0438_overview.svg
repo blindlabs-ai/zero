@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-label="zero v0.4.38 Beyond-DAG Proof-Carrying Compiler Overview">
+  <rect x="0" y="0" width="960" height="540" rx="12" fill="#0d1117"/>
+  <rect x="16" y="16" width="928" height="508" rx="10" fill="#11161d" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">zero v0.4.38 -- Beyond-DAG Proof-Carrying Multi-Target Compiler</text>
+  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">First-class Cubical Agda | Two-Key Early Cutoff | Cyclic E-Graph | 4-ISA Z3 TV | #![forbid(unsafe_code)]</text>
+  <line x1="44" y1="92" x2="916" y2="92" stroke="#21262d" stroke-width="1"/>
+
+  <!-- 5 KPI Cards -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <rect x="44" y="108" width="166" height="82" rx="8" fill="#161b22" stroke="#2ea043" stroke-width="1.3"/>
+    <text x="58" y="130" fill="#8b949e" font-size="10">WARM AGDA CACHE</text>
+    <text x="58" y="159" fill="#3fb950" font-size="24" font-weight="700">465x</text>
+    <text x="58" y="178" fill="#8b949e" font-size="10">7,897ms -&gt; 17ms (22/22)</text>
+
+    <rect x="220" y="108" width="166" height="82" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.3"/>
+    <text x="234" y="130" fill="#8b949e" font-size="10">E-GRAPH COST DROP</text>
+    <text x="234" y="159" fill="#58a6ff" font-size="24" font-weight="700">-62.5%</text>
+    <text x="234" y="178" fill="#8b949e" font-size="10">Cost 16 -&gt; 6 (6,085 mrg)</text>
+
+    <rect x="396" y="108" width="166" height="82" rx="8" fill="#161b22" stroke="#a371f7" stroke-width="1.3"/>
+    <text x="410" y="130" fill="#8b949e" font-size="10">FORMAL TARGET ISAs</text>
+    <text x="410" y="159" fill="#bc8cff" font-size="24" font-weight="700">4 / 4</text>
+    <text x="410" y="178" fill="#8b949e" font-size="10">x86 ARM64 Metal4 Wasm</text>
+
+    <rect x="572" y="108" width="166" height="82" rx="8" fill="#161b22" stroke="#d29922" stroke-width="1.3"/>
+    <text x="586" y="130" fill="#8b949e" font-size="10">WHOLE-SRC --PERF</text>
+    <text x="586" y="159" fill="#e3b341" font-size="24" font-weight="700">0 / 0</text>
+    <text x="586" y="178" fill="#8b949e" font-size="10">629 files / 292.9k LOC</text>
+
+    <rect x="748" y="108" width="168" height="82" rx="8" fill="#161b22" stroke="#39d353" stroke-width="1.3"/>
+    <text x="762" y="130" fill="#8b949e" font-size="10">FROZEN PROOF TCB</text>
+    <text x="762" y="159" fill="#56d364" font-size="24" font-weight="700">9,927</text>
+    <text x="762" y="178" fill="#8b949e" font-size="10">LOC | 8 Lean + 22 Agda</text>
+  </g>
+
+  <!-- Architecture Flow Diagram -->
+  <rect x="44" y="210" width="872" height="128" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="64" y="235" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">Unified Verification-to-Silicon Narrow Waist (Zero External Crates, Zero LLVM)</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
+    <rect x="64" y="252" width="176" height="66" rx="6" fill="#0d1117" stroke="#58a6ff"/>
+    <text x="152" y="274" text-anchor="middle" fill="#79c0ff" font-weight="700">Frontends</text>
+    <text x="152" y="292" text-anchor="middle" fill="#c9d1d9" font-size="10">Rust .rs | Rattle .rt</text>
+    <text x="152" y="307" text-anchor="middle" fill="#3fb950" font-size="10">Cubical Agda .agda</text>
+
+    <line x1="240" y1="285" x2="268" y2="285" stroke="#58a6ff" stroke-width="2"/>
+    <polygon points="266,280 276,285 266,290" fill="#58a6ff"/>
+
+    <rect x="278" y="252" width="184" height="66" rx="6" fill="#0d1117" stroke="#a371f7"/>
+    <text x="370" y="274" text-anchor="middle" fill="#bc8cff" font-weight="700">RVSDG + Cyclic E-Graph</text>
+    <text x="370" y="292" text-anchor="middle" fill="#c9d1d9" font-size="10">Agda === path laws</text>
+    <text x="370" y="307" text-anchor="middle" fill="#8b949e" font-size="10">23 Z/2^64Z rules + CSE</text>
+
+    <line x1="462" y1="285" x2="490" y2="285" stroke="#a371f7" stroke-width="2"/>
+    <polygon points="488,280 498,285 488,290" fill="#a371f7"/>
+
+    <rect x="500" y="252" width="186" height="66" rx="6" fill="#0d1117" stroke="#2ea043"/>
+    <text x="593" y="274" text-anchor="middle" fill="#56d364" font-weight="700">FormalTargetIsa Trait</text>
+    <text x="593" y="292" text-anchor="middle" fill="#c9d1d9" font-size="10">x86-64 | ARM64 | Metal4</text>
+    <text x="593" y="307" text-anchor="middle" fill="#c9d1d9" font-size="10">Wasm32 + SIMD128</text>
+
+    <line x1="686" y1="285" x2="714" y2="285" stroke="#2ea043" stroke-width="2"/>
+    <polygon points="712,280 722,285 712,290" fill="#2ea043"/>
+
+    <rect x="724" y="252" width="172" height="66" rx="6" fill="#0d1117" stroke="#d29922"/>
+    <text x="810" y="274" text-anchor="middle" fill="#e3b341" font-weight="700">Live Z3 + ZICF0001</text>
+    <text x="810" y="292" text-anchor="middle" fill="#c9d1d9" font-size="10">Byte-decoded QF_BV</text>
+    <text x="810" y="307" text-anchor="middle" fill="#8b949e" font-size="10">Author != Judge cert</text>
+  </g>
+
+  <!-- Bottom Verified Receipt Table -->
+  <rect x="44" y="356" width="872" height="132" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
+    <text x="64" y="381" fill="#8b949e" font-weight="700">GATE / INVARIANT</text>
+    <text x="340" y="381" fill="#8b949e" font-weight="700">LIVE MEASURED RESULT</text>
+    <text x="720" y="381" fill="#8b949e" font-weight="700">STATUS</text>
+    <line x1="64" y1="391" x2="896" y2="391" stroke="#21262d" stroke-width="1"/>
+
+    <text x="64" y="411" fill="#c9d1d9">zero check-tcb --full-chain</text>
+    <text x="340" y="411" fill="#e6edf3">tcb_loc=9927 | 8/8 Lean | 22/22 Agda | 5/5 ELF bisim</text>
+    <text x="720" y="411" fill="#3fb950" font-weight="700">[PASS]</text>
+
+    <text x="64" y="433" fill="#c9d1d9">zero --perf src &amp; zero-sentinel</text>
+    <text x="340" y="433" fill="#e6edf3">629 files: 0 perf, 0 TOCTOU, 0 PATH-TRAV, 0 &gt;40KB</text>
+    <text x="720" y="433" fill="#3fb950" font-weight="700">[PASS]</text>
+
+    <text x="64" y="455" fill="#c9d1d9">zero build Two-Key Early Cutoff</text>
+    <text x="340" y="455" fill="#e6edf3">--lib cutoff skips downstream; bin relinks (0 E0460)</text>
+    <text x="720" y="455" fill="#3fb950" font-weight="700">[PASS]</text>
+
+    <text x="64" y="477" fill="#c9d1d9">Integrated Test Suite (16 bins)</text>
+    <text x="340" y="477" fill="#e6edf3">127/127 PASS | 0 warnings | 0 .agdai in repo</text>
+    <text x="720" y="477" fill="#3fb950" font-weight="700">[PASS]</text>
+  </g>
+
+  <text x="44" y="510" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Copyright 2026 BlindLabs | zero v0.4.38 | Pure 7-bit ASCII | 0 external crates | Verified on Zen 2 + Agda 2.8.0.2 + Z3 4.15.1</text>
+</svg>

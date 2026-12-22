@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="154" viewBox="0 0 1280 154">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">ureq-proto-0.7.2 HTTP/1.1 Chunked Framing -- Bare zero build (0 flags, 0 unsafe)</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=63ms, 4.74x vs stock rustc -O3 (total=61 samples @ 997 Hz; blue = [zero AVX2] compiled ELF64 kernel, 0 __zw_cold trampolines) (total=61 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (61 samples, 100.00%)</title><rect x="10.0" y="100.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="113.0" fill="#111">all</text></g>
+<g><title>[zero AVX2] find_crlf (37 samples, 60.66%)</title><rect x="10.0" y="82.0" width="763.8" height="17" fill="rgb(34,158,217)" rx="1"/><text x="13.0" y="95.0" fill="#111">[zero AVX2] find_crlf</text></g>
+<g><title>bytes::bytes::shared_drop (1 samples, 1.64%)</title><rect x="774.3" y="82.0" width="20.2" height="17" fill="rgb(229,92,29)" rx="1"/></g>
+<g><title>core::str::&lt;impl str&gt;::trim_matches (1 samples, 1.64%)</title><rect x="794.9" y="82.0" width="20.2" height="17" fill="rgb(227,162,41)" rx="1"/></g>
+<g><title>ureq_proto::body::BodyReader::read (21 samples, 34.43%)</title><rect x="815.6" y="82.0" width="433.3" height="17" fill="rgb(244,73,59)" rx="1"/><text x="818.6" y="95.0" fill="#111">ureq_proto::body::BodyReader::read</text></g>
+<g><title>__memmove_avx_unaligned (1 samples, 1.64%)</title><rect x="815.6" y="64.0" width="20.2" height="17" fill="rgb(223,165,42)" rx="1"/></g>
+<g><title>ureq_proto::client::recvresp::&lt;impl ureq_proto::client::Call&lt;ureq_proto::client::state::RecvResponse&gt;&gt;::proceed (1 samples, 1.64%)</title><rect x="1249.3" y="82.0" width="20.2" height="17" fill="rgb(230,180,56)" rx="1"/></g>
+<g><title>__memcpy_avx_unaligned_erms (1 samples, 1.64%)</title><rect x="1249.3" y="64.0" width="20.2" height="17" fill="rgb(208,96,61)" rx="1"/></g>
+</svg>

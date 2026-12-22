@@ -1,0 +1,32 @@
+<?xml version="1.0" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="316" viewBox="0 0 1280 316">
+<style>text { font-family: monospace; font-size: 11px; } .title { font-size: 16px; font-weight: bold; } .sub { font-size: 12px; fill: #444; }</style>
+<rect width="100%" height="100%" fill="#fafafa"/>
+<text x="640" y="26" text-anchor="middle" class="title">charset-0.1.5 + Mozilla encoding_rs E2E -- Stock rustc -O3</text>
+<text x="640" y="46" text-anchor="middle" class="sub">wall=350.9ms, 576.1 MiB/s (total=336 samples @ 997 Hz; blue = __zero_wrap_* verified ELF64 AVX2)</text>
+<g><title>all (336 samples, 100.00%)</title><rect x="10.0" y="262.0" width="1259.5" height="17" fill="#e5e5e5" rx="1"/><text x="13.0" y="275.0" fill="#111">all</text></g>
+<g><title>call_init (336 samples, 100.00%)</title><rect x="10.0" y="244.0" width="1259.5" height="17" fill="rgb(227,91,33)" rx="1"/><text x="13.0" y="257.0" fill="#111">call_init</text></g>
+<g><title>main (336 samples, 100.00%)</title><rect x="10.0" y="226.0" width="1259.5" height="17" fill="rgb(224,153,45)" rx="1"/><text x="13.0" y="239.0" fill="#111">main</text></g>
+<g><title>std::rt::lang_start_internal (336 samples, 100.00%)</title><rect x="10.0" y="208.0" width="1259.5" height="17" fill="rgb(235,127,61)" rx="1"/><text x="13.0" y="221.0" fill="#111">std::rt::lang_start_internal</text></g>
+<g><title>std::rt::lang_start::{{closure}} (336 samples, 100.00%)</title><rect x="10.0" y="190.0" width="1259.5" height="17" fill="rgb(207,143,49)" rx="1"/><text x="13.0" y="203.0" fill="#111">std::rt::lang_start::{{closure}}</text></g>
+<g><title>std::sys::backtrace::__rust_begin_short_backtrace (336 samples, 100.00%)</title><rect x="10.0" y="172.0" width="1259.5" height="17" fill="rgb(210,122,22)" rx="1"/><text x="13.0" y="185.0" fill="#111">std::sys::backtrace::__rust_begin_short_backtrace</text></g>
+<g><title>e2e_charset_encoding_rs::main (336 samples, 100.00%)</title><rect x="10.0" y="154.0" width="1259.5" height="17" fill="rgb(234,87,61)" rx="1"/><text x="13.0" y="167.0" fill="#111">e2e_charset_encoding_rs::main</text></g>
+<g><title>alloc::fmt::format::format_inner (1 samples, 0.30%)</title><rect x="10.0" y="136.0" width="3.2" height="17" fill="rgb(226,152,56)" rx="1"/></g>
+<g><title>core::fmt::write (1 samples, 0.30%)</title><rect x="10.0" y="118.0" width="3.2" height="17" fill="rgb(247,107,37)" rx="1"/></g>
+<g><title>&lt;alloc::string::String as core::fmt::Write&gt;::write_str (1 samples, 0.30%)</title><rect x="10.0" y="100.0" width="3.2" height="17" fill="rgb(244,132,46)" rx="1"/></g>
+<g><title>charset::decode_utf7 (130 samples, 38.69%)</title><rect x="13.8" y="136.0" width="487.0" height="17" fill="rgb(238,184,57)" rx="1"/><text x="16.8" y="149.0" fill="#111">charset::decode_utf7</text></g>
+<g><title>&lt;base64::engine::general_purpose::GeneralPurpose as base64::engine::Engine&gt;::internal_decode (22 samples, 6.55%)</title><rect x="13.8" y="118.0" width="82.0" height="17" fill="rgb(220,164,44)" rx="1"/><text x="16.8" y="131.0" fill="#111">&lt;base64::..</text></g>
+<g><title>encoding_rs::Decoder::decode_to_string (56 samples, 16.67%)</title><rect x="96.2" y="118.0" width="209.5" height="17" fill="rgb(217,140,62)" rx="1"/><text x="99.2" y="131.0" fill="#111">encoding_rs::Decoder::decode..</text></g>
+<g><title>encoding_rs::Decoder::decode_to_utf8 (49 samples, 14.58%)</title><rect x="96.2" y="100.0" width="183.2" height="17" fill="rgb(234,67,38)" rx="1"/><text x="99.2" y="113.0" fill="#111">encoding_rs::Decoder::de..</text></g>
+<g><title>encoding_rs::Decoder::decode_to_utf8_without_replacement (42 samples, 12.50%)</title><rect x="96.2" y="82.0" width="157.0" height="17" fill="rgb(254,86,57)" rx="1"/><text x="99.2" y="95.0" fill="#111">encoding_rs::Decoder..</text></g>
+<g><title>encoding_rs::variant::VariantDecoder::decode_to_utf8_raw (37 samples, 11.01%)</title><rect x="96.2" y="64.0" width="138.2" height="17" fill="rgb(241,162,29)" rx="1"/><text x="99.2" y="77.0" fill="#111">encoding_rs::varia..</text></g>
+<g><title>encoding_rs::Encoding::new_variant_decoder (2 samples, 0.60%)</title><rect x="306.2" y="118.0" width="7.0" height="17" fill="rgb(207,185,62)" rx="1"/></g>
+<g><title>encoding_rs::Encoding::decode_without_bom_handling (202 samples, 60.12%)</title><rect x="501.2" y="136.0" width="757.0" height="17" fill="rgb(237,113,51)" rx="1"/><text x="504.2" y="149.0" fill="#111">encoding_rs::Encoding::decode_without_bom_handling</text></g>
+<g><title>encoding_rs::Decoder::decode_to_utf8 (199 samples, 59.23%)</title><rect x="501.2" y="118.0" width="745.8" height="17" fill="rgb(234,67,38)" rx="1"/><text x="504.2" y="131.0" fill="#111">encoding_rs::Decoder::decode_to_utf8</text></g>
+<g><title>encoding_rs::Decoder::decode_to_utf8_without_replacement (199 samples, 59.23%)</title><rect x="501.2" y="100.0" width="745.8" height="17" fill="rgb(254,86,57)" rx="1"/><text x="504.2" y="113.0" fill="#111">encoding_rs::Decoder::decode_to_utf8_without_replacement</text></g>
+<g><title>encoding_rs::variant::VariantDecoder::decode_to_utf8_raw (199 samples, 59.23%)</title><rect x="501.2" y="82.0" width="745.8" height="17" fill="rgb(241,162,29)" rx="1"/><text x="504.2" y="95.0" fill="#111">encoding_rs::variant::VariantDecoder::decode_to_utf8_raw</text></g>
+<g><title>std::time::Instant::elapsed (2 samples, 0.60%)</title><rect x="1258.8" y="136.0" width="7.0" height="17" fill="rgb(242,100,38)" rx="1"/></g>
+<g><title>std::sys::pal::unix::time::Timespec::now (1 samples, 0.30%)</title><rect x="1258.8" y="118.0" width="3.2" height="17" fill="rgb(225,178,52)" rx="1"/></g>
+<g><title>__GI___clock_gettime (1 samples, 0.30%)</title><rect x="1258.8" y="100.0" width="3.2" height="17" fill="rgb(206,104,42)" rx="1"/></g>
+<g><title>linux-vdso.so.1+0x9a6 (1 samples, 0.30%)</title><rect x="1258.8" y="82.0" width="3.2" height="17" fill="rgb(224,107,51)" rx="1"/></g>
+</svg>

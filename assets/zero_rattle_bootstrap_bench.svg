@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-label="zero 0.4.23 Rattle and Ouroboros Self-Hosting Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-label="zero v0.4.38 Native Rattle and 2-Stage Self-Host Benchmarks">
   <rect x="0" y="0" width="960" height="520" rx="12" fill="#0d1117"/>
   <rect x="16" y="16" width="928" height="488" rx="10" fill="#11161d" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">zero v0.4.23 -- Native .rt 4-Target Compiler &amp; Ouroboros Fixed Point</text>
-  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Symplectic Kahn+LPT Rattle scheduling | 2-stage self-host parity | #![forbid(unsafe_code)] | 0 warnings</text>
+  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" font-weight="700">zero v0.4.38 -- Native .rt Multi-Target &amp; 2-Stage Fixed-Point Benchmarks</text>
+  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Critical-path Kahn+LPT scheduling | 2-stage self-host parity | #![forbid(unsafe_code)] | 0 warnings</text>
   <line x1="44" y1="92" x2="916" y2="92" stroke="#21262d" stroke-width="1"/>
 
   <!-- KPI Strip (5 cards) -->
@@ -15,7 +15,7 @@
     <text x="58" y="177" fill="#8b949e" font-size="10">115.44s -&gt; 29.52s</text>
 
     <rect x="220" y="110" width="166" height="78" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.2"/>
-    <text x="234" y="132" fill="#8b949e" font-size="10">OUROBOROS 2-STAGE</text>
+    <text x="234" y="132" fill="#8b949e" font-size="10">2-STAGE SELF-HOST</text>
     <text x="234" y="160" fill="#58a6ff" font-size="24" font-weight="700">94.76s</text>
     <text x="234" y="177" fill="#8b949e" font-size="10">111.87 MB fixed pt</text>
 
@@ -31,8 +31,8 @@
 
     <rect x="748" y="110" width="168" height="78" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
     <text x="762" y="132" fill="#8b949e" font-size="10">NATIVE .rt TARGETS</text>
-    <text x="762" y="160" fill="#e6edf3" font-size="24" font-weight="700">4 / 4</text>
-    <text x="762" y="177" fill="#8b949e" font-size="10">1 compiler pipeline</text>
+    <text x="762" y="160" fill="#e6edf3" font-size="24" font-weight="700">6 / 6</text>
+    <text x="762" y="177" fill="#8b949e" font-size="10">incl. bare-metal -none</text>
   </g>
 
   <!-- Left Panel: Compilation & Self-Host Bar Chart -->
@@ -40,7 +40,6 @@
   <text x="64" y="234" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">Wall-Clock Compile Time Comparison (lower is better)</text>
   <line x1="64" y1="246" x2="552" y2="246" stroke="#21262d" stroke-width="1"/>
 
-  <!-- Gridlines (0..120s mapped to x=204..504, scale 2.5 px/s) -->
   <g stroke="#21262d" stroke-width="1" stroke-dasharray="3,3">
     <line x1="204" y1="262" x2="204" y2="412"/>
     <line x1="279" y1="262" x2="279" y2="412"/>
@@ -50,31 +49,27 @@
   </g>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
-    <!-- Bar 1: Baseline 115.44s -> 288.6px -->
     <text x="64" y="294" fill="#c9d1d9">Rattle Baseline</text>
     <text x="64" y="309" fill="#8b949e" font-size="10">Serial compile</text>
     <rect x="204" y="278" width="289" height="28" rx="4" fill="#f78166" opacity="0.88"/>
     <text x="499" y="296" fill="#ffa198" font-weight="700">115.44s</text>
 
-    <!-- Bar 2: Ouroboros 94.76s -> 236.9px -->
-    <text x="64" y="344" fill="#c9d1d9">Ouroboros 2-Stage</text>
+    <text x="64" y="344" fill="#c9d1d9">2-Stage Fixed Pt</text>
     <text x="64" y="359" fill="#8b949e" font-size="10">111.87 MB self-host</text>
     <rect x="204" y="328" width="237" height="28" rx="4" fill="#58a6ff" opacity="0.90"/>
     <text x="447" y="346" fill="#79c0ff" font-weight="700">94.76s</text>
 
-    <!-- Bar 3: Symplectic Kahn+LPT 29.52s -> 73.8px -->
-    <text x="64" y="394" fill="#c9d1d9">Kahn+LPT Rattle</text>
+    <text x="64" y="394" fill="#c9d1d9">Kahn+LPT Parallel</text>
     <text x="64" y="409" fill="#3fb950" font-size="10">3.91x faster</text>
     <rect x="204" y="378" width="74" height="28" rx="4" fill="#3fb950" opacity="0.92"/>
     <text x="284" y="396" fill="#56d364" font-weight="700">29.52s</text>
 
-    <!-- X-axis labels -->
     <text x="200" y="430" fill="#8b949e" font-size="10">0s</text>
     <text x="270" y="430" fill="#8b949e" font-size="10">30s</text>
     <text x="345" y="430" fill="#8b949e" font-size="10">60s</text>
     <text x="420" y="430" fill="#8b949e" font-size="10">90s</text>
     <text x="492" y="430" fill="#8b949e" font-size="10">120s</text>
-    <text x="64" y="446" fill="#6e7681" font-size="10">Scale: 0s to 120s wall clock (Symplectic DAG critical-path LPT)</text>
+    <text x="64" y="446" fill="#6e7681" font-size="10">Scale: 0s to 120s wall clock (Critical-path Kahn+LPT scheduler)</text>
   </g>
 
   <!-- Right Panel: Pipeline & Targets Summary -->
@@ -84,7 +79,7 @@
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
     <rect x="610" y="262" width="286" height="34" rx="6" fill="#0d1117" stroke="#30363d"/>
-    <text x="622" y="283" fill="#79c0ff">Stage 0 -&gt; Stage 1 -&gt; Stage 2 (Ouroboros)</text>
+    <text x="622" y="283" fill="#79c0ff">Stage 0 -&gt; Stage 1 -&gt; Stage 2 (Fixed Pt)</text>
 
     <line x1="753" y1="296" x2="753" y2="310" stroke="#58a6ff" stroke-width="1.5"/>
     <polygon points="748,308 758,308 753,315" fill="#58a6ff"/>
@@ -94,7 +89,7 @@
     <text x="622" y="351" fill="#8b949e" font-size="10">Bit-exact 2-stage compiler convergence</text>
 
     <rect x="610" y="372" width="132" height="30" rx="5" fill="#0d1117" stroke="#30363d"/>
-    <text x="676" y="391" text-anchor="middle" fill="#c9d1d9" font-size="10">4 .rt Targets</text>
+    <text x="676" y="391" text-anchor="middle" fill="#c9d1d9" font-size="10">6 .rt Targets</text>
 
     <rect x="752" y="372" width="144" height="30" rx="5" fill="#0d1117" stroke="#30363d"/>
     <text x="824" y="391" text-anchor="middle" fill="#c9d1d9" font-size="10">513.9 KiB static-pie</text>
@@ -103,6 +98,5 @@
     <text x="622" y="429" fill="#e3b341" font-size="10">AVX2 Verified Kernel Peak: 109.4 GB/s</text>
   </g>
 
-  <!-- Footer -->
-  <text x="44" y="484" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Copyright 2026 BlindLabs | zero v0.4.23 | Pure 7-bit ASCII | Zero unsafe code | Verified receipts</text>
+  <text x="44" y="484" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Copyright 2026 BlindLabs | zero v0.4.38 | Pure 7-bit ASCII | Zero unsafe code | Verified receipts</text>
 </svg>
