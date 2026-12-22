@@ -77,7 +77,18 @@ taskset -c 11 ./target/release/zero-cli check-tcb --full-chain --format md
 
 All benchmarks below ran on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`) pinned to isolated Core `11` (`taskset -c 11`), with direct `#[cold] extern "C"` tail calls (`0` `__zw_cold` wrapper trampolines, `5`-byte direct `rel32`, Full RELRO `BIND_NOW`) and zero hot-loop register spills.
 
-### 0. Top-10 Rust App Benchmarks & Cargo-Free Workspace Builds
+### All 40 Live Compiled Kernels & Compilation Quality (`v0.4.39` -- Runtime Speed & Binary Size)
+
+![zero v0.4.39: All 40 Live Compiled Kernels Runtime Speedup and Instruction Density](assets/charts/all_compiled_kernels_v0439.svg)
+
+![zero v0.4.39 Compilation Quality: Smaller Binaries, Code Density, and Qdrant 9/9 AVX2 Sweep](assets/charts/code_quality_and_binary_size_v0439.svg)
+
+- **All 10 Real-World Zipf Kernels (`v0.4.39` live):** `3.023x` geomean vs `rustc -O3` (`2.012x` winsorized, **`2.246x` strict-SIMD geomean**, `min = 1.022x`, `9` wins / `1` tie / `0` losses, `0` spills; `nostd_memchr_u8` hits `45.54x` scalar / `1.52x` vs SIMD peer; `soma_virtio_queue_avail` `6.79x`; `nostd_hex_encode` `1.62x`; `nostd_utf8_ascii_scan` `1.35x`).
+- **All 4 AVX2+FMA3 SGEMM Sizes (`v0.4.39` live):** `4/4` wins vs OpenBLAS 1T (`119.7..124.3 GF/s`, `1.017x..1.219x` OpenBLAS 1T, `1.18x..3.43x` vs `rustc -O3`, `0` spills, `0.00e0` max error).
+- **All 25 1D / 4-Block / 0D Batch Kernels + Cyclic E-Graph (`v0.4.39` live):** `backward_deque_idx` `5.94x`, `slice_acc_i32` `5.84x`, `backward_deque_idx_16` `3.00x`, `idct8_1d_combine` `2.53x`, `cyclic_slice_acc` `2.43x`, and live cyclic E-Graph `theta_distributive_mix` **`1.868x`** faster (`179 -> 126 B` `-29.6%` `.text`, `55 -> 33` `-40.0%` insns).
+- **Smaller Binaries & Code Density:** `zero-rattle` `513.9 KiB` static-PIE (`37.03x` smaller than `19.03 MiB` dynamic Rust), Zed `streaming_diff` `.text` **`-194 KiB`**, `theta_distributive_mix` **`-29.6%`** `.text` / **`-40.0%`** insns, Qdrant batched **`-24 MiB`** transpose buffer eliminated, `0` hot-loop spills across `40/40` kernels.
+
+### 0. Top-10 Rust App Benchmarks & Binary / Code Quality
 
 ![zero Unmodified Top-10 Rust Speedups and Cargo-Free Monorepo Builds](assets/charts/top10_e2e_and_cargofree_v0431.svg)
 
@@ -162,7 +173,7 @@ On verbatim safe Qdrant `v1.20.3` kernels at `d = 1536`, `zero` beats Qdrant's h
 | **Unified 4-ISA Machine Code Checks** | `FormalTargetIsa` narrow waist (`src/tv/formal_isa/`) unifying `x86_64` AVX2/AVX-512, `AArch64` NEON, `Apple Metal 4`, and `Wasm32` SIMD128 (plus `sBPF v2`) with phase-split Z3 `4.15.1` `QF_BV`/`QF_ABV`/`QF_FP` byte checks and `146 B` `ZICF0001` certs (`zero verify-icf`) | `Apple Metal 4` AIR bitcode is verified via formal bitvector semantics and Z3 `QF_BV` knockouts rather than physical Apple GPU execution on Linux hosts; `ZeroQdrantFpSpec.lean` models Higham FMA rounding bounds rather than bit-level machine-code FMA rounding. |
 | **Memory, Timing & Hardware** | Bounds, initialization, alias checks, constant-time SHA-256 (`ct_eq_bytes`), canonical symlink root containment (`0` path-traversal/TOCTOU findings), and `dudect` Welch `\|t\| < 4.5` constant-time probes | Assumes caller honors `&mut` non-aliasing and covers architectural UB and timing checks, not speculative execution (`Spectre` v1/v4). Physical benchmarks are from Linux `x86_64` AMD Zen 2 (`AVX2+FMA+BMI2`); `AVX-512` is checked via TCB, Z3, and our ISA test suite. |
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the updated `v0.4.38` module walkthrough, [docs/CARGO_FREE_AND_TOP10.md](docs/CARGO_FREE_AND_TOP10.md) for Cargo-free monorepo and Top-10 Rust benchmarks, [docs/E2E_BENCHMARKS.md](docs/E2E_BENCHMARKS.md) for 5-domain E2E receipts, [CHANGELOG.md](CHANGELOG.md) for full version history, and [CONTRIBUTING.md](CONTRIBUTING.md) for local build, test, and issue steps.
+See [docs/USAGE_AND_BEST_PRACTICES.md](docs/USAGE_AND_BEST_PRACTICES.md) for CLI workflows, best practices, and core ideology, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the updated `v0.4.39` module walkthrough, [docs/CARGO_FREE_AND_TOP10.md](docs/CARGO_FREE_AND_TOP10.md) for Cargo-free monorepo and Top-10 Rust benchmarks, [docs/E2E_BENCHMARKS.md](docs/E2E_BENCHMARKS.md) for 5-domain E2E receipts, [CHANGELOG.md](CHANGELOG.md) for full version history, and [CONTRIBUTING.md](CONTRIBUTING.md) for local build, test, and issue steps.
 
 ---
 

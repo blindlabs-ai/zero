@@ -1,0 +1,279 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="880" viewBox="0 0 1280 880" role="img" aria-label="zero v0.4.39 all 40 live compiled kernels speedup and code quality on Zen 2 Core 11">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
+      .panel { fill: #f6f8fa; stroke: #d8dee4; stroke-width: 1; }
+      .title { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 18px; font-weight: 700; fill: #1f2328; }
+      .subtitle { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 11.5px; fill: #57606a; }
+      .sec { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 13px; font-weight: 700; fill: #1f2328; }
+      .lbl { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #1f2328; }
+      .sub { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 9.5px; fill: #57606a; }
+      .val { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 9.5px; fill: #24292f; }
+      .tick { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 9.5px; fill: #57606a; }
+      .grid { stroke: #e1e6ec; stroke-width: 1; stroke-dasharray: 2 3; }
+      .refline { stroke: #8c959f; stroke-width: 1.1; stroke-dasharray: 4 3; }
+      .bar-zipf { fill: #0969da; }
+      .bar-egraph { fill: #1a7f37; }
+      .bar-sgemm { fill: #8250df; }
+      .bar-win { fill: #218bff; }
+      .bar-floor { fill: #8c959f; }
+      .badge-g { fill: #dafbe1; stroke: #4ac26b; stroke-width: 1; }
+      .badge-gt { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #116329; }
+      .badge-p { fill: #fbefff; stroke: #c297ff; stroke-width: 1; }
+      .badge-pt { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #6639ba; }
+      .badge-y { fill: #fff8c5; stroke: #d4a72c; stroke-width: 1; }
+      .badge-yt { font-family: DejaVu Sans Mono, Liberation Mono, Consolas, monospace; font-size: 10px; font-weight: 700; fill: #6a4c00; }
+      .foot { font-family: DejaVu Sans, Arial, Helvetica, sans-serif; font-size: 10.5px; fill: #57606a; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="1278" height="878" rx="10" />
+  <text class="title" x="24" y="34">zero v0.4.39: All 40 Live Compiled Kernels -- Runtime Speedup &amp; Instruction Density (Zen 2 Core 11)</text>
+  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (taskset -c 11, OPENBLAS_NUM_THREADS=1) | vs rustc -O3 -C target-cpu=native &amp; OpenBLAS 1T | 0 spills across all 40 kernels | L_tcb == 9,927</text>
+  <rect class="panel" x="20" y="70" width="612" height="752" rx="8" />
+  <rect class="panel" x="648" y="70" width="612" height="752" rx="8" />
+  <text class="sec" x="34" y="94">A. 10 Real-World Zipf Kernels + Cyclic E-Graph + 4/4 SGEMM (log scale)</text>
+  <text class="sec" x="662" y="94">B. All 25 1D Vector, 4-Block &amp; 0D Batch Kernels (linear 0x..6x)</text>
+  <line class="grid" x1="260.0" y1="108" x2="260.0" y2="792" />
+  <text class="tick" x="260.0" y="808" text-anchor="middle">0.5x</text>
+  <line class="refline" x1="277.6" y1="108" x2="277.6" y2="792" />
+  <text class="tick" x="277.6" y="808" text-anchor="middle">1x</text>
+  <line class="grid" x1="303.2" y1="108" x2="303.2" y2="792" />
+  <text class="tick" x="303.2" y="808" text-anchor="middle">2x</text>
+  <line class="grid" x1="337.0" y1="108" x2="337.0" y2="792" />
+  <text class="tick" x="337.0" y="808" text-anchor="middle">5x</text>
+  <line class="grid" x1="362.6" y1="108" x2="362.6" y2="792" />
+  <text class="tick" x="362.6" y="808" text-anchor="middle">10x</text>
+  <line class="grid" x1="422.0" y1="108" x2="422.0" y2="792" />
+  <text class="tick" x="422.0" y="808" text-anchor="middle">50x</text>
+  <text class="lbl" x="34" y="128">nostd_memchr_u8</text>
+  <text class="sub" x="34" y="141">nostd_core</text>
+  <rect class="bar-zipf" x="252.0" y="118" width="166.5" height="14" rx="3" />
+  <text class="val" x="252.0" y="143">16.18 vs 736.73 ns | 94 insns | 1.52x SIMD</text>
+  <rect class="badge-g" x="556" y="120" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="134" text-anchor="middle">45.54x</text>
+  <text class="lbl" x="34" y="172">soma_virtio_queue_avail</text>
+  <text class="sub" x="34" y="185">soma</text>
+  <rect class="bar-zipf" x="252.0" y="162" width="96.3" height="14" rx="3" />
+  <text class="val" x="252.0" y="187">30.79 vs 209.10 ns | 238 insns</text>
+  <rect class="badge-g" x="556" y="164" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="178" text-anchor="middle">6.79x</text>
+  <text class="lbl" x="34" y="216">nostd_hex_encode</text>
+  <text class="sub" x="34" y="229">nostd_core</text>
+  <rect class="bar-zipf" x="252.0" y="206" width="43.4" height="14" rx="3" />
+  <text class="val" x="252.0" y="231">0.42 vs 0.68 ns | 131 insns</text>
+  <rect class="badge-g" x="556" y="208" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="222" text-anchor="middle">1.62x</text>
+  <text class="lbl" x="34" y="260">nostd_utf8_ascii_scan</text>
+  <text class="sub" x="34" y="273">nostd_core</text>
+  <rect class="bar-zipf" x="252.0" y="250" width="36.7" height="14" rx="3" />
+  <text class="val" x="252.0" y="275">4.85 vs 6.56 ns | 69 insns</text>
+  <rect class="badge-g" x="556" y="252" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="266" text-anchor="middle">1.35x</text>
+  <text class="lbl" x="34" y="304">zproxy_ntt_butterfly</text>
+  <text class="sub" x="34" y="317">zero-proxy</text>
+  <rect class="bar-zipf" x="252.0" y="294" width="33.8" height="14" rx="3" />
+  <text class="val" x="252.0" y="319">5.22 vs 6.52 ns | 58 insns</text>
+  <rect class="badge-g" x="556" y="296" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="310" text-anchor="middle">1.25x</text>
+  <text class="lbl" x="34" y="348">zproxy_xdp_cksum</text>
+  <text class="sub" x="34" y="361">zero-proxy</text>
+  <rect class="bar-zipf" x="252.0" y="338" width="31.0" height="14" rx="3" />
+  <text class="val" x="252.0" y="363">7.10 vs 8.23 ns | 69 insns</text>
+  <rect class="badge-g" x="556" y="340" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="354" text-anchor="middle">1.16x</text>
+  <text class="lbl" x="34" y="392">zrans_rans_step</text>
+  <text class="sub" x="34" y="405">zero-rans</text>
+  <rect class="bar-zipf" x="252.0" y="382" width="30.0" height="14" rx="3" />
+  <text class="val" x="252.0" y="407">1.95 vs 2.20 ns | 23 insns</text>
+  <rect class="badge-g" x="556" y="384" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="398" text-anchor="middle">1.13x</text>
+  <text class="lbl" x="34" y="436">zrans_crc32c_sw</text>
+  <text class="sub" x="34" y="449">zero-rans</text>
+  <rect class="bar-zipf" x="252.0" y="426" width="28.2" height="14" rx="3" />
+  <text class="val" x="252.0" y="451">1551.19 vs 1663.26 ns | 69 insns</text>
+  <rect class="badge-g" x="556" y="428" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="442" text-anchor="middle">1.07x</text>
+  <text class="lbl" x="34" y="480">soma_cow_dirty_bitmap</text>
+  <text class="sub" x="34" y="493">soma</text>
+  <rect class="bar-zipf" x="252.0" y="470" width="28.1" height="14" rx="3" />
+  <text class="val" x="252.0" y="495">143.87 vs 153.87 ns | 103 insns</text>
+  <rect class="badge-g" x="556" y="472" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="486" text-anchor="middle">1.07x</text>
+  <text class="lbl" x="34" y="524">soma_memory_layout_align</text>
+  <text class="sub" x="34" y="537">soma</text>
+  <rect class="bar-zipf" x="252.0" y="514" width="26.4" height="14" rx="3" />
+  <text class="val" x="252.0" y="539">1.06 vs 1.08 ns | 57 insns</text>
+  <rect class="badge-g" x="556" y="516" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="530" text-anchor="middle">1.02x</text>
+  <text class="lbl" x="34" y="568">theta_distributive_mix</text>
+  <text class="sub" x="34" y="581">egraph (vs v0.4.38)</text>
+  <rect class="bar-egraph" x="252.0" y="558" width="48.6" height="14" rx="3" />
+  <text class="val" x="252.0" y="583">0.75 vs 1.39 ns/it | 55-&gt;33 insns | 179-&gt;126 B</text>
+  <rect class="badge-g" x="556" y="560" width="64" height="20" rx="10" />
+  <text class="badge-gt" x="588" y="574" text-anchor="middle">1.87x</text>
+  <text class="lbl" x="34" y="612">sgemm_f32 (64x64x64)</text>
+  <text class="sub" x="34" y="625">2D AVX2+FMA3 (119.7 GF/s)</text>
+  <rect class="bar-sgemm" x="252.0" y="602" width="31.8" height="14" rx="3" />
+  <text class="val" x="252.0" y="627">1.219x OpenBLAS 1T | 445 insns | 0 sp</text>
+  <rect class="badge-p" x="556" y="604" width="64" height="20" rx="10" />
+  <text class="badge-pt" x="588" y="618" text-anchor="middle">1.18x</text>
+  <text class="lbl" x="34" y="656">sgemm_f32 (128x128x128)</text>
+  <text class="sub" x="34" y="669">2D AVX2+FMA3 (122.0 GF/s)</text>
+  <rect class="bar-sgemm" x="252.0" y="646" width="52.7" height="14" rx="3" />
+  <text class="val" x="252.0" y="671">1.107x OpenBLAS 1T | 386 insns | 0 sp</text>
+  <rect class="badge-p" x="556" y="648" width="64" height="20" rx="10" />
+  <text class="badge-pt" x="588" y="662" text-anchor="middle">2.08x</text>
+  <text class="lbl" x="34" y="700">sgemm_f32 (256x256x256)</text>
+  <text class="sub" x="34" y="713">2D AVX2+FMA3 (122.0 GF/s)</text>
+  <rect class="bar-sgemm" x="252.0" y="690" width="57.6" height="14" rx="3" />
+  <text class="val" x="252.0" y="715">1.033x OpenBLAS 1T | 636 insns | 0 sp</text>
+  <rect class="badge-p" x="556" y="692" width="64" height="20" rx="10" />
+  <text class="badge-pt" x="588" y="706" text-anchor="middle">2.38x</text>
+  <text class="lbl" x="34" y="744">sgemm_f32 (512x512x512)</text>
+  <text class="sub" x="34" y="757">2D AVX2+FMA3 (124.3 GF/s)</text>
+  <rect class="bar-sgemm" x="252.0" y="734" width="71.1" height="14" rx="3" />
+  <text class="val" x="252.0" y="759">1.017x OpenBLAS 1T | 645 insns | 0 sp</text>
+  <rect class="badge-p" x="556" y="736" width="64" height="20" rx="10" />
+  <text class="badge-pt" x="588" y="750" text-anchor="middle">3.43x</text>
+  <line class="grid" x1="930.0" y1="108" x2="930.0" y2="792" />
+  <text class="tick" x="930.0" y="808" text-anchor="middle">0x</text>
+  <line class="refline" x1="959.0" y1="108" x2="959.0" y2="792" />
+  <text class="tick" x="959.0" y="808" text-anchor="middle">1x</text>
+  <line class="grid" x1="988.1" y1="108" x2="988.1" y2="792" />
+  <text class="tick" x="988.1" y="808" text-anchor="middle">2x</text>
+  <line class="grid" x1="1017.1" y1="108" x2="1017.1" y2="792" />
+  <text class="tick" x="1017.1" y="808" text-anchor="middle">3x</text>
+  <line class="grid" x1="1046.1" y1="108" x2="1046.1" y2="792" />
+  <text class="tick" x="1046.1" y="808" text-anchor="middle">4x</text>
+  <line class="grid" x1="1075.2" y1="108" x2="1075.2" y2="792" />
+  <text class="tick" x="1075.2" y="808" text-anchor="middle">5x</text>
+  <line class="grid" x1="1104.2" y1="108" x2="1104.2" y2="792" />
+  <text class="tick" x="1104.2" y="808" text-anchor="middle">6x</text>
+  <text class="lbl" x="662" y="122">backward_deque_idx</text>
+  <text class="sub" x="662" y="133">0D_16K (n=8) | 1.59 vs 9.41 ns | 63 insns</text>
+  <rect class="bar-win" x="930.0" y="113" width="172.4" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="113" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="126" text-anchor="middle">5.94x</text>
+  <text class="lbl" x="662" y="149">slice_acc_i32 (N=4096)</text>
+  <text class="sub" x="662" y="160">1D (n=4096) | 72.50 vs 423.38 ns | 77 insns</text>
+  <rect class="bar-win" x="930.0" y="140" width="169.5" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="140" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="153" text-anchor="middle">5.84x</text>
+  <text class="lbl" x="662" y="176">backward_deque_idx_16 (i6..</text>
+  <text class="sub" x="662" y="187">1D_4BLK (n=16) | 5.43 vs 16.32 ns | 62 insns</text>
+  <rect class="bar-win" x="930.0" y="167" width="87.2" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="167" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="180" text-anchor="middle">3.00x</text>
+  <text class="lbl" x="662" y="203">backward_deque_idx</text>
+  <text class="sub" x="662" y="214">0D_1CALL (n=8) | 2.88 vs 8.00 ns | 32 insns</text>
+  <rect class="bar-win" x="930.0" y="194" width="80.8" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="194" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="207" text-anchor="middle">2.78x</text>
+  <text class="lbl" x="662" y="230">idct8_1d_combine</text>
+  <text class="sub" x="662" y="241">0D_16K (n=8) | 2.11 vs 5.34 ns | 140 insns</text>
+  <rect class="bar-win" x="930.0" y="221" width="73.5" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="221" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="234" text-anchor="middle">2.53x</text>
+  <text class="lbl" x="662" y="257">cyclic_slice_acc (N=4096)</text>
+  <text class="sub" x="662" y="268">1D (n=4096) | 144.13 vs 350.87 ns | 65 insns</text>
+  <rect class="bar-win" x="930.0" y="248" width="70.7" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="248" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="261" text-anchor="middle">2.43x</text>
+  <text class="lbl" x="662" y="284">slice_xor_map_u32 (N=4096)</text>
+  <text class="sub" x="662" y="295">1D (n=4096) | 138.50 vs 233.52 ns | 60 insns</text>
+  <rect class="bar-win" x="930.0" y="275" width="49.0" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="275" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="288" text-anchor="middle">1.69x</text>
+  <text class="lbl" x="662" y="311">idct8_1d_combine</text>
+  <text class="sub" x="662" y="322">0D_1CALL (n=8) | 4.60 vs 7.00 ns | 42 insns</text>
+  <rect class="bar-win" x="930.0" y="302" width="44.2" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="302" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="315" text-anchor="middle">1.52x</text>
+  <text class="lbl" x="662" y="338">day_of_year_bits</text>
+  <text class="sub" x="662" y="349">0D_16K (n=8) | 1.36 vs 1.85 ns | 120 insns</text>
+  <rect class="bar-win" x="930.0" y="329" width="39.5" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="329" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="342" text-anchor="middle">1.36x</text>
+  <text class="lbl" x="662" y="365">byte_cmp_ct_128 (u8x32 x4)</text>
+  <text class="sub" x="662" y="376">1D_4BLK (n=128) | 2.23 vs 2.73 ns | 23 insns</text>
+  <rect class="bar-win" x="930.0" y="356" width="35.6" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="356" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="369" text-anchor="middle">1.22x</text>
+  <text class="lbl" x="662" y="392">byte_cmp_ct</text>
+  <text class="sub" x="662" y="403">0D_1CALL (n=8) | 1.23 vs 1.49 ns | 7 insns</text>
+  <rect class="bar-win" x="930.0" y="383" width="35.1" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="383" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="396" text-anchor="middle">1.21x</text>
+  <text class="lbl" x="662" y="419">zcc_zigzag_u8_8</text>
+  <text class="sub" x="662" y="430">0D_1CALL (n=8) | 1.26 vs 1.51 ns | 8 insns</text>
+  <rect class="bar-win" x="930.0" y="410" width="35.0" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="410" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="423" text-anchor="middle">1.20x</text>
+  <text class="lbl" x="662" y="446">wtx_mask_xor_32_u32 (u32x..</text>
+  <text class="sub" x="662" y="457">1D_4BLK (n=32) | 1.25 vs 1.48 ns | 12 insns</text>
+  <rect class="bar-win" x="930.0" y="437" width="34.4" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="437" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="450" text-anchor="middle">1.19x</text>
+  <text class="lbl" x="662" y="473">zcc_paeth_pred8</text>
+  <text class="sub" x="662" y="484">0D_1CALL (n=8) | 1.51 vs 1.77 ns | 18 insns</text>
+  <rect class="bar-win" x="930.0" y="464" width="33.9" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="464" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="477" text-anchor="middle">1.17x</text>
+  <text class="lbl" x="662" y="500">day_of_year_bits</text>
+  <text class="sub" x="662" y="511">0D_1CALL (n=8) | 1.50 vs 1.75 ns | 13 insns</text>
+  <rect class="bar-win" x="930.0" y="491" width="33.8" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="491" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="504" text-anchor="middle">1.16x</text>
+  <text class="lbl" x="662" y="527">rans_refill_branchless</text>
+  <text class="sub" x="662" y="538">0D_16K (n=8) | 0.22 vs 0.25 ns | 132 insns</text>
+  <rect class="bar-win" x="930.0" y="518" width="33.2" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="518" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="531" text-anchor="middle">1.14x</text>
+  <text class="lbl" x="662" y="554">rans_refill_branchless</text>
+  <text class="sub" x="662" y="565">0D_1CALL (n=8) | 1.98 vs 2.22 ns | 17 insns</text>
+  <rect class="bar-win" x="930.0" y="545" width="32.6" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="545" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="558" text-anchor="middle">1.12x</text>
+  <text class="lbl" x="662" y="581">cyclic_slice_acc</text>
+  <text class="sub" x="662" y="592">0D_16K (n=8) | 3.06 vs 3.30 ns | 87 insns</text>
+  <rect class="bar-win" x="930.0" y="572" width="31.4" height="12" rx="3" />
+  <rect class="badge-g" x="1186" y="572" width="60" height="18" rx="9" />
+  <text class="badge-gt" x="1216" y="585" text-anchor="middle">1.08x</text>
+  <text class="lbl" x="662" y="608">u8_theta_map_xor (N=4096)</text>
+  <text class="sub" x="662" y="619">1D (n=4096) | 47.69 vs 47.80 ns | 87 insns</text>
+  <rect class="bar-win" x="930.0" y="599" width="29.1" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="599" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="612" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="635">wtx_mask_xor8_u32</text>
+  <text class="sub" x="662" y="646">0D_1CALL (n=8) | 1.25 vs 1.25 ns | 6 insns</text>
+  <rect class="bar-win" x="930.0" y="626" width="29.1" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="626" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="639" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="662">byte_cmp_ct</text>
+  <text class="sub" x="662" y="673">0D_16K (n=8) | 0.19 vs 0.19 ns | 68 insns</text>
+  <rect class="bar-win" x="930.0" y="653" width="29.1" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="653" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="666" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="689">zcc_paeth_pred8</text>
+  <text class="sub" x="662" y="700">0D_16K (n=8) | 1.13 vs 1.13 ns | 68 insns</text>
+  <rect class="bar-floor" x="930.0" y="680" width="29.0" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="680" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="693" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="716">zcc_zigzag_u8_8</text>
+  <text class="sub" x="662" y="727">0D_16K (n=8) | 0.51 vs 0.51 ns | 68 insns</text>
+  <rect class="bar-floor" x="930.0" y="707" width="29.0" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="707" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="720" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="743">wtx_mask_xor8_u32</text>
+  <text class="sub" x="662" y="754">0D_16K (n=8) | 0.50 vs 0.50 ns | 51 insns</text>
+  <rect class="bar-floor" x="930.0" y="734" width="28.9" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="734" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="747" text-anchor="middle">1.00x</text>
+  <text class="lbl" x="662" y="770">cyclic_slice_acc</text>
+  <text class="sub" x="662" y="781">0D_1CALL (n=8) | 3.98 vs 3.26 ns | 87 insns</text>
+  <rect class="bar-floor" x="930.0" y="761" width="23.7" height="12" rx="3" />
+  <rect class="badge-y" x="1186" y="761" width="60" height="18" rx="9" />
+  <text class="badge-yt" x="1216" y="774" text-anchor="middle">0.82x</text>
+  <text class="foot" x="24" y="846">Zipf summary (v0.4.39 live): 3.023x geomean vs rustc -O3 (2.012x winsorized, 2.246x strict-SIMD geomean, min 1.022x, 9 wins / 1 tie / 0 losses, 0 spills).</text>
+  <text class="foot" x="24" y="864">SGEMM f32: 4/4 wins vs OpenBLAS 1T (119.7..124.3 GF/s, 1.017x..1.219x OpenBLAS, 0.00e0 max err). Live cyclic E-Graph cuts theta_distributive_mix -40.0% insns &amp; -29.6% .text (1.87x faster).</text>
+</svg>
