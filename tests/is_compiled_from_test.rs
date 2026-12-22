@@ -76,7 +76,7 @@ fn test_roundtrip_all_six_targets() {
     let binary = sample_wasm_module();
     let smt2 = b"(set-logic QF_BV)(assert false)(check-sat)";
 
-    assert_eq!(IcfTarget::ALL.len(), 6);
+    assert_eq!(IcfTarget::ALL.len(), 7);
     for (idx, &target) in IcfTarget::ALL.iter().enumerate() {
         assert_eq!(target.to_u8(), (idx + 1) as u8);
         assert_eq!(IcfTarget::from_u8(target.to_u8()), Some(target));
@@ -96,7 +96,7 @@ fn test_roundtrip_all_six_targets() {
     }
 
     assert_eq!(IcfTarget::from_u8(0), None);
-    assert_eq!(IcfTarget::from_u8(7), None);
+    assert_eq!(IcfTarget::from_u8(8), None);
 
     let c1 = sample_cert(IcfTarget::X86_64Avx2, source, &binary, smt2);
     let c2 = sample_cert(IcfTarget::Wasm32Simd128, source, &binary, smt2);

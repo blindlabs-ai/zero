@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-label="zero v0.4.39 matched-ruler Zen 2 benchmarks: live region-local cyclic E-Graph wiring, Two-Key SVH early cutoff, and warm Agda lock cache">
+  <defs>
+    <style>
+      .bg { fill: #070b14; }
+      .card { fill: #0d1424; stroke: #1e2d45; stroke-width: 1.5; rx: 12; }
+      .title { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 22px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 13px; fill: #94a3b8; }
+      .sec { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #38bdf8; }
+      .kpi-v { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 26px; font-weight: 700; fill: #34d399; }
+      .kpi-c { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 26px; font-weight: 700; fill: #38bdf8; }
+      .kpi-a { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 26px; font-weight: 700; fill: #fbbf24; }
+      .kpi-l { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 11.5px; fill: #cbd5e1; }
+      .lbl { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 12.5px; font-weight: 600; fill: #e2e8f0; }
+      .mono { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 12px; fill: #e2e8f0; }
+      .mono-g { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 12px; font-weight: 700; fill: #34d399; }
+      .mono-m { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 11.5px; fill: #94a3b8; }
+      .bar-old { fill: #475569; rx: 4; }
+      .bar-new { fill: #10b981; rx: 4; }
+      .bar-cy { fill: #0ea5e9; rx: 4; }
+      .bar-ref { fill: #f59e0b; rx: 4; }
+      .div { stroke: #1e2d45; stroke-width: 1; }
+      .pill { fill: #0f2922; stroke: #10b981; stroke-width: 1; rx: 11; }
+      .pill-t { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 11px; font-weight: 700; fill: #34d399; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="580"/>
+
+  <!-- Header -->
+  <text x="32" y="42" class="title">zero v0.4.39 -- Matched-Ruler Zen 2 Benchmarks (Live Hot-Path Wiring)</text>
+  <text x="32" y="64" class="sub">AMD Ryzen 9 3900X (taskset -c 11, OPENBLAS_NUM_THREADS=1) | J_legacy (v0.4.38) vs J_post (v0.4.39 live wired) | L_tcb == 9,927 (+0 drift)</text>
+  <rect x="975" y="22" width="193" height="24" class="pill"/>
+  <text x="991" y="38" class="pill-t">6/6 COLD-JUDGE PASS</text>
+
+  <!-- KPI Row -->
+  <rect x="32" y="84" width="272" height="86" class="card"/>
+  <text x="50" y="120" class="kpi-v">1.868x</text>
+  <text x="50" y="142" class="kpi-l">Theta-Loop Zen 2 Speedup</text>
+  <text x="50" y="159" class="mono-m">1.3927 -&gt; 0.7457 ns/iter</text>
+
+  <rect x="320" y="84" width="272" height="86" class="card"/>
+  <text x="338" y="120" class="kpi-c">-40.0%</text>
+  <text x="338" y="142" class="kpi-l">Loop Machine Instructions</text>
+  <text x="338" y="159" class="mono-m">55 -&gt; 33 insns | 179 -&gt; 126 B</text>
+
+  <rect x="608" y="84" width="272" height="86" class="card"/>
+  <text x="626" y="120" class="kpi-v">-19.5%</text>
+  <text x="626" y="142" class="kpi-l">Early-Cutoff vs cargo --release</text>
+  <text x="626" y="159" class="mono-m">45.02 ms vs 55.93 ms (cutoff=1)</text>
+
+  <rect x="896" y="84" width="272" height="86" class="card"/>
+  <text x="914" y="120" class="kpi-a">16.09 ms</text>
+  <text x="914" y="142" class="kpi-l">Warm 22/22 Agda Lock Sync</text>
+  <text x="914" y="159" class="mono-m">2.23x vs 35.89 ms (465x vs cold)</text>
+
+  <!-- Left Panel: Theta-Loop Live Cyclic E-Graph Impact -->
+  <rect x="32" y="188" width="560" height="236" class="card"/>
+  <text x="52" y="216" class="sec">1. Live Region-Local Cyclic E-Graph (theta_distributive_mix, 1M x 15 rounds)</text>
+  <line x1="52" y1="228" x2="572" y2="228" class="div"/>
+
+  <!-- Runtime bar -->
+  <text x="52" y="252" class="lbl">Zen 2 Runtime (ns/iter, lower is better)</text>
+  <rect x="52" y="260" width="380" height="16" class="bar-old"/>
+  <text x="440" y="272" class="mono">1.3927 ns (J_legacy)</text>
+  <rect x="52" y="280" width="203" height="16" class="bar-new"/>
+  <text x="263" y="292" class="mono-g">0.7457 ns (J_post, 1.868x)</text>
+  <rect x="52" y="300" width="152" height="16" class="bar-ref"/>
+  <text x="212" y="312" class="mono-m">0.5590 ns (rustc -O3 native)</text>
+
+  <!-- Bytes & Insns & Z3 TV -->
+  <line x1="52" y1="330" x2="572" y2="330" class="div"/>
+  <text x="52" y="352" class="lbl">Emitted .text Bytes</text>
+  <text x="245" y="352" class="mono">179 B  -&gt;</text>
+  <text x="322" y="352" class="mono-g">126 B (-29.6%)</text>
+
+  <text x="52" y="376" class="lbl">x86-64 Instructions</text>
+  <text x="245" y="376" class="mono">55     -&gt;</text>
+  <text x="322" y="376" class="mono-g">33 (-40.0%, 0 spills)</text>
+
+  <text x="52" y="400" class="lbl">Z3 QF_BV TV Compile</text>
+  <text x="245" y="400" class="mono">290 ms -&gt;</text>
+  <text x="322" y="400" class="mono-g">223 ms (-23.1%, UNSAT)</text>
+
+  <!-- Right Panel: Build Speed, Early Cutoff & Whole-Suite Parity -->
+  <rect x="608" y="188" width="560" height="236" class="card"/>
+  <text x="628" y="216" class="sec">2. Incremental Build Cutoff, Agda Cache &amp; H2H Parity</text>
+  <line x1="628" y1="228" x2="1148" y2="228" class="div"/>
+
+  <!-- Early cutoff bar -->
+  <text x="628" y="252" class="lbl">3-Crate Private-Body Edit (--lib, release median ms)</text>
+  <rect x="628" y="260" width="320" height="16" class="bar-old"/>
+  <text x="956" y="272" class="mono">55.93 ms (cargo --release)</text>
+  <rect x="628" y="280" width="257" height="16" class="bar-new"/>
+  <text x="893" y="292" class="mono-g">45.02 ms (zero, -19.5%)</text>
+
+  <!-- Warm Agda bar -->
+  <text x="628" y="322" class="lbl">Warm 22/22 Cubical Agda Lock Sync (median ms)</text>
+  <rect x="628" y="330" width="300" height="16" class="bar-old"/>
+  <text x="936" y="342" class="mono">35.89 ms (J_legacy)</text>
+  <rect x="628" y="350" width="134" height="16" class="bar-cy"/>
+  <text x="770" y="362" class="mono-g">16.09 ms (J_post, 2.23x)</text>
+
+  <line x1="628" y1="380" x2="1148" y2="380" class="div"/>
+  <text x="628" y="402" class="lbl">--h2h-bench (10 Zipf):</text>
+  <text x="790" y="402" class="mono-g">3.023x geom | min 1.022x | 0 losses</text>
+
+  <!-- Bottom Verification Ledger -->
+  <rect x="32" y="440" width="1136" height="114" class="card"/>
+  <text x="52" y="468" class="sec">3. SSOT Consolidation &amp; Zero-Regression Verification Ledger (v0.4.39)</text>
+  <line x1="52" y1="478" x2="1148" y2="478" class="div"/>
+  <text x="52" y="502" class="mono">Agda SSOT: src/fe/agda/saturate.rs 27,143 B -&gt; 10,418 B (-61.7%, 0 local E-Graph structs, zero-sentinel zc_failed=0)</text>
+  <text x="52" y="522" class="mono">4-ISA ICF: certify_rvsdg_all_formal_isas + 4-container SSOT verifier (ELF64, Wasm32, Mach-O ARM64, Metal ZMTL)</text>
+  <text x="52" y="542" class="mono-g">Gates: 87/87 tests PASS | 0 warnings | 0/0 --perf (293,623 LOC) | L_tcb == 9,927 (+0) | 8/8 Lean | 22/22 Agda | SplitMix64 parity=true</text>
+</svg>

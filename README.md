@@ -1,10 +1,12 @@
-# `zero` (`v0.4.38`) -- Proof-Carrying Multi-Target Compiler, First-Class Cubical Agda, and Beyond-DAG Native Builder
+# `zero` (`v0.4.39`) -- Proof-Carrying Multi-Target Compiler, Live Cyclic E-Graph, First-Class Cubical Agda & Beyond-DAG Native Builder
 
 ### Personal Preface
 I am looking for friends !
 My X: https://x.com/blindlabsai
 My discord: ` wanshang_hao `
 My email: ` founder@blindlabs.ai `
+
+![zero v0.4.39 Matched-Ruler Zen 2 Live Hot-Path Wiring Benchmarks](assets/zero_v0439_live_egraph_bench.svg)
 
 ![zero v0.4.38 Architecture Overview and Verified Receipts](assets/zero_v0438_overview.svg)
 
@@ -16,7 +18,7 @@ Run `zero build`, `zero run`, `zero test`, bare `zero`, `zero agda <check|eval|e
 
 ---
 
-## What Is New in `v0.4.38` -- Beyond-DAG Compilation, First-Class Cubical Agda & Unified 4-ISA Formal Verification
+## What Is New in `v0.4.39` -- Live Hot-Path Wiring, Matched-Ruler Zen 2 Benchmarks & Full SSOT Consolidation
 
 ![zero v0.4.38 Cubical Agda Cache, Cyclic E-Graph Saturation, and 4-Target Sizes](assets/zero_agda_egraph_flywheel.svg)
 
@@ -24,14 +26,14 @@ Run `zero build`, `zero run`, `zero test`, bare `zero`, `zero agda <check|eval|e
 
 ![zero v0.4.38 Native .rt Fixed-Point Bootstrap and Zen 2 Kernel Benchmarks](assets/zero_rattle_bootstrap_bench.svg)
 
-| Pillar (`v0.4.38`) | Verified Receipt | Implementation & Law Tests |
+| Pillar (`v0.4.39`) | Verified Live Receipt (Zen 2 Core 11 ISO) | Implementation & Law Tests |
 |---|---|---|
-| **First-Class Cubical Agda CLI & `agda.lock`** | `22/22` `--cubical --safe` modules, **`17 ms`** warm cache (**`465x`** vs `7,897 ms` cold), `0` `.agdai` left in tree | `zero agda <check\|eval\|extract\|lock\|compile\|saturate>`, `src/fe/agda/`, `agda.lock`, constant-time `ct_eq_bytes` SHA-256 + canonical symlink containment (`DOM-PATH-TRAV-01: 2 -> 0`, `tests/agda_self_lock_test.rs` `4/4` PASS) |
-| **Two-Key SVH-Sound Early Cutoff** | Library private body edits skip downstream recompile (`early_cutoff_hits = 1`); binary dependents relink cleanly on SVH change (`VAL=41 -> 42`, `0` `E0460`) | Beyond-DAG interface-quotient cache (`src/cli/native_build/iface_lex.rs`, `iface_quotient.rs`, `dep_mode` + `dep_svh_key` + `compute_svh_link_needed`, `tests/native_build_early_cutoff_test.rs` `2/2` PASS) |
-| **Cyclic Cubical Path-Law E-Graph** | `23` modular `u64` ($\mathbb{Z}/2^{64}\mathbb{Z}$) laws; `agdaUnoptPoly` cost **`16 -> 6` (`-62.5%`)**, `6,085` merges, `z3_icf = true` | `src/opt/egraph/{mod,rules,extract}.rs`, branch-safe `Select(cond != 0)` (verified at `cond = 2`), CSE DAG extraction with explicit cycle rejection (`tests/opt_cubical_egraph_test.rs` `4/4` PASS) |
-| **Unified 4-ISA `FormalTargetIsa` Narrow Waist** | `x86_64` AVX2, `AArch64` NEON, `Apple Metal 4`, `Wasm32` SIMD128 (plus `sBPF v2`) behind one `certify_function_on_isa<T>` driver | `src/tv/formal_isa/{mod,adapters,x86_eval}.rs`, live Z3 `4.15.1` `QF_BV` `unsat` + `146 B` `ZICF0001` tamper/mutation/cross-ISA knockouts (`tests/formal_target_isa_test.rs` `2/2` PASS) |
+| **Live Region-Local Cyclic E-Graph in Rust Hot-Path** | `theta_distributive_mix`: **`1.868x` faster** (`1.3927 -> 0.7457 ns/iter`), **`-29.6%`** `.text` (`179 -> 126 B`), **`-40.0%`** insns (`55 -> 33`), **`-23.1%`** Z3 TV (`290.1 -> 223.2 ms`), `0/30` `--h2h-bench` insn regressions (`min 1.022x`, `3.023x` geomean, `0` losses) | `src/opt/egraph/region_pass.rs` wired live before `aegraph` in `src/opt/mod.rs` across `root_region`, `Theta`, and `Gamma` (`I64`+`U64`), frozen `tcb::check_rewrites` provenance, `run_commutator_audit` `defect_count = 0` (`tests/opt_cubical_egraph_test.rs` `5/5`, `tests/v0439_live_egraph_and_cutoff_bench_test.rs` `3/3` PASS) |
+| **Agda Saturation SSOT Consolidation** | `src/fe/agda/saturate.rs` shrunk **`-61.7%`** (`27,143 B -> 10,418 B`, `0` local E-Graph structs); warm `agda-sync --check` **`16.09 ms`** (**`2.23x`** vs `35.89 ms`, `465x` vs cold), `zero-sentinel` `zc_failed = 0` | `saturate_rvsdg_with_agda_laws` delegates 100% to `crate::opt::egraph` (`fold_constants: false` empty-law knockout), `zero agda <check\|eval\|extract\|lock\|compile\|saturate>`, `agda.lock` `22/22` (`tests/agda_first_class_test.rs` `7/7`, `tests/agda_self_lock_test.rs` `4/4` PASS) |
+| **Two-Key SVH-Sound Early Cutoff** | Private-body-edit `--lib` rebuild **`45.02 ms`** (`early_cutoff = 1`) vs `cargo --release --offline` **`55.93 ms`** (**`19.5%` faster than `cargo`**); binary dependents relink cleanly on SVH change (`0` `E0460`) | Beyond-DAG interface-quotient cache (`src/cli/native_build/iface_lex.rs`, `iface_quotient.rs`, `dep_mode` + `dep_svh_key` + `compute_svh_link_needed`, `tests/native_build_early_cutoff_test.rs` `2/2` PASS) |
+| **Unified 4-ISA `FormalTargetIsa` & 4-Container SSOT** | `certify_rvsdg_all_formal_isas` drives `x86_64` AVX2, `AArch64` NEON, `Apple Metal 4`, `Wasm32` SIMD128 through one verifier covering `ELF64`, `Wasm32`, `Mach-O ARM64`, `Metal ZMTL` with Metal $\mathbb{Z}/2^{32}\mathbb{Z}$ 64-bit `Cmp(Eq)` fail-closed | `src/tv/icf_pipeline.rs` + `src/cli/icf_cli.rs` (`verify_icf_bytes_with_cert` SSOT) + `src/tv/formal_isa/`, live Z3 `4.15.1` `QF_BV` `unsat` + `146 B` `ZICF0001` knockouts (`icf_pipeline_test` `7/7`, `icf_cli_test` `6/6`, `formal_target_isa_test` `2/2`, `is_compiled_from_test` `7/7` PASS) |
 | **Native `.rt` Fixed-Point Bootstrap & 6 Targets** | `4h -> 94.76 s` (`~152x`), `29.52 s` per 209-crate stage (`3.91x`), **`513.9 KiB`** static-PIE binary (`37.03x` smaller), **`109.4 GB/s`** AVX2 | Unified `rattle_lang/` core, Kahn + LPT critical-path scheduler, 6-target native `.rt` (`x86_64`/`aarch64` musl, `aarch64-apple-darwin` Mach-O, `wasm32-unknown-unknown`, `x86_64`/`aarch64-unknown-none`) |
-| **Whole-Compiler Hygiene & Security** | `127/127` integrated tests PASS (`0` warnings), `OVER_40000_RS = 0`, `L_tcb == 9,927` (`+0` drift), `0/0` `--perf` (`629` files / `292,903` LOC) | `zero check-tcb --full-chain` (`8/8` Lean, `22/22` Agda, `5/5` online ELF bisim, `dudect_ct_pass = true`), `zero-sentinel` `0` findings across all 6 watched security classes (`TOCTOU`, `PATH-TRAV`, `CRYPTO-CT`, `KEYMODE`, `CRIME`, `DEPLOY-SIG`) |
+| **Whole-Compiler Hygiene & Frozen TCB** | `87/87` integrated wave tests PASS (`0` warnings under `-D warnings`), `OVER_40000_RS = 0`, `L_tcb == 9,927` (`+0` drift), `0/0` `--perf` (`630` files / `293,623` LOC) | `zero check-tcb --full-chain` (`8/8` Lean, `22/22` Agda, `5/5` online ELF bisim, `dudect_ct_pass = true`), `zero-sentinel` `zc_failed = 0` on `saturate.rs`, `0` path-traversal/TOCTOU findings |
 
 ---
 

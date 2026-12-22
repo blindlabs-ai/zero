@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod extract;
+pub mod region_pass;
 pub mod rules;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,6 +25,7 @@ use crate::fe::agda::extract_agda_path_laws;
 use crate::ir::{CmpKind, Function, NodeId, ValueDomain};
 
 pub use extract::{enode_hw_cost, rvsdg_dag_cost, rvsdg_tree_cost};
+pub use region_pass::{CubicalRegionOptResult, optimize_regions_with_cubical_egraph};
 pub use rules::{
     EPat, RewriteRule, agda_laws_to_rewrite_rules, builtin_cubical_laws, from_agda_path_law,
 };
@@ -72,6 +74,7 @@ pub struct CubicalOptReceipt {
 pub enum ENode {
     Param(usize),
     Const(u64),
+    Opaque(NodeId),
     Add(usize, usize),
     Sub(usize, usize),
     Mul(usize, usize),
@@ -89,6 +92,7 @@ impl ENode {
         match *self {
             Self::Param(i) => Self::Param(i),
             Self::Const(k) => Self::Const(k),
+            Self::Opaque(id) => Self::Opaque(id),
             Self::Add(a, b) => Self::Add(uf.find(a), uf.find(b)),
             Self::Sub(a, b) => Self::Sub(uf.find(a), uf.find(b)),
             Self::Mul(a, b) => Self::Mul(uf.find(a), uf.find(b)),
@@ -104,7 +108,7 @@ impl ENode {
 
     pub(crate) fn children(&self) -> [Option<usize>; 3] {
         match *self {
-            Self::Param(_) | Self::Const(_) => [None, None, None],
+            Self::Param(_) | Self::Const(_) | Self::Opaque(_) => [None, None, None],
             Self::Add(a, b)
             | Self::Sub(a, b)
             | Self::Mul(a, b)
@@ -330,7 +334,7 @@ impl EGraph {
             let existing = self.unique_const(cid);
             for nd in nodes {
                 match *nd {
-                    ENode::Param(_) | ENode::Const(_) => {}
+                    ENode::Param(_) | ENode::Const(_) | ENode::Opaque(_) => {}
                     ENode::Add(a, b) => {
                         if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
                             let res = va.wrapping_add(vb);
@@ -380,16 +384,20 @@ impl EGraph {
                         }
                     }
                     ENode::Shl(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va.wrapping_shl((vb & 63) as u32);
+                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b))
+                            && vb < 64
+                        {
+                            let res = va.wrapping_shl(vb as u32);
                             if existing != Some(res) {
                                 folds.push(PendingFold::ToConst(cid, res));
                             }
                         }
                     }
                     ENode::Ushr(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va.wrapping_shr((vb & 63) as u32);
+                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b))
+                            && vb < 64
+                        {
+                            let res = va.wrapping_shr(vb as u32);
                             if existing != Some(res) {
                                 folds.push(PendingFold::ToConst(cid, res));
                             }

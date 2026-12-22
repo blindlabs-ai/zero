@@ -41,10 +41,10 @@ pub use effect_relax::{
     split_alias_mem_chains,
 };
 pub use egraph::{
-    CubicalEGraphConfig, CubicalOptReceipt, EGraph, ENode, EPat, RewriteRule,
-    agda_laws_to_rewrite_rules, builtin_cubical_laws, enode_hw_cost, from_agda_path_law,
-    optimize_function_with_agda_file, optimize_function_with_cubical_egraph, rvsdg_dag_cost,
-    rvsdg_tree_cost,
+    CubicalEGraphConfig, CubicalOptReceipt, CubicalRegionOptResult, EGraph, ENode, EPat,
+    RewriteRule, agda_laws_to_rewrite_rules, builtin_cubical_laws, enode_hw_cost,
+    from_agda_path_law, optimize_function_with_agda_file, optimize_function_with_cubical_egraph,
+    optimize_regions_with_cubical_egraph, rvsdg_dag_cost, rvsdg_tree_cost,
 };
 pub use fixpoint::{FunctionFixpoint, analyze_function, analyze_module};
 pub use frontier::*;
@@ -94,6 +94,15 @@ pub fn prove_and_optimize(
     optimize_verified_pipeline(func, profile, true)
 }
 
+/// Runs [`prove_and_optimize`] with explicit Cubical Path-Law E-Graph mode toggle.
+pub fn prove_and_optimize_with_cubical(
+    func: &Function,
+    profile: ArchProfile,
+    enable_cubical: bool,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    optimize_verified_pipeline_with_cubical_mode(func, profile, true, None, enable_cubical)
+}
+
 pub(crate) fn optimize_verified_pipeline(
     func: &Function,
     profile: ArchProfile,
@@ -107,6 +116,16 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
     profile: ArchProfile,
     run_hot_split: bool,
     pre_fix: Option<FunctionFixpoint>,
+) -> Result<VerifiedOptResult, DangerSignal> {
+    optimize_verified_pipeline_with_cubical_mode(func, profile, run_hot_split, pre_fix, true)
+}
+
+pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
+    func: &Function,
+    profile: ArchProfile,
+    run_hot_split: bool,
+    pre_fix: Option<FunctionFixpoint>,
+    enable_cubical: bool,
 ) -> Result<VerifiedOptResult, DangerSignal> {
     let mut pre_fixpoint = match pre_fix {
         Some(pf) => pf,
@@ -135,8 +154,10 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
     )?;
     let work_func = split_func.as_ref().unwrap_or(func);
     let work_fix = split_fix.as_ref().unwrap_or(&pre_fixpoint);
-    let opt1 = aegraph::optimize_function_with_map_prevalidated(work_func, work_fix)?;
-    let mid1_fix = if opt1.trace.steps.is_empty()
+    let (opt1, cub1_changed) =
+        egraph::region_pass::run_cubical_then_aegraph(work_func, work_fix, enable_cubical)?;
+    let mid1_fix = if !cub1_changed
+        && opt1.trace.steps.is_empty()
         && opt1.func.nodes.len() == work_func.nodes.len()
         && opt1.func == *work_func
     {
@@ -214,7 +235,8 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
     } else {
         fixpoint::analyze_function_prevalidated(&unrolled.func)?
     };
-    let opt2 = aegraph::optimize_function_with_map_prevalidated(&unrolled.func, &mid2_fix)?;
+    let (opt2, cub2_changed) =
+        egraph::region_pass::run_cubical_then_aegraph(&unrolled.func, &mid2_fix, enable_cubical)?;
     let raw_composed = compose_traces(
         work_func,
         &unrolled.func,
@@ -232,7 +254,8 @@ pub(crate) fn optimize_verified_pipeline_with_pre(
         None => raw_composed,
     };
     let mut opt2_func = opt2.func;
-    let opt2_unchanged = opt2.trace.steps.is_empty()
+    let opt2_unchanged = !cub2_changed
+        && opt2.trace.steps.is_empty()
         && opt2_func.nodes.len() == unrolled.func.nodes.len()
         && opt2_func == unrolled.func;
     let collapsed = pre_ra_collapse_for_trace(&mut opt2_func, &composed_trace);
@@ -335,8 +358,9 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
         None => fixpoint::analyze_function(func)?,
     };
     rebase_local_dbm_hints(func, &mut pre_fixpoint.witness);
-    let opt1 = aegraph::optimize_function_with_map_prevalidated(func, &pre_fixpoint)?;
-    let mid1_fix = if opt1.trace.steps.is_empty() && opt1.func == *func {
+    let (opt1, cub1_changed) =
+        egraph::region_pass::run_cubical_then_aegraph(func, &pre_fixpoint, true)?;
+    let mid1_fix = if !cub1_changed && opt1.trace.steps.is_empty() && opt1.func == *func {
         pre_fixpoint.clone()
     } else {
         fixpoint::analyze_function_prevalidated(&opt1.func)?
@@ -417,7 +441,8 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
     }
 
     let post_strip_fix = fixpoint::analyze_function_prevalidated(&stripped.func)?;
-    let opt2 = aegraph::optimize_function_with_map_prevalidated(&stripped.func, &post_strip_fix)?;
+    let (opt2, _) =
+        egraph::region_pass::run_cubical_then_aegraph(&stripped.func, &post_strip_fix, true)?;
     let mid_to_orig: BTreeMap<NodeId, NodeId> = (0..mid_after_unroll_func.nodes.len())
         .filter_map(|mid_id| {
             let pre_u = u_out_to_in.get(&mid_id).copied().unwrap_or(mid_id);
@@ -455,7 +480,7 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
     })
 }
 
-fn compose_traces(
+pub(crate) fn compose_traces(
     in_func: &Function,
     mid2_func: &Function,
     opt_func: &Function,

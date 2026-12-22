@@ -25,7 +25,7 @@ pub(crate) const MAX_RECURSION_DEPTH: usize = 512;
 #[must_use]
 pub fn enode_hw_cost(nd: &ENode) -> u64 {
     match nd {
-        ENode::Param(_) | ENode::Const(_) => 0,
+        ENode::Param(_) | ENode::Const(_) | ENode::Opaque(_) => 0,
         ENode::Add(_, _)
         | ENode::Sub(_, _)
         | ENode::BitXor(_, _)
@@ -309,6 +309,9 @@ pub(crate) fn emit_extracted_rvsdg(
             .get(i)
             .copied()
             .ok_or_else(|| format!("extracted param index {i} out of bounds")),
+        ENode::Opaque(id) => Err(format!(
+            "unexpected opaque ENode({id}) in standalone RVSDG emitter"
+        )),
         ENode::Const(k) => Ok(out_fn.push_node(r, ElemTy::I64, Op::ConstInt(k as i64))),
         ENode::Add(a, b) => {
             let na = emit_extracted_rvsdg(best, a, out_fn, params, memo, visiting, next)?;

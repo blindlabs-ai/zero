@@ -8,12 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zero::cli::icf_cli::{
     IcfContainer, VerifyIcfOptions, format_icf_report, icf_target_name, parse_verify_icf_args,
-    run_verify_icf, verify_icf_bytes,
+    run_verify_icf, verify_icf_bytes, verify_icf_bytes_with_cert,
 };
+use zero::tv::arm64_machine::build_minimal_macho_arm64;
+use zero::tv::icf_pipeline::verify_bundled_container;
 use zero::tv::is_compiled_from::{
     ELF64_CLASS_64, ELF64_DATA_LSB, ELF64_MAGIC, ELF64_MIN_HDR_LEN, IcfTarget,
-    IsCompiledFromCert, append_elf64_icf_note, append_wasm_icf_section, sha256_bytes,
+    IsCompiledFromCert, append_elf64_icf_note, append_macho_icf_trailer,
+    append_wasm_icf_section, append_zmtl_icf_trailer, sha256_bytes,
 };
+use zero::tv::metal_machine::{MetalOp, build_zmtl_container};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -474,4 +478,103 @@ fn test_k3_container_target_bijection_rejects_confused_deputy() {
             wrong_target
         );
     }
+}
+
+#[test]
+fn test_four_container_cli_and_bijection_knockouts() {
+    let dir = TempDirGuard::new("four_container");
+    let source = b"pub fn k(a: i64, b: i64) -> i64 { a + b }";
+    let wrong_source = b"pub fn k(a: i64, b: i64) -> i64 { a - b }";
+    let smt2 = b"(set-logic QF_BV)(assert (not (= #x00 #x00)))(check-sat)";
+
+    let elf = sample_elf64_binary();
+    let wasm = sample_wasm_module();
+    let macho = build_minimal_macho_arm64(&[0xC0, 0x03, 0x5F, 0xD6]);
+    let zmtl = build_zmtl_container(64, &[MetalOp::Ret]).expect("build zmtl container");
+
+    let elf_cert = make_cert(IcfTarget::X86_64Avx2, source, &elf, smt2);
+    let wasm_cert = make_cert(IcfTarget::Wasm32Simd128, source, &wasm, smt2);
+    let macho_cert = make_cert(IcfTarget::MachoArm64, source, &macho, smt2);
+    let zmtl_cert = make_cert(IcfTarget::MetalAir, source, &zmtl, smt2);
+
+    let elf_b = append_elf64_icf_note(&elf, &elf_cert).expect("bundle elf");
+    let wasm_b = append_wasm_icf_section(&wasm, &wasm_cert).expect("bundle wasm");
+    let macho_b = append_macho_icf_trailer(&macho, &macho_cert).expect("bundle macho");
+    let zmtl_b = append_zmtl_icf_trailer(&zmtl, &zmtl_cert).expect("bundle zmtl");
+
+    let p_src = dir.write("k.rs", source);
+    let p_wrong_src = dir.write("wrong.rs", wrong_source);
+
+    let cases: [(&str, &[u8], IcfContainer, IcfTarget, &IsCompiledFromCert); 4] = [
+        ("elf64", &elf_b, IcfContainer::Elf64, IcfTarget::X86_64Avx2, &elf_cert),
+        ("wasm32", &wasm_b, IcfContainer::Wasm32, IcfTarget::Wasm32Simd128, &wasm_cert),
+        ("macho-arm64", &macho_b, IcfContainer::MachoArm64, IcfTarget::MachoArm64, &macho_cert),
+        ("metal-zmtl", &zmtl_b, IcfContainer::MetalZmtl, IcfTarget::MetalAir, &zmtl_cert),
+    ];
+
+    for (name, bytes, exp_container, exp_target, exp_cert) in cases {
+        let (summary, cert_cli) = verify_icf_bytes_with_cert(bytes, Some(source))
+            .unwrap_or_else(|e| panic!("{name}: verify_icf_bytes_with_cert failed: {e}"));
+        let cert_pipeline = verify_bundled_container(source, bytes)
+            .unwrap_or_else(|e| panic!("{name}: verify_bundled_container failed: {e}"));
+        assert_eq!(cert_cli, *exp_cert);
+        assert_eq!(cert_pipeline, cert_cli);
+        assert_eq!(summary.container, exp_container);
+        assert_eq!(summary.target, exp_target);
+        assert!(summary.z3_unsat && summary.source_checked);
+
+        let p_bin = dir.write(&format!("{name}.bin"), bytes);
+        let opts_json = parse_verify_icf_args(&[
+            p_bin.display().to_string(),
+            s("--source"),
+            p_src.display().to_string(),
+            s("--json"),
+        ])
+        .expect("parse json args");
+        let report_json = run_verify_icf(&opts_json).expect("run_verify_icf json");
+        assert!(report_json.is_ascii());
+        assert!(report_json.contains(&format!("\"container\":\"{}\"", exp_container.as_str())));
+        assert!(report_json.contains(&format!("\"target\":\"{}\"", icf_target_name(exp_target))));
+        assert!(report_json.contains("\"source_checked\":true"));
+
+        let opts_wrong_src = parse_verify_icf_args(&[
+            p_bin.display().to_string(),
+            s("--source"),
+            p_wrong_src.display().to_string(),
+        ])
+        .expect("parse wrong source args");
+        assert!(run_verify_icf(&opts_wrong_src).is_err());
+
+        // 1-byte tamper knockout.
+        let mut tampered = bytes.to_vec();
+        tampered[bytes.len() - 1] ^= 0x01;
+        assert_ne!(tampered, bytes);
+        assert!(verify_icf_bytes(&tampered, Some(source)).is_err());
+        assert!(verify_bundled_container(source, &tampered).is_err());
+    }
+
+    // Confused-deputy target mismatch knockouts on Mach-O ARM64, Metal ZMTL, and ELF64.
+    let mut bad_macho_cpu = macho.clone();
+    bad_macho_cpu[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    let bad_cpu_cert = make_cert(IcfTarget::MachoArm64, source, &bad_macho_cpu, smt2);
+    let bad_cpu_b = append_macho_icf_trailer(&bad_macho_cpu, &bad_cpu_cert).expect("bundle bad cpu");
+    assert!(verify_icf_bytes(&bad_cpu_b, Some(source)).is_err());
+    assert!(verify_bundled_container(source, &bad_cpu_b).is_err());
+
+    for wrong_target in [IcfTarget::X86_64Avx2, IcfTarget::Aarch64Neon, IcfTarget::MetalAir] {
+        let c = make_cert(wrong_target, source, &macho, smt2);
+        let b = append_macho_icf_trailer(&macho, &c).expect("bundle forged macho");
+        assert!(verify_icf_bytes(&b, None).is_err());
+        assert!(verify_bundled_container(source, &b).is_err());
+    }
+    for wrong_target in [IcfTarget::X86_64Avx2, IcfTarget::MachoArm64, IcfTarget::Wasm32Simd128] {
+        let c = make_cert(wrong_target, source, &zmtl, smt2);
+        let b = append_zmtl_icf_trailer(&zmtl, &c).expect("bundle forged zmtl");
+        assert!(verify_icf_bytes(&b, None).is_err());
+        assert!(verify_bundled_container(source, &b).is_err());
+    }
+    let elf_metal_cert = make_cert(IcfTarget::MetalAir, source, &elf, smt2);
+    let elf_metal_b = append_elf64_icf_note(&elf, &elf_metal_cert).expect("bundle elf with metal");
+    assert!(verify_icf_bytes(&elf_metal_b, None).is_err());
+    assert!(verify_bundled_container(source, &elf_metal_b).is_err());
 }

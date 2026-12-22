@@ -7,20 +7,28 @@
 //! hardening tests (strict ELF64 `.text` extraction, Trojan-ELF knockout, and
 //! linear-size `let`-bound doubling DAG).
 
-use zero::ir::{ElemTy, Function, Op, ValueDomain};
+use zero::cli::icf_cli::{IcfContainer, verify_icf_bytes, verify_icf_bytes_with_cert};
+use zero::ir::{CmpKind, ElemTy, Function, Op, ValueDomain};
 use zero::tv::aarch64_tv::{
     emit_a64_add, emit_a64_add_imm, emit_a64_add_sp_imm, emit_a64_eor, emit_a64_ldp_sp_off,
     emit_a64_movz, emit_a64_mul, emit_a64_ret, emit_a64_stp_sp_off, emit_a64_sub,
     emit_a64_sub_sp_imm,
 };
+use zero::tv::arm64_machine::build_minimal_macho_arm64;
+use zero::tv::formal_isa::{
+    AppleMetal4Isa, Arm64NeonIsa, FormalTargetIsa, Wasm32SimdIsa, X86_64Avx2Isa,
+};
 use zero::tv::icf_pipeline::{
-    certify_aarch64_from_rvsdg, certify_wasm32_from_rvsdg, extract_elf64_text_and_machine,
-    lower_rvsdg_to_canonical_spec, verify_bundled_container,
+    certify_aarch64_from_rvsdg, certify_rvsdg_all_formal_isas, certify_rvsdg_on_formal_isa,
+    certify_wasm32_from_rvsdg, extract_elf64_text_and_machine, lower_rvsdg_to_canonical_spec,
+    verify_bundled_container,
 };
 use zero::tv::is_compiled_from::{
     ELF64_CLASS_64, ELF64_DATA_LSB, ELF64_ICF_TOTAL_LEN, ELF64_MAGIC, ELF64_MIN_HDR_LEN,
-    IcfTarget,
+    IcfTarget, IsCompiledFromCert, append_elf64_icf_note, append_macho_icf_trailer,
+    append_wasm_icf_section, append_zmtl_icf_trailer,
 };
+use zero::tv::metal_machine::{MetalOp, build_zmtl_container};
 use zero::tv::wasm32_tv::{
     build_wasm32_i64_module_with_locals, decode_uleb128, encode_sleb128_i64, encode_uleb128,
 };
@@ -577,4 +585,247 @@ fn test_counterfactual_one_bit_mutant_knockouts() {
 
     // Wrong container magic fails closed.
     assert!(verify_bundled_container(source, b"BADMAGIC1234").is_err());
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn build_pure_ring_kernel() -> Function {
+    let mut f = Function::new("pipeline_pure_ring");
+    let root = f.root_region;
+    let p0 = f.add_param("p0", ElemTy::I64, ValueDomain::top());
+    let p1 = f.add_param("p1", ElemTy::I64, ValueDomain::top());
+    let c = f.push_node(root, ElemTy::I64, Op::ConstInt(0x5A3C));
+    let s = f.push_node(root, ElemTy::I64, Op::Add(p0, p1));
+    let x = f.push_node(root, ElemTy::I64, Op::BitXor(p0, c));
+    let m = f.push_node(root, ElemTy::I64, Op::Mul(s, x));
+    let d = f.push_node(root, ElemTy::I64, Op::Sub(m, p1));
+    let a = f.push_node(root, ElemTy::I64, Op::BitAnd(p0, p1));
+    let res = f.push_node(root, ElemTy::I64, Op::BitOr(d, a));
+    f.return_tys = vec![ElemTy::I64];
+    f.set_results(root, vec![res]);
+    f
+}
+
+fn build_cmp_eq_64bit_kernel() -> Function {
+    let mut f = Function::new("pipeline_cmp_eq_64");
+    let root = f.root_region;
+    let p0 = f.add_param("p0", ElemTy::I64, ValueDomain::top());
+    let p1 = f.add_param("p1", ElemTy::I64, ValueDomain::top());
+    let p2 = f.add_param("p2", ElemTy::I64, ValueDomain::top());
+    let sum = f.push_node(root, ElemTy::I64, Op::Add(p0, p2));
+    let diff = f.push_node(root, ElemTy::I64, Op::Sub(p1, p2));
+    let eq = f.push_node(root, ElemTy::I64, Op::Cmp(CmpKind::Eq, p0, p1));
+    let sel = f.push_node(
+        root,
+        ElemTy::I64,
+        Op::Select {
+            cond: eq,
+            t_val: sum,
+            f_val: diff,
+        },
+    );
+    f.return_tys = vec![ElemTy::I64];
+    f.set_results(root, vec![sel]);
+    f
+}
+
+#[test]
+fn test_formal_isa_all_four_targets_and_ssot_verifier_parity() {
+    let func = build_pure_ring_kernel();
+    let source = b"pub fn pure_ring(p0: i64, p1: i64) -> i64 { ((p0+p1)*(p0^0x5a3c)-p1)|(p0&p1) }";
+    let mut rng = 0x2026_1222_ABCD_1234u64;
+    let mut probes = vec![
+        vec![0u64, 0u64],
+        vec![1u64, 2u64],
+        vec![u64::MAX, 1u64],
+        vec![0xFFFF_FFFF_0000_0001u64, 0x0000_0001_FFFF_FFFFu64],
+    ];
+    for _ in 0..8 {
+        probes.push(vec![splitmix64(&mut rng), splitmix64(&mut rng)]);
+    }
+
+    let results = certify_rvsdg_all_formal_isas(&func, source, &probes);
+    assert_eq!(results.len(), 4);
+
+    let expected_layout = [
+        (IcfTarget::X86_64Avx2, IcfContainer::Elf64, 64u32),
+        (IcfTarget::MachoArm64, IcfContainer::MachoArm64, 64u32),
+        (IcfTarget::MetalAir, IcfContainer::MetalZmtl, 32u32),
+        (IcfTarget::Wasm32Simd128, IcfContainer::Wasm32, 64u32),
+    ];
+
+    let mut outs_64 = Vec::new();
+    let mut metal_out = 0u64;
+    for ((target, res), (exp_target, exp_container, exp_bits)) in
+        results.into_iter().zip(expected_layout.into_iter())
+    {
+        assert_eq!(target, exp_target);
+        let receipt = res.unwrap_or_else(|e| panic!("target {target:?} must certify: {e}"));
+        assert_eq!(receipt.target, exp_target);
+        assert_eq!(receipt.carrier_bits, exp_bits);
+        assert_eq!(receipt.icf_summary.container, exp_container);
+        assert!(receipt.smt2_bytes_len > 0);
+        assert!(receipt.icf_summary.z3_unsat);
+        assert!(receipt.icf_summary.source_checked);
+
+        // SSOT verifier parity: verify_bundled_container == verify_icf_bytes_with_cert == verify_icf_bytes.
+        let cert_pipeline = verify_bundled_container(source, &receipt.sealed_bytes)
+            .expect("verify_bundled_container must accept all 4 sealed containers");
+        let (summary_cli, cert_cli) =
+            verify_icf_bytes_with_cert(&receipt.sealed_bytes, Some(source))
+                .expect("verify_icf_bytes_with_cert must accept all 4 sealed containers");
+        let summary_only = verify_icf_bytes(&receipt.sealed_bytes, Some(source))
+            .expect("verify_icf_bytes must accept all 4 sealed containers");
+        assert_eq!(cert_pipeline, cert_cli);
+        assert_eq!(summary_cli, summary_only);
+        assert_eq!(summary_cli.container, exp_container);
+        assert_eq!(summary_cli.target, exp_target);
+        assert_eq!(summary_cli.smt2_bytes, cert_pipeline.smt2_bytes);
+        assert_eq!(summary_cli.binary_sha256, cert_pipeline.binary_sha256);
+        assert_eq!(summary_cli.source_sha256, cert_pipeline.source_sha256);
+        assert_eq!(summary_cli.cert_sha256, cert_pipeline.cert_sha256);
+
+        // Counterfactual 1-byte tamper knockout on start, mid, and tail bytes.
+        let mid = receipt.sealed_bytes.len() >> 1;
+        let tail = receipt.sealed_bytes.len().saturating_sub(16);
+        for (tag, off) in [("head", 0usize), ("mid", mid), ("tail", tail)] {
+            let mut tampered = receipt.sealed_bytes.clone();
+            tampered[off] ^= 0x01;
+            assert!(
+                verify_bundled_container(source, &tampered).is_err(),
+                "{target:?}: 1-byte tamper at {tag} ({off}) must fail verify_bundled_container"
+            );
+            assert!(
+                verify_icf_bytes(&tampered, Some(source)).is_err(),
+                "{target:?}: 1-byte tamper at {tag} ({off}) must fail verify_icf_bytes"
+            );
+        }
+
+        // Cross-ISA probe consistency.
+        let sample = match target {
+            IcfTarget::X86_64Avx2 => X86_64Avx2Isa.eval_artifact(&receipt.artifact, &probes[3]),
+            IcfTarget::MachoArm64 => Arm64NeonIsa.eval_artifact(&receipt.artifact, &probes[3]),
+            IcfTarget::MetalAir => AppleMetal4Isa.eval_artifact(&receipt.artifact, &probes[3]),
+            IcfTarget::Wasm32Simd128 => Wasm32SimdIsa.eval_artifact(&receipt.artifact, &probes[3]),
+            other => panic!("unexpected target {other:?}"),
+        }
+        .expect("eval artifact");
+        if target == IcfTarget::MetalAir {
+            metal_out = sample;
+        } else {
+            outs_64.push(sample);
+        }
+    }
+    assert_eq!(outs_64[0], outs_64[1]);
+    assert_eq!(outs_64[1], outs_64[2]);
+    assert_eq!(metal_out, outs_64[0] & 0xFFFF_FFFF);
+    let alt_arm = {
+        let arm_r = certify_rvsdg_on_formal_isa(&Arm64NeonIsa, &func, source, &probes)
+            .expect("single-target Arm64NeonIsa certification");
+        Arm64NeonIsa
+            .eval_artifact(&arm_r.artifact, &probes[2])
+            .expect("alt probe eval")
+    };
+    assert_ne!(outs_64[0], alt_arm);
+
+    // Cross-ISA container/target mismatch knockout across all 4 container formats.
+    let smt2 = b"(set-logic QF_BV)(assert (not (= #x00 #x00)))(check-sat)";
+    let elf_x86 = build_elf64_sections(
+        EM_X86_64,
+        &[(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, &[0xC3])],
+    );
+    let macho_arm = build_minimal_macho_arm64(&emit_a64_ret());
+    let zmtl = build_zmtl_container(64, &[MetalOp::Ret]).expect("build zmtl");
+    let mut wasm_body = Vec::new();
+    push_i64_const(&mut wasm_body, 0);
+    wasm_body.push(0x0B);
+    let wasm = build_wasm32_i64_module_with_locals(0, &PROD_LOCALS, &wasm_body);
+
+    for bad_target in [
+        IcfTarget::Aarch64Neon,
+        IcfTarget::MachoArm64,
+        IcfTarget::MetalAir,
+        IcfTarget::Wasm32Simd128,
+    ] {
+        let c = IsCompiledFromCert::from_artifacts(bad_target, source, &elf_x86, smt2, true)
+            .expect("seal forged elf");
+        let b = append_elf64_icf_note(&elf_x86, &c).expect("bundle forged elf");
+        assert!(verify_bundled_container(source, &b).is_err());
+        assert!(verify_icf_bytes(&b, Some(source)).is_err());
+    }
+    for bad_target in [
+        IcfTarget::X86_64Avx2,
+        IcfTarget::Aarch64Neon,
+        IcfTarget::MetalAir,
+        IcfTarget::Wasm32Simd128,
+    ] {
+        let c = IsCompiledFromCert::from_artifacts(bad_target, source, &macho_arm, smt2, true)
+            .expect("seal forged macho");
+        let b = append_macho_icf_trailer(&macho_arm, &c).expect("bundle forged macho");
+        assert!(verify_bundled_container(source, &b).is_err());
+        assert!(verify_icf_bytes(&b, Some(source)).is_err());
+    }
+    for bad_target in [
+        IcfTarget::X86_64Avx2,
+        IcfTarget::Aarch64Neon,
+        IcfTarget::MachoArm64,
+        IcfTarget::Wasm32Simd128,
+    ] {
+        let c = IsCompiledFromCert::from_artifacts(bad_target, source, &zmtl, smt2, true)
+            .expect("seal forged zmtl");
+        let b = append_zmtl_icf_trailer(&zmtl, &c).expect("bundle forged zmtl");
+        assert!(verify_bundled_container(source, &b).is_err());
+        assert!(verify_icf_bytes(&b, Some(source)).is_err());
+    }
+    for bad_target in [IcfTarget::X86_64Avx2, IcfTarget::MachoArm64, IcfTarget::MetalAir] {
+        let c = IsCompiledFromCert::from_artifacts(bad_target, source, &wasm, smt2, true)
+            .expect("seal forged wasm");
+        let b = append_wasm_icf_section(&wasm, &c).expect("bundle forged wasm");
+        assert!(verify_bundled_container(source, &b).is_err());
+        assert!(verify_icf_bytes(&b, Some(source)).is_err());
+    }
+}
+
+#[test]
+fn test_formal_isa_cmp_eq_64bit_metal_carrier_knockout() {
+    let func = build_cmp_eq_64bit_kernel();
+    let source = b"pub fn cmp_eq_64(p0: i64, p1: i64, p2: i64) -> i64 { if p0 == p1 { p0 + p2 } else { p1 - p2 } }";
+    let probes = vec![
+        vec![7u64, 7u64, 100u64],
+        vec![7u64, 8u64, 100u64],
+        vec![1u64 << 32, 0u64, 99u64],
+    ];
+
+    let results = certify_rvsdg_all_formal_isas(&func, source, &probes);
+    assert_eq!(results.len(), 4);
+
+    for (target, res) in results {
+        match target {
+            IcfTarget::X86_64Avx2 | IcfTarget::MachoArm64 | IcfTarget::Wasm32Simd128 => {
+                let receipt = res.unwrap_or_else(|e| panic!("64-bit target {target:?} must pass: {e}"));
+                let cert = verify_bundled_container(source, &receipt.sealed_bytes)
+                    .expect("verify_bundled_container must pass on 64-bit Cmp(Eq)");
+                assert_eq!(cert.target, target);
+                assert!(cert.z3_unsat);
+            }
+            IcfTarget::MetalAir => {
+                assert!(
+                    res.is_err(),
+                    "AppleMetal4Isa (Z/2^32Z) must fail closed on 64-bit Cmp(Eq)"
+                );
+            }
+            other => panic!("unexpected target {other:?}"),
+        }
+    }
+
+    assert!(
+        certify_rvsdg_on_formal_isa(&AppleMetal4Isa, &func, source, &probes).is_err(),
+        "direct certify_rvsdg_on_formal_isa(&AppleMetal4Isa, ...) must reject 64-bit Cmp(Eq)"
+    );
 }
