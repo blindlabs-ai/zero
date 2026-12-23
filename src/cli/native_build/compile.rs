@@ -203,10 +203,20 @@ pub(super) fn compile_one_target(
     } else if ctx.release {
         let ol = ctx.prof.opt_level.as_deref().unwrap_or("3");
         args.extend(["-C".to_owned(), format!("opt-level={ol}")]);
-        if let Some(cgu) = ctx.prof.codegen_units {
+        let native_opt = ctx.target_cpu.is_some() && spec.crate_type != "proc-macro";
+        let explicit_lto_off = matches!(ctx.prof.lto.as_deref(), Some("false" | "off" | "none"));
+        if let Some(cgu) = ctx.prof.codegen_units.or_else(|| native_opt.then_some(1)) {
             args.extend(["-C".to_owned(), format!("codegen-units={cgu}")]);
         }
-        if !lto_enabled(ctx.prof) {
+        if spec.crate_type == "bin"
+            && !spec.is_test
+            && native_opt
+            && !explicit_lto_off
+            && ctx.prof.lto.is_none()
+        {
+            args.extend(["-C".to_owned(), "lto=thin".to_owned()]);
+        }
+        if !lto_enabled(ctx.prof) && !(native_opt && !explicit_lto_off) {
             args.extend(["-C".to_owned(), "embed-bitcode=no".to_owned()]);
         }
         if let Some(cpu) = ctx.target_cpu {

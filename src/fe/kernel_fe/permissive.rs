@@ -6,6 +6,8 @@ mod builtins;
 mod ctrl;
 #[path = "permissive_expr.rs"]
 mod expr;
+#[path = "permissive_float.rs"]
+mod float;
 #[path = "permissive_iter.rs"]
 mod iter;
 #[path = "permissive_slices.rs"]
@@ -202,10 +204,18 @@ pub(super) fn pval_to_bind(val: PVal, func: &mut Function, reg: RegionId) -> PBi
 
 /// Parses a single real-world Rust function permissively into a validated RVSDG `Function`.
 pub fn parse_rust_fn_permissive(fn_src: &str) -> Result<Function, FrontendError> {
+    parse_rust_fn_permissive_with_consts(fn_src, &BTreeMap::new())
+}
+
+/// Parses a single real-world Rust function permissively with pre-seeded module-level `consts`.
+pub fn parse_rust_fn_permissive_with_consts(
+    fn_src: &str,
+    extra_consts: &BTreeMap<String, (i64, ElemTy)>,
+) -> Result<Function, FrontendError> {
     let domains = parse_domain_annotations(fn_src);
     let toks = lex_source(fn_src, false)?;
     let mut c = Cur::new(&toks);
-    let mut consts = BTreeMap::new();
+    let mut consts = extra_consts.clone();
     let mut last_fn: Option<Function> = None;
 
     while c.pos < c.toks.len() {
@@ -388,6 +398,7 @@ fn parse_and_lower_fn(
         mem,
         ret_vals: None,
         guard: None,
+        pending_neg_cond: None,
         broke: false,
         depth: 0,
     };
@@ -486,6 +497,7 @@ pub(super) struct PermLowerer<'a> {
     pub(super) mem: NodeId,
     pub(super) ret_vals: Option<Vec<(NodeId, ElemTy)>>,
     pub(super) guard: Option<NodeId>,
+    pub(super) pending_neg_cond: Option<NodeId>,
     pub(super) broke: bool,
     pub(super) depth: u16,
 }
@@ -513,6 +525,7 @@ impl<'a> PermLowerer<'a> {
             mem,
             ret_vals: None,
             guard: self.guard,
+            pending_neg_cond: None,
             broke: false,
             depth: self.depth,
         }
@@ -797,6 +810,7 @@ impl<'a> PermLowerer<'a> {
             {
                 return self.guard_remaining_block(reg, not_exited, c, require_braces);
             }
+            self.pending_neg_cond = None;
         }
         if require_braces {
             c.req_s("}")?;

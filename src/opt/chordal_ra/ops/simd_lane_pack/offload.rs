@@ -283,7 +283,8 @@ pub(super) fn offload_theta(
         .nodes
         .iter()
         .any(|&nid| matches!(func.nodes[nid].op, Op::Gamma { .. }));
-    if func.bufs.is_empty() && non_inv_gprs > 12 && !has_gamma {
+    let idle_vecs = XMM_SAFE_LIMIT.saturating_sub(vecs);
+    if func.bufs.is_empty() && non_inv_gprs > X86_MAX_GPRS + idle_vecs && !has_gamma {
         return changed;
     }
 
@@ -344,12 +345,21 @@ pub(super) fn offload_theta(
         let vty = vec_elem_ty(ty);
         let mut b_init_ins = Vec::new();
         let b_init = mk_bcast_scalar(func, parent_rid, ty, init_id, &mut b_init_ins);
-        splice_nodes(
-            &mut func.regions[parent_rid].nodes,
-            theta_nid,
-            &b_init_ins,
-            false,
-        );
+        if func.regions[parent_rid].nodes.contains(&init_id) {
+            splice_nodes(
+                &mut func.regions[parent_rid].nodes,
+                init_id,
+                &b_init_ins,
+                true,
+            );
+        } else {
+            splice_nodes(
+                &mut func.regions[parent_rid].nodes,
+                theta_nid,
+                &b_init_ins,
+                false,
+            );
+        }
         func.nodes[arg_id].ty = vty;
         if let Op::Theta {
             inputs, output_tys, ..
@@ -377,14 +387,16 @@ pub(super) fn offload_theta(
                         && node_reg_class(func, br_res) != Some(RegClass::Vec)
                     {
                         let mut br_ins = Vec::new();
-                        func.regions[br].results[g_idx] =
-                            mk_bcast_scalar(func, br, ty, br_res, &mut br_ins);
+                        let b_res = mk_bcast_scalar(func, br, ty, br_res, &mut br_ins);
+                        splice_nodes(&mut func.regions[br].nodes, br_res, &br_ins, true);
+                        func.regions[br].results[g_idx] = b_res;
                     }
                 }
             } else if node_reg_class(func, next_id) != Some(RegClass::Vec) {
                 let mut next_ins = Vec::new();
-                func.regions[body].results[slot + 1] =
-                    mk_bcast_scalar(func, body, ty, next_id, &mut next_ins);
+                let b_next = mk_bcast_scalar(func, body, ty, next_id, &mut next_ins);
+                splice_nodes(&mut func.regions[body].nodes, next_id, &next_ins, true);
+                func.regions[body].results[slot + 1] = b_next;
             }
         }
         for proj_id in projs {
@@ -412,6 +424,17 @@ pub fn offload_high_pressure_scalars_to_vec(
     protected_nodes: Option<&[bool]>,
     protected_regions: Option<&[bool]>,
 ) -> bool {
+    offload_high_pressure_scalars_with_budget(func, protected_nodes, protected_regions, 0)
+}
+
+/// Variant accepting `extra_gpr_margin` to force additional idle-XMM offloading
+/// when exact chordal RA reports a clique larger than `estimate_live_gpr_peak`.
+pub(crate) fn offload_high_pressure_scalars_with_budget(
+    func: &mut Function,
+    protected_nodes: Option<&[bool]>,
+    protected_regions: Option<&[bool]>,
+    extra_gpr_margin: usize,
+) -> bool {
     if func.regions[func.root_region].nodes.len() + func.regions[func.root_region].arguments.len()
         <= X86_MAX_GPRS
         && func.regions.len() <= 1
@@ -424,8 +447,9 @@ pub fn offload_high_pressure_scalars_to_vec(
     {
         return false;
     }
-    if let Ok(rm) =
-        super::super::alloc::allocate_registers_prevalidated(func, ArchProfile::X86_64Avx2)
+    if extra_gpr_margin == 0
+        && let Ok(rm) =
+            super::super::alloc::allocate_registers_prevalidated(func, ArchProfile::X86_64Avx2)
         && rm.spills == 0
         && rm.hot_spills == 0
         && !(rm.scratch_gpr.is_none()
@@ -437,7 +461,7 @@ pub fn offload_high_pressure_scalars_to_vec(
     {
         return false;
     }
-    let avail_gpr = available_gpr_budget(func);
+    let avail_gpr = available_gpr_budget(func).saturating_sub(extra_gpr_margin);
     let host_prot = collect_host_protected(func);
     let merged_prot = merge_protected(protected_nodes, &host_prot);
     let outer_used = collect_region_outer_used_sparse(func, false, None);
@@ -535,6 +559,17 @@ pub fn offload_high_pressure_scalars_to_vec(
         }
         let need = peak - avail_gpr;
         if offload_nodes_in_region(func, rid, &cands, Some(&merged_now), vec_budget, need, 1) > 0 {
+            changed = true;
+        } else if offload_nodes_in_region(
+            func,
+            rid,
+            &cands,
+            Some(&merged_now),
+            vec_budget,
+            need.saturating_add(2),
+            0,
+        ) > 0
+        {
             changed = true;
         }
     }

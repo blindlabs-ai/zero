@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-label="zero v0.4.39 unmodified Top-10 Rust E2E speedups and binary code quality">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="540" viewBox="0 0 1200 540" role="img" aria-label="zero v0.4.41 unmodified Top-10 Rust E2E speedups and binary code quality">
   <defs>
     <style>
       .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
@@ -27,8 +27,8 @@
     </style>
   </defs>
   <rect class="bg" x="1" y="1" width="1198" height="538" rx="10" />
-  <text class="title" x="24" y="34">zero v0.4.39: Unmodified Top-10 Rust Speedups &amp; Binary / Code Quality</text>
-  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, AVX2+FMA3) | 0 source edits, 0 flags, 0 unsafe in zero | 22/22 --safe Cubical Agda + 8/8 Lean + Live Cyclic E-Graph + Z3 TV</text>
+  <text class="title" x="24" y="34">zero v0.4.41: Unmodified Top-10 Rust Speedups &amp; Cargo-Free Native Build Scale</text>
+  <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, AVX2+FMA3) | 0 source edits, 0 flags, 0 unsafe in zero | 22/22 --safe Cubical Agda + 8/8 Lean + Energy E-Graph + N-Way Nd + NativePolicy + Z3 TV</text>
   <rect class="panel" x="20" y="72" width="572" height="416" rx="8" />
   <rect class="panel" x="608" y="72" width="572" height="416" rx="8" />
   <text class="sec" x="34" y="96">A. Unmodified E2E Speedup (higher = faster, 1.0x = stock baseline)</text>

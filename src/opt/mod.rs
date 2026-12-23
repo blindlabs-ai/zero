@@ -21,6 +21,7 @@ pub mod hot_path_split;
 pub(crate) mod ir_util;
 pub mod leaf_inline;
 pub mod monoid_vec;
+pub mod nd_tile;
 pub mod nibble_lut_transport;
 pub mod poc_synth;
 pub mod scc_inline;
@@ -57,6 +58,10 @@ pub use hot_path_split::{
     split_pure_hot_path_cold_exit_thetas,
 };
 pub use monoid_vec::*;
+pub use nd_tile::{
+    EqScanWidth, NdKernelKind, NdLiftReport, NdLoweredPlan, NdWidthPlan, RegPressure,
+    emit_with_nd_lift, lift_nd_kernels_and_eq_scan, select_nd_width,
+};
 pub use poc_synth::{SynthesizedPoc, synthesize_poc};
 pub use struct_soa::{detect_strided_aos, rewrite_aos_to_soa};
 pub use unroll::{strip_mine_function, unroll_function};
@@ -178,7 +183,7 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
         };
         let mut out_func = opt1.func;
         let collapsed = pre_ra_collapse_for_trace(&mut out_func, &trace);
-        let optimized = OptimizedFunction {
+        let mut optimized = OptimizedFunction {
             func: out_func,
             trace,
         };
@@ -187,7 +192,12 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
         } else {
             mid1_fix
         };
-        let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+        let (reg_map, rescued) = allocate_or_rescue_base_map(&mut optimized.func, profile)?;
+        let post_fixpoint = if rescued {
+            fixpoint::analyze_function_prevalidated(&optimized.func)?
+        } else {
+            post_fixpoint
+        };
         let witness = post_fixpoint.witness.clone();
         let trace = optimized.trace.clone();
         return Ok(VerifiedOptResult {
@@ -213,11 +223,16 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
         } else {
             mid1_fix
         };
-        let optimized = OptimizedFunction {
+        let mut optimized = OptimizedFunction {
             func: out_func,
             trace,
         };
-        let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+        let (reg_map, rescued) = allocate_or_rescue_base_map(&mut optimized.func, profile)?;
+        let post_fixpoint = if rescued {
+            fixpoint::analyze_function_prevalidated(&optimized.func)?
+        } else {
+            post_fixpoint
+        };
         let witness = post_fixpoint.witness.clone();
         let trace = optimized.trace.clone();
         return Ok(VerifiedOptResult {
@@ -259,7 +274,7 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
         && opt2_func.nodes.len() == unrolled.func.nodes.len()
         && opt2_func == unrolled.func;
     let collapsed = pre_ra_collapse_for_trace(&mut opt2_func, &composed_trace);
-    let optimized = OptimizedFunction {
+    let mut optimized = OptimizedFunction {
         func: opt2_func,
         trace: composed_trace,
     };
@@ -268,7 +283,12 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
     } else {
         fixpoint::analyze_function_prevalidated(&optimized.func)?
     };
-    let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+    let (reg_map, rescued) = allocate_or_rescue_base_map(&mut optimized.func, profile)?;
+    let post_fixpoint = if rescued {
+        fixpoint::analyze_function_prevalidated(&optimized.func)?
+    } else {
+        post_fixpoint
+    };
     let witness = post_fixpoint.witness.clone();
     let trace = optimized.trace.clone();
     Ok(VerifiedOptResult {
@@ -294,8 +314,17 @@ pub(crate) fn finish_trimmed_direct_with(
     let mut dummy_trace = RewriteTrace::default();
     let (_, changed) = aegraph::trim_and_compact_status(&mut opt_func, &mut dummy_trace);
     let collapsed = chordal_ra::apply_pre_ra_collapse_status(&mut opt_func, None, None);
-    let reg_map = alloc_regs(&opt_func, profile)?;
-    let post_fixpoint = if changed || collapsed {
+    let reg_map = match alloc_regs(&opt_func, profile) {
+        Ok(rm) => rm,
+        Err(err @ DangerSignal::RegisterSpill { .. }) if profile == ArchProfile::X86_64Avx2 => {
+            match chordal_ra::allocate_registers_with_idle_vec_rescue(&mut opt_func, profile) {
+                Ok((rm, _, _)) => rm,
+                Err(_) => return Err(err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    let post_fixpoint = if changed || collapsed || opt_func != *func {
         analyze_post(&opt_func)?
     } else {
         pre_fixpoint.clone()
@@ -422,12 +451,16 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
             })
             .collect();
         let _ = (mid_to_in, u_in_to_out);
-        let optimized = OptimizedFunction {
+        let mut optimized = OptimizedFunction {
             func: mid_after_unroll_func,
             trace: mid_after_unroll_trace,
         };
-        let post_fixpoint = mid_fix;
-        let reg_map = chordal_ra::allocate_registers_prevalidated(&optimized.func, profile)?;
+        let (reg_map, rescued) = allocate_or_rescue_base_map(&mut optimized.func, profile)?;
+        let post_fixpoint = if rescued {
+            fixpoint::analyze_function_prevalidated(&optimized.func)?
+        } else {
+            mid_fix
+        };
         let witness = post_fixpoint.witness.clone();
         let trace = optimized.trace.clone();
         return Ok(VerifiedOptResult {
@@ -462,12 +495,17 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
         &stripped.out_to_in_node,
         &opt2.in_to_out_node,
     );
-    let optimized = OptimizedFunction {
+    let mut optimized = OptimizedFunction {
         func: opt2.func,
         trace: composed_trace,
     };
     let post_fixpoint = fixpoint::analyze_function_prevalidated(&optimized.func)?;
-    let reg_map = allocate_or_batch_simd_base_map(&optimized.func, profile)?;
+    let (reg_map, rescued) = allocate_or_rescue_base_map(&mut optimized.func, profile)?;
+    let post_fixpoint = if rescued {
+        fixpoint::analyze_function_prevalidated(&optimized.func)?
+    } else {
+        post_fixpoint
+    };
     let witness = post_fixpoint.witness.clone();
     let trace = optimized.trace.clone();
     Ok(VerifiedOptResult {
@@ -859,16 +897,18 @@ fn pre_ra_collapse_for_trace(func: &mut Function, trace: &RewriteTrace) -> bool 
     chordal_ra::apply_pre_ra_collapse_status(func, Some(&pn), Some(&pr))
 }
 
-fn allocate_or_batch_simd_base_map(
-    func: &Function,
+fn allocate_or_rescue_base_map(
+    func: &mut Function,
     profile: ArchProfile,
-) -> Result<RegMap, DangerSignal> {
-    match chordal_ra::allocate_registers_prevalidated(func, profile) {
-        Ok(map) => Ok(map),
+) -> Result<(RegMap, bool), DangerSignal> {
+    match chordal_ra::allocate_registers_with_idle_vec_rescue(func, profile) {
+        Ok((map, _, offloaded)) => Ok((map, offloaded > 0)),
         Err(err @ DangerSignal::RegisterSpill { .. })
             if profile == ArchProfile::X86_64Avx2 && is_simd_batch_theta_func(func) =>
         {
-            build_batch_simd_base_map(func, profile).ok_or(err)
+            build_batch_simd_base_map(func, profile)
+                .map(|m| (m, false))
+                .ok_or(err)
         }
         Err(err) => Err(err),
     }

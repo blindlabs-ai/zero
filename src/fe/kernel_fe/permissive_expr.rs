@@ -12,6 +12,7 @@ use super::super::shared::{
     new_gamma_pair, push_cast, push_load_guarded, try_binop_ir,
 };
 use super::ctrl::IterReduceKind;
+use super::float::{match_add_offset, parse_closure_tokens};
 use super::{PBind, PVal, PermLowerer, SliceIterChain, SliceLegSpec};
 
 impl<'a> PermLowerer<'a> {
@@ -82,7 +83,7 @@ impl<'a> PermLowerer<'a> {
                 continue;
             }
             let (mut ln, lty) = lhs.as_scalar_or_push(self.func, reg);
-            let (rn, rty) = self
+            let (mut rn, rty) = self
                 .expr_tagged(reg, c, r_bp, allow_struct)?
                 .0
                 .as_scalar_or_push(self.func, reg);
@@ -97,6 +98,21 @@ impl<'a> PermLowerer<'a> {
                     _ => self.coerce(reg, ln, rty),
                 };
                 rty
+            } else if lty.is_float() && rty.is_float() && lty != rty {
+                let target = if lty == ElemTy::F64 || rty == ElemTy::F64 {
+                    ElemTy::F64
+                } else {
+                    lty
+                };
+                if lty != target {
+                    ln = super::float::promote_float_const_if_needed(self.func, reg, ln, target)
+                        .unwrap_or_else(|| self.coerce(reg, ln, target));
+                }
+                if rty != target {
+                    rn = super::float::promote_float_const_if_needed(self.func, reg, rn, target)
+                        .unwrap_or_else(|| self.coerce(reg, rn, target));
+                }
+                target
             } else {
                 lty
             };
@@ -717,6 +733,9 @@ impl<'a> PermLowerer<'a> {
             return self.lower_struct_lit(reg, &path.join("::"), c);
         }
         if path.len() >= 2 {
+            if let Some(fv) = self.try_lower_float_const(reg, &path) {
+                return Ok(fv);
+            }
             if let Some(ty) = ElemTy::from_rust_name(&path[0]) {
                 let last = path.last().map_or("", String::as_str);
                 if last == "MIN" || last == "MAX" {
@@ -854,6 +873,9 @@ impl<'a> PermLowerer<'a> {
             .map(|a| a.as_scalar_or_push(self.func, reg).0)
             .collect();
         if let Some(res) = self.try_lower_nonzero_path_call(reg, path, &args) {
+            return Ok(res);
+        }
+        if let Some(res) = self.try_lower_float_path_call(reg, path, &arg_nodes) {
             return Ok(res);
         }
         if args.len() == 2
@@ -1042,52 +1064,4 @@ impl<'a> PermLowerer<'a> {
             _ => None,
         }
     }
-}
-
-fn parse_closure_tokens(toks: &[Tok]) -> Option<(Vec<Tok>, Vec<Tok>)> {
-    let mut i = usize::from(toks.first().is_some_and(|t| t.is_kw("move")));
-    if toks.get(i).is_some_and(|t| t.is_sym("||")) {
-        return Some((Vec::new(), toks[i + 1..].to_vec()));
-    }
-    if !toks.get(i).is_some_and(|t| t.is_sym("|")) {
-        return None;
-    }
-    i += 1;
-    let pstart = i;
-    let mut depth = 0usize;
-    while i < toks.len() {
-        if toks[i].is_sym("(") || toks[i].is_sym("[") || toks[i].is_sym("{") {
-            depth += 1;
-        } else if toks[i].is_sym(")") || toks[i].is_sym("]") || toks[i].is_sym("}") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && toks[i].is_sym("|") {
-            return Some((toks[pstart..i].to_vec(), toks[i + 1..].to_vec()));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn match_add_offset(func: &crate::ir::Function, en: NodeId, st: NodeId) -> Option<NodeId> {
-    let peel = |mut id: NodeId| {
-        while let Op::Cast { val, to, .. } = func.nodes[id].op
-            && matches!(to, ElemTy::U64 | ElemTy::I64)
-            && matches!(func.nodes[val].ty, ElemTy::U64 | ElemTy::I64)
-        {
-            id = val;
-        }
-        id
-    };
-    let st_raw = peel(st);
-    for cand in [en, peel(en)] {
-        if let Op::Add(a, b) = func.nodes[cand].op {
-            if a == st || a == st_raw {
-                return Some(b);
-            }
-            if b == st || b == st_raw {
-                return Some(a);
-            }
-        }
-    }
-    None
 }

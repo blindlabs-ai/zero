@@ -14,7 +14,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::ir::{ArchProfile, ProofTier, TrustBoundary};
+use crate::fe::kernel_fe::parse_rust_fn_permissive_with_consts;
+use crate::fe::parse_rust_kernel;
+use crate::ir::{ArchProfile, ElemTy, ProofTier, TrustBoundary};
 
 pub use effects::AuditEffectSummary;
 pub(crate) use report::{json_escape, md_cell};
@@ -228,6 +230,35 @@ pub(crate) fn weighted_m_obs_permille(
     }
 }
 
+fn lower_with_tiers_with_consts(
+    fn_src: &str,
+    mir_fn: Option<&crate::ir::Function>,
+    mod_consts: &std::collections::BTreeMap<String, i64>,
+) -> Option<(crate::ir::Function, FrontendTier)> {
+    if mod_consts.is_empty() {
+        return lower_with_tiers(fn_src, mir_fn);
+    }
+    if let Ok(f) = parse_rust_kernel(fn_src)
+        && f.validate().is_ok()
+    {
+        return Some((f, FrontendTier::KernelFe));
+    }
+    if let Some(f) = mir_fn.filter(|f| f.validate().is_ok()) {
+        return Some((f.clone(), FrontendTier::RustcMir));
+    }
+    let typed_consts: std::collections::BTreeMap<String, (i64, ElemTy)> = mod_consts
+        .iter()
+        .map(|(k, &v)| {
+            let ty = if v >= 0 { ElemTy::U64 } else { ElemTy::I64 };
+            (k.clone(), (v, ty))
+        })
+        .collect();
+    parse_rust_fn_permissive_with_consts(fn_src, &typed_consts)
+        .ok()
+        .filter(|f| f.validate().is_ok())
+        .map(|f| (f, FrontendTier::PermissiveSource))
+}
+
 fn sanitize_ascii_src(fn_src: &str) -> Cow<'_, str> {
     if fn_src.is_ascii() {
         Cow::Borrowed(fn_src)
@@ -345,6 +376,7 @@ fn audit_single_file(
     src: &str,
     opts: &CatalyzeOptions,
     mir_map: Option<&CrateMirMap>,
+    crate_consts: &std::collections::BTreeMap<String, i64>,
 ) -> CatalyzeReport {
     let canon: PathBuf = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
     let mir: Option<&MirIndex> = mir_map.and_then(|m| m.for_file(&canon));
@@ -357,6 +389,15 @@ fn audit_single_file(
     let lint_rep = scan_rust_source_with_opts(file, src, lint_opts);
     let poll_rep = verify_poll_mealy_source(file, src, opts.exclude_cfg_test);
     let scan: ModuleScan = scan_module_items(src, opts.exclude_cfg_test);
+    let merged_consts: std::collections::BTreeMap<String, i64> = if crate_consts.is_empty() {
+        scan.consts.clone()
+    } else {
+        let mut m = crate_consts.clone();
+        for (k, &v) in &scan.consts {
+            m.insert(k.clone(), v);
+        }
+        m
+    };
     let lines: Vec<&str> = src.lines().collect();
     let masked_str = mir.map(|_| {
         let masked_bytes = mask_rust_source(src.as_bytes());
@@ -467,7 +508,7 @@ fn audit_single_file(
                 let lowered = if opts.audit_external {
                     let fn_src = fn_lines_slice(&lines, func);
                     let ascii_src = sanitize_ascii_src(&fn_src);
-                    lower_with_tiers(&ascii_src, mir_fn)
+                    lower_with_tiers_with_consts(&ascii_src, mir_fn, &merged_consts)
                 } else {
                     mir_fn
                         .filter(|f| f.validate().is_ok())
@@ -528,7 +569,9 @@ fn audit_single_file(
                 let fn_src = fn_lines_slice(&lines, func);
                 let ascii_src = sanitize_ascii_src(&fn_src);
                 let mir_fn = mir.and_then(|idx| idx.lookup_masked(&canon, &masked_lines, func));
-                let Some((ir_func, tier)) = lower_with_tiers(&ascii_src, mir_fn) else {
+                let Some((ir_func, tier)) =
+                    lower_with_tiers_with_consts(&ascii_src, mir_fn, &merged_consts)
+                else {
                     // No frontend tier produced an RVSDG: only now may the fail-closed
                     // lexical prover be consulted.
                     match prove_non_kernel_fn(&scan.toks, func, &scan.consts) {
@@ -606,7 +649,8 @@ fn audit_single_file(
 /// Audits and catalyzes a single in-memory Rust source file.
 #[must_use]
 pub fn catalyze_source(file: &str, src: &str, opts: &CatalyzeOptions) -> CatalyzeReport {
-    audit_single_file(file, src, opts, None)
+    let empty = std::collections::BTreeMap::new();
+    audit_single_file(file, src, opts, None, &empty)
 }
 
 /// Audits and catalyzes a slice of `(path, source)` pairs deterministically in parallel.
@@ -621,8 +665,29 @@ fn catalyze_sources_with_mir(
     mir_map: Option<&CrateMirMap>,
 ) -> CatalyzeReport {
     let t0 = Instant::now();
+    // Collect crate-wide integer consts across sibling modules (local module consts win).
+    // Ambiguous names with conflicting values across sibling files are excluded (fail closed).
+    let mut crate_consts: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+    for (_, src) in files {
+        let sc = scan_module_items(src, opts.exclude_cfg_test);
+        for (k, v) in sc.consts {
+            if conflicts.contains(&k) {
+                continue;
+            }
+            if let Some(&prev) = crate_consts.get(&k) {
+                if prev != v {
+                    crate_consts.remove(&k);
+                    conflicts.insert(k);
+                }
+            } else {
+                crate_consts.insert(k, v);
+            }
+        }
+    }
     let per_file = parallel_map_indexed(files, |_, (path, src)| {
-        audit_single_file(path, src, opts, mir_map)
+        audit_single_file(path, src, opts, mir_map, &crate_consts)
     });
 
     let mut total = CatalyzeReport {

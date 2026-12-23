@@ -2,8 +2,8 @@
   <rect x="0" y="0" width="960" height="440" rx="12" fill="#0d1117"/>
   <rect x="16" y="16" width="928" height="408" rx="10" fill="#11161d" stroke="#30363d" stroke-width="1.5"/>
 
-  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">Unified FormalTargetIsa Narrow Waist (src/tv/formal_isa/)</text>
-  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">One generic certify_function_on_isa&lt;T: FormalTargetIsa&gt; driver across 4 silicon architectures</text>
+  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">Unified FormalTargetIsa + N-Way Nd &amp; Eq-Scan Narrow Waist (zero v0.4.41)</text>
+  <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">4 ISAs + Native Apple M2 Max G14X AGX | 7 Nd Kernels + Zen 2 pext-free U16x16/U32x8/U64x4 Z3 ZICF0001</text>
   <line x1="44" y1="92" x2="916" y2="92" stroke="#21262d" stroke-width="1"/>
 
   <!-- Matrix Table -->
@@ -34,7 +34,7 @@
     <text x="220" y="270" fill="#e6edf3">Z / 2^32 Z</text>
     <text x="345" y="270" fill="#c9d1d9">MetalGpuMachine</text>
     <text x="530" y="270" fill="#56d364">ring_quotient UNSAT</text>
-    <text x="720" y="270" fill="#e3b341">ZMTL0001 + MSL 4.0</text>
+    <text x="720" y="270" fill="#e3b341">ZMTL0001 + G14X AGX</text>
     <line x1="64" y1="286" x2="896" y2="286" stroke="#21262d" stroke-width="1"/>
 
     <text x="64" y="314" fill="#56d364" font-weight="700">Wasm32SimdIsa</text>

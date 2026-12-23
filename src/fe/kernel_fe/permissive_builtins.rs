@@ -27,6 +27,13 @@ impl<'a> PermLowerer<'a> {
         {
             return Some(res);
         }
+        if rty.is_float() || matches!(name, "rotate_left" | "rotate_right" | "unsigned_abs") {
+            if let Some(res) =
+                self.try_lower_pure_float_or_int_method(reg, name, rn, rty, arg_nodes)
+            {
+                return Some(res);
+            }
+        }
         let a0 = |i: usize| arg_nodes.get(i).copied().unwrap_or(rn);
         let pure = match name {
             "wrapping_add" | "checked_add" if !arg_nodes.is_empty() => {
@@ -130,13 +137,10 @@ impl<'a> PermLowerer<'a> {
             "count_ones" => Some((Op::Popcnt(rn), ElemTy::U32)),
             "trailing_zeros" => Some((Op::Tzcnt(rn), ElemTy::U32)),
             "leading_zeros" => Some((Op::Lzcnt(rn), ElemTy::U32)),
-            "sqrt" => Some((Op::FSqrt(rn), ElemTy::F32)),
+            "sqrt" => Some((Op::FSqrt(rn), rty)),
             "mul_add" if arg_nodes.len() >= 2 => {
-                let (b, c) = (
-                    self.coerce(reg, a0(0), ElemTy::F32),
-                    self.coerce(reg, a0(1), ElemTy::F32),
-                );
-                Some((Op::Fma(rn, b, c), ElemTy::F32))
+                let (b, c) = (self.coerce(reg, a0(0), rty), self.coerce(reg, a0(1), rty));
+                Some((Op::Fma(rn, b, c), rty))
             }
             "wrapping_div" | "wrapping_rem" if !arg_nodes.is_empty() => {
                 let d = self.coerce(reg, a0(0), rty);
@@ -249,6 +253,11 @@ impl<'a> PermLowerer<'a> {
     }
 
     pub(super) fn dynamic_not_exited(&mut self, reg: RegionId) -> Option<NodeId> {
+        if let Some(raw_cond) = self.pending_neg_cond.take() {
+            return Some(super::float::emit_neg_bool_guard(
+                self.func, reg, raw_cond, 0,
+            ));
+        }
         let mut active = Vec::new();
         for key in ["__broke", "__ret_flag"] {
             if let Some(PBind::Scalar(n, _)) = self.vars.get(key)

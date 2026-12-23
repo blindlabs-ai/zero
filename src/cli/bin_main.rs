@@ -6,6 +6,11 @@ use super::agx_target::{ZERO_USAGE as USAGE, run_compile_agx, run_verify_agx};
 use super::archive::EmitArchiveConfig;
 use super::audit_fmt::{self, OutputFormat};
 use super::icf_cli::{VerifyIcfOptions, parse_verify_icf_args, run_verify_icf};
+use super::native_build::policy::{
+    ArgCur, NativePolicy, PolicyAuditMode as AuditMode, parse_audit_args, parse_dir_fmt_args,
+    parse_fuzz_tv_args, try_handle_sentinel,
+};
+use super::spill_audit::{audit_and_report_x86, audit_crate_binary, enforce_zero_spills};
 use super::tcb_archive_cli::{parse_emit_flags, run_check_tcb, run_emit_mode};
 pub use super::tcb_archive_cli::{
     parse_emit_archive_args, run_audit_summary_cli, run_emit_archive_cli,
@@ -30,7 +35,7 @@ use crate::cli::soma_exec::{
 };
 use crate::cli::{
     CertifiedArtifact, CompileTarget, audit_tcb, compile_and_verify_function,
-    format_trust_boundary, parse_u64_seed_str, run_elf_exec_atomic, verify_x86_bundle_bytes,
+    format_trust_boundary, run_elf_exec_atomic, verify_x86_bundle_bytes,
 };
 use crate::ir::{ArchProfile, Function, Op, RvsdgModule, TrustBoundary};
 use crate::tv::ByteTvReport;
@@ -47,13 +52,6 @@ macro_rules! bail_if {
 enum FrontendMode {
     Fast,
     Mir,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AuditMode {
-    Catalyze,
-    Deps,
-    Perf,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,49 +85,12 @@ enum CliAction {
     Help,
 }
 
-struct ArgCur<'a>(&'a [String], usize);
-
-impl<'a> ArgCur<'a> {
-    fn cur(&self) -> Option<&'a str> {
-        self.0.get(self.1).map(String::as_str)
-    }
-    fn val(&mut self, k: &str, m: &str) -> Result<&'a str, String> {
-        let v = self
-            .0
-            .get(self.1 + 1)
-            .ok_or_else(|| format!("{k} requires {m}"))?;
-        self.1 += 2;
-        Ok(v.as_str())
-    }
-    fn pos(&mut self, k: &str, m: &str) -> Result<PathBuf, String> {
-        let p = self.0.get(self.1 + 1).filter(|s| !s.starts_with('-'));
-        let v = p.ok_or_else(|| format!("{k} requires {m}"))?;
-        self.1 += 2;
-        Ok(PathBuf::from(v))
-    }
-    fn fmt(&mut self) -> Result<OutputFormat, String> {
-        let v = self.val("--format", "md|json|text")?;
-        Ok(match H2hFormat::parse(v)? {
-            H2hFormat::Text => OutputFormat::Text,
-            H2hFormat::Md => OutputFormat::Md,
-            H2hFormat::Json => OutputFormat::Json,
-        })
-    }
-    fn fe(&mut self) -> Result<FrontendMode, String> {
-        let v = self.val("--frontend", "`fast` or `mir`")?;
-        if v == "fast" {
-            Ok(FrontendMode::Fast)
-        } else if v == "mir" {
-            Ok(FrontendMode::Mir)
-        } else {
-            Err(format!("unknown frontend `{v}`"))
-        }
-    }
-    fn nz_u64(&mut self, k: &str, m: &str, lbl: &str) -> Result<u64, String> {
-        let v = self.val(k, m)?;
-        let n: u64 = v.parse().map_err(|e| format!("invalid {lbl} `{v}`: {e}"))?;
-        bail_if!(n == 0, "{k} must be >= 1");
-        Ok(n)
+fn parse_fe(c: &mut ArgCur<'_>) -> Result<FrontendMode, String> {
+    let v = c.val("--frontend", "`fast` or `mir`")?;
+    match v {
+        "fast" => Ok(FrontendMode::Fast),
+        "mir" => Ok(FrontendMode::Mir),
+        _ => Err(format!("unknown frontend `{v}`")),
     }
 }
 
@@ -139,83 +100,6 @@ fn to_h2h(f: OutputFormat) -> H2hFormat {
         OutputFormat::Md => H2hFormat::Md,
         OutputFormat::Json => H2hFormat::Json,
     }
-}
-
-fn parse_fuzz_tv(args: &[String]) -> Result<CliAction, String> {
-    let (mut c, mut seed, mut count, mut fmt) =
-        (ArgCur(args, 2), None, 32usize, OutputFormat::Text);
-    let mut tmo = crate::tv::fuzz_rvsdg::DEFAULT_FUZZ_Z3_TIMEOUT_MS;
-    while let Some(a) = c.cur() {
-        match a {
-            "--seed" => seed = Some(parse_u64_seed_str(c.val("--seed", "<u64|0xhex>")?)?),
-            "--count" => count = c.nz_u64("--count", "<N>", "count")? as usize,
-            "--z3-timeout-ms" => tmo = c.nz_u64("--z3-timeout-ms", "<ms>", "--z3-timeout-ms")?,
-            "--format" => fmt = c.fmt()?,
-            o => return Err(format!("unknown flag `{o}` for --fuzz-tv")),
-        }
-    }
-    let s = seed.ok_or("--fuzz-tv requires --seed <u64|0xhex>")?;
-    Ok(CliAction::FuzzTv(s, count, tmo, fmt))
-}
-
-fn parse_dir_fmt(
-    args: &[String],
-    def: OutputFormat,
-    cmd: &str,
-) -> Result<(Option<PathBuf>, OutputFormat), String> {
-    let (mut c, mut dir, mut fmt) = (ArgCur(args, 2), None, def);
-    while let Some(a) = c.cur() {
-        if a == "--format" {
-            fmt = c.fmt()?;
-        } else if !a.starts_with('-') && dir.is_none() {
-            dir = Some(PathBuf::from(a));
-            c.1 += 1;
-        } else {
-            return Err(format!("unknown flag `{a}` for {cmd}"));
-        }
-    }
-    Ok((dir, fmt))
-}
-
-fn parse_audit(args: &[String]) -> Result<CliAction, String> {
-    let (mut c, mut mode, mut tgt, mut ext) = (ArgCur(args, 1), None, None, false);
-    let mut fmt = OutputFormat::Text;
-    while let Some(a) = c.cur() {
-        match a {
-            "--catalyze" | "catalyze" => {
-                tgt = Some(c.pos("--catalyze", "<dir>")?);
-                mode = Some(AuditMode::Catalyze);
-            }
-            "--deps" | "deps" => {
-                tgt = Some(c.pos("--deps", "<crate_dir>")?);
-                mode = Some(AuditMode::Deps);
-            }
-            "--perf" | "perf" => {
-                tgt = Some(c.pos("--perf", "<dir>")?);
-                mode = Some(AuditMode::Perf);
-            }
-            "--audit-external" | "audit-external" => {
-                ext = true;
-                let nxt = args.get(c.1 + 1).filter(|s| !s.starts_with('-'));
-                if tgt.is_none() && nxt.is_some() {
-                    mode = Some(AuditMode::Catalyze);
-                    tgt = nxt.map(PathBuf::from);
-                    c.1 += 2;
-                    continue;
-                }
-                c.1 += 1;
-            }
-            "--format" => fmt = c.fmt()?,
-            o => return Err(format!("unknown subcommand or flag `{o}`")),
-        }
-    }
-    let dir = tgt.ok_or("missing audit target directory")?;
-    Ok(CliAction::Audit(
-        mode.unwrap_or(AuditMode::Catalyze),
-        dir,
-        ext,
-        fmt,
-    ))
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
@@ -266,7 +150,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let mut tgt: Option<String> = None;
             while let Some(a) = c.cur() {
                 match a {
-                    "--frontend" => fe = c.fe()?,
+                    "--frontend" => fe = parse_fe(&mut c)?,
                     "--target" => {
                         let t = c.val(a, "agx|metal-agx|apple-m2-max-agx")?;
                         if crate::fe::rattle::is_agx_target(t) {
@@ -294,7 +178,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             let mut cross_target: Option<String> = None;
             while let Some(a) = c.cur() {
                 match a {
-                    "--frontend" => fe = c.fe()?,
+                    "--frontend" => fe = parse_fe(&mut c)?,
                     "--emit-elf" => out[0] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-exec" => out[1] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-wasm" => out[2] = Some(PathBuf::from(c.val(a, "output path")?)),
@@ -351,7 +235,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             Ok(CliAction::Compile(f, fe, out, bench, tv, sbpf_em, cross_target))
         }
-        "--fuzz-tv" | "fuzz-tv" => parse_fuzz_tv(args),
+        "--fuzz-tv" | "fuzz-tv" => {
+            let (s, n, t, f) = parse_fuzz_tv_args(args)?;
+            Ok(CliAction::FuzzTv(s, n, t, f))
+        }
         "--h2h-bench" | "h2h-bench" | "--h2h-zipf" | "h2h-zipf" => {
             let zipf = args[1].contains("zipf");
             let (mut c, mut cc, mut fmt) = (ArgCur(args, 2), None, OutputFormat::Md);
@@ -365,7 +252,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::H2hBench(cc, fmt, zipf))
         }
         "--h2h-soma-replay" | "h2h-soma-replay" => {
-            let (d, f) = parse_dir_fmt(args, OutputFormat::Md, "--h2h-soma-replay")?;
+            let (d, f) = parse_dir_fmt_args(args, OutputFormat::Md, "--h2h-soma-replay")?;
             Ok(CliAction::H2hSomaReplay(d, f))
         }
         "--soma-exec" | "soma-exec" => {
@@ -391,7 +278,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             ))
         }
         "--closed-loop-audit" | "closed-loop-audit" => {
-            let (d, f) = parse_dir_fmt(args, OutputFormat::Text, "--closed-loop-audit")?;
+            let (d, f) = parse_dir_fmt_args(args, OutputFormat::Text, "--closed-loop-audit")?;
             Ok(CliAction::ClosedLoopAudit(d, f))
         }
         "--zipf-profile" | "zipf-profile" => {
@@ -416,7 +303,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::ZipfProfile(ps, ext, fmt))
         }
         "--catalyze" | "catalyze" | "--deps" | "deps" | "--perf" | "perf" | "--audit-external"
-        | "audit-external" | "--format" => parse_audit(args),
+        | "audit-external" | "--format" => {
+            let (m, d, e, f) = parse_audit_args(args)?;
+            Ok(CliAction::Audit(m, d, e, f))
+        }
         other => Err(format!("unknown subcommand `{other}`")),
     }
 }
@@ -489,7 +379,13 @@ fn def_exec_spec(f: &Function, bench: bool) -> ExecSpec {
     }
 }
 
-fn run_verify(file: &Path, fe: FrontendMode, tv: bool, target: Option<&str>) -> Result<(), String> {
+fn run_verify(
+    file: &Path,
+    fe: FrontendMode,
+    tv: bool,
+    target: Option<&str>,
+    policy: &NativePolicy,
+) -> Result<(), String> {
     if let Some(t) = target {
         let m = load_mod(file, fe)?;
         return run_verify_agx(&m, file, t, tv);
@@ -525,6 +421,10 @@ fn run_verify(file: &Path, fe: FrontendMode, tv: bool, target: Option<&str>) -> 
             "VERIFIED fn={nm} frontend={fe:?} proof_tier={pt} obligations={ob} rewrites={rw} spills={sp}"
         );
         print_tv_tb(nm, tv_r, &b.proof.trust_boundary);
+        if let CertifiedArtifact::X86Object(ref o) = b.artifact {
+            let len = o.witness.layout.code_len.min(o.code_bytes.len());
+            audit_and_report_x86(nm, &o.code_bytes[..len], policy.audit_spills, policy.release)?;
+        }
     }
     Ok(())
 }
@@ -537,6 +437,7 @@ fn run_compile(
     tv: bool,
     sbpf_em: u16,
     cross_target: Option<&str>,
+    policy: &NativePolicy,
 ) -> Result<(), String> {
     verify_workspace_lean_digests(&ws_root())?;
     let [elf, exec, wasm, sbpf, agx] = out;
@@ -595,6 +496,8 @@ fn run_compile(
             .then(|| verify_x86_bundle_bytes(&mut b, 15_000))
             .transpose()?;
         if let CertifiedArtifact::X86Object(o) = b.artifact {
+            let len = o.witness.layout.code_len.min(o.code_bytes.len());
+            audit_and_report_x86(nm, &o.code_bytes[..len], policy.audit_spills, policy.release)?;
             fs::write(&p, &o.elf_bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
             let (pd, ins, nb, ns, pt) = (
                 p.display(),
@@ -653,6 +556,8 @@ fn run_compile(
             .transpose()?;
         let mut bb = None;
         if let CertifiedArtifact::X86Exec(e) = b.artifact {
+            let len = e.witness.layout.code_len.min(e.code_bytes.len());
+            audit_and_report_x86(nm, &e.code_bytes[..len], policy.audit_spills, policy.release)?;
             let (ins, nb, ns, pt) = (
                 e.direct_insns,
                 e.elf_bytes.len(),
@@ -734,7 +639,18 @@ fn run_audit(
     dir: &Path,
     ext: bool,
     fmt: OutputFormat,
+    policy: &NativePolicy,
 ) -> Result<ExitCode, String> {
+    let is_source_file = dir.is_file()
+        && matches!(
+            dir.extension().and_then(|e| e.to_str()),
+            Some("rs" | "rt" | "agda")
+        );
+    if policy.audit_spills && dir.is_file() && !is_source_file && !matches!(mode, AuditMode::Catalyze) {
+        let rep = audit_crate_binary(dir, &[], policy.strict_spills)?;
+        eprintln!("{}", rep.format_summary());
+        enforce_zero_spills(&rep)?;
+    }
     let co = || {
         if ext {
             CatalyzeOptions::external_audit()
@@ -754,6 +670,25 @@ fn run_audit(
                 r.to_json(),
                 r.tiers_conserved(),
             )?;
+            if policy.audit_spills {
+                let status = if r.hot_spills == 0 && (!policy.strict_spills || r.spill_count == 0) {
+                    "ok"
+                } else {
+                    "fail"
+                };
+                eprintln!(
+                    "SPILL_AUDIT target={} source=catalyze_tcb fns={} hot_spills={} spills={} status={status}",
+                    dir.display(),
+                    r.compiled_kernels,
+                    r.hot_spills,
+                    r.spill_count
+                );
+                bail_if!(
+                    policy.strict_spills && r.spill_count > 0,
+                    "{} register spills detected under --strict-spills",
+                    r.spill_count
+                );
+            }
             bail_if!(
                 r.hot_spills > 0,
                 "{} hot-loop register spills detected",
@@ -808,55 +743,6 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
     })
 }
 
-fn try_handle_sentinel(args: &[String]) -> Option<ExitCode> {
-    if args.get(1).map(String::as_str) != Some("sentinel") {
-        return None;
-    }
-    let sibling = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("zero-sentinel")))
-        .filter(|p| p.is_file());
-    let bin = sibling.unwrap_or_else(|| PathBuf::from("zero-sentinel"));
-    let mut fwd: Vec<String> = Vec::new();
-    let mut no_fail = false;
-    let mut has_target = false;
-    let mut expect_val = false;
-    for a in args.iter().skip(2) {
-        if a == "--no-fail" {
-            no_fail = true;
-            continue;
-        }
-        if expect_val {
-            expect_val = false;
-            fwd.push(a.clone());
-            continue;
-        }
-        if matches!(a.as_str(), "--out" | "--mir" | "--max-findings" | "--e2e-url") {
-            expect_val = true;
-            fwd.push(a.clone());
-            continue;
-        }
-        if !a.starts_with('-') {
-            has_target = true;
-        }
-        fwd.push(a.clone());
-    }
-    if !no_fail && !fwd.iter().any(|a| a == "--fail-on-high" || a == "--help" || a == "-h") {
-        fwd.insert(0, "--fail-on-high".to_string());
-    }
-    if !has_target && !fwd.iter().any(|a| a == "--help" || a == "-h" || a == "--mir") {
-        fwd.push(".".to_string());
-    }
-    let st = match std::process::Command::new(&bin).args(&fwd).status() {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("zero sentinel failed spawning {}: {e}", bin.display());
-            return Some(ExitCode::from(1));
-        }
-    };
-    Some(ExitCode::from(st.code().unwrap_or(1) as u8))
-}
-
 pub(super) fn main_entry() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let (args, early_exit) = match super::fp_contract::handle_fp_contract_entry(&raw_args, || {
@@ -871,7 +757,18 @@ pub(super) fn main_entry() -> ExitCode {
     if let Some(code) = early_exit {
         return code;
     }
-    if let Some(res) = super::native_build::try_handle_native_build(&args) {
+    let (args, policy) = if super::cargo_wrap::args::is_rustc_wrapper_call(&args) {
+        (args, NativePolicy::default())
+    } else {
+        match NativePolicy::parse_universal_flags(&args) {
+            Ok(pair) => pair,
+            Err(m) => {
+                eprintln!("error: {m}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    if let Some(res) = super::native_build::try_handle_native_build_with_policy(&args, &policy) {
         return res.unwrap_or_else(|e| {
             eprintln!("native-build failed: {e}");
             ExitCode::from(1)
@@ -917,11 +814,12 @@ pub(super) fn main_entry() -> ExitCode {
         }
         CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb(&ws_root()))),
         CliAction::Verify(f, fe, tv, tgt) => {
-            exit_of("verify", ok(run_verify(&f, fe, tv, tgt.as_deref())))
+            exit_of("verify", ok(run_verify(&f, fe, tv, tgt.as_deref(), &policy)))
         }
-        CliAction::Compile(f, fe, o, b, tv, em, ct) => {
-            exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref())))
-        }
+        CliAction::Compile(f, fe, o, b, tv, em, ct) => exit_of(
+            "compile",
+            ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref(), &policy)),
+        ),
         CliAction::Mir(f) => exit_of("mir", ok(run_mir(&f))),
         CliAction::Audit(m, d, e, f) => {
             let t = match m {
@@ -929,7 +827,7 @@ pub(super) fn main_entry() -> ExitCode {
                 AuditMode::Deps => "deps",
                 AuditMode::Perf => "perf",
             };
-            exit_of(t, run_audit(m, &d, e, f))
+            exit_of(t, run_audit(m, &d, e, f, &policy))
         }
         CliAction::ZipfProfile(ps, e, f) => exit_of(
             "zipf-profile",
@@ -1015,7 +913,14 @@ pub(super) fn main_entry() -> ExitCode {
         ),
         CliAction::AuditSummary(p, j) => exit_of(
             "audit",
-            ok(run_audit_summary_cli(&p, j).map(|s| println!("{s}"))),
+            ok((|| {
+                if policy.audit_spills && p.is_file() {
+                    let rep = audit_crate_binary(&p, &[], policy.strict_spills)?;
+                    eprintln!("{}", rep.format_summary());
+                    enforce_zero_spills(&rep)?;
+                }
+                run_audit_summary_cli(&p, j).map(|s| println!("{s}"))
+            })()),
         ),
         CliAction::EmitArchive(cfg, wm) => exit_of(
             "emit-archive",

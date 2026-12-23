@@ -6,12 +6,19 @@ use crate::audit::scanner::{
     LexTok, ModuleScan, ScannedFn, TokKind, id_at, is_id, is_sym, line_at, skip_pair,
     skip_to_lbrace,
 };
+use crate::fe::rattle::lint_nd::{
+    RattleNdFinding, RattleNdRule, RattleNdSeverity, lint_rattle_nd_in_fn,
+};
 
 /// Microarchitectural performance rule code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PerfRule {
     Perf04,
     Perf05,
+    RattleNdBranchyMod,
+    RattleNdSpillHazard,
+    RattleNostdEffectLeak,
+    RattleNdNoncanonicalIndex,
 }
 
 impl PerfRule {
@@ -20,7 +27,35 @@ impl PerfRule {
         match self {
             Self::Perf04 => "PERF-04",
             Self::Perf05 => "PERF-05",
+            Self::RattleNdBranchyMod => "RATTLE_ND_BRANCHY_MOD",
+            Self::RattleNdSpillHazard => "RATTLE_ND_SPILL_HAZARD",
+            Self::RattleNostdEffectLeak => "RATTLE_NOSTD_EFFECT_LEAK",
+            Self::RattleNdNoncanonicalIndex => "RATTLE_ND_NONCANONICAL_INDEX",
         }
+    }
+}
+
+pub(crate) fn rattle_finding_to_perf(f: RattleNdFinding) -> PerfFinding {
+    let rule = match f.rule {
+        RattleNdRule::BranchyMod => PerfRule::RattleNdBranchyMod,
+        RattleNdRule::SpillHazard => PerfRule::RattleNdSpillHazard,
+        RattleNdRule::NostdEffectLeak => PerfRule::RattleNostdEffectLeak,
+        RattleNdRule::NoncanonicalIndex => PerfRule::RattleNdNoncanonicalIndex,
+    };
+    let severity = match f.severity {
+        RattleNdSeverity::Medium => PerfSeverity::Medium,
+        RattleNdSeverity::High => PerfSeverity::High,
+    };
+    PerfFinding {
+        file: f.file,
+        line: f.line,
+        end_line: f.end_line,
+        fn_name: f.fn_name,
+        rule,
+        severity,
+        penalty_cycles: f.penalty_cycles,
+        summary: f.summary,
+        suggestion: f.suggestion,
     }
 }
 
@@ -140,8 +175,14 @@ pub(crate) fn scan_perf_in_fn(
     file: &str,
     scan: &ModuleScan,
     func: &ScannedFn,
+    is_nostd_mod: bool,
     out: &mut Vec<PerfFinding>,
 ) {
+    let mut rattle_out = Vec::new();
+    lint_rattle_nd_in_fn(file, scan, func, is_nostd_mod, &mut rattle_out);
+    for rf in rattle_out {
+        out.push(rattle_finding_to_perf(rf));
+    }
     if func.is_const {
         return;
     }

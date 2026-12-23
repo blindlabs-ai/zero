@@ -1,4 +1,4 @@
-# `zero` (`v0.4.40`) -- Proof-Carrying Multi-Target Compiler, Multi-Width Energy E-Graph, Native Apple AGX GPU & Beyond-DAG Builder
+# `zero` (`v0.4.41`) -- Proof-Carrying Multi-Target Compiler, Native Rattle + Agda, Apple AGX GPU & Beyond-DAG Builder
 
 ### Personal Preface
 I am looking for friends !
@@ -6,9 +6,11 @@ My X: https://x.com/blindlabsai
 My discord: ` wanshang_hao `
 My email: ` founder@blindlabs.ai `
 
-![zero v0.4.39 Matched-Ruler Zen 2 Live Hot-Path Wiring Benchmarks](assets/zero_v0439_live_egraph_bench.svg)
+![zero v0.4.41 Branchless N-Way Nd, Native Rattle Linter, and zero-std SoaBTree Benchmarks](assets/charts/zero_v0441_nd_rattle_zerostd.svg)
 
-![zero v0.4.38 Architecture Overview and Verified Receipts](assets/zero_v0438_overview.svg)
+![zero v0.4.41 Matched-Ruler Zen 2 Live Hot-Path Wiring Benchmarks](assets/zero_v0439_live_egraph_bench.svg)
+
+![zero v0.4.41 Architecture Overview and Verified Receipts](assets/zero_v0438_overview.svg)
 
 ## Project
 
@@ -18,18 +20,23 @@ Run `zero build`, `zero run`, `zero test`, bare `zero`, `zero agda <check|eval|e
 
 ---
 
-## What Is New in `v0.4.39` -- Live Hot-Path Wiring, Matched-Ruler Zen 2 Benchmarks & Full SSOT Consolidation
+## What Is New in `v0.4.41` -- Flag-Free N-Way Nd Lowering, Native Rattle Linter, `zero-std` & Live Zen 2 Receipts
 
-![zero v0.4.38 Cubical Agda Cache, Cyclic E-Graph Saturation, and 4-Target Sizes](assets/zero_agda_egraph_flywheel.svg)
+![zero v0.4.41 Cubical Agda Cache, Cyclic E-Graph Saturation, and Apple AGX Sizes](assets/zero_agda_egraph_flywheel.svg)
 
-![zero v0.4.38 Unified 4-ISA FormalTargetIsa Matrix](assets/zero_4isa_formal_matrix.svg)
+![zero v0.4.41 Unified 4-ISA + N-Way Nd FormalTargetIsa Matrix](assets/zero_4isa_formal_matrix.svg)
 
-![zero v0.4.38 Native .rt Fixed-Point Bootstrap and Zen 2 Kernel Benchmarks](assets/zero_rattle_bootstrap_bench.svg)
+![zero v0.4.41 Native Rattle .rt Bootstrap, Linter, and Self-Hosted nd_contract.rt](assets/zero_rattle_bootstrap_bench.svg)
 
-| Pillar (`v0.4.39`) | Verified Live Receipt (Zen 2 Core 11 ISO) | Implementation & Law Tests |
+| Pillar (`v0.4.41`) | Verified Live Receipt (Zen 2 Core 11 ISO) | Implementation & Law Tests |
 |---|---|---|
-| **Multi-Width Energy-Aware Cyclic E-Graph & SOMA Telemetry (`v0.4.40`)** | `zero_theta_u32_mix`: **`1.953x` faster** (`1.8603 -> 0.9526 ns/iter`, `-38.0%` Z3 TV), `zero_theta_u64_mix`: **`1.585x`**, energy **`-18.0%` to `-37.5%`** across `u32`/`i32`/`u8`/`u64` knockouts, `0/30` `--h2h-bench` regressions (`3.045x` geom, `min 1.042x`, `0` losses) | `src/opt/egraph/{region_pass,region_cost,region_rewrite}.rs` (`< 15 KiB/file`), `src/opt/leaf_inline/` (`< 17 KiB/file`), `src/cli/h2h_soma/ops/energy.rs` (`"zen2_uop_model"` / RAPL), `tests/wave5_soma_e2e_compression.rs` `3/3` PASS |
-| **Native Apple M2 Max G14X AGX GPU Target (`v0.4.40`)** | Seamless `--target agx\|metal-agx\|apple-m2-max-agx` across `zero compile`, `zero verify`, `zero agda compile`, and Rattle `.rt` (`5/5` live M2 Max hardware vectors + `64`-vector `.rt` Single Axiom Law parity) | `src/asm/agx/{binarch,isa,eval,lower,mod}.rs`, `src/fe/rattle.rs`, `src/cli/agx_target.rs`, `tests/agx_gpu_target_test.rs` `5/5`, `rattle_native_test` `9/9` PASS (`bin_main.rs` shrunk to `38,489 B`) |
+| **Branchless N-Way Nd & Zen 2 `pext`-Free Eq-Scan (`v0.4.41`)** | `select_nd_width` picks $W^* = 4$ (SHA-256, `11/14` GPRs) and $W^* = 8$ (Shoup-NTT, `9/14` GPRs, `12/16` YMM, `rsp_mem == 0`); all 7 Nd families + `U16x16`/`U32x8`/`U64x4` Eq-Scan (`0` 18-cycle `pext`) proved Z3 `QF_BV` `UNSAT` + `ZICF0001` across 4 ISAs | `src/opt/nd_tile/{mod,width,recognize,lower}.rs`, `src/tv/universal_compiler/nd_tile_tv.rs`, `src/opt/chordal_ra/` idle-XMM GPR spill rescue (`v0441_nd_tile_spill_tv_test` `5/5` PASS) |
+| **Native Rattle `#![no_std]` Linter & Self-Hosted `nd_contract.rt` (`v0.4.41`)** | `src/fe/rattle/` split + 4 `PerfRule` checks across `.rt`/`.rs` (`0/0` false positives across `663` files / `304.7k` LOC); self-hosted `rattle/nd_contract.rt` **`m_obs_permille = 1000`**, `6/6` proven, `jcc = 0`, `rsp_mem = 0` | `src/fe/rattle/{mod,parse,emit,lint_nd}.rs`, `src/audit/lint/{perf,mod}.rs`, `rattle/nd_contract.rt` (`v0441_rattle_native_lint_test` `6/6`, `rattle_native_test` `9/9` PASS) |
+| **Flag-Free `NativePolicy` Quotient & In-Process Spill Audit (`v0.4.41`)** | Unified `NativePolicy` across all 9 CLI subcommands (`--release` defaults `-C target-cpu=native -C lto=thin -C codegen-units=1`, `--portable` opt-out, universal `--audit-spills`/`--strict-spills`/`--native-nd`); `bin_main.rs` shrunk `38.5 -> 34.8 KiB` | `src/cli/native_build/policy.rs`, `src/cli/spill_audit.rs`, `src/cli/bin_main.rs` (`v0441_native_cli_general_test` `4/4` PASS incl. x86-64 spill-bomb fail-closed) |
+| **Pure `#![no_std]` `PackedDbm` & IEEE-754 Catalyze Lift (`v0.4.41`)** | Pure IEEE-754 bitmask predicates (`0` `HostEffect` DBM wipes), generalized `chunks_exact(N)`/`.zip()`/`.rev()`, crate-wide const merge: unmodified BlindCore `e0_ai.rt` **`168 -> 410`** (`proven 2 -> 6`), full crate `260 -> 318` (`proven 48 -> 54`), `zero-std/src/eqscan.rs` **`1000`** (`5/5`) | `src/fe/kernel_fe/permissive_float.rs`, `permissive_{iter,ctrl,expr}.rs`, `src/audit/catalyze/mod.rs` (`v0441_catalyze_nostd_lift_test` `5/5` PASS, `0` fn-name hardcoding) |
+| **`zero-std` Companion Library (`v0.4.41`)** | `#![no_std]` `#![forbid(unsafe_code)]`, `0` external deps: `SoaBTree` vs `std::BTreeMap` on Core 11 1M ops: `u64` **`1.20x-2.60x`** (`hit 91.5 ns`, `batch 24.8 ns`, `rsp_mem=0 simd=20`), `str 16B` **`1.49x-2.93x`** (`miss 220.9 ns`, `batch 90.8 ns`), `Arena32` + Pony `Iso<T>`/`Val<T>` | `firmware/zero-std/src/{arena,cap,eqscan,codec,soabtree_u64,soabtree_str}` (`zero_std_laws` `4/4` incl. `100k`-op SplitMix64 differential oracles, `--no-default-features` pure `core` PASS) |
+| **Multi-Width Energy-Aware Cyclic E-Graph & SOMA Telemetry (`v0.4.40`)** | `zero_theta_u32_mix`: **`1.953x` faster** (`1.8603 -> 0.9526 ns/iter`, `-38.0%` Z3 TV), `zero_theta_u64_mix`: **`1.585x`**, energy **`-18.0%` to `-37.5%`** across `u32`/`i32`/`u8`/`u64` knockouts, live `v0.4.41` `--h2h-bench` **`3.035x` geom** (`min 1.016x`, `9W/1T/0L`, `0` spills) | `src/opt/egraph/{region_pass,region_cost,region_rewrite}.rs` (`< 15 KiB/file`), `src/opt/leaf_inline/` (`< 17 KiB/file`), `src/cli/h2h_soma/ops/energy.rs` (`"zen2_uop_model"` / RAPL), `tests/wave5_soma_e2e_compression.rs` `3/3` PASS |
+| **Native Apple M2 Max G14X AGX GPU Target (`v0.4.40`)** | Seamless `--target agx\|metal-agx\|apple-m2-max-agx` across `zero compile`, `zero verify`, `zero agda compile`, and Rattle `.rt` (`5/5` live M2 Max hardware vectors + `64`-vector `.rt` Single Axiom Law parity) | `src/asm/agx/{binarch,isa,eval,lower,mod}.rs`, `src/fe/rattle/`, `src/cli/agx_target.rs`, `tests/agx_gpu_target_test.rs` `5/5`, `rattle_native_test` `9/9` PASS |
 | **Live Region-Local Cyclic E-Graph in Rust Hot-Path** | `theta_distributive_mix`: **`1.868x` faster** (`1.3927 -> 0.7457 ns/iter`), **`-29.6%`** `.text` (`179 -> 126 B`), **`-40.0%`** insns (`55 -> 33`), **`-23.1%`** Z3 TV (`290.1 -> 223.2 ms`), `0/30` `--h2h-bench` insn regressions (`min 1.022x`, `3.023x` geomean, `0` losses) | `src/opt/egraph/region_pass.rs` wired live before `aegraph` in `src/opt/mod.rs` across `root_region`, `Theta`, and `Gamma` (`I64`+`U64`), frozen `tcb::check_rewrites` provenance, `run_commutator_audit` `defect_count = 0` (`tests/opt_cubical_egraph_test.rs` `5/5`, `tests/v0439_live_egraph_and_cutoff_bench_test.rs` `3/3` PASS) |
 | **Agda Saturation SSOT Consolidation** | `src/fe/agda/saturate.rs` shrunk **`-61.7%`** (`27,143 B -> 10,418 B`, `0` local E-Graph structs); warm `agda-sync --check` **`16.09 ms`** (**`2.23x`** vs `35.89 ms`, `465x` vs cold), `zero-sentinel` `zc_failed = 0` | `saturate_rvsdg_with_agda_laws` delegates 100% to `crate::opt::egraph` (`fold_constants: false` empty-law knockout), `zero agda <check\|eval\|extract\|lock\|compile\|saturate>`, `agda.lock` `22/22` (`tests/agda_first_class_test.rs` `7/7`, `tests/agda_self_lock_test.rs` `4/4` PASS) |
 | **Two-Key SVH-Sound Early Cutoff** | Private-body-edit `--lib` rebuild **`45.02 ms`** (`early_cutoff = 1`) vs `cargo --release --offline` **`55.93 ms`** (**`19.5%` faster than `cargo`**); binary dependents relink cleanly on SVH change (`0` `E0460`) | Beyond-DAG interface-quotient cache (`src/cli/native_build/iface_lex.rs`, `iface_quotient.rs`, `dep_mode` + `dep_svh_key` + `compute_svh_link_needed`, `tests/native_build_early_cutoff_test.rs` `2/2` PASS) |
@@ -79,9 +86,9 @@ taskset -c 11 ./target/release/zero-cli check-tcb --full-chain --format md
 
 All benchmarks below ran on an **AMD Ryzen 9 3900X** (Zen 2, `AVX2 + FMA3 + BMI1/BMI2`, Linux `x86_64`) pinned to isolated Core `11` (`taskset -c 11`), with direct `#[cold] extern "C"` tail calls (`0` `__zw_cold` wrapper trampolines, `5`-byte direct `rel32`, Full RELRO `BIND_NOW`) and zero hot-loop register spills.
 
-### All 40 Live Compiled Kernels & Compilation Quality (`v0.4.39` -- Runtime Speed & Binary Size)
+### All 42 Live Compiled Kernels & Compilation Quality (`v0.4.41` -- Runtime Speed & Binary Size)
 
-![zero v0.4.39: All 40 Live Compiled Kernels Runtime Speedup and Instruction Density](assets/charts/all_compiled_kernels_v0439.svg)
+![zero v0.4.41: All 42 Live Compiled Kernels Runtime Speedup and Instruction Density](assets/charts/all_compiled_kernels_v0439.svg)
 
 ![zero v0.4.39 Compilation Quality: Smaller Binaries, Code Density, and Qdrant 9/9 AVX2 Sweep](assets/charts/code_quality_and_binary_size_v0439.svg)
 

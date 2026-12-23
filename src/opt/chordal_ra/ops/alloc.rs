@@ -71,6 +71,88 @@ pub fn allocate_registers_with_theta_split(
     Ok((split_func, reg_map, plans))
 }
 
+/// Allocates registers on `func`, rescuing x86-64/AVX2 GPR spills (such as
+/// `15/14` GPRs with idle XMM/YMM regs `vecs < 14`) via a closed-loop idle-vector
+/// scalar offloading pass (`Broadcast -> Vec -> Cast`) driven by actual RA
+/// `peak_gprs - max_gprs` feedback. Leaves `func` unchanged if rescue does not
+/// eliminate the spill under strict TCB-compatible symbolic verification.
+pub fn allocate_registers_with_idle_vec_rescue(
+    func: &mut Function,
+    profile: ArchProfile,
+) -> Result<(RegMap, Vec<CycleBreakPlan>, usize), DangerSignal> {
+    func.validate()?;
+    let first = allocate_registers_prevalidated_with_plans(func, profile);
+    let mut last_err = match first {
+        Ok((rm, plans)) => return Ok((rm, plans, 0)),
+        Err(err @ DangerSignal::RegisterSpill {
+            peak_gprs,
+            max_gprs,
+            peak_vecs,
+            max_vecs,
+            ..
+        }) => {
+            let idle_vec_headroom = max_vecs.min(super::simd_lane_pack::XMM_SAFE_LIMIT);
+            if profile != ArchProfile::X86_64Avx2
+                || peak_gprs <= max_gprs
+                || peak_vecs >= idle_vec_headroom
+            {
+                return Err(err);
+            }
+            err
+        }
+        Err(other) => return Err(other),
+    };
+
+    let mut candidate = func.clone();
+    let before_nodes = candidate.nodes.len();
+    let mut extra_margin = 0usize;
+    for _ in 0..10 {
+        let deficit = match last_err {
+            DangerSignal::RegisterSpill {
+                peak_gprs,
+                max_gprs,
+                peak_vecs,
+                max_vecs,
+                ..
+            } => {
+                let idle_vec_headroom = max_vecs.min(super::simd_lane_pack::XMM_SAFE_LIMIT);
+                if peak_gprs <= max_gprs || peak_vecs >= idle_vec_headroom {
+                    break;
+                }
+                peak_gprs - max_gprs
+            }
+            _ => break,
+        };
+        let changed = super::simd_lane_pack::offload::offload_high_pressure_scalars_with_budget(
+            &mut candidate,
+            None,
+            None,
+            extra_margin,
+        );
+        if !changed || candidate.validate().is_err() {
+            if extra_margin == 0 {
+                extra_margin = deficit;
+                continue;
+            }
+            break;
+        }
+        match allocate_registers_prevalidated_with_plans(&candidate, profile) {
+            Ok((rm, plans)) => {
+                super::sym_check::verify_reg_map_symbolic_with_plans(&candidate, &rm, &plans)?;
+                let offloaded = candidate.nodes.len().saturating_sub(before_nodes).max(1);
+                *func = candidate;
+                return Ok((rm, plans, offloaded));
+            }
+            Err(err @ DangerSignal::RegisterSpill { .. }) => {
+                last_err = err;
+                extra_margin = extra_margin.saturating_add(deficit);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_err)
+}
+
 fn allocate_registers_prevalidated_with_plans(
     func: &Function,
     profile: ArchProfile,

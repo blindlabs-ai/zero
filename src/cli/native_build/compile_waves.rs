@@ -18,6 +18,7 @@ use super::compile_tests::{
     merge_transitive_link_search, record_counts,
 };
 use super::plan::BuildPlan;
+use super::policy::NativePolicy;
 use super::schedule::{BinState, DagSched, NextWork, compute_svh_link_needed, pop_next_work};
 pub use super::schedule::{compute_build_override_only, compute_cp_heights};
 
@@ -83,8 +84,16 @@ pub fn execute_build_plan_with_workers(
     let deps_dir = profile_dir.join("deps");
     fs::create_dir_all(&deps_dir).map_err(|e| format!("mkdir deps_dir: {e}"))?;
     let prof = if release { &plan.release_profile } else { &plan.dev_profile };
-    let cpu_tag = target_cpu.unwrap_or("portable");
-    let prof_tag = format!("{}:cpu={cpu_tag}", opt_profile_tag(release, prof));
+    let policy = NativePolicy {
+        portable: target_cpu.is_none(),
+        ..NativePolicy::for_release(release)
+    }
+    .finalize();
+    let prof_tag = format!(
+        "{}:{}",
+        opt_profile_tag(release, prof),
+        policy.cache_tag(target_cpu, prof)
+    );
     let bin_tasks = collect_root_bin_tasks(plan, bin_filter, build_tests, lib_only);
     let svh_link_needed = compute_svh_link_needed(plan, &bin_tasks, build_tests);
     let ctx = BuildCtx {

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="476" viewBox="0 0 1160 476" role="img" aria-label="zero v0.4.39 vs rustc E2E program speedup and binary size quality">
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="476" viewBox="0 0 1160 476" role="img" aria-label="zero v0.4.41 vs rustc E2E program speedup and binary size quality">
   <defs>
     <style>
       .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
@@ -24,12 +24,12 @@
     </style>
   </defs>
   <rect class="bg" x="1" y="1" width="1158" height="474" rx="10" />
-  <text class="title" x="24" y="34">zero v0.4.39 vs rustc -O3: End-to-End Runtime Speedup &amp; Binary / Peak RSS Quality</text>
+  <text class="title" x="24" y="34">zero v0.4.41 vs rustc -O3: End-to-End Runtime Speedup &amp; Binary / Peak RSS Quality</text>
   <text class="subtitle" x="24" y="54">AMD Ryzen 9 3900X (Zen 2, Core 11) | 0 source edits, 0 unsafe in zero | Direct rel32 calls, 0 GOT indirects, 0 hot-loop spills</text>
   <rect class="bar-ref" x="780" y="21" width="14" height="10" rx="2" />
   <text class="sub" x="800" y="30">Stock rustc -O3 / Qdrant unsafe AVX2</text>
   <rect class="bar-zero" x="1008" y="21" width="14" height="10" rx="2" />
-  <text class="sub" x="1028" y="30">zero v0.4.39 (safe)</text>
+  <text class="sub" x="1028" y="30">zero v0.4.41 (safe)</text>
   <rect class="panel" x="220" y="72" width="466" height="332" rx="8" />
   <rect class="panel" x="700" y="72" width="440" height="332" rx="8" />
   <text class="sec" x="234" y="96">A. E2E Program Runtime (ms, log10 scale, lower = faster)</text>

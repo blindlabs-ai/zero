@@ -26,6 +26,7 @@ pub mod offload_tier;
 pub mod replay_bench;
 pub mod scorecard;
 pub mod soma_exec;
+pub mod spill_audit;
 mod tcb_archive_cli;
 
 pub use closed_loop::*;

@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+#![no_std]
+// Copyright 2026 BlindLabs
+//! Self-hosted pure `#![no_std]` branchless Nd compiler decision kernels in native Rattle.
+//!
+//! All functions are total, panic-free, division-free, branchless, and free of `std::`/`alloc::`/
+//! `HostEffect`. Precondition for modular helpers: `q > 0`, `a < q`, `b < q` (and for
+//! `shoup_mul_mod_step`, `q < (1u64 << 63)` with `b_shoup = floor(b * 2^64 / q)`).
+
+/// Selects the maximal spill-free unroll width `W*` in `{1, 2, 4, 8}` fitting both GPR and
+/// vector register budgets with zero stack spills (`rsp_mem == 0`).
+///
+/// Uses exact shift bounds `p <= (R >> k)` equivalent to `p * 2^k <= R` on `N`, avoiding all
+/// multiplication, division, and overflow.
+#[inline]
+pub fn select_spill_free_width(
+    live_gprs: u64,
+    per_lane_gprs: u64,
+    live_vecs: u64,
+    per_lane_vecs: u64,
+    max_gprs: u64,
+    max_vecs: u64,
+) -> u64 {
+    let g_ok = live_gprs <= max_gprs;
+    let v_ok = live_vecs <= max_vecs;
+    let g_rem = max_gprs.wrapping_sub(live_gprs);
+    let v_rem = max_vecs.wrapping_sub(live_vecs);
+    let fit2 = g_ok
+        & v_ok
+        & (per_lane_gprs <= (g_rem >> 1u32))
+        & (per_lane_vecs <= (v_rem >> 1u32));
+    let fit4 = fit2 & (per_lane_gprs <= (g_rem >> 2u32)) & (per_lane_vecs <= (v_rem >> 2u32));
+    let fit8 = fit4 & (per_lane_gprs <= (g_rem >> 3u32)) & (per_lane_vecs <= (v_rem >> 3u32));
+    let b2 = fit2 as u64;
+    let b4 = fit4 as u64;
+    let b8 = fit8 as u64;
+    1u64.wrapping_add(b2)
+        .wrapping_add(b4 << 1u32)
+        .wrapping_add(b8 << 2u32)
+}
+
+/// Branchless modular addition `(a + b) mod q` exact for all `0 <= a, b < q <= u64::MAX`.
+#[inline]
+pub fn add_mod_branchless(a: u64, b: u64, q: u64) -> u64 {
+    let sum = a.wrapping_add(b);
+    let carry = (sum < a) as u64;
+    let ge = ((sum >= q) as u64) | carry;
+    let mask = 0u64.wrapping_sub(ge);
+    sum.wrapping_sub(q & mask)
+}
+
+/// Branchless modular subtraction `(a - b) mod q` exact for all `0 <= a, b < q <= u64::MAX`.
+#[inline]
+pub fn sub_mod_branchless(a: u64, b: u64, q: u64) -> u64 {
+    let diff = a.wrapping_sub(b);
+    let under = (a < b) as u64;
+    let mask = 0u64.wrapping_sub(under);
+    diff.wrapping_add(q & mask)
+}
+
+/// Branchless upper 64 bits of the full 128-bit unsigned product `a * b` in pure `u64`.
+#[inline]
+pub fn mulhi_u64(a: u64, b: u64) -> u64 {
+    let lo_mask = 0xFFFF_FFFFu64;
+    let a_lo = a & lo_mask;
+    let a_hi = a >> 32u32;
+    let b_lo = b & lo_mask;
+    let b_hi = b >> 32u32;
+    let p0 = a_lo.wrapping_mul(b_lo);
+    let p1 = a_lo.wrapping_mul(b_hi);
+    let p2 = a_hi.wrapping_mul(b_lo);
+    let p3 = a_hi.wrapping_mul(b_hi);
+    let mid = (p0 >> 32u32)
+        .wrapping_add(p1 & lo_mask)
+        .wrapping_add(p2 & lo_mask);
+    let cy = mid >> 32u32;
+    p3.wrapping_add(p1 >> 32u32)
+        .wrapping_add(p2 >> 32u32)
+        .wrapping_add(cy)
+}
+
+/// Branchless Shoup modular multiplication step `(a * b) mod q` with precomputed
+/// `b_shoup = floor(b * 2^64 / q)` for `0 < q < 2^63`, `0 <= a, b < q`.
+#[inline]
+pub fn shoup_mul_mod_step(a: u64, b: u64, b_shoup: u64, q: u64) -> u64 {
+    let q_hat = mulhi_u64(a, b_shoup);
+    let r = a.wrapping_mul(b).wrapping_sub(q_hat.wrapping_mul(q));
+    let ge = (r >= q) as u64;
+    let mask = 0u64.wrapping_sub(ge);
+    r.wrapping_sub(q & mask)
+}
+
+/// Branchless 4-lane equality bitmask over `(k0, k1, k2, k3)` against `target`.
+/// Returns a 4-bit mask in `[0, 15]` where bit `i` is `1` iff `k_i == target`.
+#[inline]
+pub fn eq_mask_u64x4(k0: u64, k1: u64, k2: u64, k3: u64, target: u64) -> u64 {
+    let m0 = (k0 == target) as u64;
+    let m1 = ((k1 == target) as u64) << 1u32;
+    let m2 = ((k2 == target) as u64) << 2u32;
+    let m3 = ((k3 == target) as u64) << 3u32;
+    m0 | m1 | m2 | m3
+}

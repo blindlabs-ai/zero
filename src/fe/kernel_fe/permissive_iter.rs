@@ -16,23 +16,73 @@ impl<'a> PermLowerer<'a> {
         }
     }
 
-    pub(super) fn try_iter_chunks(&self, toks: &[Tok]) -> Option<(u8, ElemTy, Vec<Tok>)> {
+    pub(super) fn try_iter_chunks(
+        &mut self,
+        reg: RegionId,
+        toks: &[Tok],
+    ) -> Option<Vec<(String, u8, ElemTy, NodeId, Option<usize>)>> {
+        if let Some((lhs_t, rhs_t)) = split_trailing_zip(toks) {
+            let mut legs = self.try_iter_chunk_leg(reg, lhs_t)?;
+            if let Some(rlegs) = self.try_iter_chunk_leg(reg, rhs_t) {
+                legs.extend(rlegs);
+            } else {
+                // Keep zipped single-chunk + slice-iter loops sound (second leg has Elem len 1).
+                let r_head = strip_trailing_zero_arg_method(rhs_t, &["rev"]).unwrap_or(rhs_t);
+                if let Ok(Some(leg)) = self.try_iter_slice_leg(reg, r_head) {
+                    legs.push((String::new(), leg.buf, leg.elem, leg.len, None));
+                } else {
+                    return None;
+                }
+            }
+            return Some(legs);
+        }
+        self.try_iter_chunk_leg(reg, toks)
+    }
+
+    fn try_iter_chunk_leg(
+        &mut self,
+        reg: RegionId,
+        toks: &[Tok],
+    ) -> Option<Vec<(String, u8, ElemTy, NodeId, Option<usize>)>> {
+        let toks = super::slices::strip_slice_view_toks(toks);
         let mut i = usize::from(toks.first().is_some_and(|t| t.is_sym("&")));
         i += usize::from(toks.get(i).is_some_and(|t| t.is_kw("mut")));
         let Tok::Id(name) = toks.get(i)? else {
             return None;
         };
-        let PBind::Buf(b, e, _) = self.vars.get(name).cloned()? else {
-            return None;
+        let (buf, elem) = match self.vars.get(name).cloned()? {
+            PBind::Buf(b, e, _) => (b, e),
+            PBind::Subslice { buf, elem, .. } => (buf, elem),
+            _ => return None,
         };
         let rest = &toks[i + 1..];
         let ok = matches!(
             rest.get(..3),
             Some([Tok::Sym(d), Tok::Id(m), Tok::Sym(l)])
-                if d == "." && (m == "chunks_exact" || m == "chunks_exact_mut") && l == "("
+                if d == "."
+                    && matches!(
+                        m.as_str(),
+                        "chunks_exact"
+                            | "chunks_exact_mut"
+                            | "rchunks_exact"
+                            | "rchunks_exact_mut"
+                    )
+                    && l == "("
         );
-        (ok && rest.len() >= 5 && rest.last().is_some_and(|t| t.is_sym(")")))
-            .then(|| (b, e, rest[3..rest.len() - 1].to_vec()))
+        if !(ok && rest.len() >= 5 && rest.last().is_some_and(|t| t.is_sym(")"))) {
+            return None;
+        }
+        let arg_toks = &rest[3..rest.len() - 1];
+        let sz_raw = self
+            .expr(reg, &mut Cur::new(arg_toks), 0, false)
+            .ok()?
+            .as_scalar_or_push(self.func, reg)
+            .0;
+        let chunk_sz = self.coerce(reg, sz_raw, ElemTy::U64);
+        let static_chunk = crate::ir::util::const_i64(self.func, sz_raw)
+            .filter(|&k| k > 0)
+            .and_then(|k| usize::try_from(k).ok());
+        Some(vec![(name.clone(), buf, elem, chunk_sz, static_chunk)])
     }
 
     pub(super) fn try_iter_slice_chain(
@@ -76,7 +126,8 @@ impl<'a> PermLowerer<'a> {
         reg: RegionId,
         toks: &[Tok],
     ) -> Result<Option<SliceLegSpec>, FrontendError> {
-        let (mut slice_toks, mut force_imm) = (toks, false);
+        let mut slice_toks = strip_trailing_zero_arg_method(toks, &["rev"]).unwrap_or(toks);
+        let mut force_imm = false;
         if let Some(head) = strip_trailing_zero_arg_method(slice_toks, &["copied", "cloned"]) {
             force_imm = true;
             slice_toks = head;
@@ -365,7 +416,7 @@ fn strip_trailing_zero_arg_method<'a>(toks: &'a [Tok], names: &[&str]) -> Option
     }
 }
 
-fn split_tuple_pat_pair(pat: &[Tok]) -> (&[Tok], &[Tok]) {
+pub(super) fn split_tuple_pat_pair(pat: &[Tok]) -> (&[Tok], &[Tok]) {
     let inner = if pat.len() >= 2 && pat[0].is_sym("(") && pat[pat.len() - 1].is_sym(")") {
         &pat[1..pat.len() - 1]
     } else {

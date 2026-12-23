@@ -13,22 +13,47 @@ use super::build_script::resolve_rustc_toolchain;
 use super::cache::cache_root_dir;
 use super::compile_waves::execute_build_plan;
 use super::plan::plan_workspace_for_host;
+use super::policy::{NativePolicy, crate_dirs_from_manifest};
 use super::{NativeBuildCmd, NativeBuildKind, NativeBuildReport};
 
 /// Dispatches `zero build ...`, `zero run ...`, `zero test ...`, or bare `zero` in a Cargo project.
 #[must_use]
 pub fn try_handle_native_build(args: &[String]) -> Option<Result<ExitCode, String>> {
+    let (cleaned, policy) = match NativePolicy::parse_universal_flags(args) {
+        Ok(res) => res,
+        Err(e) => return Some(Err(e)),
+    };
+    try_handle_native_build_with_policy(&cleaned, &policy)
+}
+
+/// Dispatches native build commands with a pre-parsed universal [`NativePolicy`].
+#[must_use]
+pub fn try_handle_native_build_with_policy(
+    args: &[String],
+    policy: &NativePolicy,
+) -> Option<Result<ExitCode, String>> {
     match args.get(1).map(String::as_str) {
-        Some("build") => Some(parse_and_run(NativeBuildKind::Build, &args[2..])),
-        Some("run") => Some(parse_and_run(NativeBuildKind::Run, &args[2..])),
-        Some("test") => Some(parse_and_run(NativeBuildKind::Test, &args[2..])),
-        None if Path::new("Cargo.toml").is_file() => Some(parse_and_run(NativeBuildKind::Build, &[])),
+        Some("build") => Some(parse_and_run(NativeBuildKind::Build, &args[2..], policy)),
+        Some("run") => Some(parse_and_run(NativeBuildKind::Run, &args[2..], policy)),
+        Some("test") => Some(parse_and_run(NativeBuildKind::Test, &args[2..], policy)),
+        None if Path::new("Cargo.toml").is_file() => {
+            Some(parse_and_run(NativeBuildKind::Build, &[], policy))
+        }
         _ => None,
     }
 }
 
-fn parse_and_run(kind: NativeBuildKind, tail: &[String]) -> Result<ExitCode, String> {
-    let cmd = parse_native_build_args(kind, tail)?;
+fn parse_and_run(
+    kind: NativeBuildKind,
+    tail: &[String],
+    policy: &NativePolicy,
+) -> Result<ExitCode, String> {
+    let mut cmd = parse_native_build_args(kind, tail)?;
+    cmd.release = policy.release;
+    cmd.portable = cmd.portable || policy.portable;
+    cmd.native_nd = cmd.native_nd || policy.native_nd;
+    cmd.audit_spills = cmd.audit_spills || policy.audit_spills;
+    cmd.strict_spills = cmd.strict_spills || policy.strict_spills;
     let report = run_native_build(&cmd)?;
     if !report.stdout_captured.is_empty() {
         print!("{}", report.stdout_captured);
@@ -39,7 +64,7 @@ fn parse_and_run(kind: NativeBuildKind, tail: &[String]) -> Result<ExitCode, Str
         NativeBuildKind::Test => "NATIVE_TEST",
     };
     println!(
-        "{label} profile={} crates={} compiled={} cached={} early_cutoff={} zero_wrapped={} bins={} tests_passed={} elapsed_ms={} fp_contract={} target_cpu={}",
+        "{label} profile={} crates={} compiled={} cached={} early_cutoff={} zero_wrapped={} bins={} tests_passed={} elapsed_ms={} fp_contract={} target_cpu={} native_nd={} audit_spills={}",
         report.profile,
         report.total_crates,
         report.compiled_crates,
@@ -51,6 +76,8 @@ fn parse_and_run(kind: NativeBuildKind, tail: &[String]) -> Result<ExitCode, Str
         report.elapsed_ms,
         report.fp_contract.as_cli_str(),
         resolve_target_cpu(&cmd).unwrap_or_else(|| "portable".to_owned()),
+        cmd.native_nd,
+        cmd.audit_spills,
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -121,6 +148,13 @@ pub fn parse_native_build_args(
             cmd.release = false;
         } else if a == "--portable" {
             cmd.portable = true;
+        } else if a == "--native-nd" {
+            cmd.native_nd = true;
+        } else if a == "--audit-spills" {
+            cmd.audit_spills = true;
+        } else if a == "--strict-spills" {
+            cmd.audit_spills = true;
+            cmd.strict_spills = true;
         } else if a == "--no-default-features" {
             cmd.no_default_features = true;
         } else if !a.starts_with('-')
@@ -161,25 +195,30 @@ fn resolve_native_fp_contract(cmd: &NativeBuildCmd) -> Result<FpContractMode, St
     }
 }
 
+fn effective_policy(cmd: &NativeBuildCmd) -> NativePolicy {
+    NativePolicy {
+        release: cmd.release,
+        portable: cmd.portable,
+        native_cpu: cmd.release && !cmd.portable,
+        native_nd: cmd.native_nd,
+        audit_spills: cmd.audit_spills,
+        strict_spills: cmd.strict_spills,
+        lto_thin: cmd.release && !cmd.portable,
+        codegen_units: (cmd.release && !cmd.portable).then_some(1),
+    }
+    .finalize()
+}
+
 fn resolve_target_cpu(cmd: &NativeBuildCmd) -> Option<String> {
-    if !cmd.release || cmd.portable {
-        return None;
-    }
-    if let Ok(raw) = env::var("ZERO_TARGET_CPU") {
-        let t = raw.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("portable") || t.eq_ignore_ascii_case("generic") {
-            return None;
-        }
-        return Some(t.to_owned());
-    }
-    Some("native".to_owned())
+    effective_policy(cmd).resolve_target_cpu()
 }
 
 /// Executes a Cargo-free native build, run, or test command.
 pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, String> {
     let t0 = Instant::now();
+    let policy = effective_policy(cmd);
     let fp_contract = resolve_native_fp_contract(cmd)?;
-    let target_cpu = resolve_target_cpu(cmd);
+    let target_cpu = policy.resolve_target_cpu();
     let include_dev = cmd.kind == NativeBuildKind::Test;
     let tc = resolve_rustc_toolchain(None)?;
     let plan = plan_workspace_for_host(
@@ -205,6 +244,19 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         cmd.lib_only,
         &cache_dir,
     )?;
+
+    let mut crate_dirs = crate_dirs_from_manifest(&plan.manifest_path);
+    for id in &plan.root_ids {
+        if let Some(node) = plan.nodes.get(id)
+            && !crate_dirs.contains(&node.crate_dir)
+        {
+            crate_dirs.push(node.crate_dir.clone());
+        }
+    }
+    policy.audit_built_binaries(&summary.built_binaries, &crate_dirs)?;
+    if cmd.audit_spills && cmd.kind == NativeBuildKind::Test {
+        policy.audit_built_binaries(&summary.test_binaries, &crate_dirs)?;
+    }
 
     let mut stdout_captured = String::new();
     let mut tests_passed = 0usize;
