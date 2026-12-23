@@ -628,3 +628,122 @@ fn sanitize_ident(raw: &str) -> String {
         out
     }
 }
+
+/// Native Apple Silicon M2 Max G14X AGX target aliases supported for `.rt` sources.
+pub const RATTLE_AGX_TARGETS: &[&str] = &["agx", "metal-agx", "apple-m2-max-agx"];
+
+/// Returns `true` when `target` selects the native Apple M2 Max G14X AGX GPU backend.
+#[must_use]
+pub fn is_agx_target(target: &str) -> bool {
+    RATTLE_AGX_TARGETS.contains(&target)
+}
+
+/// Compiled native Apple M2 Max G14X AGX artifact produced from a `.rt` Rattle source file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RattleAgxArtifact {
+    pub staged: StagedRattle,
+    pub agx: crate::asm::agx::CompiledAgxArtifact,
+    pub output_path: Option<PathBuf>,
+    pub output_bytes: usize,
+    pub output_sha256: String,
+    pub parity_samples: usize,
+}
+
+/// Compile a `.rt` Rattle source file through RVSDG -> `ZMTL0001` (+ optional Z3 `ZICF0001`)
+/// -> raw Apple M2 Max G14X AGX machine code, verify Single Axiom Law parity, and optionally
+/// write raw `.agx` or `.binarch` bytes to `out_path`.
+pub fn compile_rattle_to_agx(
+    src_path: &Path,
+    out_path: Option<&Path>,
+    certify_z3: bool,
+) -> Result<RattleAgxArtifact, FrontendError> {
+    let staged = stage_rattle_source_in(src_path, &default_rattle_stage_dir())?;
+    let staged_src = fs::read_to_string(&staged.staged_path)
+        .map_err(|e| FrontendError::new(format!("read {}: {e}", staged.staged_path.display())))?;
+    let raw_orig = fs::read(src_path)
+        .map_err(|e| FrontendError::new(format!("read {}: {e}", src_path.display())))?;
+    let module = crate::fe::parse_rust_module(&staged_src)
+        .map_err(|e| FrontendError::new(format!("parse rattle module: {e}")))?;
+    module
+        .validate()
+        .map_err(|e| FrontendError::new(format!("RVSDG validation failed: {e}")))?;
+    let func = module
+        .functions
+        .first()
+        .ok_or_else(|| FrontendError::new("rattle module contains no functions"))?;
+    let agx = crate::asm::agx::compile_rvsdg_to_agx_g14x(func, &raw_orig, certify_z3)
+        .map_err(FrontendError::new)?;
+
+    let mut rng = 0x5254_4147_5830_0001u64;
+    let arity = func.params.len();
+    let sample_count = 32usize;
+    let mut samples = Vec::with_capacity(sample_count);
+    for idx in 0..sample_count {
+        let mut row = Vec::with_capacity(arity);
+        for _ in 0..arity {
+            let v = match idx {
+                0 => 0u32,
+                1 => 1u32,
+                2 => u32::MAX,
+                _ => crate::asm::agx::splitmix64_next(&mut rng) as u32,
+            };
+            row.push(v);
+        }
+        samples.push(row);
+    }
+    crate::asm::agx::verify_agx_single_axiom_parity(func, &agx.agx_code, &agx.zmtl_bytes, &samples)
+        .map_err(FrontendError::new)?;
+
+    let (output_path, payload): (Option<PathBuf>, &[u8]) = match out_path {
+        Some(p) => {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| FrontendError::new(format!("mkdir {}: {e}", parent.display())))?;
+            }
+            let bytes = if p.extension().and_then(|e| e.to_str()) == Some("binarch") {
+                agx.binarch_bytes.as_slice()
+            } else {
+                agx.agx_code.as_slice()
+            };
+            write_atomic_if_changed(p, bytes)?;
+            (Some(p.to_path_buf()), bytes)
+        }
+        None => (None, agx.agx_code.as_slice()),
+    };
+    let output_bytes = payload.len();
+    let output_sha256 = sha256_hex(payload);
+    Ok(RattleAgxArtifact {
+        staged,
+        agx,
+        output_path,
+        output_bytes,
+        output_sha256,
+        parity_samples: samples.len(),
+    })
+}
+
+/// Compile a `.rt` Rattle source file to native Apple M2 Max G14X AGX machine code,
+/// verify Single Axiom Law parity against RVSDG and `MetalGpuMachine`, and interpret
+/// the decoded raw G14X instructions on `args`.
+pub fn eval_rattle_on_agx(src_path: &Path, args: &[u32]) -> Result<u32, FrontendError> {
+    let art = compile_rattle_to_agx(src_path, None, false)?;
+    let staged_src = fs::read_to_string(&art.staged.staged_path)
+        .map_err(|e| FrontendError::new(format!("read {}: {e}", art.staged.staged_path.display())))?;
+    let module = crate::fe::parse_rust_module(&staged_src)
+        .map_err(|e| FrontendError::new(format!("parse rattle module: {e}")))?;
+    let func = module
+        .functions
+        .first()
+        .ok_or_else(|| FrontendError::new("rattle module contains no functions"))?;
+    let sample = vec![args.to_vec()];
+    crate::asm::agx::verify_agx_single_axiom_parity(
+        func,
+        &art.agx.agx_code,
+        &art.agx.zmtl_bytes,
+        &sample,
+    )
+    .map_err(FrontendError::new)?;
+    crate::asm::agx::eval_agx_g14x(&art.agx.agx_code, args).map_err(FrontendError::new)
+}

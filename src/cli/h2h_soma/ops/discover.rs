@@ -8,7 +8,12 @@ use std::path::{Path, PathBuf};
 
 use crate::audit::scanner::{load_crate_sources, scan_module_items};
 use crate::fe::{compile_crate_via_rustc_mir, parse_rust_fn_permissive, parse_rust_kernel};
-use crate::ir::{Function, Op};
+use crate::ir::{
+    Function, MODULE_MULTI_VERSION_L1I_CAP_BYTES, Op, RvsdgModule, compute_bottom_up_scc_order,
+};
+use crate::opt::leaf_inline::{
+    MAX_CALLER_INLINED_NODES, inline_module_pure_leaves_scc_budgeted,
+};
 use crate::opt::monoid_vec::classify_monoid_theta;
 
 use super::super::consts::{DEFAULT_SOMA_DIR, FALLBACK_HERMETIC_DIR};
@@ -192,6 +197,38 @@ fn index_crate_fn_locations(crate_root: &Path) -> Vec<(String, String, usize)> {
     locs
 }
 
+fn inline_pure_leaves_before_purity_filter(name: String, functions: &mut [Function]) {
+    if functions.len() < 2 {
+        return;
+    }
+    let originals = functions.to_vec();
+    let mut module = RvsdgModule {
+        name,
+        functions: originals.clone(),
+        entry: 0,
+    };
+    let sccs = compute_bottom_up_scc_order(&module);
+    inline_module_pure_leaves_scc_budgeted(
+        &mut module.functions,
+        &sccs,
+        MAX_CALLER_INLINED_NODES,
+        MODULE_MULTI_VERSION_L1I_CAP_BYTES / 4,
+        None,
+    );
+    for ((dst, orig), cand) in functions
+        .iter_mut()
+        .zip(originals)
+        .zip(module.functions)
+    {
+        if !is_pure_replayable_ir(&orig)
+            && cand.validate().is_ok()
+            && is_pure_replayable_ir(&cand)
+        {
+            *dst = cand;
+        }
+    }
+}
+
 /// Discovers up to `max_fns` unmodified pure `native_elf` functions under `dir`.
 pub fn discover_native_elf_candidates(
     dir: &Path,
@@ -202,30 +239,41 @@ pub fn discover_native_elf_candidates(
 
     if let Ok(sources) = load_crate_sources(dir, &[], true) {
         for (file, src) in sources {
+            if out.len() >= max_fns {
+                return Ok(out);
+            }
             let lines: Vec<&str> = src.lines().collect();
             let scan = scan_module_items(&src, true);
+            let mut meta = Vec::with_capacity(scan.fns.len());
+            let mut funcs = Vec::with_capacity(scan.fns.len());
             for f in scan.fns {
-                if out.len() >= max_fns {
-                    return Ok(out);
-                }
-                if seen_names.contains(&f.full_name) {
-                    continue;
-                }
                 let start = f.line.saturating_sub(1);
                 let end = f.end_line.min(lines.len());
                 if start >= end {
                     continue;
                 }
                 let fn_src = lines[start..end].join("\n");
-                if let Ok(func) = parse_rust_kernel(&fn_src)
-                    && is_pure_replayable_ir(&func)
+                if let Ok(func) = parse_rust_kernel(&fn_src) {
+                    meta.push((f.full_name, f.line));
+                    funcs.push(func);
+                }
+            }
+            inline_pure_leaves_before_purity_filter(file.clone(), &mut funcs);
+            for ((fn_name, line), func) in meta.into_iter().zip(funcs) {
+                if out.len() >= max_fns {
+                    return Ok(out);
+                }
+                if seen_names.contains(&fn_name) {
+                    continue;
+                }
+                if is_pure_replayable_ir(&func)
                     && has_counterfactual_and_compiles(&func, out.len() as u64)
                 {
-                    seen_names.insert(f.full_name.clone());
+                    seen_names.insert(fn_name.clone());
                     out.push(SomaReplayCandidate {
-                        fn_name: f.full_name,
+                        fn_name,
                         source_file: file.clone(),
-                        line: f.line,
+                        line,
                         frontend: "kernel_fe",
                         func,
                     });
@@ -241,8 +289,15 @@ pub fn discover_native_elf_candidates(
         let Ok(mir_fns) = compile_crate_via_rustc_mir(&crate_root) else {
             continue;
         };
-        let fn_locs = index_crate_fn_locations(&crate_root);
+        let mut mir_names = Vec::with_capacity(mir_fns.len());
+        let mut mir_ir = Vec::with_capacity(mir_fns.len());
         for (mir_name, func) in mir_fns {
+            mir_names.push(mir_name);
+            mir_ir.push(func);
+        }
+        inline_pure_leaves_before_purity_filter(crate_root.display().to_string(), &mut mir_ir);
+        let fn_locs = index_crate_fn_locations(&crate_root);
+        for (mir_name, func) in mir_names.into_iter().zip(mir_ir) {
             if out.len() >= max_fns {
                 break;
             }

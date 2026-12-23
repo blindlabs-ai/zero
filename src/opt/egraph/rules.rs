@@ -141,23 +141,36 @@ pub fn builtin_cubical_laws() -> Vec<RewriteRule> {
             add(add(v(0), v(1)), v(2)),
             add(v(0), add(v(1), v(2))),
         ),
-        // Distributive factoring in Z/2^64Z
+        // Distributive factoring in Z/2^W Z for all W in {8, 32, 64}
         RewriteRule::bi(
             "cubical-distrib-r",
             add(mul(v(0), v(2)), mul(v(1), v(2))),
             mul(add(v(0), v(1)), v(2)),
         ),
-        // Strength reduction in Z/2^64Z
+        RewriteRule::uni(
+            "cubical-distrib-sub-r",
+            sub(mul(v(0), v(2)), mul(v(1), v(2))),
+            mul(sub(v(0), v(1)), v(2)),
+        ),
+        // Strength reduction in Z/2^W Z (shift 1, 2, 3 < W for W in {8, 32, 64})
         RewriteRule::bi("cubical-mul-two-add", mul(v(0), c(2)), add(v(0), v(0))),
+        RewriteRule::uni(
+            "cubical-mul-three-shl-add",
+            mul(v(0), c(3)),
+            add(shl(v(0), c(1)), v(0)),
+        ),
         RewriteRule::uni("cubical-mul-four-shl", mul(v(0), c(4)), shl(v(0), c(2))),
         RewriteRule::uni("cubical-mul-eight-shl", mul(v(0), c(8)), shl(v(0), c(3))),
-        // Bitwise ring/Boolean laws
+        // Bitwise ring/Boolean laws (universal across W in {8, 32, 64})
         RewriteRule::uni("cubical-xor-zero-r", bxor(v(0), c(0)), v(0)),
         RewriteRule::uni("cubical-xor-self", bxor(v(0), v(0)), c(0)),
+        RewriteRule::uni("cubical-xor-cancel-r", bxor(bxor(v(0), v(1)), v(1)), v(0)),
         RewriteRule::uni("cubical-and-zero-r", band(v(0), c(0)), c(0)),
         RewriteRule::uni("cubical-and-self", band(v(0), v(0)), v(0)),
+        RewriteRule::uni("cubical-and-absorb", band(v(0), bor(v(0), v(1))), v(0)),
         RewriteRule::uni("cubical-or-zero-r", bor(v(0), c(0)), v(0)),
         RewriteRule::uni("cubical-or-self", bor(v(0), v(0)), v(0)),
+        RewriteRule::uni("cubical-or-absorb", bor(v(0), band(v(0), v(1))), v(0)),
         RewriteRule::bi("cubical-xor-comm", bxor(v(0), v(1)), bxor(v(1), v(0))),
         RewriteRule::bi("cubical-and-comm", band(v(0), v(1)), band(v(1), v(0))),
         RewriteRule::bi("cubical-or-comm", bor(v(0), v(1)), bor(v(1), v(0))),

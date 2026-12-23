@@ -39,6 +39,29 @@ pub fn enode_hw_cost(nd: &ENode) -> u64 {
     }
 }
 
+/// Zen 2 switching-energy cost model in exact picojoules (`pJ`) per [`ENode`].
+///
+/// - `Param` / `Const` / `Opaque`: `0 pJ`
+/// - `Add` / `Sub` / `BitXor` / `BitAnd` / `BitOr` / `Shl` / `Ushr` / `Cmp`: `8 pJ`
+/// - `Select`: `16 pJ`
+/// - `Mul`: `28 pJ`
+#[must_use]
+pub fn enode_zen2_energy_pj(nd: &ENode) -> u64 {
+    match nd {
+        ENode::Param(_) | ENode::Const(_) | ENode::Opaque(_) => 0,
+        ENode::Add(_, _)
+        | ENode::Sub(_, _)
+        | ENode::BitXor(_, _)
+        | ENode::BitAnd(_, _)
+        | ENode::BitOr(_, _)
+        | ENode::Shl(_, _)
+        | ENode::Ushr(_, _)
+        | ENode::Cmp(_, _, _) => 8,
+        ENode::Select(_, _, _) => 16,
+        ENode::Mul(_, _) => 28,
+    }
+}
+
 fn op_hw_cost(op: &Op) -> u64 {
     match op {
         Op::RegionArg { .. } | Op::ConstInt(_) => 0,
@@ -224,14 +247,15 @@ pub(crate) fn ingest_rvsdg_dag(
     Ok(cid)
 }
 
-/// Bottom-up Knaster-Tarski minimum-cost extraction over all live e-classes.
+/// Bottom-up Knaster-Tarski minimum-cost extraction parameterized by `cost_fn`.
 ///
-/// Every non-leaf `ENode` has strictly positive hardware cost (`>= 1`), and ties
-/// break canonically via `ENode: Ord`, guaranteeing both strict acyclicity
-/// (`cost(parent) > cost(child)`) and deterministic extraction across runs.
-pub(crate) fn extract_min_cost(
+/// Ties break canonically via `ENode: Ord`, guaranteeing deterministic extraction
+/// across runs when every non-leaf `ENode` has strictly positive cost.
+#[must_use]
+pub fn extract_min_cost_with(
     eg: &EGraph,
     root_cid: usize,
+    cost_fn: fn(&ENode) -> u64,
 ) -> (u64, BTreeMap<usize, (u64, ENode)>) {
     let mut best: BTreeMap<usize, (u64, ENode)> = BTreeMap::new();
     let max_rounds = eg.total_enodes().saturating_add(4);
@@ -239,7 +263,7 @@ pub(crate) fn extract_min_cost(
         let mut changed = false;
         for (&cid, nodes) in &eg.classes {
             for nd in nodes {
-                let mut total = enode_hw_cost(nd);
+                let mut total = cost_fn(nd);
                 let mut ready = true;
                 for ch in nd.children().into_iter().flatten() {
                     if let Some((c_cost, _)) = best.get(&ch) {
@@ -270,6 +294,14 @@ pub(crate) fn extract_min_cost(
     }
     let root_cost = best.get(&root_cid).map_or(u64::MAX, |(c, _)| *c);
     (root_cost, best)
+}
+
+/// Bottom-up Knaster-Tarski minimum-cost extraction using [`enode_hw_cost`].
+pub(crate) fn extract_min_cost(
+    eg: &EGraph,
+    root_cid: usize,
+) -> (u64, BTreeMap<usize, (u64, ENode)>) {
+    extract_min_cost_with(eg, root_cid, enode_hw_cost)
 }
 
 /// Emits the extracted minimum-cost graph into `out_fn` with CSE memoization so

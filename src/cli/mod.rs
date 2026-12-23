@@ -5,6 +5,7 @@
 pub mod agda_cli;
 pub mod agda_fuzzer_gen;
 pub mod agda_sync;
+pub mod agx_target;
 pub mod archive;
 mod audit_fmt;
 pub mod bench_h2h;

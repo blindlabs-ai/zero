@@ -5,26 +5,34 @@
 //! RVSDG optimization pass over pure scalar, bitwise, shift, comparison, and
 //! select operations in exact modular `u64` (`Z/2^64Z`) semantics:
 //! - `mod.rs`: Public API, `ENode`, `UnionFind`, `EGraph` with congruence closure
-//!   and exact `Z/2^64Z` constant folding.
-//! - `rules.rs`: Built-in Cubical-Agda-verified `Z/2^64Z` rule basis, `AgdaPathLaw`
+//!   and exact carrier-parameterized modular constant folding (`I64`/`U64`/`I32`/`U32`/`U8`).
+//! - `rules.rs`: Built-in Cubical-Agda-verified rewrite rule basis, `AgdaPathLaw`
 //!   adapter, e-matching, and budget-guarded instantiation.
-//! - `extract.rs`: Bottom-up Knaster-Tarski minimum-cost extractor with explicit
-//!   hardware cycle costs and DAG-preserving CSE memoized RVSDG emission.
+//! - `extract.rs`: Bottom-up Knaster-Tarski minimum-cost extractor with cycle and
+//!   Zen 2 switching-energy (`pJ`) cost models and DAG-preserving RVSDG emission.
+//! - `region_cost.rs`, `region_rewrite.rs`, `region_pass.rs`: Multi-width region-local
+//!   cyclic E-Graph pass with strict Zen 2 energy descent.
 
 #![forbid(unsafe_code)]
 
 pub mod extract;
+pub mod region_cost;
 pub mod region_pass;
+pub mod region_rewrite;
 pub mod rules;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use crate::fe::agda::extract_agda_path_laws;
-use crate::ir::{CmpKind, Function, NodeId, ValueDomain};
+use crate::ir::{CmpKind, ElemTy, Function, NodeId, ValueDomain};
 
-pub use extract::{enode_hw_cost, rvsdg_dag_cost, rvsdg_tree_cost};
+pub use extract::{
+    enode_hw_cost, enode_zen2_energy_pj, extract_min_cost_with, rvsdg_dag_cost, rvsdg_tree_cost,
+};
 pub use region_pass::{CubicalRegionOptResult, optimize_regions_with_cubical_egraph};
 pub use rules::{
     EPat, RewriteRule, agda_laws_to_rewrite_rules, builtin_cubical_laws, from_agda_path_law,
@@ -172,6 +180,13 @@ impl UnionFind {
     }
 }
 
+/// Canonicalizes a 64-bit bit-pattern under `ty`'s width and signedness, matching
+/// `src/ir/rvsdg/eval.rs` (`node.ty.cast_i64(val)`).
+#[inline]
+pub(crate) fn canon_for_ty(ty: ElemTy, val: u64) -> u64 {
+    ty.cast_i64(val as i64) as u64
+}
+
 /// Exact comparison semantics over `u64` matching `eval_rvsdg_scalar_i64`.
 #[inline]
 pub(crate) fn eval_cmp_u64(kind: CmpKind, a: u64, b: u64) -> bool {
@@ -187,6 +202,13 @@ pub(crate) fn eval_cmp_u64(kind: CmpKind, a: u64, b: u64) -> bool {
         CmpKind::Ugt => a > b,
         CmpKind::Uge => a >= b,
     }
+}
+
+/// Carrier-sound comparison semantics over `ty`, canonicalizing both operands via
+/// `ty.cast_i64` before comparing (matching `eval.rs`).
+#[inline]
+pub(crate) fn eval_cmp_for_ty(ty: ElemTy, kind: CmpKind, a: u64, b: u64) -> bool {
+    eval_cmp_u64(kind, canon_for_ty(ty, a), canon_for_ty(ty, b))
 }
 
 enum PendingFold {
@@ -329,96 +351,107 @@ impl EGraph {
 
     /// Exact constant folding in modular `u64` (`Z/2^64Z`) plus constant-condition `Select`.
     pub fn fold_constants(&mut self, max_enodes: usize) -> usize {
+        self.fold_constants_for_ty(ElemTy::U64, max_enodes)
+    }
+
+    /// Exact carrier-sound constant folding for `ty` (`I64`, `U64`, `I32`, `U32`, `U8`).
+    ///
+    /// Canonicalizes every operand and folded result via `ty.cast_i64`, guards shift
+    /// amounts strictly to `< ty.bits()`, and keeps `ENode::Ushr` unfolded on `I32`
+    /// to avoid signed-extension vs logical-shift divergence.
+    pub fn fold_constants_for_ty(&mut self, ty: ElemTy, max_enodes: usize) -> usize {
+        let bits = u64::from(ty.bits());
         let mut folds: Vec<PendingFold> = Vec::new();
         for (&cid, nodes) in &self.classes {
-            let existing = self.unique_const(cid);
+            let existing = self.unique_const(cid).map(|k| canon_for_ty(ty, k));
             for nd in nodes {
-                match *nd {
-                    ENode::Param(_) | ENode::Const(_) | ENode::Opaque(_) => {}
-                    ENode::Add(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va.wrapping_add(vb);
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
+                let maybe_res: Option<u64> = match *nd {
+                    ENode::Param(_) | ENode::Const(_) | ENode::Opaque(_) => None,
+                    ENode::Add(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => Some(canon_for_ty(
+                            ty,
+                            canon_for_ty(ty, va).wrapping_add(canon_for_ty(ty, vb)),
+                        )),
+                        _ => None,
+                    },
+                    ENode::Sub(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => Some(canon_for_ty(
+                            ty,
+                            canon_for_ty(ty, va).wrapping_sub(canon_for_ty(ty, vb)),
+                        )),
+                        _ => None,
+                    },
+                    ENode::Mul(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => Some(canon_for_ty(
+                            ty,
+                            canon_for_ty(ty, va).wrapping_mul(canon_for_ty(ty, vb)),
+                        )),
+                        _ => None,
+                    },
+                    ENode::BitXor(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => {
+                            Some(canon_for_ty(ty, canon_for_ty(ty, va) ^ canon_for_ty(ty, vb)))
+                        }
+                        _ => None,
+                    },
+                    ENode::BitAnd(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => {
+                            Some(canon_for_ty(ty, canon_for_ty(ty, va) & canon_for_ty(ty, vb)))
+                        }
+                        _ => None,
+                    },
+                    ENode::BitOr(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => {
+                            Some(canon_for_ty(ty, canon_for_ty(ty, va) | canon_for_ty(ty, vb)))
+                        }
+                        _ => None,
+                    },
+                    ENode::Shl(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => {
+                            let shift = canon_for_ty(ty, vb);
+                            if shift < bits {
+                                Some(canon_for_ty(
+                                    ty,
+                                    canon_for_ty(ty, va).wrapping_shl(shift as u32),
+                                ))
+                            } else {
+                                None
                             }
                         }
-                    }
-                    ENode::Sub(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va.wrapping_sub(vb);
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
+                        _ => None,
+                    },
+                    ENode::Ushr(a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) if ty != ElemTy::I32 => {
+                            let shift = canon_for_ty(ty, vb);
+                            if shift < bits {
+                                Some(canon_for_ty(
+                                    ty,
+                                    canon_for_ty(ty, va).wrapping_shr(shift as u32),
+                                ))
+                            } else {
+                                None
                             }
                         }
-                    }
-                    ENode::Mul(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va.wrapping_mul(vb);
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::BitXor(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va ^ vb;
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::BitAnd(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va & vb;
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::BitOr(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = va | vb;
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::Shl(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b))
-                            && vb < 64
-                        {
-                            let res = va.wrapping_shl(vb as u32);
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::Ushr(a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b))
-                            && vb < 64
-                        {
-                            let res = va.wrapping_shr(vb as u32);
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
-                    ENode::Cmp(kind, a, b) => {
-                        if let (Some(va), Some(vb)) = (self.unique_const(a), self.unique_const(b)) {
-                            let res = u64::from(eval_cmp_u64(kind, va, vb));
-                            if existing != Some(res) {
-                                folds.push(PendingFold::ToConst(cid, res));
-                            }
-                        }
-                    }
+                        _ => None,
+                    },
+                    ENode::Cmp(kind, a, b) => match (self.unique_const(a), self.unique_const(b)) {
+                        (Some(va), Some(vb)) => Some(u64::from(eval_cmp_for_ty(ty, kind, va, vb))),
+                        _ => None,
+                    },
                     ENode::Select(c, t, f) => {
                         if let Some(vc) = self.unique_const(c) {
-                            let target = if vc != 0 { t } else { f };
+                            let target = if canon_for_ty(ty, vc) != 0 { t } else { f };
                             if self.uf.find_ro(target) != self.uf.find_ro(cid) {
                                 folds.push(PendingFold::ToClass(cid, target));
                             }
                         }
+                        None
                     }
+                };
+                if let Some(res) = maybe_res
+                    && existing != Some(res)
+                {
+                    folds.push(PendingFold::ToConst(cid, res));
                 }
             }
         }

@@ -387,7 +387,7 @@ pub(super) fn apply_scc_pure_leaf_inlining(
         &mut m.functions,
         sccs,
         MAX_CALLER_INLINED_NODES,
-        MODULE_MULTI_VERSION_L1I_CAP_BYTES / 16,
+        MODULE_MULTI_VERSION_L1I_CAP_BYTES / 4,
         caller_weights,
     )
 }
