@@ -318,7 +318,7 @@ pub fn has_crypto_name_token(low: &str) -> bool {
     false
 }
 
-fn closed_loop_scalar_rows(rep: &ClosedLoopAuditReport) -> [(&'static str, u64); 19] {
+fn closed_loop_scalar_rows(rep: &ClosedLoopAuditReport) -> [(&'static str, u64); 24] {
     [
         ("crate_count", rep.crate_count as u64),
         ("total_fns", rep.total_fns as u64),
@@ -348,6 +348,14 @@ fn closed_loop_scalar_rows(rep: &ClosedLoopAuditReport) -> [(&'static str, u64);
         ("compile_loc_per_sec", rep.compile_loc_per_sec),
         ("zero_compile_loc_per_sec", rep.zero_compile_loc_per_sec),
         ("zero_compile_us_per_fn", rep.zero_compile_us_per_fn),
+        ("leaf_calls_inlined", rep.leaf_calls_inlined as u64),
+        (
+            "leaf_host_effects_dissolved",
+            rep.leaf_host_effects_dissolved as u64,
+        ),
+        ("total_code_bytes", rep.total_code_bytes as u64),
+        ("total_insns", rep.total_insns as u64),
+        ("total_energy_pj", rep.total_energy_pj),
     ]
 }
 
@@ -365,7 +373,7 @@ fn push_selector_map_json(dst: &mut String, counts: &BTreeMap<LoopSelectorId, us
 }
 
 /// Formats `ClosedLoopAuditReport` with Tier-0 immunity, cold bailout bytes,
-/// CT-PGO blocking, and compile-throughput speedometers (`text`, `md`, or `json`).
+/// CT-PGO blocking, energy telemetry, and compile-throughput speedometers (`text`, `md`, or `json`).
 #[must_use]
 pub fn format_closed_loop_audit_report(rep: &ClosedLoopAuditReport, format: H2hFormat) -> String {
     let rows = closed_loop_scalar_rows(rep);
@@ -377,9 +385,10 @@ pub fn format_closed_loop_audit_report(rep: &ClosedLoopAuditReport, format: H2hF
             }
             let _ = write!(
                 out,
-                ",\"compile_us_per_fn\":{},\"l1i_cap_respected\":{},\"active_profile_sha256\":{}",
+                ",\"compile_us_per_fn\":{},\"l1i_cap_respected\":{},\"energy_source\":{},\"active_profile_sha256\":{}",
                 rep.compile_us_per_fn,
                 rep.l1i_cap_respected,
+                json_escape(&rep.energy_source),
                 json_escape(&rep.active_profile_sha256)
             );
             out.push_str(",\"selector_win_counts\":");
@@ -401,6 +410,7 @@ pub fn format_closed_loop_audit_report(rep: &ClosedLoopAuditReport, format: H2hF
                 rows.iter().map(|&(k, v)| (k, v.to_string())).collect();
             kv.push(("compile_us_per_fn", rep.compile_us_per_fn.to_string()));
             kv.push(("l1i_cap_respected", rep.l1i_cap_respected.to_string()));
+            kv.push(("energy_source", rep.energy_source.clone()));
             kv.push(("active_profile_sha256", rep.active_profile_sha256.clone()));
             md_kv_table(&format!("Closed-Loop Audit ({})", rep.source_dir), &kv)
         }
@@ -411,8 +421,11 @@ pub fn format_closed_loop_audit_report(rep: &ClosedLoopAuditReport, format: H2hF
             }
             let _ = writeln!(
                 out,
-                " compile_us_per_fn={} l1i_cap={} profile_sha256={}",
-                rep.compile_us_per_fn, rep.l1i_cap_respected, rep.active_profile_sha256
+                " compile_us_per_fn={} l1i_cap={} energy_source={} profile_sha256={}",
+                rep.compile_us_per_fn,
+                rep.l1i_cap_respected,
+                rep.energy_source,
+                rep.active_profile_sha256
             );
             for (sel, cnt) in &rep.selector_win_counts {
                 let uniq = rep.selector_unique_wins.get(sel).copied().unwrap_or(0);

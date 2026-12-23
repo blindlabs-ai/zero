@@ -47,6 +47,7 @@ use crate::asm::isle::VerifiedCompiledPath;
 use crate::asm::target::TargetCpu;
 use crate::audit::scanner::load_crate_sources;
 use crate::cli::scorecard::funnel::build_mir_lookup_verbose;
+use crate::cli::h2h_soma::ops::energy::{ENERGY_SOURCE_ZEN2_MODEL, compute_x86_energy_telemetry};
 use crate::ir::{
     CalleeSummary, CompiledPathReceipt, DangerSignal, DeterministicCounterProfile, EquivWitness,
     Function, IrVariantId, LoopSelectorId, MODULE_MULTI_VERSION_L1I_CAP_BYTES, RewriteTrace,
@@ -103,6 +104,12 @@ pub struct ClosedLoopAuditReport {
     pub compile_us_per_fn: u64,
     pub zero_compile_loc_per_sec: u64,
     pub zero_compile_us_per_fn: u64,
+    pub leaf_calls_inlined: usize,
+    pub leaf_host_effects_dissolved: usize,
+    pub total_code_bytes: usize,
+    pub total_insns: usize,
+    pub total_energy_pj: u64,
+    pub energy_source: String,
 }
 
 /// Compiles and verifies a single `Function` under an explicit `SccCallContext`.
@@ -385,6 +392,9 @@ fn audit_crate_dir_closed_loop_inner(
         acc,
         leaf_stats,
         wm_tel,
+        total_code_bytes,
+        total_insns,
+        total_energy_pj,
     ) = ScopedPool::with(|pool| {
         let mut crate_files: BTreeMap<std::path::PathBuf, Vec<usize>> = BTreeMap::new();
         for (idx, (file, _)) in sources_arc.iter().enumerate() {
@@ -619,33 +629,34 @@ fn audit_crate_dir_closed_loop_inner(
                     return Some(Err(()));
                 };
                 let ct_pass = eb.auto_audit.then(|| run_ct_auto_audit(w));
-                Some(Ok((
-                    w.mv_delta,
-                    w.cold_bailout_bytes,
-                    r.winning_selector,
+                let code_bytes = w.path.encoded_bytes;
+                let insns: usize = w.path.lowered.blocks.iter().map(|b| b.instrs.len()).sum();
+                let energy = compute_x86_energy_telemetry(&w.path.lowered.blocks, code_bytes, r.hot_spills);
+                Some(Ok(FnSelOutcome {
+                    mv_delta: w.mv_delta,
+                    cold_bailout: w.cold_bailout_bytes,
+                    win_sel: r.winning_selector,
                     uq,
                     ov,
                     ct_pass,
-                )))
+                    code_bytes,
+                    insns,
+                    energy_pj: energy.energy_pj,
+                }))
             },
         );
-        let mut sel_map: Vec<
-            Vec<
-                Option<
-                    Result<
-                        (
-                            usize,
-                            usize,
-                            Option<LoopSelectorId>,
-                            bool,
-                            Vec<LoopSelectorId>,
-                            Option<bool>,
-                        ),
-                        (),
-                    >,
-                >,
-            >,
-        > = modules
+        struct FnSelOutcome {
+            mv_delta: usize,
+            cold_bailout: usize,
+            win_sel: Option<LoopSelectorId>,
+            uq: bool,
+            ov: Vec<LoopSelectorId>,
+            ct_pass: Option<bool>,
+            code_bytes: usize,
+            insns: usize,
+            energy_pj: u64,
+        }
+        let mut sel_map: Vec<Vec<Option<Result<FnSelOutcome, ()>>>> = modules
             .iter()
             .map(|b| (0..b.0.functions.len()).map(|_| None).collect())
             .collect();
@@ -654,6 +665,7 @@ fn audit_crate_dir_closed_loop_inner(
         }
 
         let mut l1i_cap_respected = true;
+        let (mut total_code_bytes, mut total_insns, mut total_energy_pj) = (0usize, 0usize, 0u64);
         for (cid, built) in modules.iter().enumerate() {
             let (m, is_rec, _, _, _, _, _, _, _) = &**built;
             let mut crate_mv = 0usize;
@@ -671,17 +683,20 @@ fn audit_crate_dir_closed_loop_inner(
                         acc.tier0_evictions += 1;
                         rej += 1;
                     }
-                    Ok((mv_delta, cold_bailout, win_sel, uq, ov, ct_pass)) => {
+                    Ok(o) => {
                         comp += 1;
-                        crate_mv = crate_mv.saturating_add(mv_delta);
+                        crate_mv = crate_mv.saturating_add(o.mv_delta);
+                        total_code_bytes = total_code_bytes.saturating_add(o.code_bytes);
+                        total_insns = total_insns.saturating_add(o.insns);
+                        total_energy_pj = total_energy_pj.saturating_add(o.energy_pj);
                         acc.record_with_ct(
                             &func.name,
-                            mv_delta,
-                            cold_bailout,
-                            win_sel,
-                            uq,
-                            ov,
-                            ct_pass,
+                            o.mv_delta,
+                            o.cold_bailout,
+                            o.win_sel,
+                            o.uq,
+                            o.ov,
+                            o.ct_pass,
                         );
                     }
                 }
@@ -706,6 +721,9 @@ fn audit_crate_dir_closed_loop_inner(
             acc,
             leaf_stats,
             wm_tel,
+            total_code_bytes,
+            total_insns,
+            total_energy_pj,
         )
     });
 
@@ -747,6 +765,12 @@ fn audit_crate_dir_closed_loop_inner(
         compile_us_per_fn,
         zero_compile_loc_per_sec,
         zero_compile_us_per_fn,
+        leaf_calls_inlined: leaf_stats.calls_inlined,
+        leaf_host_effects_dissolved: leaf_stats.host_effects_dissolved,
+        total_code_bytes,
+        total_insns,
+        total_energy_pj,
+        energy_source: ENERGY_SOURCE_ZEN2_MODEL.to_owned(),
     };
     Ok((rep, leaf_stats, wm_tel))
 }

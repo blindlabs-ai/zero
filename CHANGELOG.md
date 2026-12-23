@@ -2,6 +2,18 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.40] - Multi-Width Energy-Aware Cyclic E-Graph, Global SCC SOMA Telemetry & Native Apple M2 Max G14X AGX GPU Target
+
+### Added & Verified (Cold-Judge `7/7 [PASS]`)
+- **Multi-Width (`I64`/`U64`/`I32`/`U32`/`U8`) Zen 2 Energy-Aware Cyclic E-Graph (`src/opt/egraph/{mod,rules,extract,region_pass,region_cost,region_rewrite,tests}.rs`):**
+  - Split `region_pass.rs` (`38,438 B`) into `< 15 KiB` sibling modules (`region_pass.rs`, `region_cost.rs`, `region_rewrite.rs`), added carrier-canonical `fold_constants_for_ty` and `eval_cmp_for_ty` ($\mathbb{Z}/2^W\mathbb{Z}$ for $W \in \{8, 32, 64\}$ with shift guard $0 \le s < W$ and signed `I32` `Ushr` kept opaque), added Zen 2 switching-energy cost descent (`enode_zen2_energy_pj`: `Mul=28 pJ`, `Select=16 pJ`, `ALU=8 pJ`), and added carrier-universal laws (`(a*c)-(b*c) -> (a-b)*c`, `a*3 -> (a<<1)+a`, `(a^b)^b -> a`, bitwise absorption).
+  - Live Zen 2 Core 11 matched-ruler wins (`J_legacy` `v0.4.39` -> `J_post` `v0.4.40`): `zero_theta_u32_mix` **`1.953x` faster** (`1.8603 -> 0.9526 ns/iter`, `-48.8%`), `-9.2%` `.text`, `-11.8%` insns, `-38.0%` Z3 TV time (`258 -> 160 ms`); `zero_theta_u64_mix` **`1.585x` faster** (`1.5899 -> 1.0030 ns/iter`); counterfactual knockout suite cuts energy **`-18.0%` to `-37.5%`** across `soma_caller_theta` and `u32`/`i32`/`u8`/`u64` kernels (`tests/wave5_soma_e2e_compression.rs` `3/3` PASS).
+- **Global SCC Pure-Leaf Inlining & Honest Dual-Source Zen 2 Energy Telemetry (`src/opt/leaf_inline/`, `src/cli/h2h_soma/`, `src/cli/closed_loop/`):**
+  - Split `src/opt/leaf_inline.rs` (`35,953 B`) into `< 17 KiB` star submodules (`mod.rs`, `elig.rs`, `splice.rs`, `scc.rs`), added full-barrier-dissolution priority, wired strictly monotonic SCC leaf inlining pre-filter into `src/cli/h2h_soma/ops/discover.rs`, and added dual-source energy telemetry (`src/cli/h2h_soma/ops/energy.rs`: live RAPL probe with honest `"zen2_uop_model"` fallback from lowered x86-64 opcodes) across `--h2h-soma-replay` and `--closed-loop-audit` (`-9.08%` audit compile time).
+- **Seamless Native Apple M2 Max G14X AGX GPU Target (`src/asm/agx/`, `src/fe/rattle.rs`, `src/cli/agx_target.rs`, `src/cli/bin_main.rs`, `src/cli/agda_cli.rs`, `tests/agx_gpu_target_test.rs`):**
+  - Integrated zero-Xcode Apple M2 Max G14X AGX ISA (`MTLBinaryArchive` `0xcbfebabe` parser/builder/patcher, G14X encoder/disassembler, deterministic 32-lane SIMDgroup software interpreter `AgxMachine`, fail-closed `ZMTL0001 + ZICF0001 -> G14X` lowering) natively into `zero compile`, `zero verify`, `zero agda compile`, and Rattle `.rt` via `--target agx|metal-agx|apple-m2-max-agx` and `--emit-agx` while shrinking `bin_main.rs` by `-1,340 B` (`38,489 B`).
+  - Verified all 5 live M2 Max hardware vectors bit-exact + 64-vector `.rt` Single Axiom Law parity + 5 fail-closed knockouts (`agx_gpu_target_test` `5/5`, `rattle_native_test` `9/9`, `111/111` total tests PASS, `0` warnings, frozen `L_tcb == 9,927`, `OVER_40000_RS = 0`, `0/0` `zero --perf src`).
+
 ## [0.4.39] - Live Region-Local Cyclic E-Graph Hot-Path Wiring, Agda/ICF SSOT Consolidation & Matched-Ruler Zen 2 Re-Benchmarks
 
 ### Added & Verified (Cold-Judge `6/6 [PASS]`)

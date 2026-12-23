@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aarch64;
+pub mod agx;
 mod backend_common;
 pub mod elf64;
 pub mod isle;

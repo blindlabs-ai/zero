@@ -27,8 +27,8 @@ const AGDA_USAGE: &str = "Usage:\n  \
  zero agda eval <file.agda> <expr> [--json]\n  \
  zero agda extract <file.agda> <expr> --out <path> [--check] [--json]\n  \
  zero agda lock <dir> [--manifest <agda.lock>] [--check] [--no-cache] [--jobs <N>] [--json]\n  \
- zero agda compile <file.agda> [--fn <name>] [--target x86_64|arm64|metal|wasm32|all] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-macho <out>] [--emit-metal <out.zmtl>] [--tv] [--no-cache] [--json]\n  \
- zero agda saturate <file.agda> [--fn <name>] [--target x86_64|arm64|metal|wasm32|all] [--max-iters <N>] [--tv] [--no-cache] [--json]";
+ zero agda compile <file.agda> [--fn <name>] [--target x86_64|arm64|metal|agx|metal-agx|apple-m2-max-agx|wasm32|all] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-macho <out>] [--emit-metal <out.zmtl>] [--emit-agx <out.agx|.binarch>] [--tv] [--no-cache] [--json]\n  \
+ zero agda saturate <file.agda> [--fn <name>] [--target x86_64|arm64|metal|agx|metal-agx|apple-m2-max-agx|wasm32|all] [--max-iters <N>] [--tv] [--no-cache] [--json]";
 
 /// Dispatches `zero agda <subcommand> ...`.
 #[must_use]
@@ -372,6 +372,7 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut emit_wasm: Option<PathBuf> = None;
     let mut emit_macho: Option<PathBuf> = None;
     let mut emit_metal: Option<PathBuf> = None;
+    let mut emit_agx: Option<PathBuf> = None;
     let mut tv = false;
     let mut json = false;
     let mut opts = AgdaCheckOptions::default();
@@ -414,6 +415,11 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
                 emit_metal = Some(PathBuf::from(v));
                 i += 1;
             }
+            "--emit-agx" => {
+                let v = args.get(i + 1).ok_or("--emit-agx requires <path>")?;
+                emit_agx = Some(PathBuf::from(v));
+                i += 1;
+            }
             "--tv" => tv = true,
             "--no-cache" => opts.use_cache = false,
             "--json" => json = true,
@@ -441,6 +447,7 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut x86_sha = String::new();
     let mut arm64_bytes = 0usize;
     let mut metal_bytes = 0usize;
+    let mut agx_bytes = 0usize;
     let mut wasm_bytes = 0usize;
     let mut z3_certified = false;
 
@@ -485,9 +492,12 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
-    if matches!(target.as_str(), "all" | "arm64" | "metal" | "wasm32")
-        || emit_macho.is_some()
+    if matches!(
+        target.as_str(),
+        "all" | "arm64" | "metal" | "agx" | "metal-agx" | "apple-m2-max-agx" | "wasm32"
+    ) || emit_macho.is_some()
         || emit_metal.is_some()
+        || emit_agx.is_some()
         || emit_wasm.is_some()
     {
         let bundle = certify_rvsdg_all_targets(func, &raw_src)?;
@@ -503,6 +513,23 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
             fs::write(p, &bundle.metal_zmtl_bundled)
                 .map_err(|e| format!("write {}: {e}", p.display()))?;
         }
+        if matches!(
+            target.as_str(),
+            "all" | "metal" | "agx" | "metal-agx" | "apple-m2-max-agx"
+        ) || emit_agx.is_some()
+        {
+            let (agx_code, binarch, _) =
+                crate::asm::agx::lower_zmtl_to_agx_g14x(&bundle.metal_zmtl_bundled)?;
+            agx_bytes = agx_code.len();
+            if let Some(p) = &emit_agx {
+                let payload = if p.extension().and_then(|e| e.to_str()) == Some("binarch") {
+                    &binarch
+                } else {
+                    &agx_code
+                };
+                fs::write(p, payload).map_err(|e| format!("write {}: {e}", p.display()))?;
+            }
+        }
         if let Some(p) = &emit_wasm {
             fs::write(p, &bundle.wasm32_bundled)
                 .map_err(|e| format!("write {}: {e}", p.display()))?;
@@ -512,7 +539,7 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if json {
         println!(
-            "{{\"ok\":true,\"file\":\"{}\",\"fn\":\"{}\",\"target\":\"{}\",\"x86_bytes\":{},\"x86_sha256\":\"{}\",\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
+            "{{\"ok\":true,\"file\":\"{}\",\"fn\":\"{}\",\"target\":\"{}\",\"x86_bytes\":{},\"x86_sha256\":\"{}\",\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
             json_escape(&file.display().to_string()),
             json_escape(&func.name),
             json_escape(&target),
@@ -520,18 +547,20 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
             x86_sha,
             arm64_bytes,
             metal_bytes,
+            agx_bytes,
             wasm_bytes,
             z3_certified,
             elapsed_ms,
         );
     } else {
         println!(
-            "AGDA_COMPILED fn={} target={} x86_bytes={} arm64_macho={} metal_zmtl={} wasm32={} z3_icf={} elapsed_ms={}",
+            "AGDA_COMPILED fn={} target={} x86_bytes={} arm64_macho={} metal_zmtl={} agx_bytes={} wasm32={} z3_icf={} elapsed_ms={}",
             func.name,
             target,
             x86_bytes,
             arm64_bytes,
             metal_bytes,
+            agx_bytes,
             wasm_bytes,
             z3_certified,
             elapsed_ms,
@@ -599,6 +628,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut x86_bytes = 0usize;
     let mut arm64_bytes = 0usize;
     let mut metal_bytes = 0usize;
+    let mut agx_bytes = 0usize;
     let mut wasm_bytes = 0usize;
     let mut z3_certified = false;
 
@@ -618,12 +648,23 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             x86_bytes = o.elf_bytes.len();
         }
     }
-    if matches!(target.as_str(), "all" | "arm64" | "metal" | "wasm32") {
+    if matches!(
+        target.as_str(),
+        "all" | "arm64" | "metal" | "agx" | "metal-agx" | "apple-m2-max-agx" | "wasm32"
+    ) {
         let bundle = certify_rvsdg_all_targets(&opt_fn, &raw_src)?;
         arm64_bytes = bundle.arm64_macho_bundled.len();
         metal_bytes = bundle.metal_zmtl_bundled.len();
         wasm_bytes = bundle.wasm32_bundled.len();
         z3_certified = true;
+        if matches!(
+            target.as_str(),
+            "all" | "metal" | "agx" | "metal-agx" | "apple-m2-max-agx"
+        ) {
+            let (agx_code, _, _) =
+                crate::asm::agx::lower_zmtl_to_agx_g14x(&bundle.metal_zmtl_bundled)?;
+            agx_bytes = agx_code.len();
+        }
     }
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -634,7 +675,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             .map(|nm| format!("\"{}\"", json_escape(nm)))
             .collect();
         println!(
-            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"applied_laws\":[{}],\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
+            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"applied_laws\":[{}],\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
             json_escape(&opt_fn.name),
             rec.rules_loaded,
             rec.iterations,
@@ -648,13 +689,14 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             x86_bytes,
             arm64_bytes,
             metal_bytes,
+            agx_bytes,
             wasm_bytes,
             z3_certified,
             elapsed_ms,
         );
     } else {
         println!(
-            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} applied_laws={} x86={} arm64={} metal={} wasm32={} z3_icf={} elapsed_ms={}",
+            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} applied_laws={} x86={} arm64={} metal={} agx={} wasm32={} z3_icf={} elapsed_ms={}",
             opt_fn.name,
             rec.rules_loaded,
             rec.iterations,
@@ -668,6 +710,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             x86_bytes,
             arm64_bytes,
             metal_bytes,
+            agx_bytes,
             wasm_bytes,
             z3_certified,
             elapsed_ms,

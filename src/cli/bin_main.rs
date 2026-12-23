@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::agx_target::{ZERO_USAGE as USAGE, run_compile_agx, run_verify_agx};
 use super::archive::EmitArchiveConfig;
 use super::audit_fmt::{self, OutputFormat};
 use super::icf_cli::{VerifyIcfOptions, parse_verify_icf_args, run_verify_icf};
@@ -57,11 +58,11 @@ enum AuditMode {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    Verify(PathBuf, FrontendMode, bool),
+    Verify(PathBuf, FrontendMode, bool, Option<String>),
     Compile(
         PathBuf,
         FrontendMode,
-        [Option<PathBuf>; 4],
+        [Option<PathBuf>; 5],
         bool,
         bool,
         u16,
@@ -85,39 +86,6 @@ enum CliAction {
     Version,
     Help,
 }
-
-const USAGE: &str = "Usage:\n  \
- zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
- zero run [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [-- <args...>]\n  \
- zero test [--dev|--release] [--portable] [--locked] [--lib] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [<filter>] [-- <test_args...>]\n  \
- zero verify <file.rs|file.rt|file.agda> [--frontend fast|mir] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
- zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--target sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
- zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
- zero mir <file.rs|file.rt>\n  \
- zero audit <path> [--json]\n  \
- zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
- zero cargo [--fp-contract=strict|tree-fma-bound] <build|run|test|bench> [args...] (legacy Cargo wrapper)\n  \
- zero agda-sync [--check] [--root <dir>]\n  \
- zero check-tcb [--full-chain] [--format md|json|text]\n  \
- zero --catalyze <dir|file.rt> [--audit-external] [--format md|json|text]\n  \
- zero --deps <crate_dir> [--audit-external] [--format md|json|text]\n  \
- zero --audit-external <dir> [--format md|json|text]\n  \
- zero --perf <dir> [--audit-external] [--format md|json|text]\n  \
- zero --zipf-profile <path1> [path2...] [--audit-external] [--format md|text|json]\n  \
- zero --fuzz-tv --seed <u64|0xhex> --count <N> [--z3-timeout-ms <ms>] [--format md|json|text]\n  \
- zero --h2h-bench [--zero-cc-bin <path>] [--format md|json|text]\n  \
- zero --h2h-zipf [--strict-simd] [--zero-cc-bin <path>] [--format md|json|text]\n  \
- zero --h2h-soma-replay [<dir>] [--format md|json|text]\n  \
- zero --soma-exec <dir> [--closed-loop-audit] [--format md|json|text]\n  \
- zero --closed-loop-audit [<dir>] [--format md|json|text]\n  \
- zero --scorecard [--corpus <dir>] [--zero-cc-bin <path>] [--seed <u64|0xhex>] [--count <N>] [--format md|json|text]\n  \
- zero --corpus-funnel <dir> [--format md|json|text]\n  \
- zero --fuzz-monoid-tv --seed <u64|0xhex> [--count <N>] [--format md|json|text]\n  \
- zero --commutator-audit [--seed <u64|0xhex>] [--format md|json|text]\n  \
- zero --harvest-bench <dir> [--seed <u64>] [--self-check] [--format md|json|text]\n  \
- zero --replay-bench [--corpus <dir>] [--seed <u64>] [--self-check] [--format md|json|text]\n  \
- zero --version";
 
 struct ArgCur<'a>(&'a [String], usize);
 
@@ -295,9 +263,18 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "verify" => {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs> for `verify`")?);
             let (mut c, mut fe, mut tv) = (ArgCur(args, 3), FrontendMode::Fast, false);
+            let mut tgt: Option<String> = None;
             while let Some(a) = c.cur() {
                 match a {
                     "--frontend" => fe = c.fe()?,
+                    "--target" => {
+                        let t = c.val(a, "agx|metal-agx|apple-m2-max-agx")?;
+                        if crate::fe::rattle::is_agx_target(t) {
+                            tgt = Some(t.to_owned());
+                        } else {
+                            return Err(format!("unsupported verify target `{t}` (expected agx|metal-agx|apple-m2-max-agx)"));
+                        }
+                    }
                     "--tv" => {
                         tv = true;
                         c.1 += 1;
@@ -305,13 +282,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     o => return Err(format!("unknown flag `{o}`")),
                 }
             }
-            Ok(CliAction::Verify(f, fe, tv))
+            Ok(CliAction::Verify(f, fe, tv, tgt))
         }
         "compile" => {
             let f = PathBuf::from(args.get(2).ok_or("missing <file.rs|file.rt> for `compile`")?);
             let (mut c, mut fe, mut bench, mut tv) =
                 (ArgCur(args, 3), FrontendMode::Fast, false, false);
-            let mut out: [Option<PathBuf>; 4] = [None, None, None, None];
+            let mut out: [Option<PathBuf>; 5] = [None, None, None, None, None];
             let mut sbpf_em: u16 = crate::asm::EM_SBPF;
             let mut want_sbpf_target = false;
             let mut cross_target: Option<String> = None;
@@ -322,10 +299,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "--emit-exec" => out[1] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-wasm" => out[2] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--emit-sbpf" => out[3] = Some(PathBuf::from(c.val(a, "output path")?)),
+                    "--emit-agx" => out[4] = Some(PathBuf::from(c.val(a, "output path")?)),
                     "--target" => {
                         let t = c.val(
                             a,
-                            "sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown",
+                            "agx|metal-agx|apple-m2-max-agx|sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown",
                         )?;
                         if matches!(t, "sbpf" | "sbf-solana-solana" | "bpf") {
                             want_sbpf_target = true;
@@ -333,12 +311,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                             if t == "bpf" {
                                 sbpf_em = crate::asm::EM_BPF;
                             }
-                        } else if crate::fe::is_supported_rattle_target(t) {
+                        } else if crate::fe::rattle::is_agx_target(t)
+                            || crate::fe::is_supported_rattle_target(t)
+                        {
                             want_sbpf_target = false;
                             cross_target = Some(t.to_owned());
                         } else {
                             return Err(format!(
-                                "unsupported compile target `{t}` (expected sbpf|sbf-solana-solana|bpf|{})",
+                                "unsupported compile target `{t}` (expected agx|metal-agx|apple-m2-max-agx|sbpf|sbf-solana-solana|bpf|{})",
                                 crate::fe::RATTLE_SUPPORTED_TARGETS.join("|")
                             ));
                         }
@@ -509,7 +489,11 @@ fn def_exec_spec(f: &Function, bench: bool) -> ExecSpec {
     }
 }
 
-fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
+fn run_verify(file: &Path, fe: FrontendMode, tv: bool, target: Option<&str>) -> Result<(), String> {
+    if let Some(t) = target {
+        let m = load_mod(file, fe)?;
+        return run_verify_agx(&m, file, t, tv);
+    }
     if crate::fe::agda::is_agda_file(file) {
         return super::agda_cli::run_verify_agda_file(file, tv);
     }
@@ -548,18 +532,26 @@ fn run_verify(file: &Path, fe: FrontendMode, tv: bool) -> Result<(), String> {
 fn run_compile(
     file: &Path,
     fe: FrontendMode,
-    out: [Option<PathBuf>; 4],
+    out: [Option<PathBuf>; 5],
     bench: bool,
     tv: bool,
     sbpf_em: u16,
     cross_target: Option<&str>,
 ) -> Result<(), String> {
     verify_workspace_lean_digests(&ws_root())?;
-    let [elf, exec, wasm, sbpf] = out;
+    let [elf, exec, wasm, sbpf, agx] = out;
+    if let Some(t) = cross_target.filter(|t| crate::fe::rattle::is_agx_target(t)) {
+        bail_if!(
+            elf.is_some() || exec.is_some() || wasm.is_some() || sbpf.is_some() || bench,
+            "--target {t} only supports --emit-agx and --tv"
+        );
+        let m = load_mod(file, fe)?;
+        return run_compile_agx(&m, file, t, agx.as_deref(), tv);
+    }
     if let Some(triple) = cross_target {
         bail_if!(
-            exec.is_some() || sbpf.is_some() || tv || bench,
-            "--target {triple} does not support --emit-exec, --emit-sbpf, --tv, or --bench"
+            exec.is_some() || sbpf.is_some() || agx.is_some() || tv || bench,
+            "--target {triple} does not support --emit-exec, --emit-sbpf, --emit-agx, --tv, or --bench"
         );
         bail_if!(
             elf.is_some() && wasm.is_some(),
@@ -583,8 +575,14 @@ fn run_compile(
         return Ok(());
     }
     let m = load_mod(file, fe)?;
+    if agx.is_some() && elf.is_none() && exec.is_none() && wasm.is_none() && sbpf.is_none() {
+        return run_compile_agx(&m, file, "agx", agx.as_deref(), tv);
+    }
     let f = m.functions.first().ok_or("module contains no functions")?;
-    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none() && sbpf.is_none());
+    let want_exec = exec.is_some() || (elf.is_none() && wasm.is_none() && sbpf.is_none() && agx.is_none());
+    if let Some(p) = &agx {
+        run_compile_agx(&m, file, "agx", Some(p.as_path()), tv)?;
+    }
     bail_if!(
         tv && elf.is_none() && !want_exec,
         "--tv requires x86_64 emission (--emit-elf or --emit-exec)"
@@ -918,7 +916,9 @@ pub(super) fn main_entry() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::CheckTcb => exit_of("check-tcb", ok(run_check_tcb(&ws_root()))),
-        CliAction::Verify(f, fe, tv) => exit_of("verify", ok(run_verify(&f, fe, tv))),
+        CliAction::Verify(f, fe, tv, tgt) => {
+            exit_of("verify", ok(run_verify(&f, fe, tv, tgt.as_deref())))
+        }
         CliAction::Compile(f, fe, o, b, tv, em, ct) => {
             exit_of("compile", ok(run_compile(&f, fe, o, b, tv, em, ct.as_deref())))
         }

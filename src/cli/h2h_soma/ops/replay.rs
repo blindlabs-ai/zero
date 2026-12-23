@@ -4,10 +4,10 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::asm::ExecSpec;
-use crate::ir::{ArchProfile, ElemTy, Function};
+use crate::ir::{ArchProfile, AxiomId, ElemTy, Function, RegionKind};
 
 use crate::cli::h2h_zipf::splitmix64;
 use crate::cli::{
@@ -20,6 +20,13 @@ use super::branch_scan::count_inner_loop_cond_branches;
 use super::discover::{
     discover_native_elf_candidates, resolve_replay_dir, scan_soma_denominator_stats,
 };
+use super::energy::{
+    ENERGY_SOURCE_RAPL_HW, ENERGY_SOURCE_ZEN2_MODEL, compute_x86_energy_telemetry, rapl_delta_pj,
+    read_rapl_energy_uj, select_energy_telemetry,
+};
+
+const BENCH_ITERS_SCALAR: u64 = 65_536;
+const BENCH_ITERS_LOOP: u64 = 4_096;
 
 #[derive(Clone)]
 struct ReplayTrace {
@@ -157,7 +164,7 @@ fn exec_trace_live(
     func: &Function,
     ret_ty: ElemTy,
     trace: &ReplayTrace,
-) -> Result<u64, String> {
+) -> Result<(u64, Duration), String> {
     let spec = ExecSpec {
         buf_inputs: trace.bufs_u8.clone(),
         scalar_args: trace.scalars.clone(),
@@ -174,7 +181,7 @@ fn exec_trace_live(
         CertifiedArtifact::X86Exec(c) => &c.elf_bytes,
         _ => return Err(format!("expected X86Exec artifact for {}", func.name)),
     };
-    let (stdout, _) = run_elf_exec_atomic(tag, elf)?;
+    let (stdout, elapsed) = run_elf_exec_atomic(tag, elf)?;
     if stdout.len() < 8 {
         return Err(format!(
             "X86Exec stdout too short ({} bytes) for {}",
@@ -183,7 +190,45 @@ fn exec_trace_live(
         ));
     }
     let raw = u64::from_le_bytes(stdout[..8].try_into().map_err(|_| "slice len".to_owned())?);
-    Ok(raw & ret_mask(ret_ty))
+    Ok((raw & ret_mask(ret_ty), elapsed))
+}
+
+fn exec_trace_bench(
+    tag: &str,
+    func: &Function,
+    trace: &ReplayTrace,
+    bench_iters: u64,
+    dur_single: Duration,
+) -> (f64, Option<u64>) {
+    let spec = ExecSpec {
+        buf_inputs: trace.bufs_u8.clone(),
+        scalar_args: trace.scalars.clone(),
+        bench_iters,
+        batch_blocks: 1,
+        ..ExecSpec::default()
+    };
+    let Ok(bundle) =
+        compile_and_verify_function(func, ArchProfile::X86_64Avx2, &CompileTarget::X86Exec(spec))
+    else {
+        return (dur_single.as_nanos() as f64, None);
+    };
+    let CertifiedArtifact::X86Exec(c) = &bundle.artifact else {
+        return (dur_single.as_nanos() as f64, None);
+    };
+    let rapl_before = read_rapl_energy_uj();
+    let Ok((_, dur_batch)) = run_elf_exec_atomic(tag, &c.elf_bytes) else {
+        return (dur_single.as_nanos() as f64, None);
+    };
+    let rapl_after = read_rapl_energy_uj();
+    let per_call_rapl_pj = rapl_delta_pj(rapl_before, rapl_after)
+        .map(|pj| pj / bench_iters.max(1))
+        .filter(|&pj| pj > 0);
+    let exec_ns = if bench_iters > 1 && dur_batch > dur_single {
+        dur_batch.saturating_sub(dur_single).as_nanos() as f64 / (bench_iters - 1) as f64
+    } else {
+        dur_batch.as_nanos() as f64 / bench_iters.max(1) as f64
+    };
+    (exec_ns, per_call_rapl_pj)
 }
 
 /// Compiles, TCB-verifies, and live-replays one unmodified `SomaReplayCandidate`.
@@ -215,6 +260,16 @@ pub fn replay_one_candidate(
     let b_inner = count_inner_loop_cond_branches(code);
     let h_spill = obj_bundle.opt.reg_map.hot_spills;
     let insns: usize = obj.witness.blocks.iter().map(|b| b.instrs.len()).sum();
+    let ir_nodes_before = cand.func.nodes.len();
+    let ir_nodes_after = obj_bundle.opt.optimized.func.nodes.len();
+    let cubical_steps = obj_bundle
+        .opt
+        .trace
+        .steps
+        .iter()
+        .filter(|s| s.axiom == AxiomId::IsleBasisRule)
+        .count();
+    let model_energy = compute_x86_energy_telemetry(&obj_bundle.lowered.blocks, klen, h_spill);
 
     let (t1, t2) = find_counterfactual_traces(&cand.func, idx as u64)
         .ok_or_else(|| format!("no counterfactual traces for {}", cand.fn_name))?;
@@ -240,8 +295,8 @@ pub fn replay_one_candidate(
         ));
     }
 
-    let s1_out = exec_trace_live(&format!("soma_s1_{idx}"), &cand.func, ret_ty, &t1)?;
-    let s2_out = exec_trace_live(&format!("soma_s2_{idx}"), &cand.func, ret_ty, &t2)?;
+    let (s1_out, dur_s1) = exec_trace_live(&format!("soma_s1_{idx}"), &cand.func, ret_ty, &t1)?;
+    let (s2_out, _) = exec_trace_live(&format!("soma_s2_{idx}"), &cand.func, ret_ty, &t2)?;
     if s1_out != exp1 {
         return Err(format!(
             "X86Exec S1 parity mismatch on {}: got {s1_out:#x}, eval={exp1:#x}",
@@ -261,6 +316,25 @@ pub fn replay_one_candidate(
         ));
     }
 
+    let has_theta = cand
+        .func
+        .regions
+        .iter()
+        .any(|r| matches!(r.kind, RegionKind::ThetaBody { .. }));
+    let bench_iters = if has_theta {
+        BENCH_ITERS_LOOP
+    } else {
+        BENCH_ITERS_SCALAR
+    };
+    let (exec_ns_per_call, hw_rapl_pj) = exec_trace_bench(
+        &format!("soma_bench_{idx}"),
+        &cand.func,
+        &t1,
+        bench_iters,
+        dur_s1,
+    );
+    let energy = select_energy_telemetry(hw_rapl_pj, model_energy);
+
     Ok(SomaReplayRow {
         fn_name: cand.fn_name.clone(),
         source_file: cand.source_file.clone(),
@@ -275,6 +349,12 @@ pub fn replay_one_candidate(
         proof_tier: obj_bundle.proof.trust_boundary.proof_tier,
         s1_out,
         s2_out,
+        ir_nodes_before,
+        ir_nodes_after,
+        cubical_steps,
+        exec_ns_per_call,
+        energy_pj: energy.energy_pj,
+        energy_source: energy.energy_source.to_owned(),
     })
 }
 
@@ -292,6 +372,31 @@ pub fn execute_soma_replay(
     }
     let total_s_zero_us: f64 = rows.iter().map(|r| r.s_zero_us).sum();
     let total_tcb_us: f64 = rows.iter().map(|r| r.tcb_us).sum();
+    let total_code_bytes: usize = rows.iter().map(|r| r.code_bytes).sum();
+    let total_insns: usize = rows.iter().map(|r| r.insns).sum();
+    let total_energy_pj: u64 = rows.iter().fold(0u64, |acc, r| acc.saturating_add(r.energy_pj));
+    let mean_ir_compression_ratio = if rows.is_empty() {
+        0.0
+    } else {
+        let sum_ratio: f64 = rows
+            .iter()
+            .map(|r| {
+                if r.ir_nodes_before > 0 {
+                    r.ir_nodes_after as f64 / r.ir_nodes_before as f64
+                } else {
+                    1.0
+                }
+            })
+            .sum();
+        sum_ratio / rows.len() as f64
+    };
+    let energy_source = if !rows.is_empty()
+        && rows.iter().all(|r| r.energy_source == ENERGY_SOURCE_RAPL_HW)
+    {
+        ENERGY_SOURCE_RAPL_HW.to_owned()
+    } else {
+        ENERGY_SOURCE_ZEN2_MODEL.to_owned()
+    };
     let (total_fns_scanned, total_loop_fns, monoid_hits) = scan_soma_denominator_stats(&resolved);
     let monoid_hit_rate = if total_loop_fns > 0 {
         (monoid_hits as f64) / (total_loop_fns as f64)
@@ -309,6 +414,11 @@ pub fn execute_soma_replay(
         monoid_hit_rate,
         total_s_zero_us,
         total_tcb_us,
+        total_code_bytes,
+        total_insns,
+        total_energy_pj,
+        mean_ir_compression_ratio,
+        energy_source,
         rows,
     })
 }
