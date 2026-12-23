@@ -16,7 +16,7 @@ use lexer::{
     Cur, Tok, TyAst, check_flat_sysv_caps, lex_source, parse_const_decl, parse_fn_decl,
     parse_struct_decl, peek_repr_c, skip_attrs_and_vis,
 };
-pub use permissive::parse_rust_fn_permissive;
+pub use permissive::{parse_rust_fn_permissive, parse_rust_fn_permissive_with_consts};
 use shared::{Binding, ExprVal, add_buf_param};
 /// Parses a Rust module containing pure kernel functions into `RvsdgModule`.
 pub fn parse_rust_module(src: &str) -> Result<RvsdgModule, FrontendError> {

@@ -15,11 +15,12 @@ pub use perf::{PerfFinding, PerfRule, PerfSeverity};
 pub(crate) use width::infer_fn_shift_lhs_width;
 pub(crate) use width_types::parse_int_ty_width;
 
-use perf::scan_perf_in_fn;
+use perf::{rattle_finding_to_perf, scan_perf_in_fn};
 
 use crate::audit::scanner::{
     collect_rust_files, is_ident_byte, mask_rust_source, parallel_map_indexed, scan_module_items,
 };
+use crate::fe::rattle::lint_nd::{is_nostd_kernel_source, lint_rattle_nd_module_header};
 
 /// Severity of a static safety/UB finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -848,8 +849,14 @@ pub fn scan_rust_source_with_opts(file: &str, src: &str, opts: LintOptions) -> L
     if opts.include_perf
         && let Some(scan) = scan.as_ref()
     {
+        let is_nostd_mod = is_nostd_kernel_source(file, &masked);
+        let mut mod_rattle = Vec::new();
+        lint_rattle_nd_module_header(file, &masked, &test_lines, &mut mod_rattle);
+        for rf in mod_rattle {
+            perf_findings.push(rattle_finding_to_perf(rf));
+        }
         for func in &scan.fns {
-            scan_perf_in_fn(file, scan, func, &mut perf_findings);
+            scan_perf_in_fn(file, scan, func, is_nostd_mod, &mut perf_findings);
         }
     }
 

@@ -2,7 +2,7 @@
   <rect x="0" y="0" width="960" height="500" rx="12" fill="#0d1117"/>
   <rect x="16" y="16" width="928" height="468" rx="10" fill="#11161d" stroke="#30363d" stroke-width="1.5"/>
 
-  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">First-Class Cubical Agda &amp; Cyclic E-Graph Saturation (zero v0.4.38)</text>
+  <text x="44" y="54" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="700">First-Class Cubical Agda, Energy Cyclic E-Graph &amp; Apple AGX (zero v0.4.41)</text>
   <text x="44" y="76" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Tarjan SCC Condensation | Interface-Quotient Early Cutoff | Agda === Path Laws -&gt; Native Machine Code</text>
   <line x1="44" y1="92" x2="916" y2="92" stroke="#21262d" stroke-width="1"/>
 
@@ -22,7 +22,7 @@
 
     <text x="64" y="318" fill="#c9d1d9">Warm SHA-256 Cache (22/22)</text>
     <rect x="64" y="328" width="10" height="28" rx="4" fill="#3fb950" opacity="0.95"/>
-    <text x="82" y="347" fill="#56d364" font-weight="700">17 ms (465x speedup)</text>
+    <text x="82" y="347" fill="#56d364" font-weight="700">16.09 ms (465x speedup)</text>
 
     <rect x="64" y="374" width="384" height="44" rx="6" fill="#0d1117" stroke="#2ea043"/>
     <text x="78" y="393" fill="#56d364" font-size="10" font-weight="700">Early-Cutoff Soundness Guarantee:</text>
@@ -46,9 +46,9 @@
     <rect x="508" y="308" width="388" height="110" rx="6" fill="#0d1117" stroke="#58a6ff"/>
     <text x="522" y="328" fill="#79c0ff" font-size="11" font-weight="700">Direct Native Emission (0 GHC, 0 LLVM):</text>
     <text x="522" y="348" fill="#c9d1d9" font-size="10">x86-64 ELF64  : 624 B | ARM64 Mach-O : 214 B</text>
-    <text x="522" y="366" fill="#c9d1d9" font-size="10">Metal 4 ZMTL  : 234 B | Wasm32 .wasm : 245 B</text>
+    <text x="522" y="366" fill="#c9d1d9" font-size="10">Apple AGX/M4  : 74 B/234 B | Wasm32 : 245 B</text>
     <text x="522" y="386" fill="#56d364" font-size="10">Fixed Point   : 14 iters, 6,085 merges, 113 eclasses</text>
-    <text x="522" y="404" fill="#e3b341" font-size="10">Oracle Proof  : Agda == RVSDG == 4 ISAs (Z3 UNSAT)</text>
+    <text x="522" y="404" fill="#e3b341" font-size="10">Oracle Proof  : Agda == RVSDG == 4 ISAs + M2 Max AGX (Z3 UNSAT)</text>
   </g>
 
   <text x="44" y="466" fill="#6e7681" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Source: agda/ZeroBeyondDagFlywheel.agda | Command: zero agda saturate agda/ZeroBeyondDagFlywheel.agda --fn agdaUnoptPoly --target all --tv</text>

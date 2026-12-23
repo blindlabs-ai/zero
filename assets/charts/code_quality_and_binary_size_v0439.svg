@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="zero v0.4.39 compilation quality: smaller binaries, instruction density, and Qdrant 9/9 AVX2 speedups">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560" role="img" aria-label="zero v0.4.41 compilation quality: smaller binaries, instruction density, and Qdrant 9/9 AVX2 speedups">
   <defs>
     <style>
       .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1.2; }
@@ -20,7 +20,7 @@
     </style>
   </defs>
   <rect class="bg" x="1" y="1" width="1198" height="558" rx="10" />
-  <text class="title" x="24" y="34">zero v0.4.39 Compilation Quality: Smaller Binaries, Code Density &amp; Qdrant 9/9 AVX2 Sweep</text>
+  <text class="title" x="24" y="34">zero v0.4.41 Compilation Quality: Smaller Binaries, Code Density, 0 Spills &amp; Qdrant 9/9 AVX2</text>
   <text class="subtitle" x="24" y="54">Focus: Output Binary Size, Machine Instruction Density &amp; Execution Speed (Zero Compile-Time Filler) | Zen 2 Core 11 ISO</text>
   <rect class="panel" x="20" y="72" width="568" height="432" rx="8" />
   <rect class="panel" x="604" y="72" width="576" height="432" rx="8" />
@@ -52,10 +52,10 @@
   <rect class="badge-g" x="472" y="325" width="104" height="20" rx="10" />
   <text class="badge-gt" x="524" y="339" text-anchor="middle">-194 KiB .text</text>
   <text class="lbl" x="34" y="388">Hot-loop register spills</text>
-  <text class="sub" x="34" y="402">0 spills across 40/40 kernels</text>
+  <text class="sub" x="34" y="402">0 spills across 42/42 kernels + nd_contract.rt (jcc=0)</text>
   <rect class="bar-g" x="266" y="378" width="195.0" height="18" rx="4" />
   <rect class="badge-g" x="472" y="377" width="104" height="20" rx="10" />
-  <text class="badge-gt" x="524" y="391" text-anchor="middle">0 / 40 spills</text>
+  <text class="badge-gt" x="524" y="391" text-anchor="middle">0 / 42 spills</text>
   <text class="lbl" x="34" y="440">Direct extern C call stubs</text>
   <text class="sub" x="34" y="454">0 __zw_cold / 0 GOT indirects</text>
   <rect class="bar-g" x="266" y="430" width="195.0" height="18" rx="4" />

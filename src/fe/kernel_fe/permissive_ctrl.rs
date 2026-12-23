@@ -8,7 +8,7 @@ use super::super::lexer::{
     split_top_level, split_top_level_range, try_parse_int_pat,
 };
 use super::super::shared::{emit_theta_projs, new_gamma_pair, range_cmp};
-use super::iter::{bind_chain_pat, bind_slice_legs, chain_min_len};
+use super::iter::{bind_chain_pat, bind_slice_legs, chain_min_len, split_tuple_pat_pair};
 use super::{PBind, PVal, PermLowerer, SliceLegSpec, pval_to_bind};
 
 pub(super) enum IterReduceKind {
@@ -61,6 +61,8 @@ impl<'a> PermLowerer<'a> {
         };
 
         let snap = self.snap();
+        let has_empty_else = else_t.len() == 2 && else_t[0].is_sym("{") && else_t[1].is_sym("}");
+        let mut then_always_exited = false;
         let [br0, br1] = new_gamma_pair(self.func, reg);
         let (mut val_ty, mut br_outs) = (None, Vec::new());
         for (br, toks, is_then) in [(br0, &else_t, false), (br1, &then_t, true)] {
@@ -75,6 +77,9 @@ impl<'a> PermLowerer<'a> {
                 }
             }
             let tail = sub.lower_block(br, &mut Cur::new(toks), true)?;
+            if is_then && let_pat.is_none() && (sub.ret_vals.is_some() || sub.broke) {
+                then_always_exited = true;
+            }
             let outs = sub.snap_out(&snap, &sub.vars, sub.mem);
             let tn = match tail {
                 PVal::Scalar(n, t) => {
@@ -103,6 +108,13 @@ impl<'a> PermLowerer<'a> {
             self.func.set_results(br, outs);
         }
         let projs = self.emit_gamma(reg, cond, &snap, [br0, br1], tys);
+        if has_empty_else
+            && then_always_exited
+            && let_pat.is_none()
+            && self.func.nodes[cond].ty == ElemTy::Bool
+        {
+            self.pending_neg_cond = Some(cond);
+        }
         Ok(val_ty.map_or(PVal::Unit, |vt| PVal::Scalar(projs[snap.len() + 1], vt)))
     }
 
@@ -293,10 +305,8 @@ impl<'a> PermLowerer<'a> {
             },
             ForChunks {
                 idx_key: String,
-                iv: String,
-                elem: ElemTy,
+                legs: Vec<(String, ElemTy, Option<usize>)>,
                 chunk_sz: NodeId,
-                static_chunk: Option<usize>,
                 end_len: NodeId,
             },
             While(Vec<Tok>),
@@ -334,27 +344,46 @@ impl<'a> PermLowerer<'a> {
                 let cmp = range_cmp(sty.is_unsigned(), incl);
                 let cond = self.push(reg, ElemTy::Bool, Op::Cmp(cmp, st, en));
                 (LoopKind::ForRange(iv, st, sty, en, cmp), cond, body)
-            } else if let Some((buf, elem, arg_toks)) = self.try_iter_chunks(&iter_toks) {
-                let sz_raw = self
-                    .expr(reg, &mut Cur::new(&arg_toks), 0, false)?
-                    .as_scalar_or_push(self.func, reg)
-                    .0;
-                let chunk_sz = self.coerce(reg, sz_raw, ElemTy::U64);
-                let static_chunk = crate::ir::util::const_i64(self.func, sz_raw)
-                    .filter(|&k| k > 0)
-                    .and_then(|k| usize::try_from(k).ok());
+            } else if let Some(chunk_legs) = self.try_iter_chunks(reg, &iter_toks) {
+                let first = &chunk_legs[0];
+                let chunk_sz = first.3;
                 let st = self.push(reg, ElemTy::U64, Op::ConstInt(0));
-                let en = crate::fe::buf_len_node(self.func, reg, buf);
+                let mut en = crate::fe::buf_len_node(self.func, reg, first.1);
+                for cl in &chunk_legs[1..] {
+                    let other_len = crate::fe::buf_len_node(self.func, reg, cl.1);
+                    en = self.push(reg, ElemTy::U64, Op::Min(en, other_len));
+                }
                 let init_end = self.push(reg, ElemTy::U64, Op::Add(st, chunk_sz));
                 let cond = self.push(reg, ElemTy::Bool, Op::Cmp(CmpKind::Ule, init_end, en));
                 let idx_key = format!("__idx_chunk_{}", self.func.regions.len());
+                let pat_names: Vec<String> = if chunk_legs.len() >= 2 {
+                    let (p0, p1) = split_tuple_pat_pair(&pat);
+                    vec![
+                        extract_pattern_names(p0)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| iv.clone()),
+                        extract_pattern_names(p1)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "_for_iv_1".to_owned()),
+                    ]
+                } else {
+                    vec![iv.clone()]
+                };
+                let legs = chunk_legs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, (_, _, elem, _, static_chunk))| {
+                        let nm = pat_names.get(k).cloned().unwrap_or_else(|| iv.clone());
+                        (nm, elem, static_chunk)
+                    })
+                    .collect();
                 (
                     LoopKind::ForChunks {
                         idx_key,
-                        iv,
-                        elem,
+                        legs,
                         chunk_sz,
-                        static_chunk,
                         end_len: en,
                     },
                     cond,
@@ -445,11 +474,15 @@ impl<'a> PermLowerer<'a> {
                 lvars.push((idx_key.clone(), None, *start_node, ElemTy::U64));
                 extra_iv = Some(idx_key.clone());
             }
-            LoopKind::ForChunks { idx_key, iv, .. } => {
+            LoopKind::ForChunks { idx_key, legs, .. } => {
                 let st = self.push(reg, ElemTy::U64, Op::ConstInt(0));
                 lvars.push((idx_key.clone(), None, st, ElemTy::U64));
                 extra_iv = Some(idx_key.clone());
-                prev_chunk_bind = Some((iv.clone(), self.vars.get(iv).cloned()));
+                let prevs: Vec<(String, Option<PBind>)> = legs
+                    .iter()
+                    .map(|(nm, _, _)| (nm.clone(), self.vars.get(nm).cloned()))
+                    .collect();
+                prev_chunk_bind = Some(prevs);
             }
             _ => {}
         }
@@ -491,10 +524,8 @@ impl<'a> PermLowerer<'a> {
             }
             LoopKind::ForChunks {
                 idx_key,
-                iv,
-                elem,
+                legs,
                 chunk_sz,
-                static_chunk,
                 end_len,
             } => {
                 let idx_n = sub.scalar_var(idx_key);
@@ -503,9 +534,12 @@ impl<'a> PermLowerer<'a> {
                 if crate::fe::is_guard_candidate(sub.func, g) {
                     sub.guard = Some(g);
                 }
-                let cname = format!("chunk_{}", sub.func.bufs.len());
-                let (cbuf, celem, clen) = sub.ensure_buf_with_len(&cname, *elem, *static_chunk);
-                sub.vars.insert(iv.clone(), PBind::Buf(cbuf, celem, clen));
+                for (iv, elem, static_chunk) in legs {
+                    let cname = format!("chunk_{}", sub.func.bufs.len());
+                    let (cbuf, celem, clen) =
+                        sub.ensure_buf_with_len(&cname, *elem, *static_chunk);
+                    sub.vars.insert(iv.clone(), PBind::Buf(cbuf, celem, clen));
+                }
             }
             LoopKind::While(ctoks) => {
                 if is_pure_bool_rhs(ctoks, 0, 0, true) {
@@ -619,13 +653,15 @@ impl<'a> PermLowerer<'a> {
                 }
             }
         }
-        if let Some((cname, prev)) = prev_chunk_bind {
-            match prev {
-                Some(b) => {
-                    self.vars.insert(cname, b);
-                }
-                None => {
-                    self.vars.remove(&cname);
+        if let Some(prevs) = prev_chunk_bind {
+            for (cname, prev) in prevs {
+                match prev {
+                    Some(b) => {
+                        self.vars.insert(cname, b);
+                    }
+                    None => {
+                        self.vars.remove(&cname);
+                    }
                 }
             }
         }

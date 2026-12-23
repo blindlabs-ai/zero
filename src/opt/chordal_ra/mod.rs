@@ -12,8 +12,8 @@ mod tests;
 pub(crate) use ops::abi::{classify_buf_len_liveness, node_reg_class};
 pub(crate) use ops::alloc::allocate_registers_prevalidated;
 pub use ops::alloc::{
-    allocate_module_registers, allocate_registers, allocate_registers_with_plans,
-    allocate_registers_with_theta_split,
+    allocate_module_registers, allocate_registers, allocate_registers_with_idle_vec_rescue,
+    allocate_registers_with_plans, allocate_registers_with_theta_split,
 };
 pub(crate) use ops::ershov::apply_pre_ra_collapse_status;
 pub use ops::ershov::{

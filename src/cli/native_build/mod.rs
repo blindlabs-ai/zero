@@ -13,6 +13,7 @@ pub mod iface_quotient;
 pub mod plan;
 mod plan_local;
 mod plan_targets;
+pub mod policy;
 pub mod runner;
 mod schedule;
 pub mod unify;
@@ -21,6 +22,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::cli::fp_contract::FpContractMode;
+pub use policy::NativePolicy;
 
 /// Subcommand mode for the Cargo-free native build driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,9 @@ pub struct NativeBuildCmd {
     pub target_dir: Option<PathBuf>,
     pub release: bool,
     pub portable: bool,
+    pub native_nd: bool,
+    pub audit_spills: bool,
+    pub strict_spills: bool,
     pub fp_contract: Option<FpContractMode>,
     pub bin_name: Option<String>,
     pub packages: Vec<String>,
@@ -63,6 +68,9 @@ impl Default for NativeBuildCmd {
             target_dir: None,
             release: true,
             portable: false,
+            native_nd: true,
+            audit_spills: false,
+            strict_spills: false,
             fp_contract: None,
             bin_name: None,
             packages: Vec::new(),
@@ -101,6 +109,15 @@ pub struct NativeBuildReport {
 #[must_use]
 pub fn try_handle_native_build(args: &[String]) -> Option<Result<ExitCode, String>> {
     runner::try_handle_native_build(args)
+}
+
+/// Dispatches `zero build ...`, `zero run ...`, or `zero test ...` using a pre-parsed [`NativePolicy`].
+#[must_use]
+pub fn try_handle_native_build_with_policy(
+    args: &[String],
+    policy: &NativePolicy,
+) -> Option<Result<ExitCode, String>> {
+    runner::try_handle_native_build_with_policy(args, policy)
 }
 
 /// Executes a Cargo-free native DAG build, run, or test plan directly via `rustc` + `zero`.

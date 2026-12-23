@@ -12,10 +12,16 @@
 //! - `mod.rs`: scalar `i64` + `Op::Cmp`/`Op::Select` + `Author != Judge` Metal 4 ring-quotient TV.
 //! - `theta_loop.rs`: bounded counted `Op::Theta` (and `Gamma`-guarded `Theta`) loops.
 //! - `simd_mac.rs`: 128-bit 8x `i16` SIMD vector MAC (`NEON MLA.8H == Metal MacI16+SimdSumI16 == Wasm i16x8`).
+//! - `nd_tile_tv.rs`: 4-ISA `QF_BV` `ZICF0001` TV for equality-scan (`u16x16`, `u32x8`, `u64x4`) and Nd kernels.
 
+pub mod nd_tile_tv;
 pub mod simd_mac;
 pub mod theta_loop;
 
+pub use nd_tile_tv::{
+    NdTileIcfReceipt, build_eq_scan_tv_smt2, build_nd_kernel_tv_smt2, certify_eq_scan_on_isa,
+    certify_nd_kernel_on_isa, verify_eq_scan_z3_tv,
+};
 pub use simd_mac::{
     CertifiedSimdMac8HBundle, certify_simd_mac8h_all_targets, compile_simd_mac8h_arm64,
     compile_simd_mac8h_metal, compile_simd_mac8h_wasm32, eval_simd_mac8h_ref,

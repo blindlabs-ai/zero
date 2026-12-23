@@ -2,6 +2,21 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.41] - Flag-Free N-Way Nd Lowering, Zen 2 `pext`-Free Eq-Scan, Native Rattle Linter, `rattle/nd_contract.rt` & `zero-std`
+
+### Added & Verified (Cold-Judge `6/6 [PASS]`)
+- **Branchless N-Way Nd RVSDG Lowering, Pressure-Optimal $W^*$ & 4-ISA Z3 `QF_BV` `ZICF0001` (`src/opt/nd_tile/`, `src/opt/chordal_ra/`, `src/tv/universal_compiler/nd_tile_tv.rs`, `src/opt/mod.rs`):**
+  - Added integer register-pressure width selector `select_nd_width` (`W* = 4` on SHA-256 profile avoiding `15/14` GPR spill; `W* = 8` on Shoup-NTT CT/GS with `rsp_mem == 0`), recognizer + 4-ISA lowering for all 7 branchless Nd families and width-polymorphic equality-scans (`U16x16` via `vpcmpeqw + vpacksswb + vpermq(0xD8) + vpmovmskb + and(0xFFFF)`, `U32x8` via `vpcmpeqd + vmovmskps`, `U64x4` via `vpcmpeqq + vmovmskpd` -- zero 18-cycle Zen 2 `pext`), live Z3 `QF_BV` `UNSAT` + `ZICF0001` certification with negative mutant rejection (`tests/v0441_nd_tile_spill_tv_test.rs` `5/5` PASS), and idle-XMM GPR spill rescue wired live into `src/opt/mod.rs`.
+- **Native Rattle `#![no_std]` Linter & Self-Hosted `rattle/nd_contract.rt` (`src/fe/rattle/`, `src/audit/lint/`, `rattle/nd_contract.rt`):**
+  - Atomically split `src/fe/rattle.rs` into `src/fe/rattle/{mod,parse,emit,lint_nd}.rs` (`< 33 KiB`/file) and wired 4 `PerfRule` checks (`RATTLE_ND_BRANCHY_MOD`, `RATTLE_ND_SPILL_HAZARD`, `RATTLE_NOSTD_EFFECT_LEAK`, `RATTLE_ND_NONCANONICAL_INDEX`) across both `.rt` and `.rs` (`0/0` false positives across `654` files / `301,503` LOC of `zero/src` and `zero-std/src`).
+  - Self-hosted `rattle/nd_contract.rt` achieves `m_obs_permille = 1000`, `6/6` proven, `0` spills, `jcc = 0`, `rsp_mem = 0` (`tests/v0441_rattle_native_lint_test.rs` `6/6` PASS).
+- **Flag-Free `NativePolicy` Quotient & In-Process Spill Auditor (`src/cli/native_build/policy.rs`, `src/cli/spill_audit.rs`, `src/cli/bin_main.rs`):**
+  - Unified `NativePolicy` across all 9 CLI subcommands (`--release` defaults `-C target-cpu=native -C lto=thin -C codegen-units=1` + native Nd; `--portable` opts out; `--audit-spills`/`--strict-spills`/`--native-nd` universal), added zero-dep dual-backend `x86_decode` + `objdump` spill auditor (`#[zero_nd]` discovery, fail-closed on inner-loop `[rsp+disp]`/`[rbp+disp]`/`(%rsp)`/`vmovdqu [rsp]`), and shrank `bin_main.rs` to `34,765 B` (`tests/v0441_native_cli_general_test.rs` `4/4` PASS).
+- **Pure `#![no_std]` `PackedDbm` & IEEE-754 Catalyze Lift (`src/fe/kernel_fe/permissive_float.rs`, `permissive_{iter,ctrl,expr}.rs`, `src/audit/catalyze/mod.rs`):**
+  - Lowered IEEE-754 bitmask predicates (`is_nan`/`is_finite`/etc.) with `0` `HostEffect` DBM wipes, generalized `chunks_exact(N)`/`.zip()`/`.rev()` and early-return negation, and added crate-wide non-conflicting `const` merging (`e0_ai.rt` `m_obs_permille 168 -> 410`, full BlindCore crate `260 -> 318`, `zero-std/src/eqscan.rs` `1000`, `tests/v0441_catalyze_nostd_lift_test.rs` `5/5` PASS, `0` fn-name hardcoding).
+- **Companion `zero-std` (`#![no_std]` `#![forbid(unsafe_code)]`, `0` deps) & Updated Charts (`assets/charts/zero_v0441_nd_rattle_zerostd.svg`):**
+  - Built `Arena32`, Pony-style `Iso<T>`/`Val<T>`/`RegionTag<'id>`, canonical `eqscan`, and `SoaBTreeU64`/`SoaBTreeStr` (`1.20x-2.60x` `u64` and `1.49x-2.93x` `str 16B` vs `std::BTreeMap` on matched Zen 2 Core 11, `105/105` `zero` + `4/4` `zero-std` tests PASS, `0` warnings, frozen `L_tcb == 9,927`, `OVER_40000_RS = 0`).
+
 ## [0.4.40] - Multi-Width Energy-Aware Cyclic E-Graph, Global SCC SOMA Telemetry & Native Apple M2 Max G14X AGX GPU Target
 
 ### Added & Verified (Cold-Judge `7/7 [PASS]`)

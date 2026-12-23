@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" role="img" aria-label="zero v0.4.41 branchless N-way Nd lowering, native Rattle linter, and zero-std SoaBTree Zen 2 benchmarks">
+  <defs>
+    <style>
+      .bg { fill: #070b14; }
+      .card { fill: #0d1424; stroke: #1e2d45; stroke-width: 1.5; rx: 12; }
+      .title { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 21px; font-weight: 700; fill: #f8fafc; }
+      .sub { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 12.5px; fill: #94a3b8; }
+      .sec { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #38bdf8; }
+      .kpi-v { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 25px; font-weight: 700; fill: #34d399; }
+      .kpi-c { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 25px; font-weight: 700; fill: #38bdf8; }
+      .kpi-a { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 25px; font-weight: 700; fill: #fbbf24; }
+      .kpi-l { font-family: Inter, DejaVu Sans, Arial, sans-serif; font-size: 11.5px; fill: #cbd5e1; }
+      .lbl { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 11.5px; font-weight: 700; fill: #e2e8f0; }
+      .mono-g { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 11.5px; font-weight: 700; fill: #34d399; }
+      .mono-m { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 10.5px; fill: #94a3b8; }
+      .bar-old { fill: #475569; rx: 3; }
+      .bar-new { fill: #10b981; rx: 3; }
+      .div { stroke: #1e2d45; stroke-width: 1; }
+      .pill { fill: #0f2922; stroke: #10b981; stroke-width: 1; rx: 10; }
+      .pill-t { font-family: ui-monospace, DejaVu Sans Mono, monospace; font-size: 10.5px; font-weight: 700; fill: #34d399; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="680"/>
+  <text x="32" y="40" class="title">zero v0.4.41 -- Branchless N-Way Nd, Native Rattle Linter &amp; zero-std SoaBTree</text>
+  <text x="32" y="61" class="sub">AMD Ryzen 9 3900X (Core 11 ISO) | #![no_std] #![forbid(unsafe_code)] | L_tcb == 9,927 (+0 drift) | 105/105 zero + 4/4 zero-std tests PASS</text>
+  <rect x="972" y="20" width="196" height="24" class="pill"/>
+  <text x="1070" y="36" text-anchor="middle" class="pill-t">6/6 COLD-JUDGE PASS</text>
+
+  <rect x="32" y="80" width="272" height="86" class="card"/>
+  <text x="50" y="114" class="kpi-v">1.20x - 2.60x</text>
+  <text x="50" y="136" class="kpi-l">zero-std u64 SoaBTree vs std</text>
+  <text x="50" y="153" class="mono-m">hit 91.5 ns | batch 24.8 ns | 0 spills</text>
+
+  <rect x="320" y="80" width="272" height="86" class="card"/>
+  <text x="338" y="114" class="kpi-c">1.49x - 2.93x</text>
+  <text x="338" y="136" class="kpi-l">zero-std str 16B Inline vs std</text>
+  <text x="338" y="153" class="mono-m">miss 220.9 ns | batch 90.8 ns | 0 unsafe</text>
+
+  <rect x="608" y="80" width="272" height="86" class="card"/>
+  <text x="626" y="114" class="kpi-v">m_obs = 1000</text>
+  <text x="626" y="136" class="kpi-l">Self-Hosted Rattle &amp; EqScan</text>
+  <text x="626" y="153" class="mono-m">nd_contract.rt (6/6) &amp; eqscan.rs (5/5)</text>
+
+  <rect x="896" y="80" width="272" height="86" class="card"/>
+  <text x="914" y="114" class="kpi-a">168 -&gt; 410</text>
+  <text x="914" y="136" class="kpi-l">BlindCore e0_ai.rt Catalyze Lift</text>
+  <text x="914" y="153" class="mono-m">0 fn-name hardcoding | full crate 260-&gt;318</text>
+
+  <rect x="32" y="184" width="568" height="442" class="card"/>
+  <text x="48" y="212" class="sec">A. zero-std SoaBTree vs std::BTreeMap (1M ops, ns/op, lower = faster)</text>
+  <rect x="48" y="222" width="12" height="8" class="bar-old"/>
+  <text x="66" y="230" class="mono-m">std::BTreeMap (zero)</text>
+  <rect x="210" y="222" width="12" height="8" class="bar-new"/>
+  <text x="228" y="230" class="mono-m">zero-std SoaBTree (#![no_std], 0 unsafe, *bsearch)</text>
+  <line x1="48" y1="238" x2="584" y2="238" class="div"/>
+  <text x="48" y="262" class="lbl">u64 insert</text>
+  <rect x="166" y="249" width="33.1" height="8" class="bar-old"/>
+  <rect x="166" y="259" width="27.6" height="9" class="bar-new"/>
+  <text x="454" y="262" class="mono-m">134.1 vs 160.6</text>
+  <text x="582" y="262" text-anchor="end" class="mono-g">1.20x</text>
+  <text x="48" y="293" class="lbl">u64 hit*</text>
+  <rect x="166" y="280" width="36.6" height="8" class="bar-old"/>
+  <rect x="166" y="290" width="18.8" height="9" class="bar-new"/>
+  <text x="454" y="293" class="mono-m">91.5 vs 177.9</text>
+  <text x="582" y="293" text-anchor="end" class="mono-g">1.94x</text>
+  <text x="48" y="324" class="lbl">u64 miss</text>
+  <rect x="166" y="311" width="37.6" height="8" class="bar-old"/>
+  <rect x="166" y="321" width="25.2" height="9" class="bar-new"/>
+  <text x="454" y="324" class="mono-m">122.6 vs 182.4</text>
+  <text x="582" y="324" text-anchor="end" class="mono-g">1.49x</text>
+  <text x="48" y="355" class="lbl">u64 batch</text>
+  <rect x="166" y="342" width="13.3" height="8" class="bar-old"/>
+  <rect x="166" y="352" width="6.0" height="9" class="bar-new"/>
+  <text x="454" y="355" class="mono-m">24.8 vs 64.6</text>
+  <text x="582" y="355" text-anchor="end" class="mono-g">2.60x</text>
+  <text x="48" y="386" class="lbl">u64 delete</text>
+  <rect x="166" y="373" width="40.9" height="8" class="bar-old"/>
+  <rect x="166" y="383" width="28.6" height="9" class="bar-new"/>
+  <text x="454" y="386" class="mono-m">138.9 vs 198.8</text>
+  <text x="582" y="386" text-anchor="end" class="mono-g">1.43x</text>
+  <text x="48" y="417" class="lbl">u64 scan64</text>
+  <rect x="166" y="404" width="158.7" height="8" class="bar-old"/>
+  <rect x="166" y="414" width="65.1" height="9" class="bar-new"/>
+  <text x="454" y="417" class="mono-m">316.1 vs 770.5</text>
+  <text x="582" y="417" text-anchor="end" class="mono-g">2.44x</text>
+  <text x="48" y="448" class="lbl">str16 ins</text>
+  <rect x="166" y="435" width="101.5" height="8" class="bar-old"/>
+  <rect x="166" y="445" width="65.8" height="9" class="bar-new"/>
+  <text x="454" y="448" class="mono-m">319.7 vs 493.1</text>
+  <text x="582" y="448" text-anchor="end" class="mono-g">1.54x</text>
+  <text x="48" y="479" class="lbl">str16 hit</text>
+  <rect x="166" y="466" width="122.8" height="8" class="bar-old"/>
+  <rect x="166" y="476" width="52.7" height="9" class="bar-new"/>
+  <text x="454" y="479" class="mono-m">256.1 vs 596.6</text>
+  <text x="582" y="479" text-anchor="end" class="mono-g">2.33x</text>
+  <text x="48" y="510" class="lbl">str16 miss</text>
+  <rect x="166" y="497" width="133.3" height="8" class="bar-old"/>
+  <rect x="166" y="507" width="45.5" height="9" class="bar-new"/>
+  <text x="454" y="510" class="mono-m">220.9 vs 647.1</text>
+  <text x="582" y="510" text-anchor="end" class="mono-g">2.93x</text>
+  <text x="48" y="541" class="lbl">str16 batch</text>
+  <rect x="166" y="528" width="53.9" height="8" class="bar-old"/>
+  <rect x="166" y="538" width="18.7" height="9" class="bar-new"/>
+  <text x="454" y="541" class="mono-m">90.8 vs 261.8</text>
+  <text x="582" y="541" text-anchor="end" class="mono-g">2.88x</text>
+  <text x="48" y="572" class="lbl">str16 del</text>
+  <rect x="166" y="559" width="104.3" height="8" class="bar-old"/>
+  <rect x="166" y="569" width="55.1" height="9" class="bar-new"/>
+  <text x="454" y="572" class="mono-m">267.8 vs 506.4</text>
+  <text x="582" y="572" text-anchor="end" class="mono-g">1.89x</text>
+  <text x="48" y="603" class="lbl">str16 scan</text>
+  <rect x="166" y="590" width="267.2" height="8" class="bar-old"/>
+  <rect x="166" y="600" width="179.6" height="9" class="bar-new"/>
+  <text x="454" y="603" class="mono-m">872.2 vs 1297.5</text>
+  <text x="582" y="603" text-anchor="end" class="mono-g">1.49x</text>
+
+  <rect x="624" y="184" width="544" height="442" class="card"/>
+  <text x="646" y="212" class="sec">B. Native N-Way Nd, 4-ISA Z3 TV, Rattle Lint &amp; CLI Policy Quotient</text>
+  <text x="646" y="230" class="mono-m">Zero magic flags | Zero Zen 2 18-cycle pext | Frozen L_tcb == 9,927</text>
+  <line x1="646" y1="238" x2="1150" y2="238" class="div"/>
+  <text x="646" y="260" class="lbl">SHA-256 [u32; 4] profile</text>
+  <text x="646" y="275" class="mono-m">W* = 4 (11/14 GPRs) | W=8 spills 15/14 -&gt; capped</text>
+  <rect x="1044" y="251" width="106" height="22" class="pill"/>
+  <text x="1097" y="266" text-anchor="middle" class="pill-t">rsp_mem=0</text>
+  <text x="646" y="301" class="lbl">Shoup-NTT CT/GS profile</text>
+  <text x="646" y="316" class="mono-m">W* = 8 (9/14, 12/16) | 14 insns/bfly, 5.90x dec</text>
+  <rect x="1044" y="292" width="106" height="22" class="pill"/>
+  <text x="1097" y="307" text-anchor="middle" class="pill-t">rsp_mem=0</text>
+  <text x="646" y="342" class="lbl">EqScan U16x16 (AVX2)</text>
+  <text x="646" y="357" class="mono-m">vpcmpeqw+vpacksswb | vpermq(0xD8)+vpmovmskb</text>
+  <rect x="1044" y="333" width="106" height="22" class="pill"/>
+  <text x="1097" y="348" text-anchor="middle" class="pill-t">0 pext</text>
+  <text x="646" y="383" class="lbl">EqScan U32x8 / U64x4</text>
+  <text x="646" y="398" class="mono-m">vpcmpeq{d,q}+vmovmsk | 1-insn mask extract (Zen 2)</text>
+  <rect x="1044" y="374" width="106" height="22" class="pill"/>
+  <text x="1097" y="389" text-anchor="middle" class="pill-t">4-ISA TV</text>
+  <text x="646" y="424" class="lbl">rattle/nd_contract.rt</text>
+  <text x="646" y="439" class="mono-m">6/6 fns, jcc=0 | select/add/sub/shoup/eq4</text>
+  <rect x="1044" y="415" width="106" height="22" class="pill"/>
+  <text x="1097" y="430" text-anchor="middle" class="pill-t">m_obs=1000</text>
+  <text x="646" y="465" class="lbl">zero-std/src/eqscan.rs</text>
+  <text x="646" y="480" class="mono-m">5/5 fns, 0 spills | canonical #![no_std] eqscan</text>
+  <rect x="1044" y="456" width="106" height="22" class="pill"/>
+  <text x="1097" y="471" text-anchor="middle" class="pill-t">m_obs=1000</text>
+  <text x="646" y="506" class="lbl">BlindCore e0_ai.rt (RO)</text>
+  <text x="646" y="521" class="mono-m">proven 2 -&gt; 6 (+4) | sqrt/argmax/relu/gelu TCB</text>
+  <rect x="1044" y="497" width="106" height="22" class="pill"/>
+  <text x="1097" y="512" text-anchor="middle" class="pill-t">168 -&gt; 410</text>
+  <text x="646" y="547" class="lbl">NativePolicy CLI Quotient</text>
+  <text x="646" y="562" class="mono-m">9 commands unified | --release native, --portable</text>
+  <rect x="1044" y="538" width="106" height="22" class="pill"/>
+  <text x="1097" y="553" text-anchor="middle" class="pill-t">--audit-spills</text>
+  <text x="646" y="588" class="lbl">Native Rattle #![no_std]</text>
+  <text x="646" y="603" class="mono-m">4 PerfRules (.rt+.rs) | 663 files / 304.7k LOC</text>
+  <rect x="1044" y="579" width="106" height="22" class="pill"/>
+  <text x="1097" y="594" text-anchor="middle" class="pill-t">0/0 perf</text>
+
+  <text x="32" y="648" class="mono-m">Honest worst-case note: adversarial str 32B shared-16B-prefix keys (StrPool fallback) run 0.53x-1.95x vs std (batch 112.5 vs 219.6 ns).</text>
+  <text x="32" y="665" class="mono-m">Separate external hardware reference (Blood v2 published, distinct ruler): u64 ins 143.2 / hit 59.0 / batch 34.3 / del 117.7 / scan64 248.0 ns.</text>
+</svg>
