@@ -18,12 +18,15 @@ const GPU_INTRINSICS: &[(&[&str], u16, usize, ElemTy, bool)] = &[
     (&["gpuLog", "flog", "log", "log32"], he::GPU_TAG_FLOG32, 1, ElemTy::F32, false),
     (&["gpuSin", "fsin", "sin", "sin32"], he::GPU_TAG_FSIN32, 1, ElemTy::F32, false),
     (&["gpuCos", "fcos", "cos", "cos32"], he::GPU_TAG_FCOS32, 1, ElemTy::F32, false),
+    (&["gpuFloorF32", "floorF32", "ffloor", "floor32"], he::GPU_TAG_FFLOOR32, 1, ElemTy::F32, false),
+    (&["gpuLdexpF32", "ldexpF32", "fldexp", "ldexp32"], he::GPU_TAG_FLDEXP32, 2, ElemTy::F32, false),
     (&["gpuSimdSumU32", "simdSumU32"], he::GPU_TAG_SIMD_SUM_U32, 1, ElemTy::U32, false),
     (&["gpuSimdSumF32", "simdSumF32"], he::GPU_TAG_SIMD_SUM_F32, 1, ElemTy::F32, false),
     (&["gpuSimdMaxF32", "simdMaxF32"], he::GPU_TAG_SIMD_MAX_F32, 1, ElemTy::F32, false),
     (&["gpuSimdMinF32", "simdMinF32"], he::GPU_TAG_SIMD_MIN_F32, 1, ElemTy::F32, false),
     (&["gpuSimdBroadcast", "simdBroadcast"], he::GPU_TAG_SIMD_BROADCAST, 2, ElemTy::F32, false),
     (&["gpuSimdShuffleXor", "simdShuffleXor"], he::GPU_TAG_SIMD_SHUFFLE_XOR, 2, ElemTy::F32, false),
+    (&["gpuSimdShuffle", "simdShuffle"], he::GPU_TAG_SIMD_SHUFFLE_DYN, 2, ElemTy::F32, false),
     (&["gpuSimdPrefixSumU32", "simdPrefixSumU32"], he::GPU_TAG_SIMD_PREFIX_SUM_U32, 1, ElemTy::U32, false),
     (&["gpuSimdBallot", "simdBallot"], he::GPU_TAG_SIMD_BALLOT, 1, ElemTy::U32, false),
     (&["gpuTgBarrier", "tgBarrier"], he::GPU_TAG_TG_BARRIER, 0, ElemTy::MemToken, false),
@@ -471,8 +474,17 @@ impl<'a> GridLowerer<'a> {
                     args[1] = self.push(ElemTy::U32, Op::ConstInt(imm));
                     self.func.nodes[args[0]].ty
                 }
+                he::GPU_TAG_SIMD_SHUFFLE_DYN => {
+                    args[1] = self.coerce(args[1], ElemTy::U32);
+                    self.func.nodes[args[0]].ty
+                }
+                he::GPU_TAG_FLDEXP32 => {
+                    args[0] = self.coerce(args[0], ElemTy::F32);
+                    args[1] = self.coerce(args[1], ElemTy::I32);
+                    rty
+                }
                 he::GPU_TAG_FRSQRT32 | he::GPU_TAG_FEXP32 | he::GPU_TAG_FLOG32 | he::GPU_TAG_FSIN32 | he::GPU_TAG_FCOS32
-                | he::GPU_TAG_SIMD_SUM_F32 | he::GPU_TAG_SIMD_MAX_F32 | he::GPU_TAG_SIMD_MIN_F32 => {
+                | he::GPU_TAG_FFLOOR32 | he::GPU_TAG_SIMD_SUM_F32 | he::GPU_TAG_SIMD_MAX_F32 | he::GPU_TAG_SIMD_MIN_F32 => {
                     args[0] = self.coerce(args[0], ElemTy::F32);
                     rty
                 }

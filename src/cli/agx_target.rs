@@ -11,7 +11,7 @@ use std::path::Path;
 
 use crate::asm::agx::{
     AGX_GRID_DEFAULT_SEED, AgxGridVerifyReceipt, CompiledAgxArtifact, CompiledAgxGridArtifact,
-    compile_grid_rvsdg_to_agx_g14x, compile_rvsdg_to_agx_g14x, splitmix64_next,
+    compile_grid_rvsdg_to_agx_g14x_opt, compile_rvsdg_to_agx_g14x, splitmix64_next,
     verify_agx_grid_full, verify_agx_single_axiom_parity,
 };
 use crate::asm::agx::grid_verify::gpu_sr_for_param_name;
@@ -27,6 +27,9 @@ pub const ZERO_USAGE: &str = "Usage:\n  \
  zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--emit-agx <out.agx|.binarch|.metal>] [--target agx|metal|metal-agx|apple-m2-max-agx|sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
  zero rattle simd-opt <file.rt|file.rs|dir> [--isa <all|x86_64|avx512|arm64|agx|wasm32|sbpf>] [--no-tv] [--emit-basin-agda <out.agda>] [--emit-basin-rattle <out.rt>] [--json]\n  \
+ zero rattle compile <file.rs|file.rt|crate_dir> [--target auto|x86_64|metal|agx] [--emit-elf <out.o>] [--emit-agx <out.metal|.agx|.binarch>] [--emit-rattle <out.rt>] [--fp-contract=tree-fma-bound|strict] [--no-tv] [--json]\n  \
+ zero rattle run <file.rt|file.rs> [--target auto|metal|agx|x86_64] [--fp-contract=strict|fast-fma|fast-approx] [--uniforms <k=v,...>] [--inputs <csv>] [--emit-agx <out.binarch>] [--grid <u32>] [--tg <u32>] [--live-metal --dispatch-bin <abs>] [--json]\n  \
+ zero rattle build <crate_dir> [--dev|--release] [--portable]\n  \
  zero rattle [prove|audit|verify] <file.rt|file.agda|dir> [--no-tv] [--emit-rattle <out.rt>] [--emit-agx <out.agx|.binarch|.metal>] [--json]\n  \
  zero mir <file.rs|file.rt>\n  \
  zero audit <path>... [--json] [--no-ledger] [--quiet] [--exclude-cfg-test] [--audit-external] [--emit-debt-baseline <out.tsv>] [--soc2] [--maat-lint-js <path>] [--emit-soc2-sql <out.sql>] [--publish-soc2 <url>]\n  \
@@ -216,7 +219,7 @@ pub fn run_compile_agx(
     let multi = module.functions.len() > 1;
     for func in &module.functions {
         if is_grid_or_loop_kernel(func) {
-            let art = compile_grid_rvsdg_to_agx_g14x(func)?;
+            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(func, false)?;
             let receipt = verify_agx_grid_full(func, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
             let out_p = emit_agx.map(|p| emit_path_for_fn(p, &func.name, multi, "agx"));
             write_agx_grid_output(&art, &receipt, target, out_p.as_deref())?;
@@ -287,7 +290,7 @@ pub fn run_verify_agx(
     let raw_src = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     for func in &module.functions {
         if is_grid_or_loop_kernel(func) {
-            let art = compile_grid_rvsdg_to_agx_g14x(func)?;
+            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(func, false)?;
             let receipt = verify_agx_grid_full(func, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
             println!(
                 "VERIFIED_AGX_GRID fn={} target={} agx_bytes={} binarch_bytes={} msl_bytes={} insns={} bufs={} uniforms={} loops={} branches={} gid_x={} gid_y={} z3_icf={} proof_tier={} complete={} parity_lanes={} zicf_sha256={}",

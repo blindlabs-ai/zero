@@ -439,12 +439,9 @@ impl<'a> RvsdgSymExec<'a> {
             | Op::Init { .. } => {}
             Op::SliceLen(buf_id) => {
                 let key = format!("len_buf{buf_id}");
-                let sym = self
-                    .uniform_slot
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| format!("RVSDG SMT2 missing uniform {key}"))?;
-                self.node_bv.insert(nid, sym);
+                if let Some(sym) = self.uniform_slot.get(&key).cloned() {
+                    self.node_bv.insert(nid, sym);
+                }
             }
             Op::ConstInt(v) => {
                 self.node_bv.insert(nid, format!("#x{:08x}", v as u32));

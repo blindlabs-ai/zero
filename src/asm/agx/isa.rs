@@ -44,6 +44,7 @@ pub const SIMD_OP_BROADCAST: u8 = 4;
 pub const SIMD_OP_SHUFFLE_XOR: u8 = 5;
 pub const SIMD_OP_PREFIX_SUM_U32: u8 = 6;
 pub const SIMD_OP_BALLOT: u8 = 7;
+pub const SIMD_OP_SHUFFLE_DYN: u8 = 8;
 
 /// Atomic memory opcodes (`AgxInsn::AtomicOp`).
 pub const ATOMIC_ADD_U32: u8 = 0;
@@ -103,6 +104,7 @@ pub const FCVT_FEXP32: u8 = 7;
 pub const FCVT_FLOG32: u8 = 8;
 pub const FCVT_FSIN32: u8 = 9;
 pub const FCVT_FCOS32: u8 = 10;
+pub const FCVT_FFLOOR32: u8 = 11;
 
 pub const UNIFORM_MODE_CONST_I32: u8 = 0;
 pub const UNIFORM_MODE_PRED_EQ_ZERO: u8 = 1;
@@ -137,6 +139,7 @@ pub enum AgxInsn {
     BitCnt { dst: u8, src: u8, mode: u8 },
     FMin32 { dst: u8, src_a: u8, src_b: u8 },
     FMax32 { dst: u8, src_a: u8, src_b: u8 },
+    FLdexp32 { dst: u8, src_x: u8, src_exp: u8 },
     FCmp { dst: u8, src_a: u8, src_b: u8, cond: u8 },
     IAdd { dst: u8, src_a: u8, src_b: u8, raw: u64 },
     ISub { dst: u8, src_a: u8, src_b: u8, raw: u64 },
@@ -179,6 +182,7 @@ impl AgxInsn {
             Self::BitCnt { .. } => "bitcnt",
             Self::FMin32 { .. } => "fmin32",
             Self::FMax32 { .. } => "fmax32",
+            Self::FLdexp32 { .. } => "fldexp32",
             Self::FCmp { .. } => "fcmp",
             Self::IAdd { .. } => "iadd",
             Self::ISub { .. } => "isub",
@@ -231,6 +235,9 @@ impl AgxInsn {
             Self::BitCnt { dst, src, mode } => format!("r{dst}, r{src}, mode={mode}"),
             Self::FMin32 { dst, src_a, src_b } | Self::FMax32 { dst, src_a, src_b } => {
                 format!("r{dst}, r{src_a}, r{src_b}")
+            }
+            Self::FLdexp32 { dst, src_x, src_exp } => {
+                format!("r{dst}, r{src_x}, r{src_exp}")
             }
             Self::FCmp { dst, src_a, src_b, cond } => {
                 format!("r{dst}, r{src_a}, r{src_b}, cond={cond}")
@@ -446,7 +453,14 @@ pub fn encode_agx_tg_barrier() -> [u8; 2] {
 
 pub fn encode_agx_simd_op(dst: u8, src: u8, lane_or_mask: u8, op: u8) -> Result<[u8; 4], String> {
     let (d, s) = (check_reg32(dst)?, check_reg32(src)?);
-    Ok([0x8a, (d << 1) | 0x01, s | ((op & 0x07) << 5), lane_or_mask])
+    if op > SIMD_OP_SHUFFLE_DYN {
+        return Err(format!("agx simd_op {op} out of range 0..={SIMD_OP_SHUFFLE_DYN}"));
+    }
+    if op == SIMD_OP_SHUFFLE_DYN {
+        let _ = check_reg32(lane_or_mask)?;
+    }
+    let op_hi_inv = if (op & 0x08) == 0 { 0x01 } else { 0x00 };
+    Ok([0x8a, (d << 1) | op_hi_inv, s | ((op & 0x07) << 5), lane_or_mask])
 }
 
 pub fn encode_agx_atomic(
@@ -485,6 +499,49 @@ pub fn encode_agx_fmax32(dst: u8, a: u8, b: u8) -> Result<[u8; 4], String> {
 pub fn encode_agx_fcmp(dst: u8, a: u8, b: u8, cond: u8) -> Result<[u8; 6], String> {
     let (d, a, b) = (check_reg32(dst)?, check_reg32(a)?, check_reg32(b)?);
     Ok([0x98, (d << 1) | 0x01, a, b, cond & 0x07, 0])
+}
+
+pub fn encode_agx_fldexp32(dst: u8, src_x: u8, src_exp: u8) -> Result<[u8; 4], String> {
+    let (d, sx, se) = (check_reg32(dst)?, check_reg32(src_x)?, check_reg32(src_exp)?);
+    Ok([0x9a, d << 1, sx, se])
+}
+
+/// Bit-exact IEEE-754 `ldexp(x, exp)` for `f32` via exact `f64` exponent scaling.
+pub fn ldexp_f32_exact(x: f32, exp: i32) -> f32 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let bits = f64::from(x).to_bits();
+    let sign = bits & (1u64 << 63);
+    let biased = ((bits >> 52) & 0x7ff) as i64;
+    let mant = bits & ((1u64 << 52) - 1);
+    let new_exp = biased + i64::from(exp);
+    if new_exp >= 2047 {
+        return f64::from_bits(sign | (0x7ffu64 << 52)) as f32;
+    }
+    if new_exp <= 0 {
+        return f64::from_bits(sign) as f32;
+    }
+    f64::from_bits(sign | ((new_exp as u64) << 52) | mant) as f32
+}
+
+/// Shared scalar `AgxInsn::FCvt` semantics for `eval` and `device`.
+pub(crate) fn eval_agx_fcvt_mode(v: u32, mode: u8) -> Result<u32, String> {
+    Ok(match mode {
+        FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
+        FCVT_U32_TO_F32 => (v as f32).to_bits(),
+        FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
+        FCVT_FRSQRT32 => f32::from_bits(v).sqrt().recip().to_bits(),
+        FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
+        FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
+        FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),
+        FCVT_FEXP32 => f32::from_bits(v).exp().to_bits(),
+        FCVT_FLOG32 => f32::from_bits(v).ln().to_bits(),
+        FCVT_FSIN32 => f32::from_bits(v).sin().to_bits(),
+        FCVT_FCOS32 => f32::from_bits(v).cos().to_bits(),
+        FCVT_FFLOOR32 => f32::from_bits(v).floor().to_bits(),
+        other => return Err(format!("unsupported AGX fcvt mode {other}")),
+    })
 }
 
 /// Decode one variable-length Apple Silicon G13/G14X AGX instruction.
@@ -678,8 +735,9 @@ pub fn decode_agx_insn(code: &[u8], off: usize) -> (usize, AgxInsn) {
     }
     if op == 0x8a && rem >= 4 {
         let dst = (code[off + 1] >> 1) & 0x3f;
+        let op_hi = (!code[off + 1]) & 0x01;
         let src = code[off + 2] & 0x1f;
-        let sop = (code[off + 2] >> 5) & 0x07;
+        let sop = ((code[off + 2] >> 5) & 0x07) | (op_hi << 3);
         let lane_or_mask = code[off + 3];
         return (4, AgxInsn::SimdOp { dst, src, lane_or_mask, op: sop });
     }
@@ -722,6 +780,12 @@ pub fn decode_agx_insn(code: &[u8], off: usize) -> (usize, AgxInsn) {
         let src_b = code[off + 3] & 0x1f;
         let cond = code[off + 4] & 0x07;
         return (6, AgxInsn::FCmp { dst, src_a, src_b, cond });
+    }
+    if op == 0x9a && rem >= 4 {
+        let dst = (code[off + 1] >> 1) & 0x3f;
+        let src_x = code[off + 2] & 0x1f;
+        let src_exp = code[off + 3] & 0x1f;
+        return (4, AgxInsn::FLdexp32 { dst, src_x, src_exp });
     }
     (2, AgxInsn::Raw16 { word: w0 })
 }

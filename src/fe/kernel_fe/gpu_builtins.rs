@@ -5,9 +5,10 @@ use crate::fe::FrontendError;
 use crate::ir::host_effect::{
     GPU_TAG_ATOMIC_ADD_F32, GPU_TAG_ATOMIC_ADD_U32, GPU_TAG_ATOMIC_MAX_U32,
     GPU_TAG_ATOMIC_MIN_U32, GPU_TAG_ATOMIC_SUB_U32, GPU_TAG_ATOMIC_XCHG_U32, GPU_TAG_FCOS32,
-    GPU_TAG_FEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32, GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT,
-    GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32, GPU_TAG_SIMD_MIN_F32,
-    GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32,
+    GPU_TAG_FEXP32, GPU_TAG_FFLOOR32, GPU_TAG_FLDEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32,
+    GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT, GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32,
+    GPU_TAG_SIMD_MIN_F32, GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_DYN,
+    GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32,
     GPU_TAG_SIMD_SUM_U32, GPU_TAG_TG_ATOMIC_ADD_F32, GPU_TAG_TG_ATOMIC_ADD_U32,
     GPU_TAG_TG_ATOMIC_MAX_U32, GPU_TAG_TG_ATOMIC_MIN_U32, GPU_TAG_TG_BARRIER,
     GPU_TAG_TG_LOAD_F32, GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32, GPU_TAG_TG_STORE_U32,
@@ -28,12 +29,16 @@ pub(super) enum GpuIntrinsicKind {
     NativeFmin,
     /// Native `Op::Max` (`F32` free fn).
     NativeFmax,
-    /// Unary `f32 -> f32` `Op::HostEffect` (`0xA601..=0xA605`).
+    /// Unary `f32 -> f32` `Op::HostEffect` (`0xA601..=0xA606`).
     UnaryF32Tag,
+    /// Binary `(x: f32, exp: i32) -> f32` `Op::HostEffect` (`0xA607`).
+    BinaryF32I32Tag,
     /// Unary `u32 -> u32` or `f32 -> f32` SIMD warp primitive.
     SimdUnary { val_ty: ElemTy },
     /// Binary `(val: T, imm_0_32: ConstInt) -> T` SIMD warp shuffle/broadcast.
     SimdImmLane,
+    /// Binary `(val: U32|I32|F32, lane: u32) -> T` dynamic SIMD warp shuffle.
+    SimdDynLane,
     /// Zero-arg threadgroup barrier (`ty = MemToken`, advances `*mem`).
     TgBarrier,
     /// Unary `(idx: u32) -> val_ty` threadgroup SRAM load.
@@ -85,6 +90,9 @@ pub(super) fn lookup_gpu_intrinsic(name: &str) -> Option<GpuIntrinsicSpec> {
         "ln" => spec(K::UnaryF32Tag, GPU_TAG_FLOG32, 1, Some(0)),
         "sin" => spec(K::UnaryF32Tag, GPU_TAG_FSIN32, 1, Some(0)),
         "cos" => spec(K::UnaryF32Tag, GPU_TAG_FCOS32, 1, Some(0)),
+        "floor_f32" => spec(K::UnaryF32Tag, GPU_TAG_FFLOOR32, 1, None),
+        "floor" => spec(K::UnaryF32Tag, GPU_TAG_FFLOOR32, 1, Some(0)),
+        "ldexp_f32" => spec(K::BinaryF32I32Tag, GPU_TAG_FLDEXP32, 2, None),
         "simd_sum_u32" => spec(K::SimdUnary { val_ty: ElemTy::U32 }, GPU_TAG_SIMD_SUM_U32, 1, None),
         "simd_sum_f32" => spec(K::SimdUnary { val_ty: ElemTy::F32 }, GPU_TAG_SIMD_SUM_F32, 1, None),
         "simd_max_f32" => spec(K::SimdUnary { val_ty: ElemTy::F32 }, GPU_TAG_SIMD_MAX_F32, 1, None),
@@ -94,6 +102,7 @@ pub(super) fn lookup_gpu_intrinsic(name: &str) -> Option<GpuIntrinsicSpec> {
         }
         "simd_ballot" => spec(K::SimdUnary { val_ty: ElemTy::U32 }, GPU_TAG_SIMD_BALLOT, 1, None),
         "simd_broadcast" => spec(K::SimdImmLane, GPU_TAG_SIMD_BROADCAST, 2, None),
+        "simd_shuffle" => spec(K::SimdDynLane, GPU_TAG_SIMD_SHUFFLE_DYN, 2, None),
         "simd_shuffle_xor" => spec(K::SimdImmLane, GPU_TAG_SIMD_SHUFFLE_XOR, 2, None),
         "tg_barrier" | "threadgroup_barrier" => spec(K::TgBarrier, GPU_TAG_TG_BARRIER, 0, None),
         "tg_load_u32" => spec(K::TgLoad { val_ty: ElemTy::U32 }, GPU_TAG_TG_LOAD_U32, 1, None),
@@ -274,6 +283,20 @@ fn emit_spec(
             let nid = emit_gpu_effect(func, reg, mem, spec.op_tag, vec![x32], ElemTy::F32, false);
             ExprVal::Scalar(nid, ElemTy::F32)
         }
+        K::BinaryF32I32Tag => {
+            let x32 = coerce_node(func, reg, args[0], ElemTy::F32);
+            let exp32 = coerce_node(func, reg, args[1], ElemTy::I32);
+            let nid = emit_gpu_effect(
+                func,
+                reg,
+                mem,
+                spec.op_tag,
+                vec![x32, exp32],
+                ElemTy::F32,
+                false,
+            );
+            ExprVal::Scalar(nid, ElemTy::F32)
+        }
         K::SimdUnary { val_ty } => {
             let v = coerce_node(func, reg, args[0], val_ty);
             let nid = emit_gpu_effect(func, reg, mem, spec.op_tag, vec![v], val_ty, false);
@@ -291,6 +314,26 @@ fn emit_spec(
                 mem,
                 spec.op_tag,
                 vec![v, lane_node],
+                v_ty,
+                false,
+            );
+            ExprVal::Scalar(nid, v_ty)
+        }
+        K::SimdDynLane => {
+            let v = args[0];
+            let v_ty = func.nodes[v].ty;
+            if !matches!(v_ty, ElemTy::U32 | ElemTy::I32 | ElemTy::F32) {
+                return Err(FrontendError::new(format!(
+                    "`{name}` value must be u32, i32, or f32, got {v_ty:?}"
+                )));
+            }
+            let lane_u32 = coerce_node(func, reg, args[1], ElemTy::U32);
+            let nid = emit_gpu_effect(
+                func,
+                reg,
+                mem,
+                spec.op_tag,
+                vec![v, lane_u32],
                 v_ty,
                 false,
             );

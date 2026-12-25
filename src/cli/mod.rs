@@ -24,6 +24,7 @@ pub mod icf_cli;
 pub mod native_build;
 pub mod offload_tier;
 pub mod rattle_cli;
+pub(crate) mod rattle_run;
 pub mod replay_bench;
 pub mod scorecard;
 pub mod soma_exec;

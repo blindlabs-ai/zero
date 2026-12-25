@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x;
+use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x_opt;
 use crate::asm::agx::grid_verify::{AGX_GRID_DEFAULT_SEED, verify_agx_grid_full};
 use crate::asm::{CompiledX86, ExecSpec};
 use crate::cli::agx_target::{AGX_CLI_PARITY_SAMPLES, gen_agx_parity_samples};
@@ -479,7 +479,7 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
             (String::new(), 0usize, 0usize, 0usize, true);
         for f in &module.functions {
             let (code, binarch, msl_opt, par, ok) = if is_grid_rvsdg_fn(f) {
-                let art = compile_grid_rvsdg_to_agx_g14x(f)?;
+                let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(f, false)?;
                 let want_tv = tv || emit_rattle.is_some();
                 let rec = verify_agx_grid_full(f, &art, &raw_src, AGX_GRID_DEFAULT_SEED, want_tv)?;
                 (art.agx_code, art.binarch_bytes, Some(art.msl), rec.parity_lanes, rec.z3_icf || !want_tv)

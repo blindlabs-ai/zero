@@ -8,16 +8,16 @@
 use std::collections::BTreeMap;
 
 use crate::ir::host_effect::{
-    GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_F32, GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32,
-    GPU_TAG_TG_STORE_U32,
+    GPU_TAG_FLDEXP32, GPU_TAG_SIMD_SHUFFLE_DYN, GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_F32,
+    GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32, GPU_TAG_TG_STORE_U32,
 };
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RegionId};
 
 use super::gpu_ops::{
-    AGX_GRID_TG_SRAM_BYTES, SrContext, eval_ref_atomic_rmw, eval_ref_fcvt, eval_ref_simd_op,
-    extract_const_u32, func_needs_lockstep_gpu, func_uses_extended_sr, func_uses_sr_y,
-    gpu_sr_for_param_name, gpu_tag_to_atomic_op, gpu_tag_to_fcvt_mode, gpu_tag_to_simd_op,
-    read_sr_value, simd_op_has_aux,
+    AGX_GRID_TG_SRAM_BYTES, SrContext, eval_ref_atomic_rmw, eval_ref_fcvt, eval_ref_fldexp32,
+    eval_ref_simd_op, eval_ref_simd_shuffle_dyn, extract_const_u32, func_needs_lockstep_gpu,
+    func_uses_extended_sr, func_uses_sr_y, gpu_sr_for_param_name, gpu_tag_to_atomic_op,
+    gpu_tag_to_fcvt_mode, gpu_tag_to_simd_op, read_sr_value, simd_op_has_aux,
 };
 use super::super::device::{AgxDevice, AgxDispatchConfig};
 use super::super::device_mem::{AgxBuffer, read_mem_fmt, write_mem_fmt};
@@ -324,6 +324,29 @@ impl WaveState {
             for l in 0..AGX_SIMD_LANES {
                 if ((mask >> l) & 1) == 1 {
                     let v = eval_ref_fcvt(mode, self.val_at(l, args[0])?)?;
+                    self.vals[l].insert(nid, v);
+                }
+            }
+            return Ok(());
+        }
+        if op_tag == GPU_TAG_FLDEXP32 {
+            for l in 0..AGX_SIMD_LANES {
+                if ((mask >> l) & 1) == 1 {
+                    let v = eval_ref_fldexp32(self.val_at(l, args[0])?, self.val_at(l, args[1])?);
+                    self.vals[l].insert(nid, v);
+                }
+            }
+            return Ok(());
+        }
+        if op_tag == GPU_TAG_SIMD_SHUFFLE_DYN {
+            let mut src = [0u32; AGX_SIMD_LANES];
+            let mut lanes = [0u32; AGX_SIMD_LANES];
+            for l in 0..AGX_SIMD_LANES {
+                src[l] = self.vals[l].get(&args[0]).copied().unwrap_or(0);
+                lanes[l] = self.vals[l].get(&args[1]).copied().unwrap_or(0);
+            }
+            for (l, ov) in eval_ref_simd_shuffle_dyn(mask, &src, &lanes).into_iter().enumerate() {
+                if let Some(v) = ov {
                     self.vals[l].insert(nid, v);
                 }
             }

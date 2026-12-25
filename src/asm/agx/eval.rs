@@ -13,15 +13,13 @@ use super::binarch::locate_agx_code;
 use super::isa::{
     AGX_SR_GID_X, AGX_SR_GID_Y, AGX_SR_GID_Z, AGX_SR_LANE_ID, AGX_SR_TG_ID_X, AGX_SR_TG_ID_Y,
     AGX_SR_THREAD_IN_TG, AgxInsn, BITCNT_BITNOT, BITCNT_LZCNT, BITCNT_POPCNT, BITCNT_TZCNT,
-    FCMP_OEQ, FCMP_OGE, FCMP_OGT, FCMP_OLE, FCMP_OLT, FCMP_ONE, FCVT_F32_TO_I32, FCVT_FABS32,
-    FCVT_FCOS32, FCVT_FEXP32, FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32,
-    FCVT_I32_TO_F32, FCVT_U32_TO_F32, ICMP_EQ, ICMP_GES, ICMP_GEU, ICMP_GTS, ICMP_GTU, ICMP_LES,
-    ICMP_LEU, ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV,
-    IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT,
-    SHIFT_MODE_REG_LSHR, UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT,
-    UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO,
-    UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK,
-    decode_agx_insn,
+    FCMP_OEQ, FCMP_OGE, FCMP_OGT, FCMP_OLE, FCMP_OLT, FCMP_ONE, ICMP_EQ, ICMP_GES, ICMP_GEU,
+    ICMP_GTS, ICMP_GTU, ICMP_LES, ICMP_LEU, ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV,
+    IDIV_MODE_SREM, IDIV_MODE_UDIV, IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR,
+    SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK,
+    UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK,
+    UNIFORM_MODE_PRED_EQ_ZERO, UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ,
+    UNIFORM_MODE_RESET_MASK, decode_agx_insn, eval_agx_fcvt_mode, ldexp_f32_exact,
 };
 
 pub const AGX_SIMD_LANES: usize = 32;
@@ -295,25 +293,20 @@ impl AgxMachine {
                     }
                 }
             }
+            AgxInsn::FLdexp32 { dst, src_x, src_exp } => {
+                let (d, sx, se) = (Self::check_reg(dst)?, Self::check_reg(src_x)?, Self::check_reg(src_exp)?);
+                for l in 0..AGX_SIMD_LANES {
+                    if self.lane_active(l) {
+                        let x = f32::from_bits(self.r[l][sx]);
+                        self.r[l][d] = ldexp_f32_exact(x, self.r[l][se] as i32).to_bits();
+                    }
+                }
+            }
             AgxInsn::FCvt { dst, src, mode } => {
                 let (d, s) = (Self::check_reg(dst)?, Self::check_reg(src)?);
                 for l in 0..AGX_SIMD_LANES {
                     if self.lane_active(l) {
-                        let v = self.r[l][s];
-                        self.r[l][d] = match mode {
-                            FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
-                            FCVT_U32_TO_F32 => (v as f32).to_bits(),
-                            FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
-                            FCVT_FRSQRT32 => f32::from_bits(v).sqrt().recip().to_bits(),
-                            FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
-                            FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
-                            FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),
-                            FCVT_FEXP32 => f32::from_bits(v).exp().to_bits(),
-                            FCVT_FLOG32 => f32::from_bits(v).ln().to_bits(),
-                            FCVT_FSIN32 => f32::from_bits(v).sin().to_bits(),
-                            FCVT_FCOS32 => f32::from_bits(v).cos().to_bits(),
-                            other => return Err(format!("unsupported AGX fcvt mode {other}")),
-                        };
+                        self.r[l][d] = eval_agx_fcvt_mode(self.r[l][s], mode)?;
                     }
                 }
             }

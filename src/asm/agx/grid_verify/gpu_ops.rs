@@ -12,12 +12,13 @@
 use crate::ir::host_effect::{
     GPU_TAG_ATOMIC_ADD_F32, GPU_TAG_ATOMIC_ADD_U32, GPU_TAG_ATOMIC_MAX_U32,
     GPU_TAG_ATOMIC_MIN_U32, GPU_TAG_ATOMIC_SUB_U32, GPU_TAG_ATOMIC_XCHG_U32, GPU_TAG_FCOS32,
-    GPU_TAG_FEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32, GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT,
-    GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32, GPU_TAG_SIMD_MIN_F32,
-    GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32,
-    GPU_TAG_SIMD_SUM_U32, GPU_TAG_TG_ATOMIC_ADD_F32, GPU_TAG_TG_ATOMIC_ADD_U32,
-    GPU_TAG_TG_ATOMIC_MAX_U32, GPU_TAG_TG_ATOMIC_MIN_U32, GPU_TAG_TG_BARRIER,
-    GPU_TAG_TG_LOAD_F32, GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32, GPU_TAG_TG_STORE_U32,
+    GPU_TAG_FEXP32, GPU_TAG_FFLOOR32, GPU_TAG_FLDEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32,
+    GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT, GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32,
+    GPU_TAG_SIMD_MIN_F32, GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_DYN,
+    GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32, GPU_TAG_SIMD_SUM_U32,
+    GPU_TAG_TG_ATOMIC_ADD_F32, GPU_TAG_TG_ATOMIC_ADD_U32, GPU_TAG_TG_ATOMIC_MAX_U32,
+    GPU_TAG_TG_ATOMIC_MIN_U32, GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_F32, GPU_TAG_TG_LOAD_U32,
+    GPU_TAG_TG_STORE_F32, GPU_TAG_TG_STORE_U32,
 };
 use crate::ir::{Function, NodeId, Op};
 
@@ -29,10 +30,11 @@ use super::super::isa::{
     AGX_SR_LID_Z, AGX_SR_SIMD_ID, AGX_SR_TG_ID_X, AGX_SR_TG_ID_Y, AGX_SR_TG_ID_Z,
     AGX_SR_TG_SIZE_X, AGX_SR_TG_SIZE_Y, AGX_SR_TG_SIZE_Z, AGX_SR_THREAD_IN_TG, ATOMIC_ADD_F32,
     ATOMIC_ADD_U32, ATOMIC_MAX_U32, ATOMIC_MIN_U32, ATOMIC_SUB_U32, ATOMIC_XCHG_U32,
-    FCVT_F32_TO_I32, FCVT_FABS32, FCVT_FCOS32, FCVT_FEXP32, FCVT_FLOG32, FCVT_FNEG32,
-    FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32, FCVT_I32_TO_F32, FCVT_U32_TO_F32, SIMD_OP_BALLOT,
-    SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32,
-    SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32,
+    FCVT_F32_TO_I32, FCVT_FCOS32, FCVT_FEXP32, FCVT_FFLOOR32, FCVT_FLOG32,
+    FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32, FCVT_I32_TO_F32, FCVT_U32_TO_F32,
+    SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32,
+    SIMD_OP_SHUFFLE_DYN, SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32,
+    eval_agx_fcvt_mode, ldexp_f32_exact,
 };
 use super::smt_rvsdg::SmtBuilder;
 
@@ -106,6 +108,7 @@ pub(super) fn gpu_tag_to_fcvt_mode(op_tag: u16) -> Option<u8> {
         GPU_TAG_FLOG32 => Some(FCVT_FLOG32),
         GPU_TAG_FSIN32 => Some(FCVT_FSIN32),
         GPU_TAG_FCOS32 => Some(FCVT_FCOS32),
+        GPU_TAG_FFLOOR32 => Some(FCVT_FFLOOR32),
         _ => None,
     }
 }
@@ -119,6 +122,7 @@ pub(super) fn gpu_tag_to_simd_op(op_tag: u16) -> Option<u8> {
         GPU_TAG_SIMD_MIN_F32 => Some(SIMD_OP_MIN_F32),
         GPU_TAG_SIMD_BROADCAST => Some(SIMD_OP_BROADCAST),
         GPU_TAG_SIMD_SHUFFLE_XOR => Some(SIMD_OP_SHUFFLE_XOR),
+        GPU_TAG_SIMD_SHUFFLE_DYN => Some(SIMD_OP_SHUFFLE_DYN),
         GPU_TAG_SIMD_PREFIX_SUM_U32 => Some(SIMD_OP_PREFIX_SUM_U32),
         GPU_TAG_SIMD_BALLOT => Some(SIMD_OP_BALLOT),
         _ => None,
@@ -154,6 +158,7 @@ pub(super) fn fcvt_uf_name(mode: u8) -> Option<&'static str> {
         FCVT_FLOG32 => Some("uf_flog32"),
         FCVT_FSIN32 => Some("uf_fsin32"),
         FCVT_FCOS32 => Some("uf_fcos32"),
+        FCVT_FFLOOR32 => Some("uf_fcvt_floor32"),
         _ => None,
     }
 }
@@ -189,6 +194,7 @@ pub(super) fn func_needs_lockstep_gpu(func: &Function) -> bool {
                 | GPU_TAG_SIMD_MIN_F32
                 | GPU_TAG_SIMD_BROADCAST
                 | GPU_TAG_SIMD_SHUFFLE_XOR
+                | GPU_TAG_SIMD_SHUFFLE_DYN
                 | GPU_TAG_SIMD_PREFIX_SUM_U32
                 | GPU_TAG_SIMD_BALLOT
                 | GPU_TAG_TG_BARRIER
@@ -229,23 +235,31 @@ pub(super) fn func_uses_sr_y(func: &Function) -> bool {
     })
 }
 
-/// Bit-exact `FCvt` reference evaluator matching `AgxDevice::step_simdgroup`.
+/// Bit-exact `FCvt` reference evaluator delegating to `isa::eval_agx_fcvt_mode`.
 pub(super) fn eval_ref_fcvt(mode: u8, v: u32) -> Result<u32, String> {
-    let out = match mode {
-        FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
-        FCVT_U32_TO_F32 => (v as f32).to_bits(),
-        FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
-        FCVT_FRSQRT32 => (1.0f32 / f32::from_bits(v).sqrt()).to_bits(),
-        FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
-        FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
-        FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),
-        FCVT_FEXP32 => f32::from_bits(v).exp().to_bits(),
-        FCVT_FLOG32 => f32::from_bits(v).ln().to_bits(),
-        FCVT_FSIN32 => f32::from_bits(v).sin().to_bits(),
-        FCVT_FCOS32 => f32::from_bits(v).cos().to_bits(),
-        other => return Err(format!("unsupported AGX ref fcvt mode {other}")),
-    };
-    Ok(out)
+    eval_agx_fcvt_mode(v, mode)
+}
+
+/// Bit-exact `FLdexp32` reference evaluator delegating to `isa::ldexp_f32_exact`.
+pub(super) fn eval_ref_fldexp32(x_bits: u32, exp_bits: u32) -> u32 {
+    ldexp_f32_exact(f32::from_bits(x_bits), exp_bits as i32).to_bits()
+}
+
+/// Bit-exact 32-lane dynamic `simd_shuffle(val, lane)` evaluator.
+pub(super) fn eval_ref_simd_shuffle_dyn(
+    exec_mask: u32,
+    src_vals: &[u32; AGX_SIMD_LANES],
+    lane_vals: &[u32; AGX_SIMD_LANES],
+) -> [Option<u32>; AGX_SIMD_LANES] {
+    let snap = *src_vals;
+    let mut out = [None; AGX_SIMD_LANES];
+    for (l, slot) in out.iter_mut().enumerate() {
+        if ((exec_mask >> l) & 1) == 1 {
+            let src = (lane_vals[l] & 31) as usize;
+            *slot = Some(snap[src]);
+        }
+    }
+    out
 }
 
 /// Bit-exact 32-lane `SimdOp` reference evaluator matching `AgxDevice::step_simdgroup`.
@@ -376,6 +390,12 @@ pub(super) fn active_bool_to_bv32(smt: &mut SmtBuilder, active: &str) -> String 
     }
 }
 
+/// Emit deterministic 2-arg `uf_simd_shuffle_dyn(val, bvand(lane, 31))` (`uses_gpu_uf = true`).
+pub(super) fn smt_simd_shuffle_dyn(smt: &mut SmtBuilder, val: &str, lane_bv: &str) -> String {
+    let masked = smt.fresh_bv(&format!("(bvand {lane_bv} #x0000001f)"));
+    smt.uf_call_gpu("uf_simd_shuffle_dyn", &[val, &masked])
+}
+
 /// Emit a deterministic uninterpreted `SimdOp` call `uf_simd_*(active_bv, val, aux, sym_lane_id)`.
 /// Float SIMD reductions (`SUM_F32`, `MAX_F32`, `MIN_F32`) set `uses_float_uf`;
 /// integer/shuffle/ballot/broadcast SIMD ops set `uses_gpu_uf`.
@@ -477,6 +497,22 @@ where
         }
         let va = bv_of(args[0])?;
         return Ok(Some(st.smt.fcvt_bv(&va, mode)?));
+    }
+    if op_tag == GPU_TAG_FLDEXP32 {
+        if args.len() != 2 {
+            return Err(format!("GPU fldexp32 expects 2 args, got {}", args.len()));
+        }
+        let vx = bv_of(args[0])?;
+        let ve = bv_of(args[1])?;
+        return Ok(Some(st.smt.uf_call("uf_fldexp32", &[&vx, &ve])));
+    }
+    if op_tag == GPU_TAG_SIMD_SHUFFLE_DYN {
+        if args.len() != 2 {
+            return Err(format!("GPU simd_shuffle expects 2 args, got {}", args.len()));
+        }
+        let val = bv_of(args[0])?;
+        let lane = bv_of(args[1])?;
+        return Ok(Some(smt_simd_shuffle_dyn(st.smt, &val, &lane)));
     }
     if let Some(sop) = gpu_tag_to_simd_op(op_tag) {
         let need_aux = simd_op_has_aux(sop);

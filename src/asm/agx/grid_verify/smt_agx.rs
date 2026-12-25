@@ -11,14 +11,15 @@ use crate::tv::is_compiled_from::{IcfTarget, IsCompiledFromCert, VerifiedZ3Witne
 use crate::tv::smt2::{TvVerdict, run_z3_query};
 
 use super::gpu_ops::{
-    ALL_AGX_SRS, gpu_sr_for_param_name, is_valid_agx_sr, smt_atomic_rmw, smt_simd_op, sr_smt_name,
+    ALL_AGX_SRS, gpu_sr_for_param_name, is_valid_agx_sr, smt_atomic_rmw, smt_simd_op,
+    smt_simd_shuffle_dyn, sr_smt_name,
 };
 use super::super::eval::AGX_NUM_REGS;
 use super::super::grid_lower::CompiledAgxGridArtifact;
 use super::super::isa::{
     AgxInsn, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV, IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT,
-    SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, UNIFORM_MODE_CONST_I32,
-    UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ,
+    SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, SIMD_OP_SHUFFLE_DYN,
+    UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ,
     UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO, UNIFORM_MODE_PUSH_MASK_COPY,
     UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK, decode_agx_insn,
 };
@@ -262,8 +263,13 @@ impl<'a> AgxSymExec<'a> {
             }
             AgxInsn::SimdOp { dst, src, lane_or_mask, op } => {
                 let val = self.read_reg(src)?;
-                let aux = format!("#x{:08x}", u32::from(lane_or_mask));
-                let out = smt_simd_op(self.smt, &self.active, &val, &aux, op)?;
+                let out = if op == SIMD_OP_SHUFFLE_DYN {
+                    let lane_bv = self.read_reg(lane_or_mask)?;
+                    smt_simd_shuffle_dyn(self.smt, &val, &lane_bv)
+                } else {
+                    let aux = format!("#x{:08x}", u32::from(lane_or_mask));
+                    smt_simd_op(self.smt, &self.active, &val, &aux, op)?
+                };
                 self.write_reg(dst, &out)?;
             }
             AgxInsn::AtomicOp { dst, ubase, idx_reg, val_reg, op, is_tg } => {
@@ -396,6 +402,11 @@ impl<'a> AgxSymExec<'a> {
             AgxInsn::FMax32 { dst, src_a, src_b } => {
                 let (va, vb) = (self.read_reg(src_a)?, self.read_reg(src_b)?);
                 let out = self.smt.uf_call("z_f32_max", &[&va, &vb]);
+                self.write_reg(dst, &out)?;
+            }
+            AgxInsn::FLdexp32 { dst, src_x, src_exp } => {
+                let (vx, ve) = (self.read_reg(src_x)?, self.read_reg(src_exp)?);
+                let out = self.smt.uf_call("uf_fldexp32", &[&vx, &ve]);
                 self.write_reg(dst, &out)?;
             }
             AgxInsn::FCvt { dst, src, mode } => {

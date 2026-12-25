@@ -55,6 +55,7 @@ struct GridEmitState<'a> {
     insns: usize,
     regs: RegPool,
     liveness: Vec<RegionLiveness>,
+    referenced_nodes: BTreeSet<NodeId>,
     node_ty: BTreeMap<NodeId, ElemTy>,
     node_var: BTreeMap<NodeId, String>,
     uniform_params: Vec<String>,
@@ -70,6 +71,34 @@ struct GridEmitState<'a> {
     msl_body: String,
 }
 
+fn collect_all_referenced_nodes(func: &Function) -> BTreeSet<NodeId> {
+    let mut used = BTreeSet::new();
+    let mut ops = Vec::with_capacity(8);
+    for reg in &func.regions {
+        for &nid in &reg.nodes {
+            if let Some(node) = func.nodes.get(nid as usize) {
+                match node.op {
+                    Op::BoundsCheck { idx, .. } => {
+                        used.insert(idx);
+                    }
+                    Op::SafetyAssert { .. } | Op::CheckGen { .. } | Op::Init { .. } => {}
+                    _ => {
+                        ops.clear();
+                        node.op.operands(&mut ops);
+                        used.extend(ops.iter().copied());
+                    }
+                }
+            }
+        }
+        used.extend(reg.results.iter().copied());
+        for (&guarded, &guard) in &reg.proof_guards {
+            used.insert(guarded);
+            used.insert(guard);
+        }
+    }
+    used
+}
+
 impl<'a> GridEmitState<'a> {
     fn new(func: &'a Function) -> Self {
         let mut node_ty = BTreeMap::new();
@@ -82,6 +111,7 @@ impl<'a> GridEmitState<'a> {
             insns: 0,
             regs: RegPool::new(),
             liveness: compute_all_liveness(func),
+            referenced_nodes: collect_all_referenced_nodes(func),
             node_ty,
             node_var: BTreeMap::new(),
             uniform_params: Vec::new(),
@@ -189,6 +219,9 @@ impl<'a> GridEmitState<'a> {
         match *op {
             Op::RegionArg { .. } | Op::MemInit | Op::BufPtr(_) => {}
             Op::SliceLen(buf_id) => {
+                if !self.referenced_nodes.contains(&nid) {
+                    return Ok(());
+                }
                 let slot = match self.buf_len_slot.get(&buf_id).copied() {
                     Some(s) => s,
                     None => {
@@ -722,4 +755,100 @@ pub fn compile_grid_rvsdg_to_agx_g14x(
         msl,
         agx_insn_count: st.insns,
     })
+}
+
+/// Optimize `func` through the symplectic color-waist pass targeting Apple G14X AGX,
+/// then compile to raw AGX machine code, MSL, and `MTLBinaryArchive`.
+pub fn compile_grid_rvsdg_to_agx_g14x_opt(
+    func: &Function,
+    allow_fp_fma: bool,
+) -> Result<(CompiledAgxGridArtifact, crate::opt::symplectic_color::ColorWaistPlan), String> {
+    let plan = crate::opt::symplectic_color::optimize_function_via_color_waist(
+        func,
+        crate::opt::symplectic_color::IsaId::AppleAgxG14x,
+        allow_fp_fma,
+    )?;
+    let art = compile_grid_rvsdg_to_agx_g14x(&plan.opt_func)?;
+    Ok((art, plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asm::agx::device::{AgxDevice, AgxDispatchConfig};
+    use crate::asm::agx::device_mem::AgxBuffer;
+    use crate::asm::agx::isa::{
+        AgxInsn, FCVT_FFLOOR32, FCVT_FNEG32, SIMD_OP_SHUFFLE_DYN, SIMD_OP_SUM_U32,
+        decode_agx_insn, encode_agx_fldexp32, encode_agx_simd_op, ldexp_f32_exact,
+    };
+    use crate::fe::kernel_fe::parse_rust_module;
+    use crate::ir::{BufAccess, BufDecl, ValueDomain};
+
+    #[test]
+    fn w2_floor_ldexp_dyn_shuffle_and_dead_slicelen_knockouts() {
+        assert_eq!(ldexp_f32_exact(1.5, 3).to_bits(), 12.0f32.to_bits());
+        assert_eq!(ldexp_f32_exact(f32::from_bits(1), 149).to_bits(), 1.0f32.to_bits());
+        assert_eq!(ldexp_f32_exact(f32::from_bits(3), -1).to_bits(), 2u32);
+        assert_eq!(ldexp_f32_exact(-0.0, 200).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(ldexp_f32_exact(1.0, 200), f32::INFINITY);
+        assert_eq!(ldexp_f32_exact(-1.0, -200).to_bits(), (-0.0f32).to_bits());
+        assert!(ldexp_f32_exact(f32::NAN, 5).is_nan());
+        let enc_ld = encode_agx_fldexp32(4, 2, 3).expect("fldexp encode");
+        assert_eq!(enc_ld, [0x9a, 8, 2, 3]);
+        assert_eq!(decode_agx_insn(&enc_ld, 0), (4, AgxInsn::FLdexp32 { dst: 4, src_x: 2, src_exp: 3 }));
+        let enc_sum = encode_agx_simd_op(5, 1, 0, SIMD_OP_SUM_U32).expect("sum encode");
+        let enc_sh = encode_agx_simd_op(5, 1, 7, SIMD_OP_SHUFFLE_DYN).expect("dyn shfl encode");
+        assert_eq!((enc_sum[1] & 1, enc_sh[1] & 1), (1, 0));
+        assert_eq!(decode_agx_insn(&enc_sh, 0), (4, AgxInsn::SimdOp { dst: 5, src: 1, lane_or_mask: 7, op: SIMD_OP_SHUFFLE_DYN }));
+        assert_ne!(decode_agx_insn(&enc_sh, 0).1, decode_agx_insn(&enc_sum, 0).1);
+
+        let src = "pub fn k(x: &[f32], out: &mut [f32], gid_x: u32) {
+            let v = x[gid_x as usize];
+            let fl = floor_f32(v) + v.floor();
+            let ld = ldexp_f32(fl, 1i32);
+            let target = (gid_x + 7u32) & 31u32;
+            out[gid_x as usize] = simd_shuffle(ld, target);
+        }";
+        let m = parse_rust_module(src).expect("parse w2 kernel");
+        let art = compile_grid_rvsdg_to_agx_g14x(&m.functions[0]).expect("compile w2");
+        assert!(art.msl.contains("floor(") && art.msl.contains("ldexp(") && art.msl.contains("simd_shuffle("));
+        assert!(art.uniform_params.is_empty() && !art.msl.contains("_zero_u"));
+        let mut dev = AgxDevice::new();
+        let x_data: Vec<f32> = (0..32).map(|i| (i as f32) * 0.75 - 4.2).collect();
+        dev.bind_buffer(0, AgxBuffer::from_f32(&x_data));
+        dev.bind_buffer(1, AgxBuffer::zeroed(32 * 4));
+        let cfg = AgxDispatchConfig::threadgroups([1, 1, 1], [32, 1, 1], 0);
+        dev.dispatch(&art.agx_code, cfg).expect("exec w2");
+        let out_ok = dev.buffers[&1].to_f32_vec();
+        for (l, &got) in out_ok.iter().enumerate() {
+            let exp = ldexp_f32_exact(x_data[(l + 7) & 31].floor() * 2.0, 1);
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+        let mut tampered = art.agx_code.clone();
+        let pos = tampered.windows(4).position(|w| w[0] == 0x4a && w[3] == FCVT_FFLOOR32).expect("floor insn");
+        tampered[pos + 3] = FCVT_FNEG32;
+        dev.bind_buffer(1, AgxBuffer::zeroed(32 * 4));
+        dev.dispatch(&tampered, cfg).expect("exec tampered");
+        assert_ne!(out_ok[0].to_bits(), dev.buffers[&1].to_f32_vec()[0].to_bits());
+
+        let mk = |use_len: bool| {
+            let mut g = Function::new("dead_slicelen");
+            g.bufs.push(BufDecl {
+                id: 0, name: "a".into(), access: BufAccess::MutNoAlias, elem_ty: ElemTy::U32,
+                lanes: 1, static_len: None, domain: ValueDomain::top(), pre_init: false, alias_group: 0,
+            });
+            let m0 = g.push_node(0, ElemTy::MemToken, Op::MemInit);
+            let len_nid = g.push_node(0, ElemTy::U32, Op::SliceLen(0));
+            let gid = g.add_param("gid_x", ElemTy::U32, ValueDomain::top());
+            let st = g.push_node(0, ElemTy::MemToken, Op::Store { mem: m0, buf: 0, idx: gid, val: if use_len { len_nid } else { gid } });
+            g.regions[0].results = vec![st];
+            g.return_tys = vec![ElemTy::MemToken];
+            compile_grid_rvsdg_to_agx_g14x(&g).expect("compile slicelen")
+        };
+        let (a_dead, a_live) = (mk(false), mk(true));
+        assert!(a_dead.uniform_params.is_empty() && !a_dead.msl.contains("_zero_u"));
+        assert_eq!(a_live.uniform_params, vec!["len_buf0"]);
+        assert!(a_live.msl.contains("constant uint* _zero_u [[buffer(1)]]"));
+        assert_ne!(a_dead.uniform_params, a_live.uniform_params);
+    }
 }

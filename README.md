@@ -1,4 +1,4 @@
-# `zero` (`v0.4.44`) -- Proof-Carrying Multi-Target Compiler, Native Rattle + Agda, Apple AGX GPU & Beyond-DAG Builder
+# `zero` (`v0.4.45`) -- Proof-Carrying Multi-Target Compiler, Native Rattle + Agda, Apple AGX GPU & Beyond-DAG Builder
 
 ### Personal Preface
 I am looking for friends !
@@ -17,6 +17,16 @@ My email: ` founder@blindlabs.ai `
 `zero` is a pure-Rust (`#![forbid(unsafe_code)]`) proof-carrying compiler and Cargo-free native build system that builds Rust workspaces and native `.rt` crates directly with `rustc`, turns hot loops into verified `x86-64` AVX2+FMA3/AVX-512, `AArch64`/NEON, `Apple M2 Max G14X AGX` / `Metal 4`, `Wasm32 SIMD128`, and `sBPF v2` machine code, promotes `--cubical --safe` Cubical Agda `2.8.0` to a first-class compilation and extraction surface (`zero agda`), and checks every generated binary with Agda, Lean `4.36.0`, and Z3 `4.15.1` before linking.
 
 Run `zero build`, `zero run`, `zero test`, bare `zero`, `zero agda <check|eval|extract|lock|compile|saturate>`, `zero verify-icf`, `zero audit --soc2`, or `zero cargo build --release` in any Rust project with no Cargo binary required, no `build.rs` hacks, and no source edits. Default builds enable `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off`, Two-Key SVH-sound interface-quotient early cutoff, automatic `agda.lock` verification, cyclic E-Graph path-law saturation, bounded tree-FMA reductions, row-major batched SGEMM, sub-function AVX2 loop lifting, and direct `#[cold] extern "C"` dispatch with zero wrapper trampolines, with `--dev`, `--portable`, and `--fp-contract=strict` flags when you want debug, portable, or strict IEEE-754 output. Matching hot loops compile straight to `ELF64`, `Mach-O`, `Wasm32`, `AGX`/`Metal 4`, or `sBPF v2` (`src/asm/`), pass a frozen `9,927`-line checker (`src/tcb/`, `23` files, max `36,225 B < 40 KiB`, `+0` LOC drift) backed by `8/8` SHA-256 locked Lean `4.36.0` specs (`lean/`, embedded for standalone `zero-cli` provenance) and `23/23` `--cubical --safe` Agda `2.8.0` modules (`agda/`, `agda.lock`) with extracted VEX and `1,128 B` ISLE tables, and clear live Z3 `4.15.1` byte checks (`src/tv/formal_isa/`, `src/asm/agx/grid_verify/`) with `146 B` `ZICF0001` proof certificates before linking. When a loop is outside our supported subset or fails a check, `zero` hands it back to stock `rustc` fail-closed so the build still finishes cleanly.
+
+---
+
+## What Is New in `v0.4.45` -- Live Color-Waist Compiler Spine Lifting All Boats, 31 GPU Intrinsics & Standalone `rattle compile|build|run`
+
+| Pillar (`v0.4.45`) | Verified Capability & Receipts | Implementation |
+|---|---|---|
+| **Live Color-Waist Pass Lifting All Boats (`v0.4.45`)** | Wires strict bit-exact `optimize_function_via_color_waist` (8-color typing, fractal-room defect scoring, vacuum Pareto search, dead pure node pruning, guarded `split_alias_mem_chains`, and opt-in `Mul+Add -> Fma` preserving `proof_guards`) directly into `optimize_verified_pipeline_with_cubical_mode`, `zero compile/verify --target agx`, `zero agda compile`, and `rattle` so every CPU and GPU entrypoint lifts through one narrow waist | `src/opt/symplectic_color/color_waist_pass.rs`, `src/opt/mod.rs`, `src/cli/{agx_target,agda_cli}.rs` |
+| **31-Intrinsic AGX/Metal Machine & Dead-Uniform Pruning (`v0.4.45`)** | Adds `floor_f32` (`FCVT_FFLOOR32 = 11`), single-rounding `ldexp_f32` (`AgxInsn::FLdexp32 = 0x9a`), and dynamic `simd_shuffle(val, lane_reg)` (`SIMD_OP_SHUFFLE_DYN = 8`) with matching Z3-TV UFs, 64-lane parity, and Cubical Agda roundtrip; `collect_all_referenced_nodes` eliminates dead `Op::SliceLen` `_zero_u[k]` prologue loads and unused `_zero_u` MSL params (`0` edits to frozen `src/tcb/`) | `src/ir/host_effect.rs`, `src/fe/kernel_fe/gpu_builtins.rs`, `src/asm/agx/{isa,device,eval,grid_lower,grid_lower_gpu,grid_util}.rs`, `src/asm/agx/grid_verify/`, `src/fe/agda/` |
+| **Standalone Proven GPU Binaries & Plain-Rust Compilation (`v0.4.45`)** | `rattle compile <file.rs\|file.rt\|dir>` compiles plain generic `.rs` (no `#![dialect(Rust)]` required) and `.rt` to Z3-proven `x86-64` ELF64 (`spills == 0`) or AGX/Metal; `rattle run <file.rt>` compiles a pure `.rt` GPU program directly to a proven `MTLBinaryArchive` (`z3_icf == true`, `ZICF0001`), binds live uniforms (`out.len()` + `--uniforms`) and exact 1/2/4/8-byte strides, and executes directly with zero Rust or Objective-C host glue | `src/cli/{rattle_cli,rattle_run,agx_target}.rs`, `tests/v0445_color_waist_compiler_and_rattle_rs_test.rs` |
 
 ---
 

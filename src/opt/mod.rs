@@ -110,6 +110,17 @@ pub fn prove_and_optimize_with_cubical(
     optimize_verified_pipeline_with_cubical_mode(func, profile, true, None, enable_cubical)
 }
 
+/// Runs the live color-waist pass before [`prove_and_optimize`].
+pub fn prove_and_optimize_color_waist(
+    func: &Function,
+    profile: ArchProfile,
+    allow_fp_fma: bool,
+) -> Result<(VerifiedOptResult, symplectic_color::ColorWaistPlan), DangerSignal> {
+    let isa = symplectic_color::isa_for_arch_profile(profile);
+    let plan = symplectic_color::optimize_function_via_color_waist(func, isa, allow_fp_fma).map_err(|detail| DangerSignal::MalformedBinary { detail })?;
+    Ok((prove_and_optimize(&plan.opt_func, profile)?, plan))
+}
+
 pub(crate) fn optimize_verified_pipeline(
     func: &Function,
     profile: ArchProfile,
@@ -165,6 +176,20 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
     )?;
     let work_func = split_func.as_ref().unwrap_or(func);
     let work_fix = split_fix.as_ref().unwrap_or(&pre_fixpoint);
+    let (cw_fn, cw_fx) = match symplectic_color::optimize_function_via_color_waist(
+        work_func,
+        symplectic_color::isa_for_arch_profile(profile),
+        false,
+    ) {
+        Ok(p) if p.dce_pruned > 0 || p.effect_reorders > 0 => {
+            let mut fx = fixpoint::analyze_function_prevalidated(&p.opt_func)?;
+            rebase_local_dbm_hints(&p.opt_func, &mut fx.witness);
+            (Some(p.opt_func), Some(fx))
+        }
+        _ => (None, None),
+    };
+    let work_func = cw_fn.as_ref().unwrap_or(work_func);
+    let work_fix = cw_fx.as_ref().unwrap_or(work_fix);
     let (opt1, cub1_changed) =
         egraph::region_pass::run_cubical_then_aegraph(work_func, work_fix, enable_cubical)?;
     let mid1_fix = if !cub1_changed

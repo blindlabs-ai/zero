@@ -1,10 +1,10 @@
-# `zero` (`v0.4.44`) Usage, Best Practices & Core Engineering Ideology
+# `zero` (`v0.4.45`) Usage, Best Practices & Core Engineering Ideology
 
 This guide covers daily CLI workflows, production best practices for Rust / `.rt` / Cubical Agda codebases, and the architectural ideology behind `zero` that transfers directly to building full-stack verified web applications and white-label SaaS factories.
 
 ---
 
-## 1. Quick Command Reference (`zero 0.4.44`)
+## 1. Quick Command Reference (`zero 0.4.45`)
 
 | Workflow | Command | What It Does |
 |---|---|---|
@@ -16,6 +16,7 @@ This guide covers daily CLI workflows, production best practices for Rust / `.rt
 | **Cargo-Free Run / Test** | `zero run --release --bin <name> -- <args>` / `zero test --release -p <pkg>` | Runs binaries/tests with isolated `<target_dir>/zero-native/` output and zero Cargo lock contention. |
 | **Strict / Portable Opt-Outs** | `zero build --dev --portable --fp-contract=strict` | Switches to debug mode, portable x86-64 ISA, or strict 0-ULP IEEE-754 floating-point order. |
 | **First-Class Cubical Agda** | `zero agda <check\|eval\|extract\|lock\|compile\|saturate> <file.agda>` | Type-checks `--cubical --safe` Agda (`16.09 ms` warm cache), saturates expressions via the SSOT cyclic E-Graph, and compiles verified kernels directly to native targets (with mandatory 32-lane `verify_agx_single_axiom_parity` on `compile`/`saturate`). |
+| **Standalone Rattle GPU Binary & Generic `.rs` Compiler (`v0.4.45`)** | `rattle compile <file.rs\|file.rt\|dir> [--target auto\|x86_64\|metal\|agx] [--fp-contract=strict\|tree-fma-bound] [--emit-elf\|--emit-agx]` / `rattle run <file.rt> [--target agx\|x86_64] [--uniforms k=v,...] [--inputs csv] [--json]` / `rattle build <crate_dir>` | Runs the live color-waist pass (strict bit-exact by default, opt-in FMA fusion, dead `SliceLen` `_zero_u` elimination, 31 GPU intrinsics including `floor_f32`/`ldexp_f32`/dynamic `simd_shuffle`) to compile generic plain `.rs` or standalone `.rt` programs to Z3-proven `x86-64` ELF64 or `MTLBinaryArchive` (`ZICF0001`) and execute GPU `.binarch` directly with zero Rust/ObjC host glue. |
 | **8-Color Symplectic SIMD Optimality (`v0.4.44`)** | `rattle simd-opt <file.rt\|dir> [--isa all\|x86_64\|avx512\|arm64\|agx\|wasm32\|sbpf] [--emit-basin-agda <out.agda>] [--emit-basin-rattle <out.rt>] [--json]` | Runs 8-color RVSDG typing, exact skew-symmetric $\omega_{\mathcal{I}}$ + `AliasZoneMap` 4-level fractal-room vacuum Pareto search coupled to live multi-ISA Z3 oracles, certifies 16-word (`8 x 2`) SPACE basins with `512`-scaled Strang `8/7` + exact `i128` Householder/BRST repulsion, and emits inhabited `Agda 2.8.0 --cubical --safe --guardedness` proofs (`Basin16Cert` with `ballLeBase`). |
 | **Seamless Rattle E2E Prove & Audit (`v0.4.43`)** | `zero rattle <file.rt\|file.agda\|dir>` (or `rattle <path>`) / `zero audit <file.rt>` / `zero verify <gpu.rt>` | Automatically proves and audits `.rt` (CPU x86-64 AVX2 or GPU AGX/Metal auto-detected) and `--cubical --safe --guardedness` `.agda` commuting squares E2E with live Z3-TV, `ZICF0001`, 64-lane multi-TG parity, `#![dialect(Rust)]`, zero `unsafe`, and `#![no_std]` lint checks. |
 | **Full Cubical Agda <-> `.rt` <-> Metal (`v0.4.43`)** | `zero agda compile <file.agda> --target metal --emit-rattle out.rt --emit-agx out.agx --tv` | Lowers `--cubical --safe --guardedness` Agda (`BufR`/`BufRW`, `F32`, `if`, descending `foldN` / ascending `forLoop`, all 28 `GPU_TAG_*` intrinsics), emits strict `#![dialect(Rust)]` `.rt`, and proves `Path A == Path B` (`z3_icf == true` + 64-lane multi-TG `AgxDevice` parity). |

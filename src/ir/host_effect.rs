@@ -266,6 +266,10 @@ pub const GPU_TAG_FLOG32: u16 = 0xA603;
 pub const GPU_TAG_FSIN32: u16 = 0xA604;
 /// `cos(x: f32) -> f32` (`FCVT_FCOS32`).
 pub const GPU_TAG_FCOS32: u16 = 0xA605;
+/// `floor_f32(x: f32) -> f32` (`FCVT_FFLOOR32`).
+pub const GPU_TAG_FFLOOR32: u16 = 0xA606;
+/// `ldexp_f32(x: f32, exp: i32) -> f32` (`AgxInsn::FLdexp32`).
+pub const GPU_TAG_FLDEXP32: u16 = 0xA607;
 
 /// `simd_sum_u32(val: u32) -> u32` (`SIMD_OP_SUM_U32`).
 pub const GPU_TAG_SIMD_SUM_U32: u16 = 0xA610;
@@ -283,6 +287,8 @@ pub const GPU_TAG_SIMD_SHUFFLE_XOR: u16 = 0xA615;
 pub const GPU_TAG_SIMD_PREFIX_SUM_U32: u16 = 0xA616;
 /// `simd_ballot(pred: u32) -> u32` (`SIMD_OP_BALLOT`).
 pub const GPU_TAG_SIMD_BALLOT: u16 = 0xA617;
+/// `simd_shuffle(val, lane_reg: u32) -> T` (`SIMD_OP_SHUFFLE_DYN`, dynamic lane index mod 32).
+pub const GPU_TAG_SIMD_SHUFFLE_DYN: u16 = 0xA618;
 
 /// `tg_barrier()` (`AgxInsn::TgBarrier`).
 pub const GPU_TAG_TG_BARRIER: u16 = 0xA620;

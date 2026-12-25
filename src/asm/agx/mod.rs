@@ -20,6 +20,7 @@ pub mod i2_swar;
 pub mod isa;
 pub mod lower;
 pub mod rrf_fuse;
+pub mod seatbelt;
 
 pub use binarch::{
     AgxCodeSpan, AgxDriverEnvelopeInfo, CPU_SUBTYPE_AIR64_V2, CPU_SUBTYPE_APPLE_G14X,
@@ -45,7 +46,9 @@ pub use eval::{
     eval_agx_binarch_vec2, eval_agx_g14x, eval_agx_g14x_buffers, eval_agx_g14x_grid,
     eval_agx_g14x_vec2,
 };
-pub use grid_lower::{CompiledAgxGridArtifact, compile_grid_rvsdg_to_agx_g14x};
+pub use grid_lower::{
+    CompiledAgxGridArtifact, compile_grid_rvsdg_to_agx_g14x, compile_grid_rvsdg_to_agx_g14x_opt,
+};
 pub use grid_util::param_name_to_agx_sr;
 pub use grid_verify::{
     AGX_GRID_DEFAULT_DIM_2D, AGX_GRID_DEFAULT_LANES_1D, AGX_GRID_DEFAULT_SEED,
@@ -62,24 +65,24 @@ pub use isa::{
     ATOMIC_SUB_U32, ATOMIC_XCHG_U32, AgxInsn, BITCNT_BITNOT, BITCNT_LZCNT, BITCNT_POPCNT,
     BITCNT_TZCNT, BITOP_LUT_AND, BITOP_LUT_OR, BITOP_LUT_XOR, FCMP_OEQ, FCMP_OGE, FCMP_OGT,
     FCMP_OLE, FCMP_OLT, FCMP_ONE, FCVT_F32_TO_I32, FCVT_FABS32, FCVT_FCOS32, FCVT_FEXP32,
-    FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32, FCVT_I32_TO_F32,
-    FCVT_U32_TO_F32, ICMP_EQ, ICMP_GES, ICMP_GEU, ICMP_GTS, ICMP_GTU, ICMP_LES, ICMP_LEU,
-    ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV, IDIV_MODE_UREM,
-    SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR,
-    SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32,
-    SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32, UNIFORM_MODE_CONST_I32,
-    UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ,
-    UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO, UNIFORM_MODE_PUSH_MASK_COPY,
-    UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK, decode_agx_insn,
-    disassemble_agx_code, encode_agx_atomic, encode_agx_bitcnt, encode_agx_bitop,
+    FCVT_FFLOOR32, FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32,
+    FCVT_I32_TO_F32, FCVT_U32_TO_F32, ICMP_EQ, ICMP_GES, ICMP_GEU, ICMP_GTS, ICMP_GTU, ICMP_LES,
+    ICMP_LEU, ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV,
+    IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT,
+    SHIFT_MODE_REG_LSHR, SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32,
+    SIMD_OP_PREFIX_SUM_U32, SIMD_OP_SHUFFLE_DYN, SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32,
+    SIMD_OP_SUM_U32, UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT,
+    UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO,
+    UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK,
+    decode_agx_insn, disassemble_agx_code, encode_agx_atomic, encode_agx_bitcnt, encode_agx_bitop,
     encode_agx_device_load, encode_agx_device_store, encode_agx_fadd32, encode_agx_fcmp,
-    encode_agx_fcvt, encode_agx_fdiv32, encode_agx_ffma32, encode_agx_fmax32, encode_agx_fmin32,
-    encode_agx_fmul32, encode_agx_fsub32, encode_agx_get_sr, encode_agx_iadd, encode_agx_icmp,
-    encode_agx_idiv, encode_agx_imad, encode_agx_imul, encode_agx_ishl, encode_agx_isub,
-    encode_agx_jmp_if_nz, encode_agx_jmp_if_zero, encode_agx_jmp_rel, encode_agx_mov,
-    encode_agx_select, encode_agx_simd_op, encode_agx_st_uniform, encode_agx_stop,
+    encode_agx_fcvt, encode_agx_fdiv32, encode_agx_ffma32, encode_agx_fldexp32, encode_agx_fmax32,
+    encode_agx_fmin32, encode_agx_fmul32, encode_agx_fsub32, encode_agx_get_sr, encode_agx_iadd,
+    encode_agx_icmp, encode_agx_idiv, encode_agx_imad, encode_agx_imul, encode_agx_ishl,
+    encode_agx_isub, encode_agx_jmp_if_nz, encode_agx_jmp_if_zero, encode_agx_jmp_rel,
+    encode_agx_mov, encode_agx_select, encode_agx_simd_op, encode_agx_st_uniform, encode_agx_stop,
     encode_agx_tg_barrier, encode_agx_tg_load, encode_agx_tg_store, encode_agx_trap,
-    encode_agx_wait, encode_g14x_alu8, format_agx_disasm,
+    encode_agx_wait, encode_g14x_alu8, format_agx_disasm, ldexp_f32_exact,
 };
 pub use lower::{
     CompiledAgxArtifact, compile_rvsdg_to_agx_g14x, eval_zmtl_scalar, lower_metal_ops_to_agx_g14x,

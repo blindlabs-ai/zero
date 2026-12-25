@@ -1,22 +1,13 @@
 // Copyright 2026 BlindLabs
 #![forbid(unsafe_code)]
 
-//! Full Metal GPU Device Emulator (`AgxDevice`) for Apple Silicon G14X AGX.
-//!
-//! Emulates the complete Metal compute hierarchy in `#![forbid(unsafe_code)]` Rust
-//! (zero Xcode, zero Metal.framework required on Linux/macOS):
-//! - Byte-addressed `AgxBuffer` device memory supporting `U8`/`I8`/`U16`/`I16`/`U32`/`F32`
-//! - Full 3D threadgroup grids (`dispatch_threadgroups` / `dispatch_threads`)
-//! - Multi-SIMDgroup threadgroup scheduling (up to `1024` threads = `32` SIMDgroups x `32` lanes)
-//! - Real `threadgroup` shared SRAM (`TgLoad`/`TgStore`) and lockstep `TgBarrier` rendezvous
-//!   (failing closed on barrier divergence or fuel exhaustion)
-//! - Native 32-lane SIMDgroup collectives (`simd_sum`, `simd_max`, `simd_min`, `simd_broadcast`,
-//!   `simd_shuffle_xor`, `simd_prefix_exclusive_sum`, `simd_ballot`)
-//! - Atomic device & threadgroup RMW (`atomic_add_u32`, `atomic_add_f32`, `atomic_max_u32`, etc.)
+//! Metal GPU Device Emulator (`AgxDevice`) + Seatbelt-bounded G14X AGX worker contract
+//! (zero Xcode / zero `xcrun metal`): 3D grids, multi-SIMDgroup threadgroups, SRAM/barriers,
+//! SIMD collectives, atomics, `0xcbfebabe` + constant-time `SHA-256` pin, and SBPL confinement.
 
 use std::collections::BTreeMap;
 
-use super::binarch::locate_agx_code;
+use super::binarch::{FAT_MAGIC_BE, locate_agx_code};
 use super::device_mem::{AgxBuffer, atomic_rmw_u32, read_mem_fmt, write_mem_fmt};
 use super::eval::{AGX_NUM_REGS, AGX_SIMD_LANES};
 use super::isa::{
@@ -24,17 +15,15 @@ use super::isa::{
     AGX_SR_GRID_SIZE_Z, AGX_SR_LANE_ID, AGX_SR_LID_X, AGX_SR_LID_Y, AGX_SR_LID_Z, AGX_SR_SIMD_ID,
     AGX_SR_TG_ID_X, AGX_SR_TG_ID_Y, AGX_SR_TG_ID_Z, AGX_SR_TG_SIZE_X, AGX_SR_TG_SIZE_Y,
     AGX_SR_TG_SIZE_Z, AGX_SR_THREAD_IN_TG, AgxInsn, BITCNT_BITNOT, BITCNT_LZCNT, BITCNT_POPCNT,
-    BITCNT_TZCNT, FCMP_OEQ, FCMP_OGE, FCMP_OGT, FCMP_OLE, FCMP_OLT, FCMP_ONE, FCVT_F32_TO_I32,
-    FCVT_FABS32, FCVT_FCOS32, FCVT_FEXP32, FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32,
-    FCVT_FSQRT32, FCVT_I32_TO_F32, FCVT_U32_TO_F32, ICMP_EQ, ICMP_GES, ICMP_GEU, ICMP_GTS,
-    ICMP_GTU, ICMP_LES, ICMP_LEU, ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV, IDIV_MODE_SREM,
-    IDIV_MODE_UDIV, IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT,
-    SHIFT_MODE_REG_LSHR, SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32,
-    SIMD_OP_PREFIX_SUM_U32, SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32,
-    UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT,
-    UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO,
-    UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK,
-    decode_agx_insn,
+    BITCNT_TZCNT, FCMP_OEQ, FCMP_OGE, FCMP_OGT, FCMP_OLE, FCMP_OLT, FCMP_ONE, ICMP_EQ, ICMP_GES,
+    ICMP_GEU, ICMP_GTS, ICMP_GTU, ICMP_LES, ICMP_LEU, ICMP_LTS, ICMP_LTU, ICMP_NE, IDIV_MODE_SDIV,
+    IDIV_MODE_SREM, IDIV_MODE_UDIV, IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR,
+    SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32,
+    SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32, SIMD_OP_SHUFFLE_DYN, SIMD_OP_SHUFFLE_XOR,
+    SIMD_OP_SUM_F32, SIMD_OP_SUM_U32, UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK,
+    UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK,
+    UNIFORM_MODE_PRED_EQ_ZERO, UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ,
+    UNIFORM_MODE_RESET_MASK, decode_agx_insn, eval_agx_fcvt_mode, ldexp_f32_exact,
 };
 
 pub const AGX_MAX_TG_THREADS: usize = 1024;
@@ -132,25 +121,25 @@ impl AgxDevice {
         self.buffers.get(&slot)
     }
 
-    /// Load an `MTLBinaryArchive` (single-slice or Apple M2 Max multi-slice driver envelope),
-    /// extract its inner `_agc.main` G14X code section fail-closed, and dispatch it on `AgxDevice`.
-    pub fn dispatch_binarch(
-        &mut self,
-        binarch: &[u8],
-        cfg: AgxDispatchConfig,
+    /// Verify `0xcbfebabe` anti-downgrade magic + constant-time `SHA-256` pin before dispatch.
+    pub fn dispatch_binarch_pinned(
+        &mut self, binarch: &[u8], expected_sha256: &[u8; 32], cfg: AgxDispatchConfig,
     ) -> Result<AgxDispatchStats, String> {
+        if binarch.get(0..4) != Some(&FAT_MAGIC_BE.to_be_bytes()[..]) {
+            return Err("AgxDevice binarch magic rejected (expected 0xcbfebabe)".into());
+        }
+        if !ct_eq_bytes(&crate::ir::util::sha256_bytes(binarch), expected_sha256) {
+            return Err("AgxDevice binarch SHA-256 pin mismatch".into());
+        }
+        self.dispatch_binarch(binarch, cfg)
+    }
+
+    /// Load an `MTLBinaryArchive`, extract `_agc.main` fail-closed, and dispatch on `AgxDevice`.
+    pub fn dispatch_binarch(&mut self, binarch: &[u8], cfg: AgxDispatchConfig) -> Result<AgxDispatchStats, String> {
         let span = locate_agx_code(binarch)?;
-        let start = span
-            .file_off
-            .checked_add(span.main_rel)
-            .ok_or("AgxDevice binarch offset overflow")?;
-        let end = span
-            .file_off
-            .checked_add(span.size)
-            .ok_or("AgxDevice binarch size overflow")?;
-        let code = binarch
-            .get(start..end)
-            .ok_or("AgxDevice binarch _agc.main span out of bounds")?;
+        let start = span.file_off.checked_add(span.main_rel).ok_or("binarch offset overflow")?;
+        let end = span.file_off.checked_add(span.size).ok_or("binarch size overflow")?;
+        let code = binarch.get(start..end).ok_or("binarch _agc.main span out of bounds")?;
         self.dispatch(code, cfg)
     }
 
@@ -418,101 +407,78 @@ impl AgxDevice {
                 for l in 0..AGX_SIMD_LANES {
                     src_vals[l] = sg.r[l][s];
                 }
+                let mask = sg.exec_mask;
+                let mut bcast = |val: u32| {
+                    for l in 0..AGX_SIMD_LANES {
+                        if ((mask >> l) & 1) == 1 { sg.r[l][d] = val; }
+                    }
+                };
                 match op {
                     SIMD_OP_SUM_U32 => {
                         let mut acc = 0u32;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                acc = acc.wrapping_add(src_vals[l]);
-                            }
+                            if ((mask >> l) & 1) == 1 { acc = acc.wrapping_add(src_vals[l]); }
                         }
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = acc;
-                            }
-                        }
+                        bcast(acc);
                     }
                     SIMD_OP_SUM_F32 => {
                         let mut acc = 0.0f32;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                acc += f32::from_bits(src_vals[l]);
-                            }
+                            if ((mask >> l) & 1) == 1 { acc += f32::from_bits(src_vals[l]); }
                         }
-                        let bits = acc.to_bits();
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = bits;
-                            }
-                        }
+                        bcast(acc.to_bits());
                     }
                     SIMD_OP_MAX_F32 => {
                         let mut acc = f32::NEG_INFINITY;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
+                            if ((mask >> l) & 1) == 1 {
                                 let v = f32::from_bits(src_vals[l]);
                                 if v > acc { acc = v; }
                             }
                         }
-                        let bits = acc.to_bits();
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = bits;
-                            }
-                        }
+                        bcast(acc.to_bits());
                     }
                     SIMD_OP_MIN_F32 => {
                         let mut acc = f32::INFINITY;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
+                            if ((mask >> l) & 1) == 1 {
                                 let v = f32::from_bits(src_vals[l]);
                                 if v < acc { acc = v; }
                             }
                         }
-                        let bits = acc.to_bits();
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = bits;
-                            }
-                        }
+                        bcast(acc.to_bits());
                     }
-                    SIMD_OP_BROADCAST => {
-                        let v = src_vals[usize::from(lane_or_mask & 31)];
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = v;
-                            }
-                        }
-                    }
+                    SIMD_OP_BROADCAST => bcast(src_vals[usize::from(lane_or_mask & 31)]),
                     SIMD_OP_SHUFFLE_XOR => {
-                        let mask = usize::from(lane_or_mask & 31);
+                        let xmask = usize::from(lane_or_mask & 31);
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = src_vals[l ^ mask];
+                            if ((mask >> l) & 1) == 1 { sg.r[l][d] = src_vals[l ^ xmask]; }
+                        }
+                    }
+                    SIMD_OP_SHUFFLE_DYN => {
+                        let lr = chk(lane_or_mask)?;
+                        for l in 0..AGX_SIMD_LANES {
+                            if ((mask >> l) & 1) == 1 {
+                                let target = (sg.r[l][lr] & 31) as usize;
+                                sg.r[l][d] = src_vals[target];
                             }
                         }
                     }
                     SIMD_OP_PREFIX_SUM_U32 => {
                         let mut acc = 0u32;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
+                            if ((mask >> l) & 1) == 1 {
                                 sg.r[l][d] = acc;
                                 acc = acc.wrapping_add(src_vals[l]);
                             }
                         }
                     }
                     SIMD_OP_BALLOT => {
-                        let mut mask = 0u32;
+                        let mut bm = 0u32;
                         for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 && src_vals[l] != 0 {
-                                mask |= 1u32 << l;
-                            }
+                            if ((mask >> l) & 1) == 1 && src_vals[l] != 0 { bm |= 1u32 << l; }
                         }
-                        for l in 0..AGX_SIMD_LANES {
-                            if ((sg.exec_mask >> l) & 1) == 1 {
-                                sg.r[l][d] = mask;
-                            }
-                        }
+                        bcast(bm);
                     }
                     other => return Err(format!("unsupported AGX simd_op {other}")),
                 }
@@ -534,35 +500,47 @@ impl AgxDevice {
                     }
                 }
             }
-            AgxInsn::IAdd { dst, src_a, src_b, .. } => {
+            AgxInsn::IAdd { dst, src_a, src_b, .. }
+            | AgxInsn::ISub { dst, src_a, src_b, .. }
+            | AgxInsn::IMul { dst, src_a, src_b, .. }
+            | AgxInsn::FAdd32 { dst, src_a, src_b, .. }
+            | AgxInsn::FSub32 { dst, src_a, src_b, .. }
+            | AgxInsn::FMul32 { dst, src_a, src_b, .. }
+            | AgxInsn::FDiv32 { dst, src_a, src_b, .. }
+            | AgxInsn::FMin32 { dst, src_a, src_b }
+            | AgxInsn::FMax32 { dst, src_a, src_b }
+            | AgxInsn::FLdexp32 { dst, src_x: src_a, src_exp: src_b } => {
                 let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
                 for l in 0..AGX_SIMD_LANES {
                     if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = sg.r[l][a].wrapping_add(sg.r[l][b]);
+                        let (ua, ub) = (sg.r[l][a], sg.r[l][b]);
+                        let (fa, fb) = (f32::from_bits(ua), f32::from_bits(ub));
+                        sg.r[l][d] = match insn {
+                            AgxInsn::IAdd { .. } => ua.wrapping_add(ub),
+                            AgxInsn::ISub { .. } => ua.wrapping_sub(ub),
+                            AgxInsn::IMul { .. } => ua.wrapping_mul(ub),
+                            AgxInsn::FAdd32 { .. } => (fa + fb).to_bits(),
+                            AgxInsn::FSub32 { .. } => (fa - fb).to_bits(),
+                            AgxInsn::FMul32 { .. } => (fa * fb).to_bits(),
+                            AgxInsn::FDiv32 { .. } => core::ops::Div::div(fa, fb).to_bits(),
+                            AgxInsn::FMin32 { .. } => fa.min(fb).to_bits(),
+                            AgxInsn::FMax32 { .. } => fa.max(fb).to_bits(),
+                            _ => ldexp_f32_exact(fa, ub as i32).to_bits(),
+                        };
                     }
                 }
             }
-            AgxInsn::ISub { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = sg.r[l][a].wrapping_sub(sg.r[l][b]);
-                    }
-                }
-            }
-            AgxInsn::IMul { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = sg.r[l][a].wrapping_mul(sg.r[l][b]);
-                    }
-                }
-            }
-            AgxInsn::IMad { dst, src_a, src_b, src_c, .. } => {
+            AgxInsn::IMad { dst, src_a, src_b, src_c, .. }
+            | AgxInsn::FFma32 { dst, src_a, src_b, src_c, .. } => {
                 let (d, a, b, c) = (chk(dst)?, chk(src_a)?, chk(src_b)?, chk(src_c)?);
                 for l in 0..AGX_SIMD_LANES {
                     if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = sg.r[l][a].wrapping_mul(sg.r[l][b]).wrapping_add(sg.r[l][c]);
+                        let (ua, ub, uc) = (sg.r[l][a], sg.r[l][b], sg.r[l][c]);
+                        sg.r[l][d] = if matches!(insn, AgxInsn::IMad { .. }) {
+                            ua.wrapping_mul(ub).wrapping_add(uc)
+                        } else {
+                            f32::from_bits(ua).mul_add(f32::from_bits(ub), f32::from_bits(uc)).to_bits()
+                        };
                     }
                 }
             }
@@ -626,122 +604,39 @@ impl AgxDevice {
                     }
                 }
             }
-            AgxInsn::FAdd32 { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = (f32::from_bits(sg.r[l][a]) + f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
-            AgxInsn::FSub32 { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = (f32::from_bits(sg.r[l][a]) - f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
-            AgxInsn::FMul32 { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = (f32::from_bits(sg.r[l][a]) * f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
-            AgxInsn::FDiv32 { dst, src_a, src_b, .. } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = core::ops::Div::div(f32::from_bits(sg.r[l][a]), f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
-            AgxInsn::FFma32 { dst, src_a, src_b, src_c, .. } => {
-                let (d, a, b, c) = (chk(dst)?, chk(src_a)?, chk(src_b)?, chk(src_c)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = f32::from_bits(sg.r[l][a])
-                            .mul_add(f32::from_bits(sg.r[l][b]), f32::from_bits(sg.r[l][c]))
-                            .to_bits();
-                    }
-                }
-            }
-            AgxInsn::FMin32 { dst, src_a, src_b } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = f32::from_bits(sg.r[l][a]).min(f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
-            AgxInsn::FMax32 { dst, src_a, src_b } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = f32::from_bits(sg.r[l][a]).max(f32::from_bits(sg.r[l][b])).to_bits();
-                    }
-                }
-            }
             AgxInsn::FCvt { dst, src, mode } => {
                 let (d, s) = (chk(dst)?, chk(src)?);
                 for l in 0..AGX_SIMD_LANES {
                     if ((sg.exec_mask >> l) & 1) == 1 {
-                        let v = sg.r[l][s];
-                        sg.r[l][d] = match mode {
-                            FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
-                            FCVT_U32_TO_F32 => (v as f32).to_bits(),
-                            FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
-                            FCVT_FRSQRT32 => f32::from_bits(v).sqrt().recip().to_bits(),
-                            FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
-                            FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
-                            FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),
-                            FCVT_FEXP32 => f32::from_bits(v).exp().to_bits(),
-                            FCVT_FLOG32 => f32::from_bits(v).ln().to_bits(),
-                            FCVT_FSIN32 => f32::from_bits(v).sin().to_bits(),
-                            FCVT_FCOS32 => f32::from_bits(v).cos().to_bits(),
-                            other => return Err(format!("unsupported AGX fcvt mode {other}")),
-                        };
+                        sg.r[l][d] = eval_agx_fcvt_mode(sg.r[l][s], mode)?;
                     }
                 }
             }
-            AgxInsn::ICmp { dst, src_a, src_b, cond, .. } => {
+            AgxInsn::ICmp { dst, src_a, src_b, cond, .. }
+            | AgxInsn::FCmp { dst, src_a, src_b, cond } => {
                 let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
+                let is_fp = matches!(insn, AgxInsn::FCmp { .. });
                 for l in 0..AGX_SIMD_LANES {
                     if ((sg.exec_mask >> l) & 1) == 1 {
                         let (ua, ub) = (sg.r[l][a], sg.r[l][b]);
-                        let (sa, sb) = (ua as i32, ub as i32);
-                        let res = match cond {
-                            ICMP_EQ => ua == ub,
-                            ICMP_NE => ua != ub,
-                            ICMP_LTS => sa < sb,
-                            ICMP_LES => sa <= sb,
-                            ICMP_GTS => sa > sb,
-                            ICMP_GES => sa >= sb,
-                            ICMP_LTU => ua < ub,
-                            ICMP_LEU => ua <= ub,
-                            ICMP_GTU => ua > ub,
-                            ICMP_GEU => ua >= ub,
-                            other => return Err(format!("unsupported AGX icmp cond {other}")),
-                        };
-                        sg.r[l][d] = u32::from(res);
-                    }
-                }
-            }
-            AgxInsn::FCmp { dst, src_a, src_b, cond } => {
-                let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        let (fa, fb) = (f32::from_bits(sg.r[l][a]), f32::from_bits(sg.r[l][b]));
-                        let res = match cond {
-                            FCMP_OEQ => fa == fb,
-                            FCMP_ONE => fa != fb,
-                            FCMP_OLT => fa < fb,
-                            FCMP_OLE => fa <= fb,
-                            FCMP_OGT => fa > fb,
-                            FCMP_OGE => fa >= fb,
-                            other => return Err(format!("unsupported AGX fcmp cond {other}")),
+                        let res = if is_fp {
+                            let (fa, fb) = (f32::from_bits(ua), f32::from_bits(ub));
+                            match cond {
+                                FCMP_OEQ => fa == fb, FCMP_ONE => fa != fb,
+                                FCMP_OLT => fa < fb,  FCMP_OLE => fa <= fb,
+                                FCMP_OGT => fa > fb,  FCMP_OGE => fa >= fb,
+                                other => return Err(format!("unsupported AGX fcmp cond {other}")),
+                            }
+                        } else {
+                            let (sa, sb) = (ua as i32, ub as i32);
+                            match cond {
+                                ICMP_EQ => ua == ub, ICMP_NE => ua != ub,
+                                ICMP_LTS => sa < sb, ICMP_LES => sa <= sb,
+                                ICMP_GTS => sa > sb, ICMP_GES => sa >= sb,
+                                ICMP_LTU => ua < ub, ICMP_LEU => ua <= ub,
+                                ICMP_GTU => ua > ub, ICMP_GEU => ua >= ub,
+                                other => return Err(format!("unsupported AGX icmp cond {other}")),
+                            }
                         };
                         sg.r[l][d] = u32::from(res);
                     }
@@ -758,32 +653,23 @@ impl AgxDevice {
             AgxInsn::Mov { dst, src } => {
                 let (d, s) = (chk(dst)?, chk(src)?);
                 for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = sg.r[l][s];
-                    }
+                    if ((sg.exec_mask >> l) & 1) == 1 { sg.r[l][d] = sg.r[l][s]; }
                 }
             }
-            AgxInsn::JmpRel { delta_bytes } => {
-                let next = (sg.pc as isize)
-                    .checked_add(delta_bytes as isize)
-                    .ok_or("AgxDevice jump overflow")?;
-                if next < 0 || (next as usize) >= code.len() {
-                    return Err(format!("AgxDevice jump {next} OOB"));
-                }
-                sg.pc = next as usize;
-                sg.steps += 1;
-                return Ok(());
-            }
-            AgxInsn::JmpIfZero { cond, delta_bytes } => {
-                let c = chk(cond)?;
-                let mut any_nz = false;
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][c] != 0 {
-                        any_nz = true;
-                        break;
+            AgxInsn::JmpRel { delta_bytes }
+            | AgxInsn::JmpIfZero { delta_bytes, .. }
+            | AgxInsn::JmpIfNonZero { delta_bytes, .. } => {
+                let take = match insn {
+                    AgxInsn::JmpRel { .. } => true,
+                    AgxInsn::JmpIfZero { cond, .. } | AgxInsn::JmpIfNonZero { cond, .. } => {
+                        let c = chk(cond)?;
+                        let any_nz = (0..AGX_SIMD_LANES)
+                            .any(|l| ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][c] != 0);
+                        if matches!(insn, AgxInsn::JmpIfZero { .. }) { !any_nz } else { any_nz }
                     }
-                }
-                if !any_nz {
+                    _ => false,
+                };
+                if take {
                     let next = (sg.pc as isize)
                         .checked_add(delta_bytes as isize)
                         .ok_or("AgxDevice jump overflow")?;
@@ -795,92 +681,33 @@ impl AgxDevice {
                     return Ok(());
                 }
             }
-            AgxInsn::JmpIfNonZero { cond, delta_bytes } => {
-                let c = chk(cond)?;
-                let mut any_nz = false;
-                for l in 0..AGX_SIMD_LANES {
-                    if ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][c] != 0 {
-                        any_nz = true;
-                        break;
+            AgxInsn::StUniform { dst, slot, mode, imm32, .. } => {
+                let narrow = |sg: &mut SimdgroupState, d: usize, eq_zero: bool| {
+                    let mut m = 0u32;
+                    for l in 0..AGX_SIMD_LANES {
+                        let hit = if eq_zero { sg.r[l][d] == 0 } else { sg.r[l][d] != 0 };
+                        if ((sg.exec_mask >> l) & 1) == 1 && hit { m |= 1u32 << l; }
                     }
-                }
-                if any_nz {
-                    let next = (sg.pc as isize)
-                        .checked_add(delta_bytes as isize)
-                        .ok_or("AgxDevice jump overflow")?;
-                    if next < 0 || (next as usize) >= code.len() {
-                        return Err(format!("AgxDevice jump {next} OOB"));
+                    sg.exec_mask = m;
+                };
+                match mode {
+                    UNIFORM_MODE_CONST_I32 | UNIFORM_MODE_LOAD_SLOT => {
+                        let d = chk(dst)?;
+                        let v = if mode == UNIFORM_MODE_CONST_I32 { imm32 } else { self.uniforms[usize::from(slot & 0x7f)] };
+                        for l in 0..AGX_SIMD_LANES {
+                            if ((sg.exec_mask >> l) & 1) == 1 { sg.r[l][d] = v; }
+                        }
                     }
-                    sg.pc = next as usize;
-                    sg.steps += 1;
-                    return Ok(());
+                    UNIFORM_MODE_PRED_EQ_ZERO => narrow(sg, chk(dst)?, true),
+                    UNIFORM_MODE_RESET_MASK => { sg.exec_mask = u32::MAX; sg.exec_stack.clear(); }
+                    UNIFORM_MODE_PUSH_MASK_NZ => { let d = chk(dst)?; sg.exec_stack.push(sg.exec_mask); narrow(sg, d, false); }
+                    UNIFORM_MODE_INVERT_MASK => { sg.exec_mask = sg.exec_stack.last().copied().unwrap_or(u32::MAX) & !sg.exec_mask; }
+                    UNIFORM_MODE_POP_MASK => { sg.exec_mask = sg.exec_stack.pop().unwrap_or(u32::MAX); }
+                    UNIFORM_MODE_PUSH_MASK_COPY => { sg.exec_stack.push(sg.exec_mask); }
+                    UNIFORM_MODE_MASK_AND_NZ => narrow(sg, chk(dst)?, false),
+                    other => return Err(format!("unsupported AGX st_uniform mode {other}")),
                 }
             }
-            AgxInsn::StUniform { dst, slot, mode, imm32, .. } => match mode {
-                UNIFORM_MODE_CONST_I32 => {
-                    let d = chk(dst)?;
-                    for l in 0..AGX_SIMD_LANES {
-                        if ((sg.exec_mask >> l) & 1) == 1 {
-                            sg.r[l][d] = imm32;
-                        }
-                    }
-                }
-                UNIFORM_MODE_LOAD_SLOT => {
-                    let d = chk(dst)?;
-                    let v = self.uniforms[usize::from(slot & 0x7f)];
-                    for l in 0..AGX_SIMD_LANES {
-                        if ((sg.exec_mask >> l) & 1) == 1 {
-                            sg.r[l][d] = v;
-                        }
-                    }
-                }
-                UNIFORM_MODE_PRED_EQ_ZERO => {
-                    let d = chk(dst)?;
-                    let mut m = 0u32;
-                    for l in 0..AGX_SIMD_LANES {
-                        if ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][d] == 0 {
-                            m |= 1u32 << l;
-                        }
-                    }
-                    sg.exec_mask = m;
-                }
-                UNIFORM_MODE_RESET_MASK => {
-                    sg.exec_mask = u32::MAX;
-                    sg.exec_stack.clear();
-                }
-                UNIFORM_MODE_PUSH_MASK_NZ => {
-                    let d = chk(dst)?;
-                    sg.exec_stack.push(sg.exec_mask);
-                    let mut m = 0u32;
-                    for l in 0..AGX_SIMD_LANES {
-                        if ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][d] != 0 {
-                            m |= 1u32 << l;
-                        }
-                    }
-                    sg.exec_mask = m;
-                }
-                UNIFORM_MODE_INVERT_MASK => {
-                    let parent = sg.exec_stack.last().copied().unwrap_or(u32::MAX);
-                    sg.exec_mask = parent & !sg.exec_mask;
-                }
-                UNIFORM_MODE_POP_MASK => {
-                    sg.exec_mask = sg.exec_stack.pop().unwrap_or(u32::MAX);
-                }
-                UNIFORM_MODE_PUSH_MASK_COPY => {
-                    sg.exec_stack.push(sg.exec_mask);
-                }
-                UNIFORM_MODE_MASK_AND_NZ => {
-                    let d = chk(dst)?;
-                    let mut m = 0u32;
-                    for l in 0..AGX_SIMD_LANES {
-                        if ((sg.exec_mask >> l) & 1) == 1 && sg.r[l][d] != 0 {
-                            m |= 1u32 << l;
-                        }
-                    }
-                    sg.exec_mask = m;
-                }
-                other => return Err(format!("unsupported AGX st_uniform mode {other}")),
-            },
             AgxInsn::Raw16 { word } => {
                 return Err(format!("unmapped AGX opcode 0x{word:04x} at pc=0x{:x}", sg.pc));
             }
@@ -891,5 +718,92 @@ impl AgxDevice {
         sg.pc += len;
         sg.steps += 1;
         Ok(())
+    }
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub use super::seatbelt::{
+    build_macos_seatbelt_profile, build_seatbelt_agx_worker_argv,
+    emit_pinned_agx_binarch_and_seatbelt_plan, verify_seatbelt_worker_receipt,
+};
+
+/// Execute a Seatbelt-confined `zero-agx-dispatch reload-exec` argv vector directly via
+/// `/usr/bin/sandbox-exec` (zero shell), enforcing `(deny default)(deny network*)` and
+/// `--expect-sha256` pre-spawn, then verifying `ZERO_AGX_GPU_OK` stdout receipt fail-closed.
+pub fn run_seatbelt_agx_worker(
+    argv: &[String],
+    expected_sha256_hex: &str,
+    expected_fn: &str,
+) -> Result<String, String> {
+    if argv.len() < 14
+        || argv.first().map(String::as_str) != Some("/usr/bin/sandbox-exec")
+        || argv.get(1).map(String::as_str) != Some("-p")
+        || argv.get(4).map(String::as_str) != Some("reload-exec")
+    {
+        return Err("Seatbelt worker requires /usr/bin/sandbox-exec -p <sbpl> <bin> reload-exec".into());
+    }
+    let sbpl = argv.get(2).map(String::as_str).unwrap_or("");
+    let disp = argv.get(3).map(String::as_str).unwrap_or("");
+    let base = disp.rsplit('/').next().unwrap_or(disp);
+    if !sbpl.contains("(deny default)(deny network*)")
+        || matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "ash" | "ksh")
+        || expected_sha256_hex.len() != 64
+        || !argv.windows(2).any(|w| w[0] == "--expect-sha256" && ct_eq_bytes(w[1].as_bytes(), expected_sha256_hex.as_bytes()))
+    {
+        return Err("Seatbelt worker pre-spawn policy violation".into());
+    }
+    let out = std::process::Command::new("/usr/bin/sandbox-exec")
+        .args(argv.get(1..).unwrap_or(&[]))
+        .output()
+        .map_err(|e| format!("sandbox-exec spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("sandbox-exec exited {:?}", out.status.code()));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    verify_seatbelt_worker_receipt(&stdout, expected_sha256_hex, expected_fn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_seatbelt_agx_worker_prespawn_knockouts() {
+        let hex = crate::ir::util::sha256_hex(b"pinned-g14x-binarch");
+        let cfg = AgxDispatchConfig::threads([32, 1, 1], [32, 1, 1], 0);
+        let good = build_seatbelt_agx_worker_argv(
+            "/tmp/agx_sb",
+            "/usr/local/bin/zero-agx-dispatch",
+            "/tmp/agx_sb/k.metal",
+            "add1_k",
+            "/tmp/agx_sb/k.binarch",
+            &hex,
+            cfg,
+        )
+        .expect("argv");
+
+        let e_sh = run_seatbelt_agx_worker(&["/bin/sh".into(), "-c".into(), "id".into()], &hex, "add1_k").unwrap_err();
+        assert!(e_sh.contains("sandbox-exec"));
+
+        let mut bad_sbpl = good.clone();
+        bad_sbpl[2] = "(version 1)(allow default)".into();
+        let e_sbpl = run_seatbelt_agx_worker(&bad_sbpl, &hex, "add1_k").unwrap_err();
+        assert!(e_sbpl.contains("pre-spawn policy"));
+
+        let mut bad_mode = good.clone();
+        bad_mode[4] = "dispatch".into();
+        assert!(run_seatbelt_agx_worker(&bad_mode, &hex, "add1_k").is_err());
+
+        let mut bad_bin = good.clone();
+        bad_bin[3] = "/bin/bash".into();
+        assert!(run_seatbelt_agx_worker(&bad_bin, &hex, "add1_k").is_err());
+
+        let other_hex = crate::ir::util::sha256_hex(b"different-binarch");
+        let e_pin = run_seatbelt_agx_worker(&good, &other_hex, "add1_k").unwrap_err();
+        assert_ne!(e_sh, e_pin);
+        assert!(e_pin.contains("pre-spawn policy"));
     }
 }

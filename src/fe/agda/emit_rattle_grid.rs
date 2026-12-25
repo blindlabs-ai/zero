@@ -1,15 +1,18 @@
 // Copyright 2026 BlindLabs
-//! Deterministic RVSDG -> `#![dialect(Rust)]` Rattle `.rt` emitter for parallel
-//! GPU buffer/grid kernels, counted `Theta` loops, `Gamma` branches, `f32` math,
-//! and `0xA600..0xA63F` Apple G14X AGX hardware intrinsics (`GPU_TAG_*`).
+//! Deterministic RVSDG -> `#![dialect(Rust)]` Rattle `.rt` emitter for GPU kernels,
+//! `Theta` loops, `Gamma` branches, `f32` math, and `0xA600..0xA63F` AGX intrinsics.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::asm::agx::device::{AgxDevice, AgxDispatchConfig};
+use crate::asm::agx::device_mem::AgxBuffer;
 use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x;
 use crate::asm::agx::grid_verify::{AGX_GRID_DEFAULT_SEED, verify_agx_grid_execution_parity};
+use crate::asm::agx::splitmix64_next;
+use crate::fe::parse_rust_module;
 use crate::ir::host_effect as he;
 use crate::ir::{BufAccess, CmpKind, ElemTy, Function, NodeId, Op, RegionId, RvsdgModule};
 
@@ -64,22 +67,21 @@ fn fmt_float_lit(val_str: String, suffix: &str) -> String {
 
 fn format_f32_lit(bits: u32) -> Result<String, String> {
     let f = f32::from_bits(bits);
-    if !f.is_finite() {
-        return Err(format!("non-finite f32 literal 0x{bits:08x}"));
-    }
+    if !f.is_finite() { return Err(format!("non-finite f32 literal 0x{bits:08x}")); }
     Ok(fmt_float_lit(format!("{f:?}"), "f32"))
 }
 
 fn format_f64_lit(bits: u64) -> Result<String, String> {
     let f = f64::from_bits(bits);
-    if !f.is_finite() {
-        return Err(format!("non-finite f64 literal 0x{bits:016x}"));
-    }
+    if !f.is_finite() { return Err(format!("non-finite f64 literal 0x{bits:016x}")); }
     Ok(fmt_float_lit(format!("{f:?}"), "f64"))
 }
 
-fn is_erased(ty: ElemTy) -> bool {
-    ty.is_mem_token() || ty.is_ptr()
+fn is_erased(ty: ElemTy) -> bool { ty.is_mem_token() || ty.is_ptr() }
+
+fn gpu_tag_name(tag: u16) -> Result<&'static str, String> {
+    GPU_TAG_NAMES.iter().find(|(t, _)| *t == tag).map(|(_, s)| *s)
+        .ok_or_else(|| format!("unsupported HostEffect tag 0x{tag:04x}"))
 }
 
 const GPU_TAG_NAMES: &[(u16, &str)] = &[
@@ -88,12 +90,15 @@ const GPU_TAG_NAMES: &[(u16, &str)] = &[
     (he::GPU_TAG_FLOG32, "log"),
     (he::GPU_TAG_FSIN32, "sin"),
     (he::GPU_TAG_FCOS32, "cos"),
+    (he::GPU_TAG_FFLOOR32, "floor_f32"),
+    (he::GPU_TAG_FLDEXP32, "ldexp_f32"),
     (he::GPU_TAG_SIMD_SUM_U32, "simd_sum_u32"),
     (he::GPU_TAG_SIMD_SUM_F32, "simd_sum_f32"),
     (he::GPU_TAG_SIMD_MAX_F32, "simd_max_f32"),
     (he::GPU_TAG_SIMD_MIN_F32, "simd_min_f32"),
     (he::GPU_TAG_SIMD_BROADCAST, "simd_broadcast"),
     (he::GPU_TAG_SIMD_SHUFFLE_XOR, "simd_shuffle_xor"),
+    (he::GPU_TAG_SIMD_SHUFFLE_DYN, "simd_shuffle"),
     (he::GPU_TAG_SIMD_PREFIX_SUM_U32, "simd_prefix_sum_u32"),
     (he::GPU_TAG_SIMD_BALLOT, "simd_ballot"),
     (he::GPU_TAG_TG_BARRIER, "tg_barrier"),
@@ -112,14 +117,6 @@ const GPU_TAG_NAMES: &[(u16, &str)] = &[
     (he::GPU_TAG_TG_ATOMIC_MIN_U32, "tg_atomic_min_u32"),
     (he::GPU_TAG_TG_ATOMIC_ADD_F32, "tg_atomic_add_f32"),
 ];
-
-fn gpu_tag_name(tag: u16) -> Result<&'static str, String> {
-    GPU_TAG_NAMES
-        .iter()
-        .find(|(t, _)| *t == tag)
-        .map(|(_, s)| *s)
-        .ok_or_else(|| format!("unsupported HostEffect tag 0x{tag:04x}"))
-}
 
 fn node_uses(op: &Op, target: NodeId) -> bool {
     let mut ops = Vec::new();
@@ -392,9 +389,13 @@ impl<'a> GridEmitter<'a> {
         let mut out = Vec::with_capacity(args.len());
         match tag {
             he::GPU_TAG_FRSQRT32 | he::GPU_TAG_FEXP32 | he::GPU_TAG_FLOG32
-            | he::GPU_TAG_FSIN32 | he::GPU_TAG_FCOS32
+            | he::GPU_TAG_FSIN32 | he::GPU_TAG_FCOS32 | he::GPU_TAG_FFLOOR32
             | he::GPU_TAG_SIMD_SUM_F32 | he::GPU_TAG_SIMD_MAX_F32 | he::GPU_TAG_SIMD_MIN_F32 => {
                 out.push(self.coerce(args[0], ElemTy::F32)?);
+            }
+            he::GPU_TAG_FLDEXP32 => {
+                out.push(self.coerce(args[0], ElemTy::F32)?);
+                out.push(self.coerce(args[1], ElemTy::I32)?);
             }
             he::GPU_TAG_SIMD_SUM_U32 | he::GPU_TAG_SIMD_PREFIX_SUM_U32 | he::GPU_TAG_SIMD_BALLOT
             | he::GPU_TAG_TG_LOAD_U32 | he::GPU_TAG_TG_LOAD_F32 => {
@@ -407,6 +408,10 @@ impl<'a> GridEmitter<'a> {
                     _ => return Err("SIMD broadcast/shuffle lane must be ConstInt in 0..32".into()),
                 };
                 out.push(format!("{imm}u32"));
+            }
+            he::GPU_TAG_SIMD_SHUFFLE_DYN => {
+                out.push(self.get(args[0])?.0.to_owned());
+                out.push(self.coerce(args[1], ElemTy::U32)?);
             }
             he::GPU_TAG_TG_BARRIER => {}
             he::GPU_TAG_TG_STORE_U32 | he::GPU_TAG_TG_ATOMIC_ADD_U32
@@ -438,89 +443,70 @@ impl<'a> GridEmitter<'a> {
         Ok(out)
     }
 
-    fn try_emit_counted_while(&mut self, gid: NodeId, pred: NodeId, inputs: &[NodeId], branches: &[RegionId], output_tys: &[ElemTy], ind: &str, out: &mut String) -> Result<Option<()>, String> {
-        let b0 = &self.func.regions[branches[0]];
-        let b1 = &self.func.regions[branches[1]];
-        if b1.nodes.iter().filter(|&&n| matches!(self.func.nodes[n].op, Op::Theta { .. })).count() != 1 {
-            return Ok(None);
-        }
-        let Op::Cmp(kind @ (CmpKind::Lt | CmpKind::Ult), _, _) = self.func.nodes[pred].op else {
-            return Ok(None);
-        };
-        let Some(&th_id) = b1.nodes.iter().find(|&&n| matches!(self.func.nodes[n].op, Op::Theta { .. })) else {
-            return Ok(None);
-        };
-        let Op::Theta { inputs: ref t_in, body: tb_rid, output_tys: ref t_tys } = self.func.nodes[th_id].op.clone() else {
-            return Ok(None);
-        };
-        if b0.nodes.iter().any(|&n| !matches!(self.func.nodes[n].op, Op::RegionArg { .. }))
-            || b1.nodes.iter().any(|&n| !matches!(self.func.nodes[n].op, Op::RegionArg { .. } | Op::Theta { .. } | Op::Project { .. }))
-        {
-            return Ok(None);
-        }
-        if t_in.len() < 3 || inputs.len() != t_in.len() {
-            return Ok(None);
-        }
-        let (acc_ty, cnt_ty) = (t_tys[0], t_tys[1]);
-        if is_erased(acc_ty) || is_erased(cnt_ty) {
-            return Ok(None);
-        }
-        let tb = self.func.regions[tb_rid].clone();
-        let Some(p_nid) = tb.theta_continue_pred() else { return Ok(None); };
-        if !matches!(self.func.nodes[p_nid].op, Op::Cmp(k, _, _) if k == kind) {
-            return Ok(None);
-        }
-        let be = tb.theta_back_edge_results();
-        let hi_inv = be.get(2).copied() == tb.arguments.get(2).copied();
-        let lo_inv = be.get(1).copied() == tb.arguments.get(1).copied();
-        if !hi_inv && !lo_inv {
-            return Ok(None);
-        }
-        let inv_slot = if hi_inv { 2usize } else { 1usize };
-        let seq = self.loop_seq;
-        self.loop_seq += 1;
-        let mut arg_nms: Vec<Option<String>> = Vec::with_capacity(t_in.len());
-        let mut svars = Vec::new();
+    fn emit_loop_state(
+        &self, pfx: &str, seq: usize, inputs: &[NodeId], tys: &[ElemTy], inv: Option<usize>, ind: &str, out: &mut String,
+    ) -> Result<(Vec<Option<String>>, Vec<(usize, String, ElemTy)>), String> {
+        let (mut arg_nms, mut svars) = (Vec::with_capacity(inputs.len()), Vec::new());
         for (idx, &inp) in inputs.iter().enumerate() {
-            let oty = t_tys.get(idx).copied().unwrap_or(self.func.nodes[inp].ty);
+            let oty = tys.get(idx).copied().unwrap_or(self.func.nodes[inp].ty);
             if is_erased(oty) {
                 arg_nms.push(None);
-                continue;
-            }
-            if idx == inv_slot {
+            } else if inv == Some(idx) {
                 arg_nms.push(Some(self.get(inp)?.0.to_owned()));
-                continue;
+            } else {
+                let sv = format!("{pfx}{seq}_s{idx}");
+                writeln!(out, "{ind}let mut {sv}: {} = {};", carrier_ty_name(oty)?, self.coerce(inp, oty)?).map_err(f_err)?;
+                arg_nms.push(Some(sv.clone()));
+                svars.push((idx, sv, oty));
             }
-            let sv = format!("lp{seq}_s{idx}");
-            writeln!(out, "{ind}let mut {sv}: {} = {};", carrier_ty_name(oty)?, self.coerce(inp, oty)?).map_err(f_err)?;
-            arg_nms.push(Some(sv.clone()));
-            svars.push((idx, sv, oty));
         }
-        let lo_var = arg_nms[1].as_deref().ok_or("missing loop lo")?;
-        let hi_var = arg_nms[2].as_deref().ok_or("missing loop hi")?;
-        writeln!(out, "{ind}while ({lo_var} < {hi_var}) {{").map_err(f_err)?;
-        let inner = format!("{ind}    ");
-        let saved = self.bindings.clone();
-        let _ = self.emit_region_open(tb_rid, &arg_nms, &inner, out)?;
+        Ok((arg_nms, svars))
+    }
+
+    fn emit_back_edges(&self, pfx: &str, seq: usize, svars: &[(usize, String, ElemTy)], be: &[NodeId], inner: &str, out: &mut String) -> Result<(), String> {
         let mut assigns = Vec::with_capacity(svars.len());
-        for (idx, sv, oty) in &svars {
+        for (idx, sv, oty) in svars {
             let &bn = be.get(*idx).ok_or("loop back-edge out of bounds")?;
-            let tv = format!("lp{seq}_n{idx}");
+            let tv = format!("{pfx}{seq}_n{idx}");
             writeln!(out, "{inner}let {tv}: {} = {};", carrier_ty_name(*oty)?, self.coerce(bn, *oty)?).map_err(f_err)?;
-            assigns.push((sv.clone(), tv));
+            assigns.push((sv, tv));
         }
         for (sv, tv) in assigns {
             writeln!(out, "{inner}{sv} = {tv};").map_err(f_err)?;
         }
+        Ok(())
+    }
+
+    fn try_emit_counted_while(&mut self, gid: NodeId, pred: NodeId, inputs: &[NodeId], branches: &[RegionId], output_tys: &[ElemTy], ind: &str, out: &mut String) -> Result<Option<()>, String> {
+        let (b0, b1) = (&self.func.regions[branches[0]], &self.func.regions[branches[1]]);
+        let Op::Cmp(kind @ (CmpKind::Lt | CmpKind::Ult), _, _) = self.func.nodes[pred].op else { return Ok(None); };
+        if b1.nodes.iter().filter(|&&n| matches!(self.func.nodes[n].op, Op::Theta { .. })).count() != 1 { return Ok(None); }
+        let Some(&th_id) = b1.nodes.iter().find(|&&n| matches!(self.func.nodes[n].op, Op::Theta { .. })) else { return Ok(None); };
+        let Op::Theta { inputs: ref t_in, body: tb_rid, output_tys: ref t_tys } = self.func.nodes[th_id].op.clone() else { return Ok(None); };
+        if b0.nodes.iter().any(|&n| !matches!(self.func.nodes[n].op, Op::RegionArg { .. }))
+            || b1.nodes.iter().any(|&n| !matches!(self.func.nodes[n].op, Op::RegionArg { .. } | Op::Theta { .. } | Op::Project { .. }))
+            || t_in.len() < 3 || inputs.len() != t_in.len() || is_erased(t_tys[0]) || is_erased(t_tys[1])
+        { return Ok(None); }
+        let tb = self.func.regions[tb_rid].clone();
+        let Some(p_nid) = tb.theta_continue_pred() else { return Ok(None); };
+        if !matches!(self.func.nodes[p_nid].op, Op::Cmp(k, _, _) if k == kind) { return Ok(None); }
+        let be = tb.theta_back_edge_results();
+        let inv_slot = if be.get(2).copied() == tb.arguments.get(2).copied() { 2 } else if be.get(1).copied() == tb.arguments.get(1).copied() { 1 } else { return Ok(None); };
+        let seq = self.loop_seq;
+        self.loop_seq += 1;
+        let (arg_nms, svars) = self.emit_loop_state("lp", seq, inputs, t_tys, Some(inv_slot), ind, out)?;
+        let (lo_v, hi_v) = (arg_nms[1].as_deref().ok_or("missing loop lo")?, arg_nms[2].as_deref().ok_or("missing loop hi")?);
+        writeln!(out, "{ind}while ({lo_v} < {hi_v}) {{").map_err(f_err)?;
+        let (inner, saved) = (format!("{ind}    "), self.bindings.clone());
+        let _ = self.emit_region_open(tb_rid, &arg_nms, &inner, out)?;
+        self.emit_back_edges("lp", seq, &svars, &be, &inner, out)?;
         self.bindings = saved;
         writeln!(out, "{ind}}}").map_err(f_err)?;
         let out_name = svars[0].1.clone();
         for (k, &oty) in output_tys.iter().enumerate() {
             if !is_erased(oty) {
                 self.projs.insert((gid, k), (out_name.clone(), oty));
-                if k == 0 {
-                    self.bindings.insert(gid, (out_name.clone(), oty));
-                }
+                if k == 0 { self.bindings.insert(gid, (out_name.clone(), oty)); }
             }
         }
         Ok(Some(()))
@@ -530,45 +516,19 @@ impl<'a> GridEmitter<'a> {
         let seq = self.loop_seq;
         self.loop_seq += 1;
         let cv = format!("th{seq}_go");
-        let mut arg_nms: Vec<Option<String>> = Vec::with_capacity(inputs.len());
-        let mut svars = Vec::new();
-        for (idx, &inp) in inputs.iter().enumerate() {
-            let oty = output_tys.get(idx).copied().unwrap_or(self.func.nodes[inp].ty);
-            if is_erased(oty) {
-                arg_nms.push(None);
-                continue;
-            }
-            let sv = format!("th{seq}_s{idx}");
-            writeln!(out, "{ind}let mut {sv}: {} = {};", carrier_ty_name(oty)?, self.coerce(inp, oty)?).map_err(f_err)?;
-            arg_nms.push(Some(sv.clone()));
-            svars.push((idx, sv, oty));
-        }
-        writeln!(out, "{ind}let mut {cv}: bool = true;").map_err(f_err)?;
-        writeln!(out, "{ind}while {cv} {{").map_err(f_err)?;
-        let inner = format!("{ind}    ");
-        let body = self.func.regions[body_rid].clone();
-        let pred_nid = body.theta_continue_pred().ok_or("Theta missing continue pred")?;
-        let be = body.theta_back_edge_results();
+        let (arg_nms, svars) = self.emit_loop_state("th", seq, inputs, output_tys, None, ind, out)?;
+        writeln!(out, "{ind}let mut {cv}: bool = true;\n{ind}while {cv} {{").map_err(f_err)?;
+        let (inner, body) = (format!("{ind}    "), self.func.regions[body_rid].clone());
+        let (pred_nid, be) = (body.theta_continue_pred().ok_or("Theta missing continue pred")?, body.theta_back_edge_results());
         let saved = self.bindings.clone();
         let _ = self.emit_region_open(body_rid, &arg_nms, &inner, out)?;
-        let mut assigns = Vec::with_capacity(svars.len());
-        for (idx, sv, oty) in &svars {
-            let &bn = be.get(*idx).ok_or("Theta back-edge out of bounds")?;
-            let tv = format!("th{seq}_n{idx}");
-            writeln!(out, "{inner}let {tv}: {} = {};", carrier_ty_name(*oty)?, self.coerce(bn, *oty)?).map_err(f_err)?;
-            assigns.push((sv.clone(), tv));
-        }
         writeln!(out, "{inner}{cv} = {};", self.pred(pred_nid)?).map_err(f_err)?;
-        for (sv, tv) in assigns {
-            writeln!(out, "{inner}{sv} = {tv};").map_err(f_err)?;
-        }
+        self.emit_back_edges("th", seq, &svars, &be, &inner, out)?;
         self.bindings = saved;
         writeln!(out, "{ind}}}").map_err(f_err)?;
         for (pos, (idx, sv, oty)) in svars.into_iter().enumerate() {
             self.projs.insert((nid, idx), (sv.clone(), oty));
-            if pos == 0 {
-                self.bindings.insert(nid, (sv, oty));
-            }
+            if pos == 0 { self.bindings.insert(nid, (sv, oty)); }
         }
         Ok(())
     }
@@ -709,39 +669,33 @@ pub fn emit_module_to_rattle(module: &RvsdgModule, agda_sha256: &str, agx_sha256
     Ok(out)
 }
 
-/// Emits grid Rattle `.rt`, strictly re-parses via `parse_rust_module` (zero bypass),
-/// compiles both Path A (`func`) and Path B (`rt_fn`) to G14X AGX, and proves 64-lane
-/// multi-TG `[2, 1, 1] x [32, 1, 1]` `AgxDevice::dispatch_binarch` parity (`Path A == Path B`).
+/// Emits Rattle `.rt`, re-parses it, compiles both Path A (`func`) and Path B (`rt_fn`)
+/// to G14X AGX, and verifies 64-lane multi-TG `dispatch_binarch` parity.
 pub fn emit_and_verify_grid_rattle_from_agda_rvsdg(func: &Function, agda_sha256: &str, agx_sha256: &str) -> Result<String, String> {
     let rt_src = emit_grid_rattle_from_agda_rvsdg(func, agda_sha256, agx_sha256)?;
-    let parsed = crate::fe::parse_rust_module(&rt_src).map_err(|e| format!("emitted grid .rt re-parse: {e}"))?;
+    let parsed = parse_rust_module(&rt_src).map_err(|e| format!("emitted grid .rt re-parse: {e}"))?;
     let rt_fn = parsed.functions.first().ok_or("re-parsed grid .rt has no fn")?;
-    if rt_fn.bufs.len() != func.bufs.len() {
-        return Err("re-parsed grid .rt buf count mismatch".into());
-    }
-    let art_a = compile_grid_rvsdg_to_agx_g14x(func)?;
-    let art_b = compile_grid_rvsdg_to_agx_g14x(rt_fn)?;
+    if rt_fn.bufs.len() != func.bufs.len() { return Err("re-parsed grid .rt buf count mismatch".into()); }
+    let (art_a, art_b) = (compile_grid_rvsdg_to_agx_g14x(func)?, compile_grid_rvsdg_to_agx_g14x(rt_fn)?);
     verify_agx_grid_execution_parity(func, &art_a, AGX_GRID_DEFAULT_SEED)?;
     verify_agx_grid_execution_parity(rt_fn, &art_b, AGX_GRID_DEFAULT_SEED)?;
-    // Direct Path A vs Path B 64-lane multi-TG dispatch check on identical SplitMix64 buffers.
     let uses_tg = func.nodes.iter().any(|n| matches!(n.op, Op::HostEffect { op_tag, .. } if (0xA620..=0xA624).contains(&op_tag) || (0xA638..=0xA63B).contains(&op_tag)));
-    let tg_sram = if uses_tg { 4096usize } else { 0usize };
     let mut rng = AGX_GRID_DEFAULT_SEED;
-    let (mut dev_a, mut dev_b) = (crate::asm::agx::device::AgxDevice::new(), crate::asm::agx::device::AgxDevice::new());
+    let (mut dev_a, mut dev_b) = (AgxDevice::new(), AgxDevice::new());
     for b in &func.bufs {
         let mut vals = vec![0u32; 64];
         for v in &mut vals {
-            let r = crate::asm::agx::splitmix64_next(&mut rng);
+            let r = splitmix64_next(&mut rng);
             *v = if b.elem_ty.is_float() { (((r & 0xFF) as f32) * 0.0625 + 0.5).to_bits() } else { (r & 0x3FFF) as u32 };
         }
-        let ab = crate::asm::agx::device_mem::AgxBuffer::from_u32(&vals);
+        let ab = AgxBuffer::from_u32(&vals);
         dev_a.bind_buffer(b.id, ab.clone());
         dev_b.bind_buffer(b.id, ab);
     }
     let uniforms = vec![64u32; art_a.uniform_params.len().max(art_b.uniform_params.len()).max(func.bufs.len())];
     dev_a.set_uniforms(&uniforms)?;
     dev_b.set_uniforms(&uniforms)?;
-    let cfg = crate::asm::agx::device::AgxDispatchConfig::threadgroups([2, 1, 1], [32, 1, 1], tg_sram);
+    let cfg = AgxDispatchConfig::threadgroups([2, 1, 1], [32, 1, 1], if uses_tg { 4096 } else { 0 });
     dev_a.dispatch_binarch(&art_a.binarch_bytes, cfg)?;
     dev_b.dispatch_binarch(&art_b.binarch_bytes, cfg)?;
     for b in &func.bufs {

@@ -13,9 +13,10 @@ use std::fmt::Write as _;
 use crate::ir::host_effect::{
     GPU_TAG_ATOMIC_ADD_F32, GPU_TAG_ATOMIC_ADD_U32, GPU_TAG_ATOMIC_MAX_U32,
     GPU_TAG_ATOMIC_MIN_U32, GPU_TAG_ATOMIC_SUB_U32, GPU_TAG_ATOMIC_XCHG_U32, GPU_TAG_FCOS32,
-    GPU_TAG_FEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32, GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT,
-    GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32, GPU_TAG_SIMD_MIN_F32,
-    GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32,
+    GPU_TAG_FEXP32, GPU_TAG_FFLOOR32, GPU_TAG_FLDEXP32, GPU_TAG_FLOG32, GPU_TAG_FRSQRT32,
+    GPU_TAG_FSIN32, GPU_TAG_SIMD_BALLOT, GPU_TAG_SIMD_BROADCAST, GPU_TAG_SIMD_MAX_F32,
+    GPU_TAG_SIMD_MIN_F32, GPU_TAG_SIMD_PREFIX_SUM_U32, GPU_TAG_SIMD_SHUFFLE_DYN,
+    GPU_TAG_SIMD_SHUFFLE_XOR, GPU_TAG_SIMD_SUM_F32,
     GPU_TAG_SIMD_SUM_U32, GPU_TAG_TG_ATOMIC_ADD_F32, GPU_TAG_TG_ATOMIC_ADD_U32,
     GPU_TAG_TG_ATOMIC_MAX_U32, GPU_TAG_TG_ATOMIC_MIN_U32, GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_F32,
     GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32, GPU_TAG_TG_STORE_U32,
@@ -27,12 +28,14 @@ use super::isa::{
     AGX_FMT_F32, AGX_FMT_U32, ATOMIC_ADD_F32, ATOMIC_ADD_U32, ATOMIC_MAX_U32, ATOMIC_MIN_U32,
     ATOMIC_SUB_U32, ATOMIC_XCHG_U32, BITCNT_BITNOT, BITCNT_LZCNT, BITCNT_POPCNT, BITCNT_TZCNT,
     BITOP_LUT_AND, BITOP_LUT_OR, BITOP_LUT_XOR, FCVT_F32_TO_I32, FCVT_FABS32, FCVT_FCOS32,
-    FCVT_FEXP32, FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32, FCVT_FSQRT32,
-    FCVT_I32_TO_F32, FCVT_U32_TO_F32, ICMP_GTS, ICMP_GTU, ICMP_LTS, ICMP_LTU, SHIFT_MODE_REG_ASHR,
-    SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, SIMD_OP_BALLOT, SIMD_OP_BROADCAST, SIMD_OP_MAX_F32,
-    SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32, SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32,
+    FCVT_FEXP32, FCVT_FFLOOR32, FCVT_FLOG32, FCVT_FNEG32, FCVT_FRSQRT32, FCVT_FSIN32,
+    FCVT_FSQRT32, FCVT_I32_TO_F32, FCVT_U32_TO_F32, ICMP_GTS, ICMP_GTU, ICMP_LTS, ICMP_LTU,
+    SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, SIMD_OP_BALLOT,
+    SIMD_OP_BROADCAST, SIMD_OP_MAX_F32, SIMD_OP_MIN_F32, SIMD_OP_PREFIX_SUM_U32,
+    SIMD_OP_SHUFFLE_DYN, SIMD_OP_SHUFFLE_XOR, SIMD_OP_SUM_F32, SIMD_OP_SUM_U32,
     UNIFORM_MODE_CONST_I32, encode_agx_atomic, encode_agx_bitcnt, encode_agx_bitop,
-    encode_agx_fcmp, encode_agx_fcvt, encode_agx_ffma32, encode_agx_fmax32, encode_agx_fmin32,
+    encode_agx_fcmp, encode_agx_fcvt, encode_agx_ffma32, encode_agx_fldexp32, encode_agx_fmax32,
+    encode_agx_fmin32,
     encode_agx_icmp, encode_agx_ishl, encode_agx_isub, encode_agx_mov, encode_agx_select,
     encode_agx_simd_op, encode_agx_st_uniform, encode_agx_tg_barrier, encode_agx_tg_load,
     encode_agx_tg_store,
@@ -485,13 +488,14 @@ pub(super) fn emit_gpu_host_effect(
         Ok(())
     };
     match op_tag {
-        GPU_TAG_FRSQRT32 | GPU_TAG_FEXP32 | GPU_TAG_FLOG32 | GPU_TAG_FSIN32 | GPU_TAG_FCOS32 => {
+        GPU_TAG_FRSQRT32 | GPU_TAG_FEXP32 | GPU_TAG_FLOG32 | GPU_TAG_FSIN32 | GPU_TAG_FCOS32 | GPU_TAG_FFLOOR32 => {
             chk(1)?;
             let (mode, mfn) = match op_tag {
                 GPU_TAG_FRSQRT32 => (FCVT_FRSQRT32, "rsqrt"),
                 GPU_TAG_FEXP32 => (FCVT_FEXP32, "exp"),
                 GPU_TAG_FLOG32 => (FCVT_FLOG32, "log"),
                 GPU_TAG_FSIN32 => (FCVT_FSIN32, "sin"),
+                GPU_TAG_FFLOOR32 => (FCVT_FFLOOR32, "floor"),
                 _ => (FCVT_FCOS32, "cos"),
             };
             let (ra, dst) = (sink.regs.reg_of(args[0])?, sink.regs.alloc_fresh()?);
@@ -500,6 +504,16 @@ pub(super) fn emit_gpu_host_effect(
             let va = sink.var_of(args[0])?.to_owned();
             GpuEffectSink::indent(sink.msl_body, depth);
             let _ = writeln!(sink.msl_body, "float {vname} = {mfn}((float)({va}));");
+            sink.node_var.insert(nid, vname);
+        }
+        GPU_TAG_FLDEXP32 => {
+            chk(2)?;
+            let (rx, re, dst) = (sink.regs.reg_of(args[0])?, sink.regs.reg_of(args[1])?, sink.regs.alloc_fresh()?);
+            sink.push_insn(&encode_agx_fldexp32(dst, rx, re)?);
+            sink.regs.bind_node(nid, dst);
+            let (vx, ve) = (sink.var_of(args[0])?.to_owned(), sink.var_of(args[1])?.to_owned());
+            GpuEffectSink::indent(sink.msl_body, depth);
+            let _ = writeln!(sink.msl_body, "float {vname} = ldexp((float)({vx}), (int)({ve}));");
             sink.node_var.insert(nid, vname);
         }
         GPU_TAG_SIMD_SUM_U32 | GPU_TAG_SIMD_SUM_F32 | GPU_TAG_SIMD_MAX_F32 | GPU_TAG_SIMD_MIN_F32 | GPU_TAG_SIMD_PREFIX_SUM_U32 | GPU_TAG_SIMD_BALLOT => {
@@ -519,6 +533,17 @@ pub(super) fn emit_gpu_host_effect(
             let va = sink.var_of(args[0])?.to_owned();
             GpuEffectSink::indent(sink.msl_body, depth);
             let _ = writeln!(sink.msl_body, "{mty} {vname} = ({mty})({});", pat.replace("{v}", &va));
+            sink.node_var.insert(nid, vname);
+        }
+        GPU_TAG_SIMD_SHUFFLE_DYN => {
+            chk(2)?;
+            *sink.uses_simd = true;
+            let (ra, rl, dst) = (sink.regs.reg_of(args[0])?, sink.regs.reg_of(args[1])?, sink.regs.alloc_fresh()?);
+            sink.push_insn(&encode_agx_simd_op(dst, ra, rl, SIMD_OP_SHUFFLE_DYN)?);
+            sink.regs.bind_node(nid, dst);
+            let (va, vl) = (sink.var_of(args[0])?.to_owned(), sink.var_of(args[1])?.to_owned());
+            GpuEffectSink::indent(sink.msl_body, depth);
+            let _ = writeln!(sink.msl_body, "{mty} {vname} = ({mty})simd_shuffle({va}, ((uint)({vl})) & 31u);");
             sink.node_var.insert(nid, vname);
         }
         GPU_TAG_SIMD_BROADCAST | GPU_TAG_SIMD_SHUFFLE_XOR => {
