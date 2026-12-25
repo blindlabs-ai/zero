@@ -259,6 +259,14 @@ impl<'a> PermLowerer<'a> {
                 ))
             }
             "to_bits" if arg_nodes.is_empty() => Some(PVal::Scalar(to_bits(self), bits_ty)),
+            "recip" if arg_nodes.is_empty() => {
+                let one = if rty == ElemTy::F64 {
+                    self.push(reg, ElemTy::F64, Op::ConstF64(1.0_f64.to_bits()))
+                } else {
+                    self.push(reg, ElemTy::F32, Op::ConstF32(1.0_f32.to_bits()))
+                };
+                Some(PVal::Scalar(self.push(reg, rty, Op::Div(one, rn)), rty))
+            }
             "abs" if arg_nodes.is_empty() => {
                 Some(PVal::Scalar(self.push(reg, rty, Op::Abs(rn)), rty))
             }
@@ -399,5 +407,30 @@ fn unsigned_int_ty_for(ty: ElemTy) -> Option<ElemTy> {
         ElemTy::U32 | ElemTy::I32 => Some(ElemTy::U32),
         ElemTy::U64 | ElemTy::I64 => Some(ElemTy::U64),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::parse_rust_fn_permissive;
+
+    #[test]
+    fn permissive_float_recip_f32_and_f64() {
+        let f32_fn = parse_rust_fn_permissive("pub fn k(x: f32) -> f32 { x.recip() }").unwrap();
+        let r1 = f32_fn
+            .eval(&[i64::from(3.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        let r2 = f32_fn
+            .eval(&[i64::from(5.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        assert_eq!(r1, 3.0_f32.recip().to_bits());
+        assert_ne!(r1, r2);
+
+        let f64_fn = parse_rust_fn_permissive("pub fn k(x: f64) -> f64 { x.recip() }").unwrap();
+        let d1 = f64_fn.eval(&[3.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let d2 = f64_fn.eval(&[7.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        assert_eq!(d1, 3.0_f64.recip().to_bits());
+        assert_ne!(d1, d2);
+        assert_ne!(d1, (3.0_f32.recip() as f64).to_bits());
     }
 }

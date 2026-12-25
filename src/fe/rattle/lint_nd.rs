@@ -66,20 +66,12 @@ pub struct RattleNdFinding {
     pub suggestion: String,
 }
 
-/// Returns `true` when `file` is a `.rt` module or `masked_src` declares `#![no_std]` or
-/// `#![dialect(Rust)]` outside comments and string literals.
+/// Returns `true` when `masked_src` declares `#![no_std]` outside comments and string literals
+/// in the first 64 lines. Hosted `.rt` and `#![dialect(Rust)]` modules without `#![no_std]`
+/// return `false` so std/alloc application code is not rejected as a kernel effect leak.
 #[must_use]
-pub fn is_nostd_kernel_source(file: &str, masked_src: &str) -> bool {
-    if Path::new(file).extension().and_then(|e| e.to_str()) == Some("rt") {
-        return true;
-    }
-    for line in masked_src.lines().take(64) {
-        let t = line.trim();
-        if t == "#![no_std]" || t == "#![dialect(Rust)]" {
-            return true;
-        }
-    }
-    false
+pub fn is_nostd_kernel_source(_file: &str, masked_src: &str) -> bool {
+    masked_src.lines().take(64).any(|l| l.trim() == "#![no_std]")
 }
 
 fn is_pow2_or_const_denom(toks: &[LexTok], idx: usize, consts: &BTreeMap<String, i64>) -> bool {

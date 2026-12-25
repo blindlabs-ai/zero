@@ -25,6 +25,7 @@ pub(super) enum Tok {
     Id(String),
     Int(i64, Option<ElemTy>),
     F32(u32),
+    F64(u64),
     Str,
     Lifetime,
     Sym(String),
@@ -912,6 +913,10 @@ fn skip_raw_str(b: &[u8], mut i: usize) -> usize {
     b.len()
 }
 
+fn is_dec_sig(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(|c| c.is_ascii_digit() || *c == b'_' || *c == b'.')
+}
+
 fn lex_number(
     src: &str,
     b: &[u8],
@@ -926,12 +931,11 @@ fn lex_number(
             || (ch == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
         {
             i += 1;
-        } else if !strict
-            && (ch == b'+' || ch == b'-')
+        } else if (ch == b'+' || ch == b'-')
             && i > s
             && matches!(b[i - 1], b'e' | b'E')
-            && !src[s..i].starts_with("0x")
-            && !src[s..i].starts_with("0X")
+            && is_dec_sig(&b[s..i - 1])
+            && b.get(i + 1).is_some_and(|c| c.is_ascii_digit() || *c == b'_')
         {
             i += 1;
         } else {
@@ -939,14 +943,25 @@ fn lex_number(
         }
     }
     let raw = &src[s..i];
-    if raw.contains('.') || (!strict && (raw.ends_with("f32") || raw.ends_with("f64"))) {
-        let trimmed = raw.trim_end_matches("f32");
-        let clean = if strict {
-            trimmed
-        } else {
-            trimmed.trim_end_matches("f64")
+    let is_hex = raw.starts_with("0x") || raw.starts_with("0X");
+    let is_f64 = !is_hex && raw.ends_with("f64");
+    let is_f32 = !is_hex && raw.ends_with("f32");
+    let has_exp = raw
+        .find(['e', 'E'])
+        .is_some_and(|p| is_dec_sig(&raw.as_bytes()[..p]));
+    if raw.contains('.') || is_f32 || is_f64 || has_exp {
+        let clean = raw
+            .trim_end_matches("f32")
+            .trim_end_matches("f64")
+            .replace('_', "");
+        if is_f64 {
+            let f = match clean.parse::<f64>() {
+                Ok(v) => v,
+                Err(_) if strict => return Err(FrontendError::new("bad f64")),
+                Err(_) => 0.0,
+            };
+            return Ok((i, Tok::F64(f.to_bits())));
         }
-        .replace('_', "");
         let f = match clean.parse::<f32>() {
             Ok(v) => v,
             Err(_) if strict => return Err(FrontendError::new("bad f32")),
@@ -1020,6 +1035,7 @@ fn tok_to_ty_str(tok: &Tok) -> String {
         Tok::Id(s) | Tok::Sym(s) => s.clone(),
         Tok::Int(v, _) => v.to_string(),
         Tok::F32(_) => "f32".to_owned(),
+        Tok::F64(_) => "f64".to_owned(),
         Tok::Str => "\"\"".to_owned(),
         Tok::Lifetime => "'a".to_owned(),
     }

@@ -2,6 +2,25 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, raw Apple M2 Max G14X AGX/Metal compilation and Z3 byte checks, Agda->Rattle->AGX closure, portable embedded Lean/TCB provenance, SOC 2 CC6/CC7/CC8 audit gates, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.46] - 2026-12-25
+
+### Added & Verified (Bun-of-Rust Narrow Waist: Plain-Rust Auto-GPU Lift, Iterator Map-Reduce, Scientific `f32`/`f64` + Bitcasts & Hosted `.rt` Linter)
+- **Plain-Rust Data-Parallel Auto-GPU Lift (`src/opt/auto_gpu_lift.rs`, `src/opt/mod.rs`, `src/cli/{rattle_cli,rattle_run,agx_target}.rs`, `src/fe/rattle/emit.rs`):**
+  - Added `try_auto_lift_plain_loop_to_gpu(func: &Function) -> Option<AutoGpuLiftPlan>`, recognizing canonical plain-Rust `for i in 0..out.len()` / `for i in 0..n` counted loops (`Gamma(Cmp(Ult|Lt, 0, bound), [nop, Theta])` and positive root `Theta`) with ZERO `gid_x` parameter, ZERO GPU imports, and ZERO `#![dialect(Rust)]`.
+  - Proves data-parallel safety fail-closed via `AliasZoneMap` (sole-buffer write zone `zone.bufs.len() == 1`, zero loop-carried scalar state, injective non-narrowing/non-bool cast index `peel_bounds_and_casts(idx) == iv`, `iv_ty in {U32,I32,U64,I64}`, `bound_ty` width/signedness match, unsigned zero-extend of `gid_x: u32`, enclosing-region-only `is_loop_inv`), rejecting loop-carried dependencies (`out[i] = out[i - 1] + a[i]`), narrowing-cast races (`out[(i as u8) as usize]`), shared `alias_group` writes, narrow `iv_ty`, scalar reductions, nested loops, and opaque `HostEffect`.
+  - Wired seamlessly into `rattle run --target agx`, `rattle compile --target agx`, `zero compile/verify --target agx`, and `compile_rattle_to_agx` with strict unmodified/lifted Z3-TV anchoring (`z3_icf == true`), non-multiple-of-32 tail masking (`--grid 37 --tg 32` keeping lanes `37..64` untouched), and bit-exact CPU `Function::eval` == AGX `dispatch_binarch` parity on `N = 37` and `N = 64`.
+- **Plain-Rust Iterator `.map(...)` Chains & `f64` Zero-Constant Fix (`src/fe/kernel_fe/{permissive,permissive_expr,permissive_iter,permissive_ctrl}.rs`, `src/cli/{rattle_cli,rattle_run}.rs`):**
+  - Lowered `.iter().map(|...| ...)`, `.iter().zip(b.iter()).map(|...| ...).sum()`, `.map(...).fold(...)`, `.map(...).any()`, `.map(...).all()`, and `for v in a.iter().map(...)` directly into zero-`HostEffect` `Theta` RVSDG loops with outer-capture preservation, shadowed closure-param save/restore, inferred mapped `acc_ty`, and exact `Op::ConstF64(0)` for `ElemTy::F64`.
+  - Enabled permissive fallback in `parse_rs_or_rt_module` strictly for plain `.rs` files (`!is_rattle_file(path)`) while keeping `.rt` files fail-closed strict, so `rattle compile plain_iter.rs --target x86_64` proves plain-Rust iterator reductions with Z3-TV (`z3_icf == true`, `spills == 0`).
+- **Scientific-Notation `f32`/`f64` Literals, Bitcasts & Full-Width Math Parity (`src/fe/kernel_fe/{lexer,strict_expr,permissive_float}.rs`, `src/fe/mir_bridge/lower/builtins.rs`):**
+  - Added `Tok::F64(u64)` and decimal-significand-guarded scientific notation (`1.0e-12f32`, `-2.12194440e-4f32`, `3.4028235e38f32`, `1e-5f32`, `1.0e-12f64`, `1e+5f64`) across strict and permissive modes without mis-lexing `1usize-1`, `1isize+1`, or `0x1e-1`.
+  - Lowered `f32::from_bits`/`f64::from_bits`/`.to_bits()`, unary `-` on `ConstF32`/`ConstF64`, pure `.recip()` (`Op::Div(1.0, x)` across `kernel_fe` AND `mir_bridge/lower/builtins.rs` with `0` `HostEffect`), and `ElemTy::F64`-preserving `sqrt`/`mul_add`/`abs` (`0` edits to frozen `src/tcb/`).
+- **Hosted `.rt` Crate Linter & Complete Color-Waist Audit Spine (`src/fe/rattle/{lint_nd,e2e_audit}.rs`):**
+  - Gated `is_nostd_kernel_source` (`RATTLE_NOSTD_EFFECT_LEAK`) strictly on explicit `#![no_std]` so hosted `.rt` application crates (`#![dialect(Rust)]` with `std`) pass `zero --perf` `0/0` cleanly while `#![no_std]` kernels retain strict effect isolation.
+  - Routed `e2e_audit.rs` (`zero rattle prove`, `zero audit <file.rt>`) through `compile_grid_rvsdg_to_agx_g14x_opt(f, false)` with unmodified-`f` Z3-TV anchoring.
+- **Strict Invariants Held:**
+  - `#![forbid(unsafe_code)]`, frozen `src/tcb/` (`9,927` LOC, `23` files, max `36,225 B < 40 KiB`, `+0` diff lines), every `src/**/*.rs` strictly `< 40,000 B`, `0` warnings under `RUSTFLAGS="-D warnings"`, `6/6` Round-3 hostile Neon Cold-Judge PASS, `178/178` unified tests passing.
+
 ## [0.4.45] - 2026-12-25
 
 ### Added & Verified (Live Color-Waist Compiler Spine Lifting All Boats, Full GPU Intrinsics `31`, Dead-Uniform Elimination & Standalone `rattle compile|build|run`)

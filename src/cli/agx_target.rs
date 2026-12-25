@@ -17,6 +17,7 @@ use crate::asm::agx::{
 use crate::asm::agx::grid_verify::gpu_sr_for_param_name;
 use crate::ir::host_effect::is_gpu_intrinsic_tag;
 use crate::ir::{ElemTy, Function, Op, RvsdgModule};
+use crate::opt::try_auto_lift_plain_loop_to_gpu;
 
 pub const ZERO_USAGE: &str = "Usage:\n  \
  zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
@@ -218,9 +219,11 @@ pub fn run_compile_agx(
     let raw_src = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let multi = module.functions.len() > 1;
     for func in &module.functions {
-        if is_grid_or_loop_kernel(func) {
-            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(func, false)?;
-            let receipt = verify_agx_grid_full(func, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
+        let auto_lift = try_auto_lift_plain_loop_to_gpu(func);
+        if auto_lift.is_some() || is_grid_or_loop_kernel(func) {
+            let target_f = auto_lift.as_ref().map_or(func, |lift| &lift.lifted);
+            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(target_f, false)?;
+            let receipt = verify_agx_grid_full(target_f, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
             let out_p = emit_agx.map(|p| emit_path_for_fn(p, &func.name, multi, "agx"));
             write_agx_grid_output(&art, &receipt, target, out_p.as_deref())?;
             continue;
@@ -289,9 +292,11 @@ pub fn run_verify_agx(
     }
     let raw_src = fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
     for func in &module.functions {
-        if is_grid_or_loop_kernel(func) {
-            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(func, false)?;
-            let receipt = verify_agx_grid_full(func, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
+        let auto_lift = try_auto_lift_plain_loop_to_gpu(func);
+        if auto_lift.is_some() || is_grid_or_loop_kernel(func) {
+            let target_f = auto_lift.as_ref().map_or(func, |lift| &lift.lifted);
+            let (art, _cw_plan) = compile_grid_rvsdg_to_agx_g14x_opt(target_f, false)?;
+            let receipt = verify_agx_grid_full(target_f, &art, &raw_src, AGX_GRID_DEFAULT_SEED, tv)?;
             println!(
                 "VERIFIED_AGX_GRID fn={} target={} agx_bytes={} binarch_bytes={} msl_bytes={} insns={} bufs={} uniforms={} loops={} branches={} gid_x={} gid_y={} z3_icf={} proof_tier={} complete={} parity_lanes={} zicf_sha256={}",
                 art.fn_name,

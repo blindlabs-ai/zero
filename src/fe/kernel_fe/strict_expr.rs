@@ -145,6 +145,8 @@ impl<'a> Lowerer<'a> {
             let id = if is_neg {
                 let op = match self.func.nodes[n].op {
                     Op::ConstInt(c) => Op::ConstInt(c.wrapping_neg()),
+                    Op::ConstF32(b) => Op::ConstF32(b ^ 0x8000_0000),
+                    Op::ConstF64(b) => Op::ConstF64(b ^ 0x8000_0000_0000_0000),
                     _ => Op::Neg(n),
                 };
                 self.push(reg, ty, op)
@@ -234,6 +236,13 @@ impl<'a> Lowerer<'a> {
                 p.pos += 1;
                 Ok(ExprVal::Scalar(self.cf32(reg, b), ElemTy::F32))
             }
+            Some(Tok::F64(b)) => {
+                p.pos += 1;
+                Ok(ExprVal::Scalar(
+                    self.push(reg, ElemTy::F64, Op::ConstF64(b)),
+                    ElemTy::F64,
+                ))
+            }
             Some(Tok::Id(name)) => {
                 p.pos += 1;
                 if name == "true" || name == "false" {
@@ -248,6 +257,33 @@ impl<'a> Lowerer<'a> {
                 if p.eat_s("::") {
                     let assoc = p.id()?;
                     let ty = ElemTy::from_rust_name(&name).unwrap_or(ElemTy::I64);
+                    if assoc == "from_bits"
+                        && matches!(ty, ElemTy::F32 | ElemTy::F64)
+                        && p.eat_s("(")
+                    {
+                        let args = p.parse_arg_list(|c| {
+                            Ok(self.expr_at(reg, c, 0, false, depth)?.scalar()?.0)
+                        })?;
+                        super::strict_helpers::req_arity(&assoc, &args, 1)?;
+                        let bits_ty = if ty == ElemTy::F64 {
+                            ElemTy::U64
+                        } else {
+                            ElemTy::U32
+                        };
+                        let u = self.func.coerce(reg, args[0], bits_ty);
+                        return Ok(ExprVal::Scalar(
+                            self.push(
+                                reg,
+                                ty,
+                                Op::Cast {
+                                    val: u,
+                                    to: ty,
+                                    signed: false,
+                                },
+                            ),
+                            ty,
+                        ));
+                    }
                     let dom = ty.natural_domain();
                     let v = if assoc == "MIN" {
                         dom.lo as i64
@@ -387,6 +423,35 @@ impl<'a> Lowerer<'a> {
             super::strict_helpers::req_arity(&m, &args, 0)?;
             return Ok(ExprVal::Scalar(self.buf_len(reg, buf), ElemTy::U64));
         }
+        if m == "to_bits" && rty.is_float() {
+            super::strict_helpers::req_arity(&m, &args, 0)?;
+            let bits_ty = if rty == ElemTy::F64 {
+                ElemTy::U64
+            } else {
+                ElemTy::U32
+            };
+            return Ok(ExprVal::Scalar(
+                self.push(
+                    reg,
+                    bits_ty,
+                    Op::Cast {
+                        val: rn,
+                        to: bits_ty,
+                        signed: false,
+                    },
+                ),
+                bits_ty,
+            ));
+        }
+        if m == "recip" && rty.is_float() {
+            super::strict_helpers::req_arity(&m, &args, 0)?;
+            let one = if rty == ElemTy::F64 {
+                self.push(reg, ElemTy::F64, Op::ConstF64(1.0_f64.to_bits()))
+            } else {
+                self.cf32(reg, 1.0_f32.to_bits())
+            };
+            return Ok(ExprVal::Scalar(self.push(reg, rty, Op::Div(one, rn)), rty));
+        }
         if m == "clamp" {
             super::strict_helpers::req_arity(&m, &args, 2)?;
             let (lo, hi) = (
@@ -451,16 +516,18 @@ impl<'a> Lowerer<'a> {
             }
             "abs" => {
                 super::strict_helpers::req_arity(&m, &args, 0)?;
-                wrap_narrow = rty.bits() < 64;
+                wrap_narrow = !rty.is_float() && rty.bits() < 64;
                 (Op::Abs(rn), rty)
             }
-            "sqrt" => {
+            "sqrt" if rty.is_float() => {
                 super::strict_helpers::req_arity(&m, &args, 0)?;
-                (Op::FSqrt(rn), ElemTy::F32)
+                (Op::FSqrt(rn), rty)
             }
-            "mul_add" => {
+            "mul_add" if rty.is_float() => {
                 super::strict_helpers::req_arity(&m, &args, 2)?;
-                (Op::Fma(rn, args[0], args[1]), ElemTy::F32)
+                let b = self.func.coerce(reg, args[0], rty);
+                let c = self.func.coerce(reg, args[1], rty);
+                (Op::Fma(rn, b, c), rty)
             }
             _ => return Err(FrontendError::new(format!("unsupported `.{m}()`"))),
         };
@@ -516,5 +583,218 @@ impl<'a> Lowerer<'a> {
         ty: ElemTy,
     ) -> Result<NodeId, FrontendError> {
         binop_guarded(self.func, reg, &mut self.mem, self.guard, op, a, b, ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lexer::{Tok, lex_source};
+    use super::super::parse_rust_kernel;
+    use crate::ir::ElemTy;
+
+    #[test]
+    fn sci_literals_and_f64_precision_strict_and_perm() {
+        for strict in [true, false] {
+            let t1 = lex_source("1.0e-12f32 -2.12194440e-4f32 3.4028235e38f32", strict).unwrap();
+            assert_eq!(t1[0], Tok::F32(1.0e-12_f32.to_bits()));
+            assert_eq!(t1[1], Tok::Sym("-".to_owned()));
+            assert_eq!(t1[2], Tok::F32(2.12194440e-4_f32.to_bits()));
+            assert_eq!(t1[3], Tok::F32(3.4028235e38_f32.to_bits()));
+
+            let t2 = lex_source("1.0e-12f64 1e+5f64 1e-5f32 1e-5", strict).unwrap();
+            assert_eq!(t2[0], Tok::F64(1.0e-12_f64.to_bits()));
+            assert_eq!(t2[1], Tok::F64(1e+5_f64.to_bits()));
+            assert_eq!(t2[2], Tok::F32(1e-5_f32.to_bits()));
+            assert_eq!(t2[3], Tok::F32(1e-5_f32.to_bits()));
+
+            let t3 = lex_source("0x1e-1 0xf32 10usize 10isize", strict).unwrap();
+            assert_eq!(t3[0], Tok::Int(0x1e, None));
+            assert_eq!(t3[1], Tok::Sym("-".to_owned()));
+            assert_eq!(t3[2], Tok::Int(1, None));
+            assert_eq!(t3[3], Tok::Int(0xf32, None));
+            assert_eq!(t3[4], Tok::Int(10, Some(ElemTy::U64)));
+            assert_eq!(t3[5], Tok::Int(10, Some(ElemTy::I64)));
+        }
+
+        let f64_lit = parse_rust_kernel("pub fn k() -> f64 { 1.0e-12f64 }").unwrap();
+        let got = f64_lit.eval(&[], &mut []).unwrap()[0] as u64;
+        assert_eq!(got, 1.0e-12_f64.to_bits());
+        assert_ne!(got, (1.0e-12_f32 as f64).to_bits());
+
+        let f32_neg = parse_rust_kernel("pub fn k() -> f32 { -2.12194440e-4f32 }").unwrap();
+        assert_eq!(
+            f32_neg.eval(&[], &mut []).unwrap()[0] as u32,
+            (-2.12194440e-4_f32).to_bits()
+        );
+    }
+
+    #[test]
+    fn float_bits_recip_minmax_and_f64_methods_strict() {
+        let fneg =
+            parse_rust_kernel("pub fn k(x: f32) -> f32 { f32::from_bits(x.to_bits() ^ 0x8000_0000) }")
+                .unwrap();
+        let x1 = 3.25_f32;
+        let x2 = -7.5_f32;
+        let o1 = fneg.eval(&[i64::from(x1.to_bits())], &mut []).unwrap()[0] as u32;
+        let o2 = fneg.eval(&[i64::from(x2.to_bits())], &mut []).unwrap()[0] as u32;
+        assert_eq!(o1, (-x1).to_bits());
+        assert_eq!(o2, (-x2).to_bits());
+        assert_ne!(o1, o2);
+
+        let fneg64 = parse_rust_kernel(
+            "pub fn k(x: f64) -> f64 { f64::from_bits(x.to_bits() ^ 0x8000_0000_0000_0000u64) }",
+        )
+        .unwrap();
+        let d1 = 1.0e-12_f64;
+        let d2 = -2.5e-11_f64;
+        let r1 = fneg64.eval(&[d1.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let r2 = fneg64.eval(&[d2.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        assert_eq!(r1, (-d1).to_bits());
+        assert_eq!(r2, (-d2).to_bits());
+        assert_ne!(r1, r2);
+
+        let recip64 = parse_rust_kernel("pub fn k(x: f64) -> f64 { x.recip() }").unwrap();
+        let p1 = recip64.eval(&[3.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let p2 = recip64.eval(&[7.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        assert_eq!(p1, 3.0_f64.recip().to_bits());
+        assert_eq!(p2, 7.0_f64.recip().to_bits());
+        assert_ne!(p1, p2);
+        assert_ne!(p1, (3.0_f32.recip() as f64).to_bits());
+
+        let mma64 = parse_rust_kernel(
+            "pub fn k(a: f64, b: f64, c: f64) -> f64 { a.mul_add(b, c).abs().sqrt() }",
+        )
+        .unwrap();
+        let a = 1.0 + 1.0e-12_f64;
+        let b = 1.0 + 2.0e-12_f64;
+        let c = -2.0_f64;
+        let want = a.mul_add(b, c).abs().sqrt().to_bits();
+        let got = mma64
+            .eval(
+                &[a.to_bits() as i64, b.to_bits() as i64, c.to_bits() as i64],
+                &mut [],
+            )
+            .unwrap()[0] as u64;
+        let alt = mma64
+            .eval(
+                &[
+                    (a * 2.0).to_bits() as i64,
+                    b.to_bits() as i64,
+                    c.to_bits() as i64,
+                ],
+                &mut [],
+            )
+            .unwrap()[0] as u64;
+        assert_eq!(got, want);
+        assert_ne!(got, alt);
+
+        let mm32 = parse_rust_kernel(
+            "pub fn k(a: f32, b: f32) -> f32 { a.min(b).max(-1.0e-4f32).recip() }",
+        )
+        .unwrap();
+        let mm1 = mm32
+            .eval(
+                &[i64::from(0.5_f32.to_bits()), i64::from(0.25_f32.to_bits())],
+                &mut [],
+            )
+            .unwrap()[0] as u32;
+        let mm2 = mm32
+            .eval(
+                &[i64::from((-2.0_f32).to_bits()), i64::from(0.25_f32.to_bits())],
+                &mut [],
+            )
+            .unwrap()[0] as u32;
+        assert_eq!(mm1, 0.25_f32.recip().to_bits());
+        assert_eq!(mm2, (-1.0e-4_f32).recip().to_bits());
+        assert_ne!(mm1, mm2);
+    }
+
+    #[test]
+    fn size_suffix_and_hex_e_adjacent_to_sign_knockout() {
+        use super::super::parse_rust_fn_permissive;
+
+        for strict in [true, false] {
+            let t = lex_source("1usize-1 1isize+1 0x1e-1", strict).unwrap();
+            assert_eq!(
+                t,
+                vec![
+                    Tok::Int(1, Some(ElemTy::U64)),
+                    Tok::Sym("-".to_owned()),
+                    Tok::Int(1, None),
+                    Tok::Int(1, Some(ElemTy::I64)),
+                    Tok::Sym("+".to_owned()),
+                    Tok::Int(1, None),
+                    Tok::Int(0x1e, None),
+                    Tok::Sym("-".to_owned()),
+                    Tok::Int(1, None),
+                ]
+            );
+        }
+
+        let cases = [
+            ("pub fn k() -> usize { 1usize-1 }", 0_i64, 1_i64),
+            ("pub fn k() -> isize { 1isize+1 }", 2_i64, 1_i64),
+            ("pub fn k() -> i64 { 0x1e-1 }", 29_i64, 30_i64),
+        ];
+        for (src, want, bad) in cases {
+            let s_fn = parse_rust_kernel(src).unwrap();
+            let s_val = s_fn.eval(&[], &mut []).unwrap()[0];
+            assert_eq!(s_val, want, "strict: {src}");
+            assert_ne!(s_val, bad, "strict knockout: {src}");
+
+            let p_fn = parse_rust_fn_permissive(src).unwrap();
+            let p_val = p_fn.eval(&[], &mut []).unwrap()[0];
+            assert_eq!(p_val, want, "permissive: {src}");
+            assert_ne!(p_val, bad, "permissive knockout: {src}");
+        }
+
+        let f32_cases = [
+            ("pub fn k() -> f32 { 1.0e-12f32 }", 1.0e-12_f32.to_bits()),
+            ("pub fn k() -> f32 { 1e-5f32 }", 1e-5_f32.to_bits()),
+        ];
+        for (src, want) in f32_cases {
+            let s_bits = parse_rust_kernel(src).unwrap().eval(&[], &mut []).unwrap()[0] as u32;
+            let p_bits = parse_rust_fn_permissive(src).unwrap().eval(&[], &mut []).unwrap()[0] as u32;
+            assert_eq!(s_bits, want, "strict: {src}");
+            assert_eq!(p_bits, want, "permissive: {src}");
+            assert_ne!(s_bits, 0, "strict nonzero: {src}");
+        }
+
+        let f64_cases = [
+            (
+                "pub fn k() -> f64 { 1.0e-12f64 }",
+                1.0e-12_f64.to_bits(),
+                (1.0e-12_f32 as f64).to_bits(),
+            ),
+            (
+                "pub fn k() -> f64 { 1e+5f64 }",
+                1e+5_f64.to_bits(),
+                0_u64,
+            ),
+        ];
+        for (src, want, bad) in f64_cases {
+            let s_bits = parse_rust_kernel(src).unwrap().eval(&[], &mut []).unwrap()[0] as u64;
+            assert_eq!(s_bits, want, "strict: {src}");
+            assert_ne!(s_bits, bad, "strict knockout: {src}");
+        }
+    }
+
+    #[test]
+    fn abs_f32_has_no_narrow_wrap_cast() {
+        let f = parse_rust_kernel("pub fn k(x: f32) -> f32 { x.abs() }").unwrap();
+        let casts = f
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, crate::ir::Op::Cast { .. }))
+            .count();
+        assert_eq!(casts, 0);
+        let pos = f
+            .eval(&[i64::from((-3.5_f32).to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        let other = f
+            .eval(&[i64::from((-1.25_f32).to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        assert_eq!(pos, 3.5_f32.to_bits());
+        assert_ne!(pos, other);
     }
 }

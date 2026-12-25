@@ -84,6 +84,7 @@ pub(super) struct SliceLegSpec {
 pub(super) struct SliceIterChain {
     pub(super) legs: Vec<SliceLegSpec>,
     pub(super) is_enum: bool,
+    pub(super) map_stages: Vec<(Vec<Tok>, Vec<Tok>)>,
 }
 
 #[derive(Clone, Debug)]

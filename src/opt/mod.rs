@@ -1,12 +1,11 @@
-//! `zero-opt`: Proof-carrying optimizer, sparse reduced-product abstract
-//! interpreter, aegraph saturation engine, chordal SSA register allocator, and
-//! deterministic counterexample PoC synthesizer over `zero-ir::RvsdgModule`.
+//! `zero-opt`: Proof-carrying optimizer, aegraph, chordal RA, PoC synth over `RvsdgModule`.
 
 #![forbid(unsafe_code)]
 
 pub mod adt_pack;
 pub mod aegraph;
 pub mod aegraph_elab;
+pub mod auto_gpu_lift;
 pub mod batch_lift;
 pub mod chordal_ra;
 mod cold_spill;
@@ -36,6 +35,7 @@ pub use aegraph::{
     OptimizedFunction, OptimizedModule, count_bounds_checks, count_divs_rems, optimize_function,
     optimize_module, region_count,
 };
+pub use auto_gpu_lift::{AutoGpuLiftPlan, try_auto_lift_plain_loop_to_gpu};
 pub use batch_lift::batch_lift_0d_to_1d;
 pub use chordal_ra::{allocate_module_registers, allocate_registers};
 pub use commutator::{CommutatorAuditReport, run_commutator_audit};

@@ -29,6 +29,7 @@ use crate::opt::symplectic_color::{
     IsaId, VacuumParetoReport, audit_rattle_simd_opt_path, certify_basin16,
     emit_basin_agda_and_rattle, format_vacuum_reports, optimize_function_via_color_waist,
 };
+use crate::opt::try_auto_lift_plain_loop_to_gpu;
 use crate::tv::smt2::TvVerdict;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -244,6 +245,18 @@ pub(crate) fn read_rs_or_rt(path: &Path) -> Result<(Vec<u8>, String), String> {
     Ok((raw, src))
 }
 
+pub(crate) fn parse_rs_or_rt_module(path: &Path, src: &str) -> Result<RvsdgModule, String> {
+    match parse_rust_module(src) {
+        Ok(m) => Ok(m),
+        Err(strict_err) if !is_rattle_file(path) => {
+            let f = crate::fe::parse_rust_fn_permissive(src)
+                .map_err(|perm_err| format!("parse failed: {strict_err} (permissive: {perm_err})"))?;
+            Ok(RvsdgModule { name: f.name.clone(), functions: vec![f], entry: 0 })
+        }
+        Err(strict_err) => Err(format!("parse failed: {strict_err}")),
+    }
+}
+
 pub(crate) fn write_agx_by_ext(p: &Path, art: &crate::asm::agx::CompiledAgxGridArtifact, default_binarch: bool) -> Result<String, String> {
     let data: &[u8] = match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "binarch" => &art.binarch_bytes,
@@ -424,7 +437,7 @@ fn run_rattle_compile(cfg: &RattleCliArgs) -> Result<ExitCode, String> {
         return run_rattle_build(&bt);
     }
     let (raw_bytes, src) = read_rs_or_rt(&cfg.path)?;
-    let module = parse_rust_module(&src).map_err(|e| format!("parse failed: {e}"))?;
+    let module = parse_rs_or_rt_module(&cfg.path, &src)?;
     module.validate().map_err(|e| format!("RVSDG validation failed: {e}"))?;
     let target_isa = match cfg.target {
         TargetChoice::Auto => if module_uses_gpu_hardware(&module) { IsaId::AppleAgxG14x } else { IsaId::X86_64Avx2 },
@@ -435,10 +448,16 @@ fn run_rattle_compile(cfg: &RattleCliArgs) -> Result<ExitCode, String> {
     let multi = module.functions.len() > 1;
     let (mut receipts, mut opt_funcs, mut last_bytes) = (Vec::new(), Vec::new(), Vec::new());
     for f in &module.functions {
-        let plan = optimize_function_via_color_waist(f, target_isa, allow_fma)?;
+        let auto_lift = if matches!(target_isa, IsaId::AppleAgxG14x) {
+            try_auto_lift_plain_loop_to_gpu(f)
+        } else {
+            None
+        };
+        let target_f = auto_lift.as_ref().map_or(f, |lift| &lift.lifted);
+        let plan = optimize_function_via_color_waist(target_f, target_isa, allow_fma)?;
         let (r, out_bytes) = match target_isa {
             IsaId::X86_64Avx2 => compile_one_x86(f, &plan, cfg, multi)?,
-            IsaId::AppleAgxG14x => compile_one_agx(f, &plan, allow_fma, &raw_bytes, cfg, multi)?,
+            IsaId::AppleAgxG14x => compile_one_agx(target_f, &plan, allow_fma, &raw_bytes, cfg, multi)?,
             other => return Err(format!("unsupported compile target {}", other.as_str())),
         };
         last_bytes = out_bytes;

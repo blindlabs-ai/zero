@@ -13,8 +13,8 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::rattle_cli::{
-    RATTLE_USAGE, TargetChoice, json_esc, parse_target_choice, read_rs_or_rt, take_flag_val,
-    write_agx_by_ext,
+    RATTLE_USAGE, TargetChoice, json_esc, parse_rs_or_rt_module, parse_target_choice,
+    read_rs_or_rt, take_flag_val, write_agx_by_ext,
 };
 use super::{
     CertifiedArtifact, CompileTarget, compile_and_verify_function, run_elf_exec_atomic,
@@ -26,11 +26,11 @@ use crate::asm::agx::{
     AGX_DEFAULT_FUEL, AGX_GRID_DEFAULT_SEED, AgxBuffer, AgxDevice, AgxDispatchConfig,
     compile_grid_rvsdg_to_agx_g14x_opt, verify_agx_grid_full,
 };
-use crate::fe::parse_rust_module;
 use crate::fe::rattle::module_uses_gpu_hardware;
 use crate::ir::util::sha256_hex;
 use crate::ir::{ArchProfile, BufAccess, ElemTy, Function};
 use crate::opt::symplectic_color::{IsaId, optimize_function_via_color_waist};
+use crate::opt::try_auto_lift_plain_loop_to_gpu;
 use crate::tv::smt2::TvVerdict;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -514,12 +514,14 @@ fn run_gpu_standalone(
     func: &Function,
     raw_bytes: &[u8],
 ) -> Result<(), String> {
-    let (art, plan) = compile_grid_rvsdg_to_agx_g14x_opt(func, cfg.allow_fma)?;
+    let auto_lift = try_auto_lift_plain_loop_to_gpu(func);
+    let target_f = auto_lift.as_ref().map_or(func, |lift| &lift.lifted);
+    let (art, plan) = compile_grid_rvsdg_to_agx_g14x_opt(target_f, cfg.allow_fma)?;
     if art.peak_live_gprs > 30 {
         return Err(format!("{}: peak_live_gprs {} > 30", func.name, art.peak_live_gprs));
     }
-    // In strict mode verify directly against unmodified `func`; under FMA verify `plan.opt_func`.
-    let tv_target = if cfg.allow_fma { &plan.opt_func } else { func };
+    // In strict mode verify directly against unmodified (or auto-lifted) `target_f`; under FMA verify `plan.opt_func`.
+    let tv_target = if cfg.allow_fma { &plan.opt_func } else { target_f };
     let rec = verify_agx_grid_full(tv_target, &art, raw_bytes, AGX_GRID_DEFAULT_SEED, true)?;
     if !rec.z3_icf {
         return Err(format!("{}: fail-closed Z3-TV returned false", func.name));
@@ -558,7 +560,8 @@ fn run_gpu_standalone(
         }
         return Ok(());
     }
-    let uniforms = build_uniform_slots(&plan.opt_func, &art.uniform_params, total_lanes, &cfg.uniforms)?;
+    let bound_lanes = if auto_lift.is_some() { cfg.grid_req } else { total_lanes };
+    let uniforms = build_uniform_slots(&plan.opt_func, &art.uniform_params, bound_lanes, &cfg.uniforms)?;
     let mut dev = AgxDevice::new();
     if !uniforms.is_empty() {
         dev.set_uniforms(&uniforms)?;
@@ -669,7 +672,7 @@ pub fn run_rattle_standalone(tail: &[String]) -> i32 {
     };
     let res = (|| -> Result<(), String> {
         let (raw_bytes, src) = read_rs_or_rt(&parsed.path)?;
-        let module = parse_rust_module(&src).map_err(|e| format!("parse failed: {e}"))?;
+        let module = parse_rs_or_rt_module(&parsed.path, &src)?;
         module.validate().map_err(|e| format!("RVSDG validation failed: {e}"))?;
         let func = module.functions.first().ok_or("module contains no functions")?;
         let target_isa = match parsed.target {

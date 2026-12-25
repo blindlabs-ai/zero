@@ -198,13 +198,17 @@ pub fn compile_rattle_to_agx(
         .functions
         .first()
         .ok_or_else(|| FrontendError::new("rattle module contains no functions"))?;
-    let (agx, parity_samples) = if super::e2e_audit::uses_gpu_hardware(func)
+    let auto_lift = crate::opt::try_auto_lift_plain_loop_to_gpu(func);
+    let (agx, parity_samples) = if auto_lift.is_some()
+        || super::e2e_audit::uses_gpu_hardware(func)
         || crate::fe::agda::emit_rattle_grid::is_grid_rvsdg_fn(func)
     {
-        let grid = crate::asm::agx::compile_grid_rvsdg_to_agx_g14x(func)
-            .map_err(FrontendError::new)?;
+        let target_f = auto_lift.as_ref().map_or(func, |lift| &lift.lifted);
+        let (grid, _cw_plan) =
+            crate::asm::agx::compile_grid_rvsdg_to_agx_g14x_opt(target_f, false)
+                .map_err(FrontendError::new)?;
         let rec = crate::asm::agx::verify_agx_grid_full(
-            func,
+            target_f,
             &grid,
             &raw_orig,
             crate::asm::agx::AGX_GRID_DEFAULT_SEED,
@@ -213,7 +217,7 @@ pub fn compile_rattle_to_agx(
         .map_err(FrontendError::new)?;
         let art = crate::asm::agx::CompiledAgxArtifact {
             fn_name: grid.fn_name,
-            arity: func.params.len(),
+            arity: target_f.params.len(),
             agx_code: grid.agx_code,
             binarch_bytes: grid.binarch_bytes,
             zmtl_bytes: Vec::new(),
@@ -306,4 +310,43 @@ pub fn eval_rattle_on_agx(src_path: &Path, args: &[u32]) -> Result<u32, Frontend
     )
     .map_err(FrontendError::new)?;
     crate::asm::agx::eval_agx_g14x(&art.agx.agx_code, args).map_err(FrontendError::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_rattle_to_agx_auto_lifts_plain_loop_with_z3_parity() {
+        let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("zero_rt_agx_lift_{}_{seq}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let _cleanup = TempDirCleanup(dir.clone());
+
+        let add_path = dir.join("vadd_plain.rt");
+        let sub_path = dir.join("vsub_plain.rt");
+        let add_src = "pub fn vadd(a: &[f32], b: &[f32], out: &mut [f32]) {\n    for i in 0..out.len() {\n        out[i] = a[i] + b[i];\n    }\n}\n";
+        let sub_src = "pub fn vsub(a: &[f32], b: &[f32], out: &mut [f32]) {\n    for i in 0..out.len() {\n        out[i] = a[i] - b[i];\n    }\n}\n";
+        fs::write(&add_path, add_src).expect("write vadd_plain.rt");
+        fs::write(&sub_path, sub_src).expect("write vsub_plain.rt");
+
+        let add_art = compile_rattle_to_agx(&add_path, None, true).expect("compile vadd");
+        let sub_art = compile_rattle_to_agx(&sub_path, None, true).expect("compile vsub");
+
+        assert!(add_art.agx.z3_certified, "vadd must be z3_certified");
+        assert!(sub_art.agx.z3_certified, "vsub must be z3_certified");
+        assert!(
+            add_art.parity_samples >= 64,
+            "expected >= 64 parity samples, got {}",
+            add_art.parity_samples
+        );
+        assert!(
+            sub_art.parity_samples >= 64,
+            "expected >= 64 parity samples, got {}",
+            sub_art.parity_samples
+        );
+        assert!(add_art.agx.agx_insn_count > 0);
+        assert!(!add_art.agx.agx_code.is_empty());
+        assert_ne!(add_art.agx.agx_code, sub_art.agx.agx_code);
+    }
 }

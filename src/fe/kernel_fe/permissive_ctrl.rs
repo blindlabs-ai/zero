@@ -8,7 +8,10 @@ use super::super::lexer::{
     split_top_level, split_top_level_range, try_parse_int_pat,
 };
 use super::super::shared::{emit_theta_projs, new_gamma_pair, range_cmp};
-use super::iter::{bind_chain_pat, bind_slice_legs, chain_min_len, split_tuple_pat_pair};
+use super::iter::{
+    bind_chain_pat, bind_pval_pat, bind_slice_legs, chain_min_len, eval_map_stages,
+    split_tuple_pat_pair,
+};
 use super::{PBind, PVal, PermLowerer, SliceLegSpec, pval_to_bind};
 
 pub(super) enum IterReduceKind {
@@ -300,6 +303,8 @@ impl<'a> PermLowerer<'a> {
                 idx_key: String,
                 idx_var: Option<String>,
                 legs: Vec<(String, bool, SliceLegSpec)>,
+                map_stages: Vec<(Vec<Tok>, Vec<Tok>)>,
+                out_pat: Vec<Tok>,
                 start_node: NodeId,
                 len: NodeId,
             },
@@ -391,9 +396,12 @@ impl<'a> PermLowerer<'a> {
                 )
             } else if let Some(chain) = self.try_iter_slice_chain(reg, &iter_toks)? {
                 let mut len = chain_min_len(self.func, reg, &chain.legs);
-                let (idx_var, mut legs) = bind_chain_pat(&pat, &chain);
+                let has_maps = !chain.map_stages.is_empty();
+                let bind_pat = if has_maps { &chain.map_stages[0].0 } else { &pat };
+                let (idx_var, mut legs) = bind_chain_pat(bind_pat, &chain);
                 let mut st = self.push(reg, ElemTy::U64, Op::ConstInt(0));
-                if legs.len() == 1
+                if !has_maps
+                    && legs.len() == 1
                     && idx_var.is_none()
                     && let Some((lo, hi)) =
                         super::slices::unwrap_subslice_iter_bounds(self.func, &mut legs[0].2)
@@ -407,6 +415,8 @@ impl<'a> PermLowerer<'a> {
                         idx_key,
                         idx_var,
                         legs,
+                        map_stages: chain.map_stages,
+                        out_pat: pat,
                         start_node: st,
                         len,
                     },
@@ -512,6 +522,8 @@ impl<'a> PermLowerer<'a> {
                 idx_key,
                 idx_var,
                 legs,
+                map_stages,
+                out_pat,
                 len,
                 ..
             } => {
@@ -520,7 +532,13 @@ impl<'a> PermLowerer<'a> {
                 if crate::fe::is_guard_candidate(sub.func, g) {
                     sub.guard = Some(g);
                 }
-                bind_slice_legs(&mut sub, tb, idx_n, idx_var.as_deref(), legs);
+                if map_stages.is_empty() {
+                    bind_slice_legs(&mut sub, tb, idx_n, idx_var.as_deref(), legs);
+                } else {
+                    let mapped =
+                        eval_map_stages(&mut sub, tb, idx_n, idx_var.as_deref(), legs, map_stages)?;
+                    bind_pval_pat(&mut sub, tb, out_pat, &mapped);
+                }
             }
             LoopKind::ForChunks {
                 idx_key,

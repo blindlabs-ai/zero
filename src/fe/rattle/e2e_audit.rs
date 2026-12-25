@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::asm::agx::device::{AgxDevice, AgxDispatchConfig};
 use crate::asm::agx::device_mem::AgxBuffer;
 use crate::asm::agx::eval::{AGX_DEFAULT_FUEL, AgxMachine};
-use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x;
+use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x_opt;
 use crate::asm::agx::grid_verify::{
     AGX_GRID_DEFAULT_SEED, gpu_sr_for_param_name, verify_agx_grid_full,
 };
@@ -133,7 +133,7 @@ fn mk_gpu_proof(name: &str, tier: &str, z3: bool, lanes: usize, gprs: u8, code: 
 }
 
 fn verify_gpu_fn(f: &Function, raw: &[u8], z3: bool) -> Result<RattleFnProof, String> {
-    let art = compile_grid_rvsdg_to_agx_g14x(f)?;
+    let (art, _) = compile_grid_rvsdg_to_agx_g14x_opt(f, false)?;
     check_grid_gpr_cap(&f.name, art.peak_live_gprs)?;
     let rec = verify_agx_grid_full(f, &art, raw, AGX_GRID_DEFAULT_SEED, z3)?;
     if z3 && !rec.z3_icf { return Err(format!("{}: Z3 raw-byte ICF false", f.name)); }
@@ -237,7 +237,7 @@ fn verify_grid_commute_pair(
     raw_agda: &[u8], rt_src: &[u8], verify_z3: bool,
 ) -> Result<RattleFnProof, String> {
     if f_a.bufs.len() != f_b.bufs.len() { return Err(format!("{}: buf count mismatch", f_a.name)); }
-    let art_b = compile_grid_rvsdg_to_agx_g14x(f_b)?;
+    let (art_b, _) = compile_grid_rvsdg_to_agx_g14x_opt(f_b, false)?;
     check_grid_gpr_cap(&f_a.name, art_a.peak_live_gprs)?;
     check_grid_gpr_cap(&f_b.name, art_b.peak_live_gprs)?;
     let rec_a = verify_agx_grid_full(f_a, &art_a, raw_agda, AGX_GRID_DEFAULT_SEED, verify_z3)?;
@@ -336,7 +336,7 @@ pub fn prove_and_audit_agda_rattle_commute(agda_path: &Path, verify_z3: bool) ->
     let (mut path_a_arts, mut combined_agx) = (Vec::with_capacity(agda_mod.functions.len()), Vec::new());
     for f_a in &agda_mod.functions {
         if is_grid_rvsdg_fn(f_a) || uses_gpu_hardware(f_a) {
-            let art = compile_grid_rvsdg_to_agx_g14x(f_a)?;
+            let (art, _) = compile_grid_rvsdg_to_agx_g14x_opt(f_a, false)?;
             combined_agx.extend_from_slice(&art.agx_code);
             path_a_arts.push(PrecompiledPathA::Grid(art));
         } else {
@@ -550,21 +550,30 @@ mod tests {
         let src_b = "pub fn bl(x: f32, y: f32) -> f32 { fma(x, y, 2.0f32) }\n";
         let fa = &crate::fe::parse_rust_module(src_a).unwrap().functions[0];
         let fb = &crate::fe::parse_rust_module(src_b).unwrap().functions[0];
-        let ga_ok = compile_grid_rvsdg_to_agx_g14x(fa).unwrap();
+        let (ga_ok, _) = compile_grid_rvsdg_to_agx_g14x_opt(fa, false).unwrap();
         let proof = verify_grid_commute_pair(fa, fa, ga_ok, src_a.as_bytes(), src_a.as_bytes(), true).expect("same pass");
         assert!(proof.z3_icf && proof.parity_lanes >= 64);
-        let ga_ko = compile_grid_rvsdg_to_agx_g14x(fa).unwrap();
+        let (ga_ko, _) = compile_grid_rvsdg_to_agx_g14x_opt(fa, false).unwrap();
         let ko = verify_grid_commute_pair(fa, fb, ga_ko, src_a.as_bytes(), src_b.as_bytes(), false);
         assert_ne!(ko.is_ok(), true, "bufferless grid mutation must fail closed");
         r.fn_proofs.push(proof);
         assert!(r.all_passed());
         assert!(format_agda_commute_report(&r, true).contains("\"commute_passed\":true"));
-        let leaked = "#![dialect(Rust)]\npub fn f(x: u64) -> u64 { let _v: Vec<u64> = Vec::new(); x }\n";
-        let clean = "#![dialect(Rust)]\npub fn f(x: u64) -> u64 { x.wrapping_add(1u64) }\n";
+        let body = "pub fn f(x: u64) -> u64 { let v: Vec<u64> = Vec::new(); let s = String::new(); println!(\"{}\", s.len()); v.len() as u64 ^ x }\n";
+        let leaked = format!("#![dialect(Rust)]\n#![no_std]\n{body}");
+        let hosted = format!("#![dialect(Rust)]\n{body}");
+        let clean = "#![dialect(Rust)]\n#![no_std]\npub fn f(x: u64) -> u64 { x.wrapping_add(1u64) }\n";
         let rt_p = Path::new("x.agda").with_extension("rt");
-        let f_bad = lint_rattle_nd_source(&rt_p.to_string_lossy(), &rewrite_rattle_source(leaked).0);
-        let f_ok = lint_rattle_nd_source(&rt_p.to_string_lossy(), &rewrite_rattle_source(clean).0);
-        assert!(f_bad.iter().any(|h| h.rule == crate::fe::rattle::RattleNdRule::NostdEffectLeak));
+        let rt_name = rt_p.to_string_lossy();
+        let f_bad = lint_rattle_nd_source(&rt_name, &rewrite_rattle_source(&leaked).0);
+        let f_hosted = lint_rattle_nd_source(&rt_name, &rewrite_rattle_source(&hosted).0);
+        let f_ok = lint_rattle_nd_source(&rt_name, &rewrite_rattle_source(clean).0);
+        let leak_rule = crate::fe::rattle::RattleNdRule::NostdEffectLeak;
+        let bad_leaks = f_bad.iter().filter(|h| h.rule == leak_rule).count();
+        let hosted_leaks = f_hosted.iter().filter(|h| h.rule == leak_rule).count();
+        assert!(bad_leaks >= 1, "expected NostdEffectLeak on #![no_std] .rt");
+        assert_eq!(hosted_leaks, 0, "hosted .rt without #![no_std] must allow Vec/String/println!");
+        assert_ne!(bad_leaks, hosted_leaks);
         assert_ne!(f_bad.len(), f_ok.len());
         assert!(f_ok.is_empty());
     }

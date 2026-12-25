@@ -5,14 +5,14 @@ use crate::ir::{CmpKind, ElemTy, NodeId, ObligationKind, Op, RegionId};
 
 use super::super::lexer::{
     Cur, MAX_FE_NESTING_DEPTH, PTy, Tok, analyze_type_tokens, is_pure_bool_rhs,
-    split_top_level_limit, split_top_level_range,
+    split_top_level_range,
 };
 use super::super::shared::{
     RvsdgEmit, coerce_node, emit_bounds_check, emit_subslice_bound_assert, ensure_bool,
     new_gamma_pair, push_cast, push_load_guarded, try_binop_ir,
 };
 use super::ctrl::IterReduceKind;
-use super::float::{match_add_offset, parse_closure_tokens};
+use super::float::match_add_offset;
 use super::{PBind, PVal, PermLowerer, SliceIterChain, SliceLegSpec};
 
 impl<'a> PermLowerer<'a> {
@@ -369,31 +369,15 @@ impl<'a> PermLowerer<'a> {
                 ElemTy::I64,
             ));
         }
-        if matches!(name.as_str(), "fold" | "any" | "all")
+        if matches!(name.as_str(), "map" | "fold" | "any" | "all")
             && let Some(chain) = self.pval_to_iter_chain(reg, &recv, false)
         {
             let call_toks = c.collect_balanced("(", ")");
-            if name == "fold" {
-                let raw_args = split_top_level_limit(&call_toks, ",", 1);
-                if raw_args.len() == 2
-                    && let Some((pt, bt)) = parse_closure_tokens(&raw_args[1])
-                {
-                    return self.lower_iter_reduction(
-                        reg,
-                        chain,
-                        IterReduceKind::Fold(raw_args[0].clone(), pt, bt),
-                    );
-                }
-            }
-            if matches!(name.as_str(), "any" | "all")
-                && let Some((pt, bt)) = parse_closure_tokens(&call_toks)
+            let is_iter = matches!(recv, PVal::Iter(_));
+            if let Some(res) =
+                self.try_lower_iter_closure_method(reg, &name, chain, is_iter, &call_toks)?
             {
-                let kind = if name == "any" {
-                    IterReduceKind::Any(pt, bt)
-                } else {
-                    IterReduceKind::All(pt, bt)
-                };
-                return self.lower_iter_reduction(reg, chain, kind);
+                return Ok(res);
             }
             let rn = recv.as_scalar_or_push(self.func, reg).0;
             return Ok(PVal::Scalar(
@@ -430,16 +414,20 @@ impl<'a> PermLowerer<'a> {
                 return Ok(PVal::Iter(chain));
             }
             if matches!(name.as_str(), "copied" | "cloned")
-                && let PVal::Iter(mut chain) = recv
+                && let PVal::Iter(ref chain) = recv
+                && chain.map_stages.is_empty()
             {
+                let mut chain = chain.clone();
                 for leg in &mut chain.legs {
                     leg.is_mut = false;
                 }
                 return Ok(PVal::Iter(chain));
             }
             if name == "enumerate"
-                && let PVal::Iter(mut chain) = recv
+                && let PVal::Iter(ref chain) = recv
+                && chain.map_stages.is_empty()
             {
+                let mut chain = chain.clone();
                 chain.is_enum = true;
                 return Ok(PVal::Iter(chain));
             }
@@ -452,7 +440,9 @@ impl<'a> PermLowerer<'a> {
         if name == "zip"
             && args.len() == 1
             && let Some(mut chain) = self.pval_to_iter_chain(reg, &recv, false)
+            && chain.map_stages.is_empty()
             && let Some(other) = self.pval_to_iter_chain(reg, &args[0], false)
+            && other.map_stages.is_empty()
         {
             chain.legs.extend(other.legs);
             return Ok(PVal::Iter(chain));
@@ -674,6 +664,13 @@ impl<'a> PermLowerer<'a> {
             Some(Tok::F32(b)) => {
                 c.pos += 1;
                 Ok((PVal::Scalar(self.cf32(reg, b), ElemTy::F32), false))
+            }
+            Some(Tok::F64(b)) => {
+                c.pos += 1;
+                Ok((
+                    PVal::Scalar(self.push(reg, ElemTy::F64, Op::ConstF64(b)), ElemTy::F64),
+                    false,
+                ))
             }
             Some(Tok::Str) => {
                 c.pos += 1;
@@ -1051,6 +1048,7 @@ impl<'a> PermLowerer<'a> {
                         is_mut: is_mut_call && writable,
                     }],
                     is_enum: false,
+                    map_stages: Vec::new(),
                 })
             }
             PVal::Subslice {
@@ -1073,6 +1071,7 @@ impl<'a> PermLowerer<'a> {
                         is_mut: is_mut_call && writable,
                     }],
                     is_enum: false,
+                    map_stages: Vec::new(),
                 })
             }
             _ => None,

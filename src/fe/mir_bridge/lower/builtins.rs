@@ -338,6 +338,7 @@ const ARITHMETIC_BUILTINS: &[&str] = &[
     "trailing_zeros",
     "leading_zeros",
     "sqrt",
+    "recip",
     "mul_add",
     "powi",
 ];
@@ -402,6 +403,18 @@ fn lower_scalar_builtin(
                 && f.nodes[ev[0]].ty == ty =>
         {
             f.op(r, ty, Op::FSqrt(ev[0]))
+        }
+        "recip"
+            if ev.len() == 1
+                && ty.is_float()
+                && f.nodes[ev[0]].ty == ty =>
+        {
+            let one = match ty {
+                ElemTy::F32 => f.op(r, ElemTy::F32, Op::ConstF32(1.0_f32.to_bits())),
+                ElemTy::F64 => f.op(r, ElemTy::F64, Op::ConstF64(1.0_f64.to_bits())),
+                _ => return None,
+            };
+            f.op(r, ty, Op::Div(one, ev[0]))
         }
         "mul_add"
             if ev.len() >= 3
@@ -778,4 +791,144 @@ fn try_lower_const_table_subslice(
         state,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fe::mir_bridge::{compile_source_via_rustc_mir, parse_mir_module};
+    use crate::ir::{ElemTy, Function, Op};
+
+    fn assert_pure_recip_ir(f: &Function, expected_ty: ElemTy) {
+        let host_effects = f
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.op, Op::HostEffect { .. }))
+            .count();
+        assert_eq!(host_effects, 0, "{} must emit zero HostEffect nodes", f.name);
+        let has_div_one = f.nodes.iter().any(|n| match n.op {
+            Op::Div(lhs, _) => match expected_ty {
+                ElemTy::F32 => {
+                    n.ty == ElemTy::F32
+                        && matches!(f.nodes[lhs].op, Op::ConstF32(b) if b == 1.0_f32.to_bits())
+                }
+                ElemTy::F64 => {
+                    n.ty == ElemTy::F64
+                        && matches!(f.nodes[lhs].op, Op::ConstF64(b) if b == 1.0_f64.to_bits())
+                }
+                _ => false,
+            },
+            _ => false,
+        });
+        assert!(
+            has_div_one,
+            "{} must lower recip to Op::Div(1.0, x) with carrier {:?}",
+            f.name, expected_ty
+        );
+    }
+
+    #[test]
+    fn recip_f32_and_f64_lower_to_pure_div_via_rustc_mir() {
+        let src = r#"
+            pub fn recip_f32(x: f32) -> f32 {
+                x.recip()
+            }
+            pub fn recip_f64(x: f64) -> f64 {
+                x.recip()
+            }
+        "#;
+        let m = compile_source_via_rustc_mir("recip_mir", src).expect("rustc mir recip");
+        let f32_fn = m
+            .functions
+            .iter()
+            .find(|f| f.name == "recip_f32")
+            .expect("recip_f32");
+        let f64_fn = m
+            .functions
+            .iter()
+            .find(|f| f.name == "recip_f64")
+            .expect("recip_f64");
+        assert_pure_recip_ir(f32_fn, ElemTy::F32);
+        assert_pure_recip_ir(f64_fn, ElemTy::F64);
+
+        let r2 = f32_fn
+            .eval(&[i64::from(2.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        let r4 = f32_fn
+            .eval(&[i64::from(4.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        let r3 = f32_fn
+            .eval(&[i64::from(3.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        assert_eq!(r2, 0.5_f32.to_bits());
+        assert_eq!(r4, 0.25_f32.to_bits());
+        assert_ne!(r2, r4);
+        assert_eq!(r3, 3.0_f32.recip().to_bits());
+
+        let d2 = f64_fn.eval(&[2.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let d4 = f64_fn.eval(&[4.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let d3 = f64_fn.eval(&[3.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        assert_eq!(d2, 0.5_f64.to_bits());
+        assert_eq!(d4, 0.25_f64.to_bits());
+        assert_ne!(d2, d4);
+        assert_eq!(d3, 3.0_f64.recip().to_bits());
+        assert_ne!(d3, (3.0_f32.recip() as f64).to_bits());
+    }
+
+    #[test]
+    fn recip_direct_mir_call_lowers_f32_and_f64_without_host_effect() {
+        let mir = r#"
+fn mir_recip_f32(_1: f32) -> f32 {
+    debug x => _1;
+    let mut _0: f32;
+    bb0: {
+        _0 = core::num::<impl f32>::recip(move _1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+fn mir_recip_f64(_1: f64) -> f64 {
+    debug x => _1;
+    let mut _0: f64;
+    bb0: {
+        _0 = core::num::<impl f64>::recip(move _1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+"#;
+        let m = parse_mir_module(mir).expect("parse direct mir recip");
+        let f32_fn = m
+            .functions
+            .iter()
+            .find(|f| f.name == "mir_recip_f32")
+            .expect("mir_recip_f32");
+        let f64_fn = m
+            .functions
+            .iter()
+            .find(|f| f.name == "mir_recip_f64")
+            .expect("mir_recip_f64");
+        assert_pure_recip_ir(f32_fn, ElemTy::F32);
+        assert_pure_recip_ir(f64_fn, ElemTy::F64);
+
+        let r2 = f32_fn
+            .eval(&[i64::from(2.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        let r4 = f32_fn
+            .eval(&[i64::from(4.0_f32.to_bits())], &mut [])
+            .unwrap()[0] as u32;
+        assert_eq!(r2, 0.5_f32.to_bits());
+        assert_eq!(r4, 0.25_f32.to_bits());
+        assert_ne!(r2, r4);
+
+        let d2 = f64_fn.eval(&[2.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let d4 = f64_fn.eval(&[4.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        let d3 = f64_fn.eval(&[3.0_f64.to_bits() as i64], &mut []).unwrap()[0] as u64;
+        assert_eq!(d2, 0.5_f64.to_bits());
+        assert_eq!(d4, 0.25_f64.to_bits());
+        assert_ne!(d2, d4);
+        assert_eq!(d3, 3.0_f64.recip().to_bits());
+        assert_ne!(d3, (3.0_f32.recip() as f64).to_bits());
+    }
 }
