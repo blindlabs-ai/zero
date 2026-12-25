@@ -26,6 +26,7 @@ pub const ZERO_USAGE: &str = "Usage:\n  \
  zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
  zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--emit-agx <out.agx|.binarch|.metal>] [--target agx|metal|metal-agx|apple-m2-max-agx|sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
+ zero rattle simd-opt <file.rt|file.rs|dir> [--isa <all|x86_64|avx512|arm64|agx|wasm32|sbpf>] [--no-tv] [--emit-basin-agda <out.agda>] [--emit-basin-rattle <out.rt>] [--json]\n  \
  zero rattle [prove|audit|verify] <file.rt|file.agda|dir> [--no-tv] [--emit-rattle <out.rt>] [--emit-agx <out.agx|.binarch|.metal>] [--json]\n  \
  zero mir <file.rs|file.rt>\n  \
  zero audit <path>... [--json] [--no-ledger] [--quiet] [--exclude-cfg-test] [--audit-external] [--emit-debt-baseline <out.tsv>] [--soc2] [--maat-lint-js <path>] [--emit-soc2-sql <out.sql>] [--publish-soc2 <url>]\n  \

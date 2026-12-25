@@ -2,6 +2,22 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, raw Apple M2 Max G14X AGX/Metal compilation and Z3 byte checks, Agda->Rattle->AGX closure, portable embedded Lean/TCB provenance, SOC 2 CC6/CC7/CC8 audit gates, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.44] - 2026-12-25
+
+### Added & Verified (8-Color Symplectic Fractal-Room SIMD Optimality, 16-Word Basin Spaces & Live `rattle simd-opt`)
+- **8-Color Minimization Cube & 6-ISA 24-Word Vocabulary (`src/opt/symplectic_color/{mod,isa_words,color_type}.rs`):**
+  - Modeled all 8 Pareto hardware axes (`LaneWaste`, `RegPressure`, `PortImbalance`, `MemContention`, `Divergence`, `LatencyDepth`, `CodeFootprint`, `ProofGap`) as pure non-negative minimization defects in $\mathbb{Z}_{\ge 0}^8$ (`ColorVec([u64; 8])`, zero floats, zero `.clamp(`, zero loop `/` or `%`).
+  - Defined 24 hardware micro-words (`IsaWord`) across all 6 `IsaId` targets (`X86_64Avx2`, `X86_64Avx512`, `Arm64Neon`, `AppleAgxG14x`, `Wasm32Simd128`, `SbpfV2`) grounded in `ArchProfile::budget()` and the G14X `30`-GPR cap, selecting pairwise-distinct rank-8 bases `[IsaWord; 8]` and color-typing RVSDG functions via preorder `Region` traversal with `ThetaBody` loop weighting and `Region::proof_guards`.
+- **Exact Hardware-Grounded Symplectic Form & 4-Level Fractal-Room Tower (`src/opt/symplectic_color/symplectic_room.rs`):**
+  - Built exact skew-symmetric $\omega_{\mathcal{I}}(u, v) \in \{-1, 0, +1\}$ ($\omega(u, u) = 0, \omega(u, v) = -\omega(v, u)$ across all `3,456` triples) grounded in real hardware hazard flags and `AliasZoneMap::from_function` + `can_commute_ops` + `GPU_TAG_TG_BARRIER` (`omega_nodes`).
+  - Exhaustive $2^8 = 256$ maximal isotropic subset solver (`CommutingEq8`), 4-level `FractalRoomTower` (`Lane0 -> Vector1 -> Tile2 -> Module3`) with exact `total_seam_defect == sum rooms[L].seam_defect` conservation, and double u-substitution room-wrapping (`wrap_room_double_usub`).
+- **Continuum-Law Vacuum Graph Search Coupled to Real Multi-ISA Z3 Oracles (`src/opt/symplectic_color/{vacuum_search,oracle_cert}.rs`):**
+  - Pure-integer bounded BFS over `RoomMove` transitions (`TileWidth`, `TreeReduce`, `BranchlessSelect`, `SimdPack`, `TgStage`, `BarrettMod`) driven by `build_fractal_room_tower_with_fn`, folding real measured `(code_bytes, spills, peak_regs, z3_unsat)` from live `compile_and_verify_function`, `verify_x86_bundle_bytes`, `compile_grid_rvsdg_to_agx_g14x`, `verify_agx_grid_full`, and `FormalTargetIsa::certify_function_on_isa` back into `ColorVec` before final Pareto pruning.
+- **16-Word (`8 x 2`) Conjugate Basin Spaces, Exact `512`-Scaled Strang `8/7` Audit & Inhabited Cubical Agda Proofs (`src/opt/symplectic_color/basin16.rs`):**
+  - Added pure-integer `Q12` `Generator16([(r_i <= 0, phi_i); 8])` with Half-Plane Contraction Lock and division-free rational Cayley LUT, `HodgeTrapBank` with exact `i128` homogeneous Householder reflection (`<p, v_hom> == -<p, p> * <p, v>`) and exact division-free BRST orthogonal projection (`<p, x_perp> == 0`), exact `512`-scaled `u128` Strang `8/7` geometric ceiling + `>> 1` decay + Anti-Commutation-Collapse Brake, 8-perturbation ball `CertifiedBasin16` + 16-word leave-one-word ablation (`word_importance`), and `emit_basin_agda_and_rattle` emitting inhabited `Basin16Cert` (`strang87`, `centerLeBase`, `ballLeBase`) live-checked by `Agda 2.8.0 --cubical --safe --guardedness`.
+- **Seamless `rattle simd-opt` CLI & 8-Law Counterfactual Suite (`src/cli/rattle_cli.rs`, `tests/v0444_symplectic_color_simd_opt_laws.rs`):**
+  - Wired `rattle simd-opt <path> [--isa all|...] [--emit-basin-agda <out.agda>] [--emit-basin-rattle <out.rt>] [--no-tv] [--json]` with atomic artifact emission and fail-closed single-ISA Z3 checks across all 8 laws (`v0444_symplectic_color_simd_opt_laws` `8/8`, `opt::symplectic_color::` `19/19`, `v0441_rattle_native_lint_test` `6/6`, `0` warnings, `tcb_loc == 9,927`).
+
 ## [0.4.43] - 2026-12-25
 
 ### Added & Verified (Full GPU Hardware Machine + Full Cubical Agda <-> Rattle <-> AGX Commutation)
