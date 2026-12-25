@@ -1,4 +1,4 @@
-# `zero` (`v0.4.46`) -- Proof-Carrying Multi-Target Compiler, Native Rattle + Agda, Apple AGX GPU & Beyond-DAG Builder
+# `zero` (`v0.4.47`) -- Proof-Carrying Multi-Target Compiler, Native Rattle + Agda, Apple AGX GPU & Beyond-DAG Builder
 
 ### Personal Preface
 I am looking for friends !
@@ -17,6 +17,17 @@ My email: ` founder@blindlabs.ai `
 `zero` is a pure-Rust (`#![forbid(unsafe_code)]`) proof-carrying compiler and Cargo-free native build system that builds Rust workspaces and native `.rt` crates directly with `rustc`, turns hot loops into verified `x86-64` AVX2+FMA3/AVX-512, `AArch64`/NEON, `Apple M2 Max G14X AGX` / `Metal 4`, `Wasm32 SIMD128`, and `sBPF v2` machine code, promotes `--cubical --safe` Cubical Agda `2.8.0` to a first-class compilation and extraction surface (`zero agda`), and checks every generated binary with Agda, Lean `4.36.0`, and Z3 `4.15.1` before linking.
 
 Run `zero build`, `zero run`, `zero test`, bare `zero`, `zero agda <check|eval|extract|lock|compile|saturate>`, `zero verify-icf`, `zero audit --soc2`, or `zero cargo build --release` in any Rust project with no Cargo binary required, no `build.rs` hacks, and no source edits. Default builds enable `-C opt-level=3 -C codegen-units=1 -C target-cpu=native -C overflow-checks=off`, Two-Key SVH-sound interface-quotient early cutoff, automatic `agda.lock` verification, cyclic E-Graph path-law saturation, bounded tree-FMA reductions, row-major batched SGEMM, sub-function AVX2 loop lifting, and direct `#[cold] extern "C"` dispatch with zero wrapper trampolines, with `--dev`, `--portable`, and `--fp-contract=strict` flags when you want debug, portable, or strict IEEE-754 output. Matching hot loops compile straight to `ELF64`, `Mach-O`, `Wasm32`, `AGX`/`Metal 4`, or `sBPF v2` (`src/asm/`), pass a frozen `9,927`-line checker (`src/tcb/`, `23` files, max `36,225 B < 40 KiB`, `+0` LOC drift) backed by `8/8` SHA-256 locked Lean `4.36.0` specs (`lean/`, embedded for standalone `zero-cli` provenance) and `23/23` `--cubical --safe` Agda `2.8.0` modules (`agda/`, `agda.lock`) with extracted VEX and `1,128 B` ISLE tables, and clear live Z3 `4.15.1` byte checks (`src/tv/formal_isa/`, `src/asm/agx/grid_verify/`) with `146 B` `ZICF0001` proof certificates before linking. When a loop is outside our supported subset or fails a check, `zero` hands it back to stock `rustc` fail-closed so the build still finishes cleanly.
+
+---
+
+## What Is New in `v0.4.47` -- Executable ISA-Parametric Narrow Waist (`IsaHwSpec`, Live `BranchlessSelect`/`TreeReduce`/`BarrierPrune` & Cross-Kernel Fusion)
+
+| Pillar (`v0.4.47`) | Verified Capability & Receipts | Implementation |
+|---|---|---|
+| **Single Compile-Time `IsaHwSpec` Across All 6 ISAs (`v0.4.47`)** | One `const fn isa_hw_spec(isa: IsaId)` table drives all 6 targets (`X86_64Avx2`, `X86_64Avx512`, `Arm64Neon`, `AppleAgxG14x`, `Wasm32Simd128`, `SbpfV2`) with reachable-only `peak_live_non_mem_values` (immune to dead arena nodes) and pressure-bounded `choose_safe_tile_width` (zero per-ISA hardcoding in the middle end) | `src/opt/symplectic_color/agx_tile.rs` |
+| **Executable RVSDG `RoomMove` Rewrites + Real Pareto Search (`v0.4.47`)** | Executes `BranchlessSelect` (`Gamma -> Select` with exact polarity, `proof_guards` & `<= 32` cap, dead-node tombstoning), `TreeReduce` (associative balancing clearing stale `domain_hint`s), and uniform-only `BarrierPrune` (preserving WAR `[ST, BAR1, TG_LD, BAR2, ST]` & cross-region `ThetaBody` barriers) live inside `vacuum_search`, `color_waist_pass`, `optimize_verified_pipeline_with_cubical_mode` (`compose_cw_node_map`), and `oracle_cert` | `src/opt/symplectic_color/{room_exec,vacuum_search,symplectic_room,color_waist_pass,oracle_cert,basin16}.rs`, `src/opt/mod.rs` |
+| **Fail-Closed Cross-Kernel Producer-Consumer Grid Fusion (`v0.4.47`)** | `fuse_adjacent_grid_kernels` merges two 1-to-1 grid stages into one kernel (`after_buf_count == before_buf_count - 1`), cutting HBM round-trips and dispatch launches `2 -> 1` while preserving signed `CmpKind::Lt` vs `Ult`, requiring proven `static_len` for `SliceLen(mid)` substitution, rejecting stencils/barriers/atomics/shuffles/`root` effects, and proving `z3_icf == true` + 64-lane sequential parity | `src/opt/kernel_fuse.rs` |
+| **Compositional Z3-TV Receipts & Plain `.rs` Sub-Byte Kernels (`v0.4.47`)** | `rattle run` surfaces `gammas_flattened`, `barriers_pruned`, `trees_balanced`, `chosen_tile_width`; unmodified plain `.rs` 1-bit bipolar `popcnt` and 0.5-bit rank-2 factored `8 x 8` ternary spinor kernels compile automatically through the executable waist (`z3_icf == true`, `peak_live_gprs <= 30`, 64-lane parity) | `src/cli/rattle_run.rs`, `tests/v0447_executable_fractal_room_waist_test.rs` |
 
 ---
 

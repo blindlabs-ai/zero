@@ -18,6 +18,7 @@ pub mod frontier;
 pub mod guarded_bailout;
 pub mod hot_path_split;
 pub(crate) mod ir_util;
+pub mod kernel_fuse;
 pub mod leaf_inline;
 pub mod monoid_vec;
 pub mod nd_tile;
@@ -59,6 +60,7 @@ pub use hot_path_split::{
     HotPathSplitReport, ThetaHotPathClass, classify_theta_hot_path,
     split_pure_hot_path_cold_exit_thetas,
 };
+pub use kernel_fuse::{FusedKernelPlan, fuse_adjacent_grid_kernels};
 pub use monoid_vec::*;
 pub use nd_tile::{
     EqScanWidth, NdKernelKind, NdLiftReport, NdLoweredPlan, NdWidthPlan, RegPressure,
@@ -91,9 +93,7 @@ pub fn verify_function(func: &Function) -> Result<FunctionFixpoint, DangerSignal
     fixpoint::analyze_function(func)
 }
 
-/// Verifies `func`, saturates via the aegraph, flattens/unrolls certified
-/// control flow, re-saturates when changed, re-verifies the optimized RVSDG,
-/// and allocates chordal SSA registers for `profile`.
+/// Verifies, optimizes, and register-allocates `func` for `profile`.
 pub fn prove_and_optimize(
     func: &Function,
     profile: ArchProfile,
@@ -181,7 +181,8 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
         symplectic_color::isa_for_arch_profile(profile),
         false,
     ) {
-        Ok(p) if p.dce_pruned > 0 || p.effect_reorders > 0 => {
+        Ok(p) if p.any_rewrite_applied() => {
+            p.remap_if_moved(work_func, &mut split_to_in);
             let mut fx = fixpoint::analyze_function_prevalidated(&p.opt_func)?;
             rebase_local_dbm_hints(&p.opt_func, &mut fx.witness);
             (Some(p.opt_func), Some(fx))

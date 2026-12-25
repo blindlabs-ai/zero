@@ -557,7 +557,7 @@ pub fn grid_axpy_branch(x: &[i32], y: &mut [i32], gid_x: i32, scale: i32, bias: 
             && v_stdout.contains("z3_icf=true")
             && v_stdout.contains("proof_tier=qf_abv")
             && v_stdout.contains("complete=true")
-            && v_stdout.contains("branches=1")
+            && v_stdout.contains("branches=0")
             && v_stdout.contains("parity_lanes=64"),
         "unexpected verify stdout: {v_stdout}"
     );

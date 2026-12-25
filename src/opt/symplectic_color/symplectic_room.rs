@@ -494,6 +494,18 @@ pub fn build_fractal_room_tower_with_fn(func: &Function, cf: &ColoredFunction) -
     tower
 }
 
+/// Counts provably redundant uniform `GPU_TAG_TG_BARRIER` ops in `func`.
+/// Delegates to `room_exec::apply_exec_move` as the single source of truth so
+/// hazard detection and executable barrier pruning cannot drift.
+#[must_use]
+pub fn barrier_redundancy_count(func: &Function) -> usize {
+    super::room_exec::apply_exec_move(
+        &mut func.clone(),
+        super::room_exec::ExecMoveKind::BarrierPrune,
+        false,
+    )
+}
+
 /// Double u-substitution wrapping of `0..=inner_level` inside `outer_word`.
 /// Returns `(new_seam_defect, preserves_isotropy)`.
 pub fn wrap_room_double_usub(
@@ -730,5 +742,30 @@ mod tests {
         assert!(tb.total_seam_defect > tc.total_seam_defect);
         assert_ne!(ta.total_seam_defect, tc.total_seam_defect);
         assert_ne!(tb.total_seam_defect, tc.total_seam_defect);
+    }
+
+    #[test]
+    fn test_barrier_redundancy_count_knockout() {
+        use crate::ir::host_effect::{GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_U32};
+        let mk = |with_store: bool| {
+            let mut f = Function::new("bar_cnt_ko");
+            let idx = f.add_param("idx", ElemTy::U32, ValueDomain::top());
+            let val = f.add_param("val", ElemTy::U32, ValueDomain::top());
+            let m0 = f.push_node(0, ElemTy::MemToken, Op::MemInit);
+            let m1 = if with_store {
+                f.push_node(0, ElemTy::MemToken, Op::HostEffect { mem: m0, op_tag: GPU_TAG_TG_STORE_U32, args: vec![idx, val] })
+            } else {
+                m0
+            };
+            let mb = f.push_node(0, ElemTy::MemToken, Op::HostEffect { mem: m1, op_tag: GPU_TAG_TG_BARRIER, args: vec![] });
+            let ld = f.push_node(0, ElemTy::U32, Op::HostEffect { mem: mb, op_tag: GPU_TAG_TG_LOAD_U32, args: vec![idx] });
+            f.set_results(0, vec![ld]);
+            f
+        };
+        let red = barrier_redundancy_count(&mk(false));
+        let req = barrier_redundancy_count(&mk(true));
+        assert!(red >= 1);
+        assert_eq!(req, 0);
+        assert_ne!(red, req);
     }
 }

@@ -78,6 +78,7 @@ pub fn derive_generator16(sched: &VacuumSchedule, baseline: &ColorVec) -> Genera
             RoomMove::SimdPack => { add(&mut mr, 0, 256); add(&mut mp, 0, 640); add(&mut mr, 2, 96); add(&mut mp, 1, 256); }
             RoomMove::TgStage => { add(&mut mr, 3, 240); add(&mut mp, 3, 448); add(&mut mp, 6, 192); }
             RoomMove::BarrettMod => { add(&mut mr, 2, 180); add(&mut mr, 5, 144); add(&mut mp, 2, 320); }
+            RoomMove::BarrierPrune => { add(&mut mr, 3, 192); add(&mut mr, 4, 160); add(&mut mp, 3, 384); add(&mut mp, 6, 128); }
         }
     }
     if sched.oracle.as_ref().is_some_and(|o| o.certified) { add(&mut mr, 7, 256); add(&mut mp, 7, 384); }

@@ -1,10 +1,10 @@
-# `zero` (`v0.4.46`) Usage, Best Practices & Core Engineering Ideology
+# `zero` (`v0.4.47`) Usage, Best Practices & Core Engineering Ideology
 
 This guide covers daily CLI workflows, production best practices for Rust / `.rt` / Cubical Agda codebases, and the architectural ideology behind `zero` that transfers directly to building full-stack verified web applications and white-label SaaS factories.
 
 ---
 
-## 1. Quick Command Reference (`zero 0.4.46`)
+## 1. Quick Command Reference (`zero 0.4.47`)
 
 | Workflow | Command | What It Does |
 |---|---|---|
@@ -16,6 +16,7 @@ This guide covers daily CLI workflows, production best practices for Rust / `.rt
 | **Cargo-Free Run / Test** | `zero run --release --bin <name> -- <args>` / `zero test --release -p <pkg>` | Runs binaries/tests with isolated `<target_dir>/zero-native/` output and zero Cargo lock contention. |
 | **Strict / Portable Opt-Outs** | `zero build --dev --portable --fp-contract=strict` | Switches to debug mode, portable x86-64 ISA, or strict 0-ULP IEEE-754 floating-point order. |
 | **First-Class Cubical Agda** | `zero agda <check\|eval\|extract\|lock\|compile\|saturate> <file.agda>` | Type-checks `--cubical --safe` Agda (`16.09 ms` warm cache), saturates expressions via the SSOT cyclic E-Graph, and compiles verified kernels directly to native targets (with mandatory 32-lane `verify_agx_single_axiom_parity` on `compile`/`saturate`). |
+| **Executable ISA-Parametric Narrow Waist & Grid Fusion (`v0.4.47`)** | `rattle run --target agx <file.rs\|file.rt> --json` / `zero::opt::fuse_adjacent_grid_kernels` | Driven by one compile-time `IsaHwSpec` table across all 6 ISAs, executes `BranchlessSelect`, `TreeReduce`, and uniform-only `BarrierPrune` live on RVSDG (surfacing `gammas_flattened`, `barriers_pruned`, `trees_balanced`, `chosen_tile_width`), fuses 1-to-1 producer-consumer grid kernels (`2 -> 1` dispatch), and proves plain `.rs` 1-bit `popcnt` and 0.5-bit rank-2 factored `8 x 8` spinor kernels with `z3_icf == true` + 64-lane parity. |
 | **Plain-Rust Auto-GPU Lift & Iterator Compilation (`v0.4.46`)** | `rattle run --target agx --uniforms alpha=2.5 --inputs 1,2,3,4 plain_saxpy.rs --json` / `rattle compile plain_iter.rs --target x86_64 --json` | Automatically proves unmodified plain-Rust data-parallel loops (`for i in 0..out.len()`, zero `gid_x` / zero `#![dialect(Rust)]`) safe via `AliasZoneMap`, lifts and runs them as Z3-proven AGX `.binarch` kernels (`--grid 37 --tg 32` safe tail masking), and lowers plain-Rust `.iter().zip(...).map(...).sum()`/`.fold()` + scientific `f32`/`f64` literals + `from_bits`/`to_bits`/`recip` with zero `HostEffect`. |
 | **Standalone Rattle GPU Binary & Generic `.rs` Compiler (`v0.4.45`)** | `rattle compile <file.rs\|file.rt\|dir> [--target auto\|x86_64\|metal\|agx] [--fp-contract=strict\|tree-fma-bound] [--emit-elf\|--emit-agx]` / `rattle run <file.rt> [--target agx\|x86_64] [--uniforms k=v,...] [--inputs csv] [--json]` / `rattle build <crate_dir>` | Runs the live color-waist pass (strict bit-exact by default, opt-in FMA fusion, dead `SliceLen` `_zero_u` elimination, 31 GPU intrinsics including `floor_f32`/`ldexp_f32`/dynamic `simd_shuffle`) to compile generic plain `.rs` or standalone `.rt` programs to Z3-proven `x86-64` ELF64 or `MTLBinaryArchive` (`ZICF0001`) and execute GPU `.binarch` directly with zero Rust/ObjC host glue. |
 | **8-Color Symplectic SIMD Optimality (`v0.4.44`)** | `rattle simd-opt <file.rt\|dir> [--isa all\|x86_64\|avx512\|arm64\|agx\|wasm32\|sbpf] [--emit-basin-agda <out.agda>] [--emit-basin-rattle <out.rt>] [--json]` | Runs 8-color RVSDG typing, exact skew-symmetric $\omega_{\mathcal{I}}$ + `AliasZoneMap` 4-level fractal-room vacuum Pareto search coupled to live multi-ISA Z3 oracles, certifies 16-word (`8 x 2`) SPACE basins with `512`-scaled Strang `8/7` + exact `i128` Householder/BRST repulsion, and emits inhabited `Agda 2.8.0 --cubical --safe --guardedness` proofs (`Basin16Cert` with `ballLeBase`). |

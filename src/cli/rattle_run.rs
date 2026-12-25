@@ -520,8 +520,13 @@ fn run_gpu_standalone(
     if art.peak_live_gprs > 30 {
         return Err(format!("{}: peak_live_gprs {} > 30", func.name, art.peak_live_gprs));
     }
-    // In strict mode verify directly against unmodified (or auto-lifted) `target_f`; under FMA verify `plan.opt_func`.
-    let tv_target = if cfg.allow_fma { &plan.opt_func } else { target_f };
+    // Compositional Z3-TV: prove integer BranchlessSelect/TreeReduce directly against unmodified
+    // `target_f`; under FMA or uniform-only BarrierPrune (uninterpreted barrier_epoch), certify `plan.opt_func`.
+    let tv_target = if cfg.allow_fma || plan.barriers_pruned > 0 {
+        &plan.opt_func
+    } else {
+        target_f
+    };
     let rec = verify_agx_grid_full(tv_target, &art, raw_bytes, AGX_GRID_DEFAULT_SEED, true)?;
     if !rec.z3_icf {
         return Err(format!("{}: fail-closed Z3-TV returned false", func.name));
@@ -549,13 +554,13 @@ fn run_gpu_standalone(
         let zicf = rec.zicf_sha256_hex();
         if cfg.json {
             println!(
-                "{{\"fn\":\"{}\",\"target\":\"agx\",\"live_metal\":true,\"z3_icf\":true,\"zicf_sha256\":\"{zicf}\",\"proof_tier\":\"{}\",\"grid_threads\":{total_lanes},\"tg_threads\":{tg},\"live_stdout\":\"{}\",\"emitted_path\":\"{}\"}}",
-                json_esc(&func.name), rec.proof_tier(), json_esc(&live_out), json_esc(&emitted_path)
+                "{{\"fn\":\"{}\",\"target\":\"agx\",\"live_metal\":true,\"z3_icf\":true,\"zicf_sha256\":\"{zicf}\",\"proof_tier\":\"{}\",\"grid_threads\":{total_lanes},\"tg_threads\":{tg},\"fma_fusions\":{},\"dce_pruned\":{},\"gammas_flattened\":{},\"barriers_pruned\":{},\"trees_balanced\":{},\"chosen_tile_width\":{},\"live_stdout\":\"{}\",\"emitted_path\":\"{}\"}}",
+                json_esc(&func.name), rec.proof_tier(), plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width, json_esc(&live_out), json_esc(&emitted_path)
             );
         } else {
             println!(
-                "RATTLE_RUN fn={} target=agx live_metal=true z3_icf=true grid={total_lanes} tg={tg} proof_tier={} zicf_sha256={zicf} emitted_path={emitted_path} stdout={live_out}",
-                func.name, rec.proof_tier()
+                "RATTLE_RUN fn={} target=agx live_metal=true z3_icf=true grid={total_lanes} tg={tg} fma_fusions={} dce_pruned={} gammas_flattened={} barriers_pruned={} trees_balanced={} chosen_tile_width={} proof_tier={} zicf_sha256={zicf} emitted_path={emitted_path} stdout={live_out}",
+                func.name, plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width, rec.proof_tier()
             );
         }
         return Ok(());
@@ -594,13 +599,13 @@ fn run_gpu_standalone(
     let zicf = rec.zicf_sha256_hex();
     if cfg.json {
         println!(
-            "{{\"fn\":\"{}\",\"target\":\"agx\",\"z3_icf\":true,\"zicf_sha256\":\"{zicf}\",\"proof_tier\":\"{}\",\"lanes_executed\":{lanes_executed},\"grid_threads\":{total_lanes},\"tg_threads\":{tg},\"uniforms_bound\":{},\"fma_fusions\":{},\"dce_pruned\":{},\"outputs\":[{out_csv}],\"emitted_path\":\"{}\"}}",
-            json_esc(&func.name), rec.proof_tier(), uniforms.len(), plan.fma_fusions, plan.dce_pruned, json_esc(&emitted_path)
+            "{{\"fn\":\"{}\",\"target\":\"agx\",\"z3_icf\":true,\"zicf_sha256\":\"{zicf}\",\"proof_tier\":\"{}\",\"lanes_executed\":{lanes_executed},\"grid_threads\":{total_lanes},\"tg_threads\":{tg},\"uniforms_bound\":{},\"fma_fusions\":{},\"dce_pruned\":{},\"gammas_flattened\":{},\"barriers_pruned\":{},\"trees_balanced\":{},\"chosen_tile_width\":{},\"outputs\":[{out_csv}],\"emitted_path\":\"{}\"}}",
+            json_esc(&func.name), rec.proof_tier(), uniforms.len(), plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width, json_esc(&emitted_path)
         );
     } else {
         println!(
-            "RATTLE_RUN fn={} target=agx z3_icf=true lanes={lanes_executed} grid={total_lanes} tg={tg} uniforms={} fma_fusions={} dce_pruned={} proof_tier={} zicf_sha256={zicf} emitted_path={emitted_path} outputs=[{out_csv}]",
-            func.name, uniforms.len(), plan.fma_fusions, plan.dce_pruned, rec.proof_tier()
+            "RATTLE_RUN fn={} target=agx z3_icf=true lanes={lanes_executed} grid={total_lanes} tg={tg} uniforms={} fma_fusions={} dce_pruned={} gammas_flattened={} barriers_pruned={} trees_balanced={} chosen_tile_width={} proof_tier={} zicf_sha256={zicf} emitted_path={emitted_path} outputs=[{out_csv}]",
+            func.name, uniforms.len(), plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width, rec.proof_tier()
         );
     }
     Ok(())
@@ -645,13 +650,13 @@ fn run_cpu_standalone(cfg: &RunArgs, func: &Function) -> Result<(), String> {
     let tier = b.proof.trust_boundary.proof_tier.as_str();
     if cfg.json {
         println!(
-            "{{\"fn\":\"{}\",\"target\":\"x86_64\",\"z3_icf\":true,\"proof_tier\":\"{tier}\",\"elapsed_us\":{us},\"fma_fusions\":{},\"dce_pruned\":{},\"outputs\":[{out_val}],\"out_bytes\":{}}}",
-            json_esc(&func.name), plan.fma_fusions, plan.dce_pruned, out_bytes.len()
+            "{{\"fn\":\"{}\",\"target\":\"x86_64\",\"z3_icf\":true,\"proof_tier\":\"{tier}\",\"elapsed_us\":{us},\"fma_fusions\":{},\"dce_pruned\":{},\"gammas_flattened\":{},\"barriers_pruned\":{},\"trees_balanced\":{},\"chosen_tile_width\":{},\"outputs\":[{out_val}],\"out_bytes\":{}}}",
+            json_esc(&func.name), plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width, out_bytes.len()
         );
     } else {
         println!(
-            "RATTLE_RUN fn={} target=x86_64 z3_icf=true proof_tier={tier} elapsed_us={us} fma_fusions={} dce_pruned={} outputs=[{out_val}]",
-            func.name, plan.fma_fusions, plan.dce_pruned
+            "RATTLE_RUN fn={} target=x86_64 z3_icf=true proof_tier={tier} elapsed_us={us} fma_fusions={} dce_pruned={} gammas_flattened={} barriers_pruned={} trees_balanced={} chosen_tile_width={} outputs=[{out_val}]",
+            func.name, plan.fma_fusions, plan.dce_pruned, plan.gammas_flattened, plan.barriers_pruned, plan.trees_balanced, plan.chosen_tile_width
         );
     }
     Ok(())

@@ -3,21 +3,28 @@
 //! Live RVSDG color-waist rewriter.
 //!
 //! Bridges the 8-color symplectic room model to real fail-closed RVSDG
-//! rewrites without shifting `NodeId` indices in `Function::nodes`:
-//! 1. Single-use float `Add(Mul(a, b), c)` / `Add(c, Mul(a, b))` fusion into
-//!    `Op::Fma(a, b, c)` gated by `allow_fp_fma && isa.has_native_fma()`.
-//! 2. Transitive backward liveness pruning of dead pure nodes (including unused
+//! rewrites driven exclusively by [`isa_hw_spec`]:
+//! 1. ISA-parametric room moves ([`ExecMoveKind::BranchlessSelect`],
+//!    [`ExecMoveKind::TreeReduce`], and [`ExecMoveKind::BarrierPrune`]).
+//! 2. Single-use float `Add(Mul(a, b), c)` / `Add(c, Mul(a, b))` fusion into
+//!    `Op::Fma(a, b, c)` gated by `allow_fp_fma && spec.has_native_fma`.
+//! 3. Transitive backward liveness pruning of dead pure nodes (including unused
 //!    `Op::SliceLen` and orphaned `Op::Mul` nodes left behind by FMA fusion)
 //!    from each `region.nodes` list.
-//! 3. Safe `effect_relax::split_alias_mem_chains` when the function sits in a
+//! 4. Safe `effect_relax::split_alias_mem_chains` when the function sits in a
 //!    zero-defect or high-isotropic (`max_isotropic_dim >= 4`) room.
+//! 5. Live-register-pressure-bounded tile width via [`choose_safe_tile_width`].
+
+use std::collections::BTreeMap;
 
 use crate::ir::AliasZoneMap;
 use crate::ir::lattice::{ArchProfile, NodeId};
 use crate::ir::rvsdg::{ElemTy, Function, Node, Op};
 use crate::opt::effect_relax::split_alias_mem_chains;
+use crate::opt::symplectic_color::agx_tile::{choose_safe_tile_width, isa_hw_spec};
 use crate::opt::symplectic_color::color_type::{ColorVec, color_type_function};
 use crate::opt::symplectic_color::isa_words::IsaId;
+use crate::opt::symplectic_color::room_exec::{ExecMoveKind, apply_exec_moves};
 use crate::opt::symplectic_color::symplectic_room::build_fractal_room_tower_with_fn;
 use crate::opt::symplectic_color::vacuum_search::run_vacuum_simd_search;
 
@@ -43,9 +50,65 @@ pub struct ColorWaistPlan {
     pub fma_fusions: usize,
     pub dce_pruned: usize,
     pub effect_reorders: usize,
+    pub moves_applied: usize,
+    pub gammas_flattened: usize,
+    pub trees_balanced: usize,
+    pub barriers_pruned: usize,
     pub chosen_tile_width: u8,
     pub comm_defect_before: u64,
     pub comm_defect_after: u64,
+}
+
+impl ColorWaistPlan {
+    /// Returns `true` when at least one live rewrite mutated the RVSDG.
+    #[must_use]
+    pub const fn any_rewrite_applied(&self) -> bool {
+        self.fma_fusions > 0
+            || self.dce_pruned > 0
+            || self.effect_reorders > 0
+            || self.moves_applied > 0
+    }
+
+    /// Composes `node_map` via [`compose_cw_node_map`] when executable moves ran.
+    pub fn remap_if_moved(
+        &self,
+        orig: &Function,
+        node_map: &mut Option<BTreeMap<NodeId, NodeId>>,
+    ) {
+        if self.moves_applied > 0 {
+            *node_map = Some(compose_cw_node_map(orig, &self.opt_func, node_map.as_ref()));
+        }
+    }
+}
+
+/// Builds a fail-closed provenance map from post-color-waist `NodeId`s back
+/// to original input `NodeId`s, composing with `prev` when a prior split ran.
+///
+/// Only nodes present in both `orig` and `opt` with identical `region`, `ty`,
+/// and `op` are retained; freshly allocated, tombstoned, moved, or rewritten
+/// nodes are omitted so downstream `RewriteTrace` provenance cannot forge links.
+#[must_use]
+pub fn compose_cw_node_map(
+    orig: &Function,
+    opt: &Function,
+    prev: Option<&BTreeMap<NodeId, NodeId>>,
+) -> BTreeMap<NodeId, NodeId> {
+    let mut out = BTreeMap::new();
+    let shared = orig.nodes.len().min(opt.nodes.len());
+    for id in 0..shared {
+        let on = &orig.nodes[id];
+        let nn = &opt.nodes[id];
+        if on.region == nn.region && on.ty == nn.ty && on.op == nn.op {
+            let mapped = match prev {
+                Some(pm) => pm.get(&id).copied(),
+                None => Some(id),
+            };
+            if let Some(in_id) = mapped {
+                out.insert(id, in_id);
+            }
+        }
+    }
+    out
 }
 
 fn is_float_ty(ty: ElemTy) -> bool {
@@ -276,7 +339,8 @@ pub fn prune_dead_pure_nodes(func: &mut Function) -> usize {
 }
 
 /// Runs color-typing, fractal-room defect scoring, vacuum Pareto tile search,
-/// gated FMA fusion, dead pure node pruning, and safe effect relaxation.
+/// ISA-parametric room moves, gated FMA fusion, dead pure node pruning, safe
+/// effect relaxation, and live-pressure-bounded tile selection.
 ///
 /// Validates both input and output RVSDG functions fail-closed.
 pub fn optimize_function_via_color_waist(
@@ -287,16 +351,31 @@ pub fn optimize_function_via_color_waist(
     func.validate()
         .map_err(|e| format!("color-waist input invalid: {e:?}"))?;
 
+    let spec = isa_hw_spec(isa);
     let before_cf = color_type_function(func, isa);
     let before_tower = build_fractal_room_tower_with_fn(func, &before_cf);
     let before_color = before_cf.total_color;
     let comm_defect_before = before_tower.total_seam_defect;
 
     let report = run_vacuum_simd_search(func, isa, false)?;
-    let chosen_tile_width = report.frontier.first().map_or(1, |s| s.tile_width);
+
+    let mut exec_moves = Vec::with_capacity(3);
+    if spec.branch_divergence_cost > 0 {
+        exec_moves.push(ExecMoveKind::BranchlessSelect);
+    }
+    exec_moves.push(ExecMoveKind::TreeReduce);
+    if spec.has_tg_barriers {
+        exec_moves.push(ExecMoveKind::BarrierPrune);
+    }
 
     let mut opt_func = func.clone();
-    let fma_fusions = if allow_fp_fma && isa.has_native_fma() {
+    let stats = apply_exec_moves(&mut opt_func, &exec_moves, allow_fp_fma);
+    let moves_applied = stats.total();
+    let gammas_flattened = stats.gammas_flattened;
+    let trees_balanced = stats.trees_balanced;
+    let barriers_pruned = stats.barriers_pruned;
+
+    let fma_fusions = if allow_fp_fma && spec.has_native_fma {
         fuse_mul_add_to_fma(&mut opt_func)
     } else {
         0
@@ -321,6 +400,14 @@ pub fn optimize_function_via_color_waist(
         .validate()
         .map_err(|e| format!("color-waist output invalid: {e:?}"))?;
 
+    let safe_tile = choose_safe_tile_width(&opt_func, isa);
+    let report_tile = report.frontier.first().map_or(1, |s| s.tile_width).max(1);
+    let chosen_tile_width = if report_tile > 1 {
+        safe_tile.min(report_tile).max(1)
+    } else {
+        safe_tile
+    };
+
     let after_cf = color_type_function(&opt_func, isa);
     let after_tower = build_fractal_room_tower_with_fn(&opt_func, &after_cf);
     let after_color = after_cf.total_color;
@@ -334,6 +421,10 @@ pub fn optimize_function_via_color_waist(
         fma_fusions,
         dce_pruned,
         effect_reorders,
+        moves_applied,
+        gammas_flattened,
+        trees_balanced,
+        barriers_pruned,
         chosen_tile_width,
         comm_defect_before,
         comm_defect_after,
@@ -576,5 +667,164 @@ mod tests {
                 .len()
         );
         assert!(out_dead.optimized.func.validate().is_ok());
+    }
+
+    fn build_gamma_plus_unbalanced_sum_fn() -> Function {
+        let mut f = Function::new("waist_gamma_tree");
+        let r = f.root_region;
+        let pred = f.add_param("pred", ElemTy::Bool, ValueDomain::top());
+        let p0 = f.add_param("p0", ElemTy::U64, ValueDomain::top());
+        let p1 = f.add_param("p1", ElemTy::U64, ValueDomain::top());
+        let p2 = f.add_param("p2", ElemTy::U64, ValueDomain::top());
+        let p3 = f.add_param("p3", ElemTy::U64, ValueDomain::top());
+        let p4 = f.add_param("p4", ElemTy::U64, ValueDomain::top());
+        let p5 = f.add_param("p5", ElemTy::U64, ValueDomain::top());
+        f.return_tys = vec![ElemTy::U64];
+
+        let b0 = f.new_region(
+            r,
+            RegionKind::GammaBranch {
+                gamma_node: 0,
+                branch_idx: 0,
+            },
+        );
+        let b1 = f.new_region(
+            r,
+            RegionKind::GammaBranch {
+                gamma_node: 0,
+                branch_idx: 1,
+            },
+        );
+        let b0_a = f.add_region_arg(b0, ElemTy::U64, None);
+        let b0_b = f.add_region_arg(b0, ElemTy::U64, None);
+        let b1_a = f.add_region_arg(b1, ElemTy::U64, None);
+        let b1_b = f.add_region_arg(b1, ElemTy::U64, None);
+        let b0_sum = f.push_node(b0, ElemTy::U64, Op::Add(b0_a, b0_b));
+        let b1_xor = f.push_node(b1, ElemTy::U64, Op::BitXor(b1_a, b1_b));
+        f.regions[b0].results.push(b0_sum);
+        f.regions[b1].results.push(b1_xor);
+
+        let g = f.push_node(
+            r,
+            ElemTy::U64,
+            Op::Gamma {
+                pred,
+                inputs: vec![p0, p1],
+                branches: vec![b0, b1],
+                output_tys: vec![ElemTy::U64],
+            },
+        );
+        let gp = f.push_node(r, ElemTy::U64, Op::Project { owner: g, index: 0 });
+        let s1 = f.push_node(r, ElemTy::U64, Op::Add(gp, p2));
+        let s2 = f.push_node(r, ElemTy::U64, Op::Add(s1, p3));
+        let s3 = f.push_node(r, ElemTy::U64, Op::Add(s2, p4));
+        let s4 = f.push_node(r, ElemTy::U64, Op::Add(s3, p5));
+        f.regions[r].results.push(s4);
+        f
+    }
+
+    #[test]
+    fn isa_hw_spec_drives_moves_provenance_and_z3_tv() {
+        use crate::cli::{CompileTarget, compile_and_verify_function};
+        use crate::opt::symplectic_color::agx_tile::estimated_tiled_live;
+        use crate::opt::symplectic_color::agx_tile::peak_live_non_mem_values;
+        use crate::tv::{TvVerdict, validate_ir_refinement};
+
+        let func = build_gamma_plus_unbalanced_sum_fn();
+        let agx_plan =
+            optimize_function_via_color_waist(&func, IsaId::AppleAgxG14x, false)
+                .expect("agx color-waist ok");
+        assert!(agx_plan.any_rewrite_applied());
+        assert!(agx_plan.gammas_flattened >= 1);
+        assert!(agx_plan.trees_balanced >= 1);
+        assert!(agx_plan.moves_applied >= 2);
+        assert!(agx_plan.after_color.scalar_l1() < agx_plan.before_color.scalar_l1());
+        assert!(
+            estimated_tiled_live(
+                peak_live_non_mem_values(&agx_plan.opt_func),
+                agx_plan.chosen_tile_width,
+            ) <= u64::from(isa_hw_spec(IsaId::AppleAgxG14x).max_live_gprs)
+        );
+
+        let x86_plan =
+            optimize_function_via_color_waist(&func, IsaId::X86_64Avx2, false)
+                .expect("x86 color-waist ok");
+        assert!(x86_plan.any_rewrite_applied());
+        assert_eq!(x86_plan.gammas_flattened, 0);
+        assert_eq!(x86_plan.barriers_pruned, 0);
+        assert!(x86_plan.trees_balanced >= 1);
+        assert!(x86_plan.moves_applied >= 1);
+        assert_ne!(agx_plan.gammas_flattened, x86_plan.gammas_flattened);
+        assert_ne!(agx_plan.moves_applied, x86_plan.moves_applied);
+
+        let cw_map = compose_cw_node_map(&func, &agx_plan.opt_func, None);
+        assert!(agx_plan.opt_func.nodes.len() > func.nodes.len());
+        for new_id in func.nodes.len()..agx_plan.opt_func.nodes.len() {
+            assert!(!cw_map.contains_key(&new_id));
+        }
+        let gamma_id = func
+            .nodes
+            .iter()
+            .find(|n| matches!(n.op, Op::Gamma { .. }))
+            .expect("gamma present")
+            .id;
+        assert!(!cw_map.contains_key(&gamma_id));
+        assert_eq!(cw_map.get(&0).copied(), Some(0));
+
+        let mut prev = BTreeMap::new();
+        prev.insert(0usize, 42usize);
+        let composed = compose_cw_node_map(&func, &agx_plan.opt_func, Some(&prev));
+        assert_eq!(composed.get(&0).copied(), Some(42));
+        assert!(!composed.contains_key(&1));
+
+        let opt = crate::opt::prove_and_optimize(&func, ArchProfile::X86_64Avx2)
+            .expect("prove_and_optimize ok");
+        assert!(opt.optimized.func.validate().is_ok());
+        let bundle = compile_and_verify_function(
+            &func,
+            ArchProfile::X86_64Avx2,
+            &CompileTarget::X86Object,
+        )
+        .expect("x86 compile_and_verify_function ok");
+        assert!(bundle.proof.blocks_checked >= 1);
+        match validate_ir_refinement(&func, &opt.optimized.func) {
+            Ok(verdict) => assert_eq!(verdict, TvVerdict::ProvenEquivalent),
+            Err(crate::tv::TvError::Z3Unavailable(_)) => {}
+            Err(e) => panic!("Z3-TV failed unexpectedly: {e}"),
+        }
+        match validate_ir_refinement(&func, &agx_plan.opt_func) {
+            Ok(verdict) => assert_eq!(verdict, TvVerdict::ProvenEquivalent),
+            Err(crate::tv::TvError::Z3Unavailable(_)) => {}
+            Err(e) => panic!("Z3-TV failed on agx_plan: {e}"),
+        }
+    }
+
+    #[test]
+    fn barrier_prune_executes_only_when_hw_has_tg_barriers() {
+        use crate::ir::host_effect::GPU_TAG_TG_BARRIER;
+        let mut f = Function::new("waist_bar");
+        let r = f.root_region;
+        let mem0 = f.push_node(r, ElemTy::MemToken, Op::MemInit);
+        let bar = f.push_node(
+            r,
+            ElemTy::MemToken,
+            Op::HostEffect {
+                mem: mem0,
+                op_tag: GPU_TAG_TG_BARRIER,
+                args: vec![],
+            },
+        );
+        let x = f.add_param("x", ElemTy::U32, ValueDomain::top());
+        f.regions[r].results.push(bar);
+        f.regions[r].results.push(x);
+        f.return_tys = vec![ElemTy::MemToken, ElemTy::U32];
+
+        let agx_plan = optimize_function_via_color_waist(&f, IsaId::AppleAgxG14x, false)
+            .expect("agx bar ok");
+        let x86_plan = optimize_function_via_color_waist(&f, IsaId::X86_64Avx2, false)
+            .expect("x86 bar ok");
+        assert!(agx_plan.barriers_pruned >= 1);
+        assert_eq!(x86_plan.barriers_pruned, 0);
+        assert_ne!(agx_plan.barriers_pruned, x86_plan.barriers_pruned);
     }
 }

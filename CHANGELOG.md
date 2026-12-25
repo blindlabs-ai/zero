@@ -2,6 +2,27 @@
 
 Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, raw Apple M2 Max G14X AGX/Metal compilation and Z3 byte checks, Agda->Rattle->AGX closure, portable embedded Lean/TCB provenance, SOC 2 CC6/CC7/CC8 audit gates, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
 
+## [0.4.47] - 2026-12-25
+
+### Added & Verified (Executable ISA-Parametric Narrow Waist: `IsaHwSpec`, Live `BranchlessSelect`/`TreeReduce`/`BarrierPrune` Rewrites & Cross-Kernel Grid Fusion)
+- **Single Compile-Time Hardware Spec Across All 6 ISAs (`src/opt/symplectic_color/agx_tile.rs`):**
+  - Added `IsaHwSpec` + `pub const fn isa_hw_spec(isa: IsaId) -> IsaHwSpec` covering `X86_64Avx2`, `X86_64Avx512`, `Arm64Neon`, `AppleAgxG14x`, `Wasm32Simd128`, and `SbpfV2` in one compile-time table (`max_live_gprs`, `max_live_vec_regs`, `simd_width_bits`, `warp_lanes`, `has_native_fma`, `has_tg_barriers`, `branch_divergence_cost`, `barrier_sync_cost`).
+  - Added reachable-only `peak_live_non_mem_values(func)` (immune to dead untombstoned arena nodes) and `choose_safe_tile_width(func, isa)` driven exclusively by `isa_hw_spec(isa)` with fail-closed fallback to `1`.
+- **Executable RVSDG `RoomMove` Rewriter (`src/opt/symplectic_color/room_exec.rs`):**
+  - Implemented fail-closed `apply_exec_move` / `apply_exec_moves` (`ExecMoveKind::{BranchlessSelect, TreeReduce, BarrierPrune}`) with index-preserving dead-node tombstoning and dead-branch clearing so raw arena liveness scans never see ghost uses:
+    - `BranchlessSelect`: converts pure, trap-free 2-branch `Op::Gamma` (`n0 + n1 <= 32`, empty branch `proof_guards`, exact `branches[0] = f_val` / `branches[1] = t_val` polarity, non-`Bool` predicate normalization, `MemToken`/`Ptr` identity passthrough) into branchless `Op::Select`.
+    - `TreeReduce`: rebalances single-use, same-region, same-type associative chains while rejecting `checked_overflow == true` and strict-mode floats (`allow_fp_reassoc == false`) and clearing stale `domain_hint` metadata on reused interior slots.
+    - `BarrierPrune`: eliminates redundant uniform `GPU_TAG_TG_BARRIER` ops via whole-function `func_has_tg_write_or_opaque` + per-region `seen_clean_bar` tracking across `TG_LOAD_*`/`TG_STORE_*`/`TG_ATOMIC_*`/opaque/nested `Gamma`/`Theta`, preserving WAR barriers (`[ST, BAR1, TG_LD, BAR2, ST]`) and cross-region `root(ST) -> ThetaBody([BAR, TG_LD])` barriers.
+- **Executable Pareto Search, Live Color-Waist Wiring & Formal Oracle Certification (`src/opt/symplectic_color/{vacuum_search,symplectic_room,color_waist_pass,oracle_cert,basin16,mod}.rs`, `src/opt/mod.rs`):**
+  - Replaced synthetic `sub_ax` deltas in `vacuum_search.rs` with real `replay_exec_moves` + `color_type_function` + `build_fractal_room_tower_with_fn`, added `RoomMove::BarrierPrune`, `VacuumParetoReport.best_moves`, and SSOT `barrier_redundancy_count` in `symplectic_room.rs`.
+  - Wired `isa_hw_spec(isa)`-driven `apply_exec_moves` + `choose_safe_tile_width` directly into `optimize_function_via_color_waist` and `optimize_verified_pipeline_with_cubical_mode` (`src/opt/mod.rs < 40,000 B`) with fail-closed `compose_cw_node_map` / `remap_if_moved` `RewriteTrace` provenance preservation and `certify_exec_moves_on_isa` in `oracle_cert.rs`.
+- **Fail-Closed Cross-Kernel Producer-Consumer Grid Fusion (`src/opt/kernel_fuse.rs`):**
+  - Added `fuse_adjacent_grid_kernels(producer, consumer, shared_buf_name) -> Result<FusedKernelPlan, String>` eliminating intermediate HBM buffers and cutting 2 GPU dispatches to 1 while preserving exact `CmpKind` (`Lt` vs `Ult`), requiring equal `static_len` for `SliceLen(mid)` substitution, rejecting guarded `root` side-effects / non-`ReadOnly|MutNoAlias` buffers / stencils (`mid[gid_x + 1]`) / barriers / atomics / shuffles, backpatching `GammaBranch.gamma_node`, and certifying `z3_icf == true` + 64-lane parity.
+- **CLI Receipts & Full E2E Counterfactual Suite (`src/cli/rattle_run.rs`, `tests/v0447_executable_fractal_room_waist_test.rs`):**
+  - Surfaced `gammas_flattened`, `barriers_pruned`, `trees_balanced`, and `chosen_tile_width` in `rattle run` JSON/ASCII receipts with compositional Z3-TV (`orig_func` anchor for integer `BranchlessSelect` & `TreeReduce`, `opt_func` + 64-lane `orig` parity for `BarrierPrune`), verified across all 6 counterfactual pairs including plain `.rs` 1-bit bipolar `popcnt` (`32 - 2 * (w ^ x).count_ones()`) and 0.5-bit rank-2 factored `8 x 8` ternary spinor kernels (`z3_icf == true`, `peak_live_gprs <= 30`, 64-lane parity).
+- **Strict Invariants Held:**
+  - `#![forbid(unsafe_code)]`, frozen `src/tcb/` (`9,927` LOC, `23` files, max `36,225 B < 40 KiB`, `+0` diff lines), every `src/**/*.rs` strictly `< 40,000 B`, `0` warnings under `RUSTFLAGS="-D warnings"`, `6/6` Round-3 hostile Neon Cold-Judge PASS.
+
 ## [0.4.46] - 2026-12-25
 
 ### Added & Verified (Bun-of-Rust Narrow Waist: Plain-Rust Auto-GPU Lift, Iterator Map-Reduce, Scientific `f32`/`f64` + Bitcasts & Hosted `.rt` Linter)

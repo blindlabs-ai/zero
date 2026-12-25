@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 
 use crate::fe::parse_rust_module;
 use crate::fe::rattle::{default_rattle_stage_dir, is_rattle_file, stage_rattle_source_in};
-use crate::ir::rvsdg::{Function, Op, RegionKind};
+use crate::ir::rvsdg::Function;
 
 use super::color_type::{ColorAxis, ColorVec, ColoredFunction, color_type_function};
 use super::isa_words::{IsaId, IsaWord, IsaWordBasis};
 use super::oracle_cert::{OracleCertReceipt, certify_function_on_target_isa};
+use super::room_exec::{ExecMoveKind, apply_exec_move};
 use super::symplectic_room::{
-    CommutingEq8, FractalRoomTower, RoomLevel, build_fractal_room_tower_with_fn,
-    symplectic_omega, wrap_room_double_usub,
+    CommutingEq8, FractalRoomTower, RoomLevel, barrier_redundancy_count,
+    build_fractal_room_tower_with_fn, wrap_room_double_usub,
 };
 
 const MAX_EXPLORED_STATES: usize = 128;
@@ -30,6 +31,7 @@ pub enum RoomMove {
     TileWidth(u8),
     TreeReduce,
     BranchlessSelect,
+    BarrierPrune,
     SimdPack,
     TgStage,
     BarrettMod,
@@ -42,6 +44,7 @@ pub struct VacuumSchedule {
     pub tile_width: u8,
     pub tree_reduce: bool,
     pub branchless: bool,
+    pub barrier_pruned: bool,
     pub simd_packed: bool,
     pub tg_staged: bool,
     pub barrett_mod: bool,
@@ -60,6 +63,7 @@ pub struct VacuumParetoReport {
     pub basis: IsaWordBasis,
     pub eq8: CommutingEq8,
     pub frontier: Vec<VacuumSchedule>,
+    pub best_moves: Vec<RoomMove>,
     pub explored_states: usize,
     pub pruned_dominated: usize,
     pub best_comm_defect: u64,
@@ -71,6 +75,7 @@ struct SearchKey {
     tile_width: u8,
     tree_reduce: bool,
     branchless: bool,
+    barrier_pruned: bool,
     simd_packed: bool,
     tg_staged: bool,
     barrett_mod: bool,
@@ -83,6 +88,7 @@ struct SearchFeatures {
     has_tg_sram: bool,
     reduce_ok: bool,
     branchless_ok: bool,
+    barrier_prune_ok: bool,
     mem_ops: u64,
     div_mod_ops: u64,
     node_count: u64,
@@ -93,29 +99,41 @@ fn sched_key(s: &VacuumSchedule) -> SearchKey {
         tile_width: s.tile_width,
         tree_reduce: s.tree_reduce,
         branchless: s.branchless,
+        barrier_pruned: s.barrier_pruned,
         simd_packed: s.simd_packed,
         tg_staged: s.tg_staged,
         barrett_mod: s.barrett_mod,
     }
 }
 
-fn extract_features(func: &Function, cf: &ColoredFunction) -> SearchFeatures {
-    let has_loops = cf.max_loop_depth > 0;
-    let has_red = cf.word_hist[IsaWord::TreeReduce.index()] > 0
-        || cf.word_hist[IsaWord::SimdReduce.index()] > 0;
-    let (mut t_acc, mut blk, mut g_eff, mut ok) = (false, false, false, true);
-    for cn in &cf.nodes {
-        let rk = func.regions.get(cn.region).map(|r| r.kind).unwrap_or(RegionKind::Root);
-        blk |= matches!(cn.word, IsaWord::TgBarrier | IsaWord::AtomicRmw);
-        t_acc |= matches!(rk, RegionKind::ThetaBody { .. }) && matches!(cn.word, IsaWord::ScalarAlu | IsaWord::ScalarMul | IsaWord::VecAdd | IsaWord::VecMul | IsaWord::VecFma | IsaWord::TreeReduce | IsaWord::SimdReduce);
-        g_eff |= matches!(rk, RegionKind::GammaBranch { .. }) && (cn.is_effectful || matches!(cn.word, IsaWord::TgBarrier | IsaWord::AtomicRmw));
-        if matches!(cn.word, IsaWord::TgBarrier | IsaWord::AtomicRmw | IsaWord::CtrlBranch)
-            && symplectic_omega(cf.isa, cn.word, IsaWord::TreeReduce) != 0
-        {
-            ok = false;
+fn exec_move_kind(mv: RoomMove) -> Option<ExecMoveKind> {
+    match mv {
+        RoomMove::BranchlessSelect => Some(ExecMoveKind::BranchlessSelect),
+        RoomMove::TreeReduce => Some(ExecMoveKind::TreeReduce),
+        RoomMove::BarrierPrune => Some(ExecMoveKind::BarrierPrune),
+        _ => None,
+    }
+}
+
+fn replay_exec_moves(base_fn: &Function, moves: &[RoomMove], extra: ExecMoveKind) -> Option<Function> {
+    let mut cand_fn = base_fn.clone();
+    for &prev in moves {
+        if let Some(pk) = exec_move_kind(prev) {
+            let _ = apply_exec_move(&mut cand_fn, pk, false);
         }
     }
-    let has_gamma = func.nodes.iter().any(|n| matches!(n.op, Op::Gamma { .. }));
+    let applied = apply_exec_move(&mut cand_fn, extra, false);
+    if applied == 0 || cand_fn.validate().is_err() {
+        return None;
+    }
+    Some(cand_fn)
+}
+
+fn extract_features(func: &Function, cf: &ColoredFunction) -> SearchFeatures {
+    let reduce_ok = apply_exec_move(&mut func.clone(), ExecMoveKind::TreeReduce, false) > 0;
+    let branchless_ok =
+        apply_exec_move(&mut func.clone(), ExecMoveKind::BranchlessSelect, false) > 0;
+    let barrier_prune_ok = barrier_redundancy_count(func) > 0;
     let mem_ops = u64::from(cf.word_hist[IsaWord::VecLoad.index()])
         .saturating_add(u64::from(cf.word_hist[IsaWord::VecStore.index()]));
     let div_mod_ops = u64::from(cf.word_hist[IsaWord::ScalarDivMod.index()]);
@@ -127,8 +145,9 @@ fn extract_features(func: &Function, cf: &ColoredFunction) -> SearchFeatures {
         base_live,
         simd_lanes: cf.isa.simd_lanes_u32(),
         has_tg_sram: cf.isa.has_tg_sram(),
-        reduce_ok: (has_loops || has_red || t_acc) && !blk && ok,
-        branchless_ok: has_gamma && !g_eff,
+        reduce_ok,
+        branchless_ok,
+        barrier_prune_ok,
         mem_ops,
         div_mod_ops,
         node_count: cf.nodes.len() as u64,
@@ -161,11 +180,39 @@ fn sub_ax(c: &mut ColorVec, ax: ColorAxis, d: u64) {
 
 fn apply_move(
     cur: &VacuumSchedule,
+    base_fn: &Function,
     mv: RoomMove,
     isa: IsaId,
     f: &SearchFeatures,
+    certify_oracle: bool,
 ) -> Option<VacuumSchedule> {
     let mut n = cur.clone();
+    if let Some(exec_kind) = exec_move_kind(mv) {
+        let in_exec_phase = cur.tile_width == 1 && !cur.simd_packed && !cur.tg_staged && !cur.barrett_mod;
+        if !in_exec_phase {
+            return None;
+        }
+        match mv {
+            RoomMove::TreeReduce if !cur.tree_reduce && f.reduce_ok => n.tree_reduce = true,
+            RoomMove::BranchlessSelect if !cur.branchless && f.branchless_ok => n.branchless = true,
+            RoomMove::BarrierPrune if !cur.barrier_pruned && f.barrier_prune_ok => n.barrier_pruned = true,
+            _ => return None,
+        }
+        let cand_fn = replay_exec_moves(base_fn, &cur.moves, exec_kind)?;
+        let cf = color_type_function(&cand_fn, isa);
+        let tower = build_fractal_room_tower_with_fn(&cand_fn, &cf);
+        n.color = cf.total_color;
+        if !certify_oracle {
+            n.color.set(
+                ColorAxis::ProofGap,
+                n.color.get(ColorAxis::ProofGap).max(UNCERTIFIED_PROOF_GAP),
+            );
+        }
+        n.comm_defect = tower.total_seam_defect;
+        n.room_tower = tower;
+        n.moves.push(mv);
+        return Some(n);
+    }
     let c = &mut n.color;
     let (outer, lvl) = match mv {
         RoomMove::TileWidth(w) if w > cur.tile_width => {
@@ -189,26 +236,6 @@ fn apply_move(
             } else {
                 (IsaWord::ScalarAlu, RoomLevel::Lane0)
             }
-        }
-        RoomMove::TreeReduce if !cur.tree_reduce && f.reduce_ok => {
-            n.tree_reduce = true;
-            let lat = c.get(ColorAxis::LatencyDepth);
-            sub_ax(c, ColorAxis::LatencyDepth, (lat >> 1).max(u64::from(lat > 0)));
-            if f.simd_lanes > 1 {
-                sub_ax(c, ColorAxis::LaneWaste, c.get(ColorAxis::LaneWaste) >> 2);
-            }
-            add_ax(c, ColorAxis::CodeFootprint, 6);
-            add_ax(c, ColorAxis::RegPressure, 2);
-            (IsaWord::TreeReduce, RoomLevel::Lane0)
-        }
-        RoomMove::BranchlessSelect if !cur.branchless && f.branchless_ok => {
-            n.branchless = true;
-            let dv = c.get(ColorAxis::Divergence);
-            sub_ax(c, ColorAxis::Divergence, dv.saturating_sub(dv >> 2));
-            sub_ax(c, ColorAxis::LatencyDepth, c.get(ColorAxis::LatencyDepth) >> 3);
-            add_ax(c, ColorAxis::CodeFootprint, 4);
-            add_ax(c, ColorAxis::RegPressure, 1);
-            (IsaWord::BranchlessSelect, RoomLevel::Tile2)
         }
         RoomMove::SimdPack if !cur.simd_packed && f.simd_lanes > 1 && f.node_count > 0 => {
             n.simd_packed = true;
@@ -265,17 +292,23 @@ fn apply_move(
 }
 
 fn candidate_moves(cur: &VacuumSchedule, f: &SearchFeatures) -> Vec<RoomMove> {
-    let mut out = Vec::with_capacity(9);
+    let mut out = Vec::with_capacity(10);
+    let in_exec_phase = cur.tile_width == 1 && !cur.simd_packed && !cur.tg_staged && !cur.barrett_mod;
+    if in_exec_phase {
+        if !cur.tree_reduce && f.reduce_ok {
+            out.push(RoomMove::TreeReduce);
+        }
+        if !cur.branchless && f.branchless_ok {
+            out.push(RoomMove::BranchlessSelect);
+        }
+        if !cur.barrier_pruned && f.barrier_prune_ok {
+            out.push(RoomMove::BarrierPrune);
+        }
+    }
     for &w in &TILE_WIDTH_CANDIDATES {
         if w > cur.tile_width {
             out.push(RoomMove::TileWidth(w));
         }
-    }
-    if !cur.tree_reduce && f.reduce_ok {
-        out.push(RoomMove::TreeReduce);
-    }
-    if !cur.branchless && f.branchless_ok {
-        out.push(RoomMove::BranchlessSelect);
     }
     if !cur.simd_packed && f.simd_lanes > 1 && f.node_count > 0 {
         out.push(RoomMove::SimdPack);
@@ -287,6 +320,18 @@ fn candidate_moves(cur: &VacuumSchedule, f: &SearchFeatures) -> Vec<RoomMove> {
         out.push(RoomMove::BarrettMod);
     }
     out
+}
+
+fn sched_rank(s: &VacuumSchedule) -> (u64, u64, u64, u64, u64, [u64; 8], usize) {
+    (
+        s.comm_defect,
+        s.color.get(ColorAxis::ProofGap),
+        s.color.get(ColorAxis::Divergence),
+        s.color.get(ColorAxis::LatencyDepth),
+        s.color.scalar_l1(),
+        s.color.0,
+        s.moves.len(),
+    )
 }
 
 fn insert_pareto(frontier: &mut Vec<VacuumSchedule>, cand: VacuumSchedule, pruned: &mut usize) -> bool {
@@ -335,6 +380,7 @@ pub fn run_vacuum_simd_search(
         tile_width: 1,
         tree_reduce: false,
         branchless: false,
+        barrier_pruned: false,
         simd_packed: false,
         tg_staged: false,
         barrett_mod: false,
@@ -356,7 +402,7 @@ pub fn run_vacuum_simd_search(
         }
         explored_states = explored_states.saturating_add(1);
         for mv in candidate_moves(&cur, &feat) {
-            if let Some(next) = apply_move(&cur, mv, isa, &feat) {
+            if let Some(next) = apply_move(&cur, func, mv, isa, &feat, certify_oracle) {
                 if visited.insert(sched_key(&next)) {
                     let nd = insert_pareto(&mut frontier, next.clone(), &mut pruned_dominated);
                     if nd && visited.len() <= MAX_EXPLORED_STATES {
@@ -386,10 +432,7 @@ pub fn run_vacuum_simd_search(
         }
     }
 
-    frontier.sort_by(|a, b| {
-        (a.comm_defect, a.color.scalar_l1(), a.color.0, a.moves.len())
-            .cmp(&(b.comm_defect, b.color.scalar_l1(), b.color.0, b.moves.len()))
-    });
+    frontier.sort_by(|a, b| sched_rank(a).cmp(&sched_rank(b)));
     let best_comm_defect = frontier
         .iter()
         .map(|s| s.comm_defect)
@@ -400,6 +443,7 @@ pub fn run_vacuum_simd_search(
         .filter(|s| s.oracle.as_ref().is_some_and(|o| o.certified))
         .count();
 
+    let best_moves = frontier.first().map(|s| s.moves.clone()).unwrap_or_default();
     Ok(VacuumParetoReport {
         fn_name: func.name.clone(),
         isa,
@@ -407,6 +451,7 @@ pub fn run_vacuum_simd_search(
         basis,
         eq8,
         frontier,
+        best_moves,
         explored_states,
         pruned_dominated,
         best_comm_defect,
@@ -542,9 +587,11 @@ mod tests {
     use super::*;
     use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x;
     use crate::asm::agx::grid_verify::{AGX_GRID_DEFAULT_SEED, verify_agx_grid_full};
-    use crate::ir::host_effect::GPU_TAG_TG_BARRIER;
+    use crate::ir::host_effect::{
+        GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_U32,
+    };
     use crate::ir::lattice::ValueDomain;
-    use crate::ir::rvsdg::{ElemTy, RvsdgModule};
+    use crate::ir::rvsdg::{ElemTy, Op, RegionKind, RvsdgModule};
 
     fn mk_binop(name: &str, div: bool) -> Function {
         let mut f = Function::new(name);
@@ -614,10 +661,10 @@ mod tests {
         let feat = extract_features(&add_fn, &cf);
         let base = VacuumSchedule {
             moves: vec![], tile_width: 1, tree_reduce: false, branchless: false,
-            simd_packed: false, tg_staged: false, barrett_mod: false,
+            barrier_pruned: false, simd_packed: false, tg_staged: false, barrett_mod: false,
             color: cf.total_color, comm_defect: 0, room_tower: build_fractal_room_tower_with_fn(&add_fn, &cf), oracle: None,
         };
-        let wide = apply_move(&base, RoomMove::TileWidth(16), IsaId::SbpfV2, &feat).unwrap();
+        let wide = apply_move(&base, &add_fn, RoomMove::TileWidth(16), IsaId::SbpfV2, &feat, false).unwrap();
         assert!(wide.color.get(ColorAxis::RegPressure) > base.color.get(ColorAxis::RegPressure) + 32);
     }
 
@@ -664,6 +711,94 @@ mod tests {
         art.agx_code[0] ^= 0xFF;
         let bad = verify_agx_grid_full(rfn, &art, &raw, AGX_GRID_DEFAULT_SEED, true);
         assert_ne!(ok.z3_icf, bad.is_ok(), "1-byte AGX tamper must fail live Z3 oracle");
+    }
+
+    fn mk_unbalanced_sum4(name: &str) -> Function {
+        let mut f = Function::new(name);
+        let a = f.add_param("a", ElemTy::I64, ValueDomain::top());
+        let b = f.add_param("b", ElemTy::I64, ValueDomain::top());
+        let c = f.add_param("c", ElemTy::I64, ValueDomain::top());
+        let d = f.add_param("d", ElemTy::I64, ValueDomain::top());
+        f.return_tys = vec![ElemTy::I64];
+        let s1 = f.push_node(0, ElemTy::I64, Op::Add(a, b));
+        let s2 = f.push_node(0, ElemTy::I64, Op::Add(s1, c));
+        let s3 = f.push_node(0, ElemTy::I64, Op::Add(s2, d));
+        f.regions[0].results.push(s3);
+        f
+    }
+
+    fn mk_tg_barrier_kernel(name: &str, with_store: bool) -> Function {
+        let mut f = Function::new(name);
+        let idx = f.add_param("idx", ElemTy::U32, ValueDomain::top());
+        let val = f.add_param("val", ElemTy::U32, ValueDomain::top());
+        f.return_tys = vec![ElemTy::U32];
+        let m0 = f.push_node(0, ElemTy::MemToken, Op::MemInit);
+        let m1 = if with_store {
+            f.push_node(0, ElemTy::MemToken, Op::HostEffect { mem: m0, op_tag: GPU_TAG_TG_STORE_U32, args: vec![idx, val] })
+        } else {
+            m0
+        };
+        let mb = f.push_node(0, ElemTy::MemToken, Op::HostEffect { mem: m1, op_tag: GPU_TAG_TG_BARRIER, args: vec![] });
+        let ld = f.push_node(0, ElemTy::U32, Op::HostEffect { mem: mb, op_tag: GPU_TAG_TG_LOAD_U32, args: vec![idx] });
+        f.regions[0].results.push(ld);
+        f
+    }
+
+    #[test]
+    fn executable_room_move_falsifiers() {
+        let isa = IsaId::AppleAgxG14x;
+
+        // (a) Pure 2-way Gamma -> BranchlessSelect matches post-rewrite color_type_function bit-for-bit.
+        let gp = mk_gamma("exec_gamma_pure", false);
+        let rp = run_vacuum_simd_search(&gp, isa, false).unwrap();
+        check_nd(&rp);
+        assert!(rp.best_moves.contains(&RoomMove::BranchlessSelect), "best_moves={:?}", rp.best_moves);
+        let mut gp_rw = gp.clone();
+        assert_eq!(apply_exec_move(&mut gp_rw, ExecMoveKind::BranchlessSelect, false), 1);
+        let mut exp_gp = color_type_function(&gp_rw, isa).total_color;
+        exp_gp.set(ColorAxis::ProofGap, exp_gp.get(ColorAxis::ProofGap).max(UNCERTIFIED_PROOF_GAP));
+        let gp_exec = rp.frontier.iter().find(|s| s.moves == vec![RoomMove::BranchlessSelect]).unwrap();
+        assert_eq!(gp_exec.color, exp_gp);
+        assert_ne!(&gp_exec.color.0[..7], &rp.baseline.0[..7]);
+        assert!(gp_exec.color.get(ColorAxis::Divergence) < rp.baseline.get(ColorAxis::Divergence));
+
+        // (b) 4-leaf unbalanced integer sum -> TreeReduce matches post-rewrite color_type_function.
+        let sum4 = mk_unbalanced_sum4("exec_sum4");
+        let rsum = run_vacuum_simd_search(&sum4, isa, false).unwrap();
+        check_nd(&rsum);
+        assert!(rsum.best_moves.contains(&RoomMove::TreeReduce), "best_moves={:?}", rsum.best_moves);
+        let mut sum4_rw = sum4.clone();
+        assert_eq!(apply_exec_move(&mut sum4_rw, ExecMoveKind::TreeReduce, false), 1);
+        let mut exp_sum = color_type_function(&sum4_rw, isa).total_color;
+        exp_sum.set(ColorAxis::ProofGap, exp_sum.get(ColorAxis::ProofGap).max(UNCERTIFIED_PROOF_GAP));
+        let sum_exec = rsum.frontier.iter().find(|s| s.moves == vec![RoomMove::TreeReduce]).unwrap();
+        assert_eq!(sum_exec.color, exp_sum);
+        assert_ne!(&sum_exec.color.0[..7], &rsum.baseline.0[..7]);
+        assert!(sum_exec.color.get(ColorAxis::LatencyDepth) < rsum.baseline.get(ColorAxis::LatencyDepth));
+
+        // (c) Redundant uniform TG barrier vs store->barrier->load knockout.
+        let bar_red = mk_tg_barrier_kernel("exec_bar_red", false);
+        let bar_req = mk_tg_barrier_kernel("exec_bar_req", true);
+        assert!(barrier_redundancy_count(&bar_red) >= 1);
+        assert_eq!(barrier_redundancy_count(&bar_req), 0);
+        let r_red = run_vacuum_simd_search(&bar_red, isa, false).unwrap();
+        let r_req = run_vacuum_simd_search(&bar_req, isa, false).unwrap();
+        check_nd(&r_red);
+        check_nd(&r_req);
+        assert!(r_red.best_moves.contains(&RoomMove::BarrierPrune), "best_moves={:?}", r_red.best_moves);
+        assert!(!r_req.best_moves.contains(&RoomMove::BarrierPrune));
+        assert!(r_req.frontier.iter().all(|s| !s.barrier_pruned && !s.moves.contains(&RoomMove::BarrierPrune)));
+        assert_ne!(
+            r_red.best_moves.contains(&RoomMove::BarrierPrune),
+            r_req.best_moves.contains(&RoomMove::BarrierPrune)
+        );
+        let mut bar_rw = bar_red.clone();
+        assert_eq!(apply_exec_move(&mut bar_rw, ExecMoveKind::BarrierPrune, false), 1);
+        let mut exp_bar = color_type_function(&bar_rw, isa).total_color;
+        exp_bar.set(ColorAxis::ProofGap, exp_bar.get(ColorAxis::ProofGap).max(UNCERTIFIED_PROOF_GAP));
+        let bar_exec = r_red.frontier.iter().find(|s| s.moves == vec![RoomMove::BarrierPrune]).unwrap();
+        assert_eq!(bar_exec.color, exp_bar);
+        assert_ne!(&bar_exec.color.0[..7], &r_red.baseline.0[..7]);
     }
 
     #[test]
