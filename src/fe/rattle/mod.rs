@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod e2e_audit;
 mod emit;
 pub mod lint_nd;
 mod parse;
@@ -10,6 +11,11 @@ mod parse;
 use std::env;
 use std::path::{Path, PathBuf};
 
+pub use e2e_audit::{
+    RattleAgdaCommuteReport, RattleE2eReport, RattleFnProof, format_agda_commute_report,
+    format_rattle_e2e_reports, module_uses_gpu_hardware, prove_and_audit_agda_rattle_commute,
+    prove_and_audit_rattle_file, prove_and_audit_rattle_path, uses_gpu_hardware,
+};
 pub use emit::{compile_rattle_for_target, compile_rattle_to_agx, eval_rattle_on_agx};
 pub use lint_nd::{
     MAX_SAFE_LOOP_ACCUMS, RattleNdFinding, RattleNdRule, RattleNdSeverity, is_nostd_kernel_source,

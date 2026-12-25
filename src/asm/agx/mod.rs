@@ -13,6 +13,7 @@ pub mod device_mem;
 pub mod e0_topk;
 pub mod eval;
 pub mod grid_lower;
+mod grid_lower_gpu;
 pub mod grid_util;
 pub mod grid_verify;
 pub mod i2_swar;
@@ -45,6 +46,7 @@ pub use eval::{
     eval_agx_g14x_vec2,
 };
 pub use grid_lower::{CompiledAgxGridArtifact, compile_grid_rvsdg_to_agx_g14x};
+pub use grid_util::param_name_to_agx_sr;
 pub use grid_verify::{
     AGX_GRID_DEFAULT_DIM_2D, AGX_GRID_DEFAULT_LANES_1D, AGX_GRID_DEFAULT_SEED,
     AGX_GRID_MIN_PARITY_LANES, AGX_GRID_REF_LOOP_FUEL, AGX_GRID_Z3_MAX_UNROLL,

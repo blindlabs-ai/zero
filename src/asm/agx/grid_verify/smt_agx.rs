@@ -10,16 +10,17 @@ use crate::ir::Function;
 use crate::tv::is_compiled_from::{IcfTarget, IsCompiledFromCert, VerifiedZ3Witness};
 use crate::tv::smt2::{TvVerdict, run_z3_query};
 
+use super::gpu_ops::{
+    ALL_AGX_SRS, gpu_sr_for_param_name, is_valid_agx_sr, smt_atomic_rmw, smt_simd_op, sr_smt_name,
+};
 use super::super::eval::AGX_NUM_REGS;
 use super::super::grid_lower::CompiledAgxGridArtifact;
-use super::super::grid_util::{is_gid_x_name, is_gid_y_name};
 use super::super::isa::{
-    AGX_SR_GID_X, AGX_SR_GID_Y, AgxInsn, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV,
-    IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT, SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT,
-    SHIFT_MODE_REG_LSHR, UNIFORM_MODE_CONST_I32, UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT,
-    UNIFORM_MODE_MASK_AND_NZ, UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO,
-    UNIFORM_MODE_PUSH_MASK_COPY, UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK,
-    decode_agx_insn,
+    AgxInsn, IDIV_MODE_SDIV, IDIV_MODE_SREM, IDIV_MODE_UDIV, IDIV_MODE_UREM, SHIFT_MODE_IMM_LEFT,
+    SHIFT_MODE_REG_ASHR, SHIFT_MODE_REG_LEFT, SHIFT_MODE_REG_LSHR, UNIFORM_MODE_CONST_I32,
+    UNIFORM_MODE_INVERT_MASK, UNIFORM_MODE_LOAD_SLOT, UNIFORM_MODE_MASK_AND_NZ,
+    UNIFORM_MODE_POP_MASK, UNIFORM_MODE_PRED_EQ_ZERO, UNIFORM_MODE_PUSH_MASK_COPY,
+    UNIFORM_MODE_PUSH_MASK_NZ, UNIFORM_MODE_RESET_MASK, decode_agx_insn,
 };
 use super::smt_rvsdg::{RvsdgSymExec, SmtBuilder, count_nested_theta_depth};
 use super::{
@@ -69,9 +70,10 @@ struct AgxSymExec<'a> {
     smt: &'a mut SmtBuilder,
     r: Vec<String>,
     mem: BTreeMap<u8, String>,
+    tg_mem: String,
+    barrier_epoch: u32,
+    barrier_divergent: String,
     uniform_by_slot: &'a BTreeMap<u8, String>,
-    gid_x: &'a str,
-    gid_y: &'a str,
     active: String,
     exec_stack: Vec<String>,
     loop_overflow: String,
@@ -146,6 +148,7 @@ impl<'a> AgxSymExec<'a> {
                         let prev_active = iter_active.clone();
                         let pre_r = self.r.clone();
                         let pre_mem = self.mem.clone();
+                        let pre_tg_mem = self.tg_mem.clone();
                         let pre_stack = self.exec_stack.clone();
                         self.active = "true".to_owned();
                         self.exec_range(head_idx, i)?;
@@ -156,6 +159,7 @@ impl<'a> AgxSymExec<'a> {
                         let body_active = self.active.clone();
                         let body_r = std::mem::replace(&mut self.r, pre_r);
                         let body_mem = std::mem::replace(&mut self.mem, pre_mem);
+                        let body_tg = std::mem::replace(&mut self.tg_mem, pre_tg_mem);
                         for idx in 0..AGX_NUM_REGS {
                             let merged = self.smt.ite_bv(&prev_active, &body_r[idx], &self.r[idx]);
                             self.r[idx] = merged;
@@ -164,6 +168,9 @@ impl<'a> AgxSymExec<'a> {
                             let old_m = self.mem.get(&bid).cloned().unwrap_or_else(|| new_m.clone());
                             let merged = self.smt.ite_arr(&prev_active, &new_m, &old_m);
                             self.mem.insert(bid, merged);
+                        }
+                        if body_tg != self.tg_mem {
+                            self.tg_mem = self.smt.ite_arr(&prev_active, &body_tg, &self.tg_mem);
                         }
                         let next_c_val = &body_r[usize::from(cond)];
                         let next_c_bool = self.smt.nz_bool(next_c_val);
@@ -200,11 +207,10 @@ impl<'a> AgxSymExec<'a> {
                 return Err("decoded AGX code contains Trap instruction".into());
             }
             AgxInsn::GetSr { dst, sr } => {
-                let v = match sr {
-                    AGX_SR_GID_X => self.gid_x.to_owned(),
-                    AGX_SR_GID_Y => self.gid_y.to_owned(),
-                    other => return Err(format!("unsupported AGX SR {other} in grid Z3 TV")),
-                };
+                if !is_valid_agx_sr(sr) {
+                    return Err(format!("unsupported AGX SR {sr} in grid Z3 TV"));
+                }
+                let v = sr_smt_name(sr);
                 self.write_reg(dst, &v)?;
             }
             AgxInsn::DeviceLoad { dst, ubase, fmt, idx_reg, has_idx_reg } => {
@@ -216,7 +222,7 @@ impl<'a> AgxSymExec<'a> {
                 let idx = if has_idx_reg {
                     self.read_reg(idx_reg)?
                 } else {
-                    self.gid_x.to_owned()
+                    sr_smt_name(super::super::isa::AGX_SR_GID_X)
                 };
                 let lv = self.smt.load_fmt(&arr, &idx, fmt)?;
                 self.write_reg(dst, &lv)?;
@@ -230,12 +236,56 @@ impl<'a> AgxSymExec<'a> {
                 let idx = if has_idx_reg {
                     self.read_reg(idx_reg)?
                 } else {
-                    self.gid_x.to_owned()
+                    sr_smt_name(super::super::isa::AGX_SR_GID_X)
                 };
                 let sv = self.read_reg(src)?;
                 let new_arr = self.smt.store_fmt(&old_arr, &idx, &sv, fmt)?;
                 let merged = self.smt.ite_arr(&self.active, &new_arr, &old_arr);
                 self.mem.insert(ubase, merged);
+            }
+            AgxInsn::TgLoad { dst, idx_reg, fmt } => {
+                let idx = self.read_reg(idx_reg)?;
+                let lv = self.smt.load_fmt(&self.tg_mem, &idx, fmt)?;
+                self.write_reg(dst, &lv)?;
+            }
+            AgxInsn::TgStore { src, idx_reg, fmt } => {
+                let idx = self.read_reg(idx_reg)?;
+                let sv = self.read_reg(src)?;
+                let updated = self.smt.store_fmt(&self.tg_mem, &idx, &sv, fmt)?;
+                self.tg_mem = self.smt.ite_arr(&self.active, &updated, &self.tg_mem);
+            }
+            AgxInsn::TgBarrier => {
+                let not_act = self.smt.not_bool(&self.active);
+                self.barrier_divergent = self.smt.or_bool(&self.barrier_divergent, &not_act);
+                self.barrier_epoch = self.barrier_epoch.wrapping_add(1);
+                self.tg_mem = self.smt.tg_barrier_arr(&self.tg_mem, self.barrier_epoch);
+            }
+            AgxInsn::SimdOp { dst, src, lane_or_mask, op } => {
+                let val = self.read_reg(src)?;
+                let aux = format!("#x{:08x}", u32::from(lane_or_mask));
+                let out = smt_simd_op(self.smt, &self.active, &val, &aux, op)?;
+                self.write_reg(dst, &out)?;
+            }
+            AgxInsn::AtomicOp { dst, ubase, idx_reg, val_reg, op, is_tg } => {
+                let idx = self.read_reg(idx_reg)?;
+                let val = self.read_reg(val_reg)?;
+                let old_v = if is_tg {
+                    let (old_v, next_arr) =
+                        smt_atomic_rmw(self.smt, &self.tg_mem, &idx, &val, &self.active, op)?;
+                    self.tg_mem = next_arr;
+                    old_v
+                } else {
+                    let old_arr = self
+                        .mem
+                        .get(&ubase)
+                        .cloned()
+                        .ok_or_else(|| format!("AGX decoded atomic on undeclared buffer u{ubase}"))?;
+                    let (old_v, next_arr) =
+                        smt_atomic_rmw(self.smt, &old_arr, &idx, &val, &self.active, op)?;
+                    self.mem.insert(ubase, next_arr);
+                    old_v
+                };
+                self.write_reg(dst, &old_v)?;
             }
             AgxInsn::IAdd { dst, src_a, src_b, .. } => {
                 let (va, vb) = (self.read_reg(src_a)?, self.read_reg(src_b)?);
@@ -448,6 +498,16 @@ pub fn verify_agx_grid_z3_tv(
     art: &CompiledAgxGridArtifact,
     raw_src: &[u8],
 ) -> Result<(IsCompiledFromCert, usize, Option<usize>, bool, bool), String> {
+    let (cert, sbytes, bound, complete, fuf, _guf) =
+        verify_agx_grid_z3_tv_with_tier(func, art, raw_src)?;
+    Ok((cert, sbytes, bound, complete, fuf))
+}
+
+pub(super) fn verify_agx_grid_z3_tv_with_tier(
+    func: &Function,
+    art: &CompiledAgxGridArtifact,
+    raw_src: &[u8],
+) -> Result<(IsCompiledFromCert, usize, Option<usize>, bool, bool, bool), String> {
     verify_binarch_matches_code(art)?;
     let insns = decode_all_agx_insns(&art.agx_code)?;
     let mut off_to_idx = BTreeMap::new();
@@ -465,8 +525,13 @@ pub fn verify_agx_grid_z3_tv(
     };
 
     let mut smt = SmtBuilder::new();
-    let _ = writeln!(&mut smt.body, "(declare-const sym_gid_x (_ BitVec 32))");
-    let _ = writeln!(&mut smt.body, "(declare-const sym_gid_y (_ BitVec 32))");
+    for &sr in &ALL_AGX_SRS {
+        let _ = writeln!(&mut smt.body, "(declare-const {} (_ BitVec 32))", sr_smt_name(sr));
+    }
+    let _ = writeln!(
+        &mut smt.body,
+        "(declare-const init_tg_mem (Array (_ BitVec 32) (_ BitVec 32)))"
+    );
 
     let mut uniform_by_name = BTreeMap::new();
     let mut uniform_by_slot = BTreeMap::new();
@@ -497,10 +562,8 @@ pub fn verify_agx_grid_z3_tv(
         if p.buf.is_some() || p.ty.is_mem_token() || p.ty.is_ptr() {
             continue;
         }
-        let sym = if is_gid_x_name(&p.name) {
-            "sym_gid_x".to_owned()
-        } else if is_gid_y_name(&p.name) {
-            "sym_gid_y".to_owned()
+        let sym = if let Some(sr) = gpu_sr_for_param_name(&p.name) {
+            sr_smt_name(sr)
         } else {
             uniform_by_name
                 .get(&p.name)
@@ -515,6 +578,9 @@ pub fn verify_agx_grid_z3_tv(
         smt: &mut smt,
         node_bv: rvsdg_node_bv,
         mem: init_mem.clone(),
+        tg_mem: "init_tg_mem".to_owned(),
+        barrier_epoch: 0,
+        barrier_divergent: "false".to_owned(),
         uniform_slot: uniform_by_name,
         active: "true".to_owned(),
         loop_overflow: "false".to_owned(),
@@ -528,6 +594,9 @@ pub fn verify_agx_grid_z3_tv(
         _ => None,
     };
     let rvsdg_mem = rvsdg_exec.mem;
+    let rvsdg_tg_mem = rvsdg_exec.tg_mem;
+    let rvsdg_barrier_epoch = rvsdg_exec.barrier_epoch;
+    let rvsdg_barrier_divergent = rvsdg_exec.barrier_divergent;
     let rvsdg_overflow = rvsdg_exec.loop_overflow;
 
     // 2. Symbolically execute ACTUAL decoded G14X machine instructions.
@@ -537,9 +606,10 @@ pub fn verify_agx_grid_z3_tv(
         smt: &mut smt,
         r: vec!["#x00000000".to_owned(); AGX_NUM_REGS],
         mem: init_mem,
+        tg_mem: "init_tg_mem".to_owned(),
+        barrier_epoch: 0,
+        barrier_divergent: "false".to_owned(),
         uniform_by_slot: &uniform_by_slot,
-        gid_x: "sym_gid_x",
-        gid_y: "sym_gid_y",
         active: "true".to_owned(),
         exec_stack: Vec::new(),
         loop_overflow: "false".to_owned(),
@@ -559,6 +629,9 @@ pub fn verify_agx_grid_z3_tv(
         ));
     }
     let agx_mem = agx_exec.mem;
+    let agx_tg_mem = agx_exec.tg_mem;
+    let agx_barrier_epoch = agx_exec.barrier_epoch;
+    let agx_barrier_divergent = agx_exec.barrier_divergent;
     let agx_overflow = agx_exec.loop_overflow;
     let agx_mask_mismatch = agx_exec.mask_mismatch;
     let agx_r0 = agx_exec.r[0].clone();
@@ -569,6 +642,14 @@ pub fn verify_agx_grid_z3_tv(
         if let (Some(rm), Some(am)) = (rvsdg_mem.get(&b.id), agx_mem.get(&b.id)) {
             diffs.push(format!("(distinct {rm} {am})"));
         }
+    }
+    if rvsdg_tg_mem != agx_tg_mem {
+        diffs.push(format!("(distinct {rvsdg_tg_mem} {agx_tg_mem})"));
+    }
+    if rvsdg_barrier_epoch != agx_barrier_epoch {
+        diffs.push(format!(
+            "(distinct #x{rvsdg_barrier_epoch:08x} #x{agx_barrier_epoch:08x})"
+        ));
     }
     if let Some(rr) = rvsdg_ret {
         diffs.push(format!("(distinct {rr} {agx_r0})"));
@@ -585,8 +666,14 @@ pub fn verify_agx_grid_z3_tv(
     if agx_mask_mismatch != "false" {
         diffs.push(agx_mask_mismatch);
     }
+    if rvsdg_barrier_divergent != "false" {
+        diffs.push(rvsdg_barrier_divergent);
+    }
+    if agx_barrier_divergent != "false" {
+        diffs.push(agx_barrier_divergent);
+    }
 
-    let logic = if smt.uses_float_uf {
+    let logic = if smt.uses_float_uf || smt.uses_gpu_uf {
         "QF_AUFBV"
     } else {
         "QF_ABV"
@@ -645,5 +732,6 @@ pub fn verify_agx_grid_z3_tv(
         loop_unroll_bound,
         complete_for_all_inputs,
         smt.uses_float_uf,
+        smt.uses_gpu_uf,
     ))
 }

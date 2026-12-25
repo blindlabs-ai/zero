@@ -23,6 +23,7 @@ pub mod harvest_bench;
 pub mod icf_cli;
 pub mod native_build;
 pub mod offload_tier;
+pub mod rattle_cli;
 pub mod replay_bench;
 pub mod scorecard;
 pub mod soma_exec;

@@ -482,7 +482,7 @@ impl<'a> PermLowerer<'a> {
             .iter()
             .map(|a| a.as_scalar_or_push(self.func, reg).0)
             .collect();
-        if let Some(res) = self.try_lower_permissive_method(reg, &name, rn, rty, &arg_nodes) {
+        if let Some(res) = self.try_lower_permissive_method(reg, &name, rn, rty, &arg_nodes)? {
             return Ok(res);
         }
         let mut all_args = vec![rn];
@@ -877,6 +877,20 @@ impl<'a> PermLowerer<'a> {
         }
         if let Some(res) = self.try_lower_float_path_call(reg, path, &arg_nodes) {
             return Ok(res);
+        }
+        if path.len() == 1
+            && let Some(res) = super::super::gpu_builtins::try_lower_gpu_free_call(
+                self.func,
+                reg,
+                &mut self.mem,
+                &path[0],
+                &arg_nodes,
+            )?
+        {
+            return Ok(match res {
+                super::super::shared::ExprVal::Scalar(n, t) => PVal::Scalar(n, t),
+                _ => PVal::Unit,
+            });
         }
         if args.len() == 2
             && let Some(last) = path.last().map(String::as_str)

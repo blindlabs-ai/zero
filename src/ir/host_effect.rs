@@ -250,3 +250,67 @@ pub fn count_native_pure(ops: &[LoweredHostOp]) -> usize {
 pub fn naive_purity_ratio_90(ops: &[LoweredHostOp]) -> bool {
     !ops.is_empty() && count_native_pure(ops).saturating_mul(100) >= ops.len().saturating_mul(90)
 }
+
+// ============================================================================
+// Canonical Apple G14X AGX / Metal Full-GPU Hardware Intrinsic Tags (0xA600..0xA63F)
+// Carried via `Op::HostEffect { mem, op_tag, args }` with zero changes to frozen `src/tcb/`.
+// ============================================================================
+
+/// `rsqrt(x: f32) -> f32` (`FCVT_FRSQRT32`).
+pub const GPU_TAG_FRSQRT32: u16 = 0xA601;
+/// `exp(x: f32) -> f32` (`FCVT_FEXP32`).
+pub const GPU_TAG_FEXP32: u16 = 0xA602;
+/// `log(x: f32) -> f32` (`FCVT_FLOG32`).
+pub const GPU_TAG_FLOG32: u16 = 0xA603;
+/// `sin(x: f32) -> f32` (`FCVT_FSIN32`).
+pub const GPU_TAG_FSIN32: u16 = 0xA604;
+/// `cos(x: f32) -> f32` (`FCVT_FCOS32`).
+pub const GPU_TAG_FCOS32: u16 = 0xA605;
+
+/// `simd_sum_u32(val: u32) -> u32` (`SIMD_OP_SUM_U32`).
+pub const GPU_TAG_SIMD_SUM_U32: u16 = 0xA610;
+/// `simd_sum_f32(val: f32) -> f32` (`SIMD_OP_SUM_F32`).
+pub const GPU_TAG_SIMD_SUM_F32: u16 = 0xA611;
+/// `simd_max_f32(val: f32) -> f32` (`SIMD_OP_MAX_F32`).
+pub const GPU_TAG_SIMD_MAX_F32: u16 = 0xA612;
+/// `simd_min_f32(val: f32) -> f32` (`SIMD_OP_MIN_F32`).
+pub const GPU_TAG_SIMD_MIN_F32: u16 = 0xA613;
+/// `simd_broadcast(val, lane: u32) -> T` (`SIMD_OP_BROADCAST`).
+pub const GPU_TAG_SIMD_BROADCAST: u16 = 0xA614;
+/// `simd_shuffle_xor(val, mask: u32) -> T` (`SIMD_OP_SHUFFLE_XOR`).
+pub const GPU_TAG_SIMD_SHUFFLE_XOR: u16 = 0xA615;
+/// `simd_prefix_sum_u32(val: u32) -> u32` (`SIMD_OP_PREFIX_SUM_U32`).
+pub const GPU_TAG_SIMD_PREFIX_SUM_U32: u16 = 0xA616;
+/// `simd_ballot(pred: u32) -> u32` (`SIMD_OP_BALLOT`).
+pub const GPU_TAG_SIMD_BALLOT: u16 = 0xA617;
+
+/// `tg_barrier()` (`AgxInsn::TgBarrier`).
+pub const GPU_TAG_TG_BARRIER: u16 = 0xA620;
+/// `tg_load_u32(idx: u32) -> u32` (`AgxInsn::TgLoad`).
+pub const GPU_TAG_TG_LOAD_U32: u16 = 0xA621;
+/// `tg_load_f32(idx: u32) -> f32` (`AgxInsn::TgLoad`).
+pub const GPU_TAG_TG_LOAD_F32: u16 = 0xA622;
+/// `tg_store_u32(idx: u32, val: u32)` (`AgxInsn::TgStore`).
+pub const GPU_TAG_TG_STORE_U32: u16 = 0xA623;
+/// `tg_store_f32(idx: u32, val: f32)` (`AgxInsn::TgStore`).
+pub const GPU_TAG_TG_STORE_F32: u16 = 0xA624;
+
+/// Device buffer atomics: `args = [ConstInt(buf_id), idx, val]`.
+pub const GPU_TAG_ATOMIC_ADD_U32: u16 = 0xA630;
+pub const GPU_TAG_ATOMIC_SUB_U32: u16 = 0xA631;
+pub const GPU_TAG_ATOMIC_MAX_U32: u16 = 0xA632;
+pub const GPU_TAG_ATOMIC_MIN_U32: u16 = 0xA633;
+pub const GPU_TAG_ATOMIC_XCHG_U32: u16 = 0xA634;
+pub const GPU_TAG_ATOMIC_ADD_F32: u16 = 0xA635;
+
+/// Threadgroup SRAM atomics: `args = [idx, val]`.
+pub const GPU_TAG_TG_ATOMIC_ADD_U32: u16 = 0xA638;
+pub const GPU_TAG_TG_ATOMIC_MAX_U32: u16 = 0xA639;
+pub const GPU_TAG_TG_ATOMIC_MIN_U32: u16 = 0xA63A;
+pub const GPU_TAG_TG_ATOMIC_ADD_F32: u16 = 0xA63B;
+
+/// Returns `true` iff `op_tag` belongs to the canonical `0xA600..=0xA6FF` GPU intrinsic table.
+#[must_use]
+pub const fn is_gpu_intrinsic_tag(op_tag: u16) -> bool {
+    (op_tag & 0xFF00) == 0xA600
+}

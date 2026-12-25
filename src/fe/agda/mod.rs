@@ -13,8 +13,11 @@
 
 pub mod driver;
 pub mod emit_rattle;
+pub mod emit_rattle_eval;
+pub mod emit_rattle_grid;
 pub mod hygiene;
 pub mod lower;
+pub mod lower_grid;
 pub mod quotient;
 pub mod saturate;
 

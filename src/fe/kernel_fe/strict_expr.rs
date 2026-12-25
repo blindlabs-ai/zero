@@ -260,6 +260,26 @@ impl<'a> Lowerer<'a> {
                 }
                 if p.eat_s("(") {
                     let args = p.parse_arg_list(|c| self.expr_at(reg, c, 0, true, depth))?;
+                    if !self.env.helpers.contains_key(&name)
+                        && args.iter().all(|a| matches!(a, ExprVal::Scalar(..)))
+                    {
+                        let arg_nodes: Vec<NodeId> = args
+                            .iter()
+                            .filter_map(|a| match a {
+                                ExprVal::Scalar(n, _) => Some(*n),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(res) = super::gpu_builtins::try_lower_gpu_free_call(
+                            self.func,
+                            reg,
+                            &mut self.mem,
+                            &name,
+                            &arg_nodes,
+                        )? {
+                            return Ok(res);
+                        }
+                    }
                     let (pns, hret, hbody) = self
                         .env
                         .helpers
@@ -340,6 +360,17 @@ impl<'a> Lowerer<'a> {
         let args = p.parse_arg_list(|c| Ok(self.expr_at(reg, c, 0, false, depth)?.scalar()?.0))?;
         let (rn, rty) = recv.scalar()?;
         if let Some(res) = super::strict_helpers::try_lower_strict_method(
+            self.func,
+            reg,
+            &mut self.mem,
+            &m,
+            rn,
+            rty,
+            &args,
+        )? {
+            return Ok(res);
+        }
+        if let Some(res) = super::gpu_builtins::try_lower_gpu_method(
             self.func,
             reg,
             &mut self.mem,

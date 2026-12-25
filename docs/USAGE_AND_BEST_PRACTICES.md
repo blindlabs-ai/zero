@@ -1,10 +1,10 @@
-# `zero` (`v0.4.42`) Usage, Best Practices & Core Engineering Ideology
+# `zero` (`v0.4.43`) Usage, Best Practices & Core Engineering Ideology
 
 This guide covers daily CLI workflows, production best practices for Rust / `.rt` / Cubical Agda codebases, and the architectural ideology behind `zero` that transfers directly to building full-stack verified web applications and white-label SaaS factories.
 
 ---
 
-## 1. Quick Command Reference (`zero 0.4.42`)
+## 1. Quick Command Reference (`zero 0.4.43`)
 
 | Workflow | Command | What It Does |
 |---|---|---|
@@ -16,8 +16,9 @@ This guide covers daily CLI workflows, production best practices for Rust / `.rt
 | **Cargo-Free Run / Test** | `zero run --release --bin <name> -- <args>` / `zero test --release -p <pkg>` | Runs binaries/tests with isolated `<target_dir>/zero-native/` output and zero Cargo lock contention. |
 | **Strict / Portable Opt-Outs** | `zero build --dev --portable --fp-contract=strict` | Switches to debug mode, portable x86-64 ISA, or strict 0-ULP IEEE-754 floating-point order. |
 | **First-Class Cubical Agda** | `zero agda <check\|eval\|extract\|lock\|compile\|saturate> <file.agda>` | Type-checks `--cubical --safe` Agda (`16.09 ms` warm cache), saturates expressions via the SSOT cyclic E-Graph, and compiles verified kernels directly to native targets (with mandatory 32-lane `verify_agx_single_axiom_parity` on `compile`/`saturate`). |
-| **Agda -> Locked `.rt` -> AGX** | `zero agda compile <file.agda> --target agx --emit-rattle out.rt --emit-agx out.agx` | Emits deterministic `#![dialect(Rust)]` Rattle code with fail-closed 32-vector carrier parity (`I8..I64`, `U8..U64`, `Bool`, `Cast`, `Gamma`, logical `Ushr` vs arithmetic `Shr`) and raw AGX machine code. |
-| **Raw AGX / Metal Compilation** | `zero compile\|verify <file.rt> --target agx\|metal\|metal-agx\|apple-m2-max-agx --emit-agx <out.agx\|.binarch\|.metal>` | Compiles mixed scalar + buffer-backed grid/loop/branching `.rt` units (`<stem>.<fn_name>.<ext>` multi-function output) with raw-byte Z3 TV (`decode_agx_insn`, `proof_tier=qf_abv` / `qf_aufbv_fp_uf`), 146-byte `ZICF0001` sealing, and 64-lane `AgxDevice::dispatch_binarch` parity. |
+| **Seamless Rattle E2E Prove & Audit (`v0.4.43`)** | `zero rattle <file.rt\|file.agda\|dir>` (or `rattle <path>`) / `zero audit <file.rt>` / `zero verify <gpu.rt>` | Automatically proves and audits `.rt` (CPU x86-64 AVX2 or GPU AGX/Metal auto-detected) and `--cubical --safe --guardedness` `.agda` commuting squares E2E with live Z3-TV, `ZICF0001`, 64-lane multi-TG parity, `#![dialect(Rust)]`, zero `unsafe`, and `#![no_std]` lint checks. |
+| **Full Cubical Agda <-> `.rt` <-> Metal (`v0.4.43`)** | `zero agda compile <file.agda> --target metal --emit-rattle out.rt --emit-agx out.agx --tv` | Lowers `--cubical --safe --guardedness` Agda (`BufR`/`BufRW`, `F32`, `if`, descending `foldN` / ascending `forLoop`, all 28 `GPU_TAG_*` intrinsics), emits strict `#![dialect(Rust)]` `.rt`, and proves `Path A == Path B` (`z3_icf == true` + 64-lane multi-TG `AgxDevice` parity). |
+| **Full-Machine Raw AGX / Metal (`v0.4.43`)** | `zero compile\|verify <file.rt> --target agx\|metal\|metal-agx\|apple-m2-max-agx --emit-agx <out.agx\|.binarch\|.metal> --tv` | Compiles mixed scalar + buffer-backed grid/loop/branching/GPU-intrinsic `.rt` units (region-scoped liveness GPR recycling, all 18 `AGX_SR_*` SRs, all 28 `GPU_TAG_*` intrinsics) with raw-byte Z3 TV (`qf_abv` / `qf_aufbv_gpu_uf` / `qf_aufbv_fp_uf`), 146-byte `ZICF0001` sealing, and 64-lane multi-TG `AgxDevice::dispatch_binarch` parity. |
 | **Agda Lock Verification** | `zero agda-sync --check` | Verifies all `23/23` locked Cubical Agda modules (`agda.lock`) + `130`-vector VEX fuzzer (`0` `.agdai` files left in repo). |
 | **SOC 2 CC6/CC7/CC8 & Debt Gate** | `zero audit --soc2 [--maat-lint-js] [--emit-soc2-sql] [--publish-soc2]` / `--emit-debt-baseline` / `--no-ledger` | Runs symlink-safe SOC 2 CC6/CC7/CC8 compliance checks and debt-baseline ratcheting. |
 | **Proof-Carrying Binary Audit** | `zero verify-icf <binary> [--source <src>] --json` | Verifies `146 B` `ZICF0001` certs across `ELF64`, `Wasm32`, `Mach-O ARM64`, `Metal ZMTL`, and AGX with exact target bijection. |

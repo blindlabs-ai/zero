@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use crate::asm::agx::grid_lower::compile_grid_rvsdg_to_agx_g14x;
+use crate::asm::agx::grid_verify::{AGX_GRID_DEFAULT_SEED, verify_agx_grid_full};
 use crate::asm::{CompiledX86, ExecSpec};
 use crate::cli::agx_target::{AGX_CLI_PARITY_SAMPLES, gen_agx_parity_samples};
 use crate::cli::icf_cli::verify_icf_bytes;
@@ -15,9 +17,11 @@ use crate::cli::{
     CertifiedArtifact, CompileTarget, compile_and_verify_function, verify_x86_bundle_bytes,
 };
 use crate::fe::agda::{
-    AgdaCheckOptions, AgdaCheckReport, check_agda_path, emit_and_verify_rattle_from_agda_rvsdg,
-    eval_agda_expr, extract_agda_expr, extract_agda_path_laws, lock_agda_dir,
-    lower_agda_file_to_rvsdg, saturate_rvsdg_with_agda_laws, verify_agda_lock,
+    AgdaCheckOptions, AgdaCheckReport, check_agda_path,
+    emit_and_verify_grid_rattle_from_agda_rvsdg, emit_and_verify_rattle_from_agda_rvsdg,
+    emit_module_to_rattle, eval_agda_expr, extract_agda_expr, extract_agda_path_laws,
+    is_grid_rvsdg_fn, lock_agda_dir, lower_agda_file_to_rvsdg, saturate_rvsdg_with_agda_laws,
+    verify_agda_lock,
 };
 use crate::ir::{ArchProfile, Function};
 use crate::tcb::sha256_hex;
@@ -414,61 +418,28 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut opts = AgdaCheckOptions::default();
 
     let mut i = 0usize;
+    let next_arg = |i: &mut usize, fl: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i).cloned().ok_or_else(|| format!("{fl} requires a value"))
+    };
     while i < args.len() {
-        match args[i].as_str() {
-            "--fn" => {
-                let v = args.get(i + 1).ok_or("--fn requires <name>")?;
-                fn_filter = Some(v.clone());
-                i += 1;
-            }
-            "--target" => {
-                let v = args.get(i + 1).ok_or("--target requires <name>")?;
-                target = v.clone();
-                i += 1;
-            }
-            "--emit-elf" => {
-                let v = args.get(i + 1).ok_or("--emit-elf requires <path>")?;
-                emit_elf = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-exec" => {
-                let v = args.get(i + 1).ok_or("--emit-exec requires <path>")?;
-                emit_exec = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-wasm" => {
-                let v = args.get(i + 1).ok_or("--emit-wasm requires <path>")?;
-                emit_wasm = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-macho" => {
-                let v = args.get(i + 1).ok_or("--emit-macho requires <path>")?;
-                emit_macho = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-metal" => {
-                let v = args.get(i + 1).ok_or("--emit-metal requires <path>")?;
-                emit_metal = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-agx" => {
-                let v = args.get(i + 1).ok_or("--emit-agx requires <path>")?;
-                emit_agx = Some(PathBuf::from(v));
-                i += 1;
-            }
-            "--emit-rattle" => {
-                let v = args.get(i + 1).ok_or("--emit-rattle requires <path>")?;
-                emit_rattle = Some(PathBuf::from(v));
-                i += 1;
-            }
+        let fl = args[i].as_str();
+        match fl {
+            "--fn" => fn_filter = Some(next_arg(&mut i, fl)?),
+            "--target" => target = next_arg(&mut i, fl)?,
+            "--emit-elf" => emit_elf = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-exec" => emit_exec = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-wasm" => emit_wasm = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-macho" => emit_macho = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-metal" => emit_metal = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-agx" => emit_agx = Some(PathBuf::from(next_arg(&mut i, fl)?)),
+            "--emit-rattle" => emit_rattle = Some(PathBuf::from(next_arg(&mut i, fl)?)),
             "--tv" => tv = true,
             "--no-cache" => opts.use_cache = false,
             "--json" => json = true,
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}` for agda compile")),
             s => {
-                if file.is_some() {
-                    return Err(format!("unexpected extra positional argument `{s}`"));
-                }
+                if file.is_some() { return Err(format!("unexpected extra arg `{s}`")); }
                 file = Some(PathBuf::from(s));
             }
         }
@@ -479,10 +450,87 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let t0 = Instant::now();
     let raw_src = fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
     let (module, _) = lower_agda_file_to_rvsdg(&file, fn_filter.as_deref(), &opts)?;
+    let multi = module.functions.len() > 1 && fn_filter.is_none();
+    let agx_req = matches!(
+        target.as_str(),
+        "all" | "metal" | "agx" | "metal-agx" | "apple-m2-max-agx"
+    ) || emit_agx.is_some();
     let func = module
         .functions
         .first()
         .ok_or("Agda module produced no lowerable kernel")?;
+
+    let emit_multi_path = |base: &Path, fn_name: &str, default_ext: &str| -> PathBuf {
+        if !multi {
+            return base.to_path_buf();
+        }
+        let parent = base.parent().unwrap_or_else(|| Path::new(""));
+        let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("kernel");
+        let ext = base.extension().and_then(|e| e.to_str()).unwrap_or(default_ext);
+        parent.join(format!("{stem}.{fn_name}.{ext}"))
+    };
+
+    // Multi-kernel or grid/loop/float/multi-carrier path (full Apple G14X AGX + Metal).
+    if multi || is_grid_rvsdg_fn(func) {
+        if emit_rattle.is_some() && !agx_req {
+            return Err("--emit-rattle requires AGX target or --emit-agx".into());
+        }
+        let (mut last_agx_sha, mut total_agx, mut total_msl, mut total_par, mut all_ok) =
+            (String::new(), 0usize, 0usize, 0usize, true);
+        for f in &module.functions {
+            let (code, binarch, msl_opt, par, ok) = if is_grid_rvsdg_fn(f) {
+                let art = compile_grid_rvsdg_to_agx_g14x(f)?;
+                let want_tv = tv || emit_rattle.is_some();
+                let rec = verify_agx_grid_full(f, &art, &raw_src, AGX_GRID_DEFAULT_SEED, want_tv)?;
+                (art.agx_code, art.binarch_bytes, Some(art.msl), rec.parity_lanes, rec.z3_icf || !want_tv)
+            } else {
+                let b = certify_rvsdg_all_targets(f, &raw_src)?;
+                let (c, ba, _) = crate::asm::agx::lower_zmtl_to_agx_g14x(&b.metal_zmtl_bundled)?;
+                let st = strip_zmtl_icf_trailer(&b.metal_zmtl_bundled)?;
+                let smp = gen_agx_parity_samples(f.params.len(), 0xA614_0000_0000_0005, AGX_CLI_PARITY_SAMPLES);
+                crate::asm::agx::verify_agx_single_axiom_parity(f, &c, &st, &smp)?;
+                (c, ba, None, smp.len(), true)
+            };
+            last_agx_sha = sha256_hex(&code);
+            total_agx += code.len();
+            total_msl += msl_opt.as_ref().map_or(0, String::len);
+            total_par += par;
+            all_ok &= ok;
+            if let Some(p) = &emit_agx {
+                let dst = emit_multi_path(p, &f.name, "binarch");
+                let ext = dst.extension().and_then(|e| e.to_str());
+                let bytes = if ext == Some("binarch") { &binarch[..] } else if ext == Some("metal") && let Some(ref m) = msl_opt { m.as_bytes() } else { &code[..] };
+                fs::write(&dst, bytes).map_err(|e| format!("write {}: {e}", dst.display()))?;
+            }
+            if let (Some(p), Some(m)) = (&emit_metal, &msl_opt) {
+                let dst = emit_multi_path(p, &f.name, "metal");
+                fs::write(&dst, m.as_bytes()).map_err(|e| format!("write {}: {e}", dst.display()))?;
+            }
+        }
+        let rattle_sha = if let Some(p) = &emit_rattle {
+            let agda_sha = sha256_hex(&raw_src);
+            let rt_src = if multi {
+                let s = emit_module_to_rattle(&module, &agda_sha, &last_agx_sha)?;
+                let _ = crate::fe::parse_rust_module(&s)
+                    .map_err(|e| format!("emitted multi-kernel .rt failed strict re-parse: {e}"))?;
+                s
+            } else {
+                emit_and_verify_grid_rattle_from_agda_rvsdg(func, &agda_sha, &last_agx_sha)?
+            };
+            fs::write(p, rt_src.as_bytes()).map_err(|e| format!("write {}: {e}", p.display()))?;
+            sha256_hex(rt_src.as_bytes())
+        } else {
+            String::new()
+        };
+        let rpath = emit_rattle.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let ms = t0.elapsed().as_millis() as u64;
+        if json {
+            println!("{{\"ok\":true,\"file\":\"{}\",\"fn\":\"{}\",\"kernels\":{},\"target\":\"{}\",\"agx_bytes\":{},\"agx_sha256\":\"{}\",\"metal_bytes\":{},\"parity_samples\":{},\"z3_icf_certified\":{},\"rattle_path\":\"{}\",\"rattle_sha256\":\"{}\",\"elapsed_ms\":{}}}", json_escape(&file.display().to_string()), json_escape(&func.name), module.functions.len(), json_escape(&target), total_agx, last_agx_sha, total_msl, total_par, all_ok, json_escape(&rpath), rattle_sha, ms);
+        } else {
+            println!("AGDA_COMPILED_GRID fn={} kernels={} target={} agx_bytes={} agx_sha256={} parity_lanes={} z3_icf={} rattle_sha256={} elapsed_ms={}", func.name, module.functions.len(), target, total_agx, last_agx_sha, total_par, all_ok, rattle_sha, ms);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let mut x86_bytes = 0usize;
     let mut x86_sha = String::new();

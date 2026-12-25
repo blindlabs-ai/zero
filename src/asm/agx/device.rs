@@ -576,9 +576,9 @@ impl AgxDevice {
                         }
                         sg.r[l][d] = match mode {
                             IDIV_MODE_SDIV => ((ua as i32).wrapping_div(ub as i32)) as u32,
-                            IDIV_MODE_UDIV => ua / ub,
+                            IDIV_MODE_UDIV => ua.wrapping_div(ub),
                             IDIV_MODE_SREM => ((ua as i32).wrapping_rem(ub as i32)) as u32,
-                            IDIV_MODE_UREM => ua % ub,
+                            IDIV_MODE_UREM => ua.wrapping_rem(ub),
                             other => return Err(format!("unsupported AGX idiv mode {other}")),
                         };
                     }
@@ -654,7 +654,7 @@ impl AgxDevice {
                 let (d, a, b) = (chk(dst)?, chk(src_a)?, chk(src_b)?);
                 for l in 0..AGX_SIMD_LANES {
                     if ((sg.exec_mask >> l) & 1) == 1 {
-                        sg.r[l][d] = (f32::from_bits(sg.r[l][a]) / f32::from_bits(sg.r[l][b])).to_bits();
+                        sg.r[l][d] = core::ops::Div::div(f32::from_bits(sg.r[l][a]), f32::from_bits(sg.r[l][b])).to_bits();
                     }
                 }
             }
@@ -693,7 +693,7 @@ impl AgxDevice {
                             FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
                             FCVT_U32_TO_F32 => (v as f32).to_bits(),
                             FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
-                            FCVT_FRSQRT32 => (1.0f32 / f32::from_bits(v).sqrt()).to_bits(),
+                            FCVT_FRSQRT32 => f32::from_bits(v).sqrt().recip().to_bits(),
                             FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
                             FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
                             FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),

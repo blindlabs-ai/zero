@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RegionId};
 
+use super::gpu_ops::{GpuSmtState, emit_gpu_host_effect_smt, fcvt_uf_name};
 use super::super::grid_util::elem_ty_to_agx_fmt;
 use super::super::isa::{
     AGX_FMT_F32, AGX_FMT_I8, AGX_FMT_I16, AGX_FMT_U8, AGX_FMT_U16, AGX_FMT_U32, BITCNT_BITNOT,
@@ -21,7 +22,9 @@ pub(super) struct SmtBuilder {
     pub(super) body: String,
     next_id: usize,
     pub(super) uses_float_uf: bool,
+    pub(super) uses_gpu_uf: bool,
     declared_ufs: BTreeSet<&'static str>,
+    declared_arr_ufs: BTreeSet<&'static str>,
     bv_cache: BTreeMap<String, String>,
     bool_cache: BTreeMap<String, String>,
     arr_cache: BTreeMap<String, String>,
@@ -33,7 +36,9 @@ impl SmtBuilder {
             body: String::with_capacity(4096),
             next_id: 0,
             uses_float_uf: false,
+            uses_gpu_uf: false,
             declared_ufs: BTreeSet::new(),
+            declared_arr_ufs: BTreeSet::new(),
             bv_cache: BTreeMap::new(),
             bool_cache: BTreeMap::new(),
             arr_cache: BTreeMap::new(),
@@ -130,8 +135,7 @@ impl SmtBuilder {
         self.fresh_bool(&format!("(distinct {bv} #x00000000)"))
     }
 
-    fn ensure_uf(&mut self, name: &'static str, arity: usize) {
-        self.uses_float_uf = true;
+    fn declare_uf(&mut self, name: &'static str, arity: usize) {
         if self.declared_ufs.insert(name) {
             let mut sig = String::new();
             for i in 0..arity {
@@ -148,7 +152,8 @@ impl SmtBuilder {
     }
 
     pub(super) fn uf_call(&mut self, name: &'static str, args: &[&str]) -> String {
-        self.ensure_uf(name, args.len());
+        self.uses_float_uf = true;
+        self.declare_uf(name, args.len());
         let mut expr = format!("({name}");
         for a in args {
             expr.push(' ');
@@ -156,6 +161,29 @@ impl SmtBuilder {
         }
         expr.push(')');
         self.fresh_bv(&expr)
+    }
+
+    pub(super) fn uf_call_gpu(&mut self, name: &'static str, args: &[&str]) -> String {
+        self.uses_gpu_uf = true;
+        self.declare_uf(name, args.len());
+        let mut expr = format!("({name}");
+        for a in args {
+            expr.push(' ');
+            expr.push_str(a);
+        }
+        expr.push(')');
+        self.fresh_bv(&expr)
+    }
+
+    pub(super) fn tg_barrier_arr(&mut self, arr: &str, epoch: u32) -> String {
+        self.uses_gpu_uf = true;
+        if self.declared_arr_ufs.insert("uf_tg_barrier") {
+            let _ = writeln!(
+                &mut self.body,
+                "(declare-fun uf_tg_barrier ((Array (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32)) (Array (_ BitVec 32) (_ BitVec 32)))"
+            );
+        }
+        self.fresh_arr(&format!("(uf_tg_barrier {arr} #x{epoch:08x})"))
     }
 
     pub(super) fn load_fmt(&mut self, arr: &str, idx: &str, fmt: u8) -> Result<String, String> {
@@ -255,11 +283,11 @@ impl SmtBuilder {
         match mode {
             FCVT_FNEG32 => Ok(self.fresh_bv(&format!("(bvxor {va} #x80000000)"))),
             FCVT_FABS32 => Ok(self.fresh_bv(&format!("(bvand {va} #x7fffffff)"))),
-            FCVT_I32_TO_F32 => Ok(self.uf_call("z_fcvt_i32_f32", &[va])),
-            FCVT_U32_TO_F32 => Ok(self.uf_call("z_fcvt_u32_f32", &[va])),
-            FCVT_F32_TO_I32 => Ok(self.uf_call("z_fcvt_f32_i32", &[va])),
-            FCVT_FSQRT32 => Ok(self.uf_call("z_f32_sqrt", &[va])),
-            other => Err(format!("unsupported SMT2 fcvt mode {other}")),
+            other => {
+                let nm = fcvt_uf_name(other)
+                    .ok_or_else(|| format!("unsupported SMT2 fcvt mode {other}"))?;
+                Ok(self.uf_call(nm, &[va]))
+            }
         }
     }
 
@@ -347,6 +375,9 @@ pub(super) struct RvsdgSymExec<'a> {
     pub(super) smt: &'a mut SmtBuilder,
     pub(super) node_bv: BTreeMap<NodeId, String>,
     pub(super) mem: BTreeMap<u8, String>,
+    pub(super) tg_mem: String,
+    pub(super) barrier_epoch: u32,
+    pub(super) barrier_divergent: String,
     pub(super) uniform_slot: BTreeMap<String, String>,
     pub(super) active: String,
     pub(super) loop_overflow: String,
@@ -664,6 +695,7 @@ impl<'a> RvsdgSymExec<'a> {
                 let mut iter_active = self.active.clone();
                 for _ in 0..self.unroll_bound {
                     let pre_mem = self.mem.clone();
+                    let pre_tg_mem = self.tg_mem.clone();
                     self.active = "true".to_owned();
                     for (i, &arg_id) in reg.arguments.iter().enumerate() {
                         if let Some(ref v) = carry[i] {
@@ -676,6 +708,10 @@ impl<'a> RvsdgSymExec<'a> {
                         let old_m = self.mem.get(&bid).cloned().unwrap_or_else(|| new_m.clone());
                         let merged = self.smt.ite_arr(&iter_active, &new_m, &old_m);
                         self.mem.insert(bid, merged);
+                    }
+                    let body_tg = std::mem::replace(&mut self.tg_mem, pre_tg_mem);
+                    if body_tg != self.tg_mem {
+                        self.tg_mem = self.smt.ite_arr(&iter_active, &body_tg, &self.tg_mem);
                     }
                     for (i, &be) in back_edges.iter().enumerate() {
                         if let Some(old_v) = carry[i].clone() {
@@ -756,6 +792,25 @@ impl<'a> RvsdgSymExec<'a> {
                         let merged = self.smt.ite_bv(&pred_b, v1, v0);
                         self.node_bv.insert(n.id, merged);
                     }
+                }
+            }
+            Op::HostEffect { op_tag, ref args, .. } => {
+                let mut st = GpuSmtState {
+                    smt: &mut *self.smt,
+                    active: &self.active,
+                    mem: &mut self.mem,
+                    tg_mem: &mut self.tg_mem,
+                    barrier_epoch: &mut self.barrier_epoch,
+                    barrier_divergent: &mut self.barrier_divergent,
+                };
+                let nbv = &self.node_bv;
+                let res = emit_gpu_host_effect_smt(self.func, &mut st, op_tag, args, |id| {
+                    nbv.get(&id)
+                        .cloned()
+                        .ok_or_else(|| format!("RVSDG SMT2 missing bv for node {id}"))
+                })?;
+                if let Some(bv) = res {
+                    self.node_bv.insert(nid, bv);
                 }
             }
             Op::Project { .. } => {

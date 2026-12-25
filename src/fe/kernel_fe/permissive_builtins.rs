@@ -18,21 +18,36 @@ impl<'a> PermLowerer<'a> {
         rn: NodeId,
         rty: ElemTy,
         arg_nodes: &[NodeId],
-    ) -> Option<PVal> {
+    ) -> Result<Option<PVal>, FrontendError> {
         if name == "get" && arg_nodes.is_empty() && self.lookup_nonzero_guard(rn).is_some() {
-            return Some(PVal::Scalar(rn, rty));
+            return Ok(Some(PVal::Scalar(rn, rty)));
         }
         if arg_nodes.is_empty()
             && let Some(res) = self.try_lower_endian_to_bytes(reg, name, rn, rty)
         {
-            return Some(res);
+            return Ok(Some(res));
         }
         if rty.is_float() || matches!(name, "rotate_left" | "rotate_right" | "unsigned_abs") {
             if let Some(res) =
                 self.try_lower_pure_float_or_int_method(reg, name, rn, rty, arg_nodes)
             {
-                return Some(res);
+                return Ok(Some(res));
             }
+        }
+        match super::super::gpu_builtins::try_lower_gpu_method(
+            self.func,
+            reg,
+            &mut self.mem,
+            name,
+            rn,
+            rty,
+            arg_nodes,
+        ) {
+            Ok(Some(super::super::shared::ExprVal::Scalar(n, t))) => {
+                return Ok(Some(PVal::Scalar(n, t)));
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(e) => return Err(e),
         }
         let a0 = |i: usize| arg_nodes.get(i).copied().unwrap_or(rn);
         let pure = match name {
@@ -55,14 +70,14 @@ impl<'a> PermLowerer<'a> {
                     a0(0),
                     name == "wrapping_shl",
                 );
-                return Some(PVal::Scalar(sh, rty));
+                return Ok(Some(PVal::Scalar(sh, rty)));
             }
             "saturating_add" | "saturating_sub" | "saturating_mul" if !arg_nodes.is_empty() => {
                 let b = self.coerce(reg, a0(0), rty);
-                return Some(PVal::Scalar(
+                return Ok(Some(PVal::Scalar(
                     emit_saturating_op(self.func, reg, name, rty, rn, b),
                     rty,
-                ));
+                )));
             }
             "checked_div" | "checked_rem" if !arg_nodes.is_empty() => {
                 let d = self.coerce(reg, a0(0), rty);
@@ -78,7 +93,7 @@ impl<'a> PermLowerer<'a> {
                     PartialOp::from_checked_method(name),
                     &mut self.mem,
                 );
-                return Some(PVal::Scalar(id, rty));
+                return Ok(Some(PVal::Scalar(id, rty)));
             }
             "checked_shl" | "checked_shr" if !arg_nodes.is_empty() => {
                 let s32 = self.coerce(reg, a0(0), ElemTy::U32);
@@ -94,42 +109,42 @@ impl<'a> PermLowerer<'a> {
                     PartialOp::from_checked_method(name),
                     &mut self.mem,
                 );
-                return Some(PVal::Scalar(id, rty));
+                return Ok(Some(PVal::Scalar(id, rty)));
             }
             "abs" => Some((Op::Abs(rn), rty)),
             "min" if !arg_nodes.is_empty() => {
                 let b = self.coerce(reg, a0(0), rty);
                 if rty.is_float() {
-                    return Some(PVal::Scalar(
+                    return Ok(Some(PVal::Scalar(
                         crate::fe::kernel_fe::shared::emit_float_minmax(
                             self.func, reg, rn, b, rty, true,
                         ),
                         rty,
-                    ));
+                    )));
                 }
                 Some((Op::Min(rn, b), rty))
             }
             "max" if !arg_nodes.is_empty() => {
                 let b = self.coerce(reg, a0(0), rty);
                 if rty.is_float() {
-                    return Some(PVal::Scalar(
+                    return Ok(Some(PVal::Scalar(
                         crate::fe::kernel_fe::shared::emit_float_minmax(
                             self.func, reg, rn, b, rty, false,
                         ),
                         rty,
-                    ));
+                    )));
                 }
                 Some((Op::Max(rn, b), rty))
             }
             "clamp" if arg_nodes.len() >= 2 => {
                 let (lo, hi) = (self.coerce(reg, a0(0), rty), self.coerce(reg, a0(1), rty));
                 if rty.is_float() {
-                    return Some(PVal::Scalar(
+                    return Ok(Some(PVal::Scalar(
                         crate::fe::kernel_fe::shared::emit_float_clamp(
                             self.func, reg, rn, lo, hi, rty,
                         ),
                         rty,
-                    ));
+                    )));
                 }
                 let lo_c = self.push(reg, rty, Op::Max(rn, lo));
                 Some((Op::Min(lo_c, hi), rty))
@@ -158,17 +173,17 @@ impl<'a> PermLowerer<'a> {
                 if let Some(g) = g {
                     self.bind_guard_if_valid(reg, id, g);
                 }
-                return Some(PVal::Scalar(id, rty));
+                return Ok(Some(PVal::Scalar(id, rty)));
             }
             "div_euclid" | "rem_euclid" if !arg_nodes.is_empty() => {
                 let d = self.coerce(reg, a0(0), rty);
                 let g = self.resolve_partial_guard(reg, true, d, rty);
                 let id = emit_euclid_div_rem(self.func, reg, rty, rn, d, name == "div_euclid", g);
-                return Some(PVal::Scalar(id, rty));
+                return Ok(Some(PVal::Scalar(id, rty)));
             }
             _ => None,
         };
-        pure.map(|(op, ot)| PVal::Scalar(self.push(reg, ot, op), ot))
+        Ok(pure.map(|(op, ot)| PVal::Scalar(self.push(reg, ot, op), ot)))
     }
 
     pub(super) fn try_lower_nonzero_path_call(

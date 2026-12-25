@@ -1,18 +1,10 @@
 // Copyright 2026 BlindLabs
 //! Native Cubical Agda pure-kernel frontend -> `zero::ir::RvsdgModule`.
 //!
-//! Lowers total, `--cubical --safe --guardedness`-verified scalar functions directly from
-//! `.agda` source into `zero::ir::Function` RVSDG for native x86-64 / ARM64 / Apple Metal 4 /
-//! Wasm32 compilation with Z3 `QF_BV` translation validation and `ZICF0001` receipts.
-//!
-//! Supported pure Cubical Agda kernel syntax:
-//! - Type signatures: `fname : Nat -> Nat -> Nat` (also `Word64`, `Word32`, `Int`, `I64`, `U64`)
-//! - Defining equation: `fname a b = <expr>`
-//! - Expressions: integer literals (decimal or `0x...`), variables, parentheses, prefix/infix
-//!   binary ops (`+`, `-`, `*`, `add`, `sub`, `mul`, `xor`, `and`, `or`, `shl`, `ushr`,
-//!   `bitXor`, `bitAnd`, `bitOr`, `add64`, `sub64`, `mul64`, `xor64`, `and64`, `or64`),
-//!   comparisons (`==`, `/=`, `<`, `<=`, `>`, `>=`), `if <cond> then <e1> else <e2>`,
-//!   and `let x = <e1> in <e2>` bindings.
+//! Lowers total, `--cubical --safe --guardedness`-verified scalar AND parallel
+//! GPU buffer/grid/loop/`f32`/intrinsic functions directly from `.agda` source
+//! into `zero::ir::Function` RVSDG for native x86-64 / ARM64 / Apple Metal 4 /
+//! Wasm32 compilation with Z3 translation validation and `ZICF0001` receipts.
 
 #![forbid(unsafe_code)]
 
@@ -20,12 +12,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RvsdgModule, ValueDomain};
+use crate::ir::{BufAccess, CmpKind, ElemTy, Function, NodeId, Op, RvsdgModule, ValueDomain};
 use crate::tv::universal_compiler::eval_rvsdg_scalar_i64;
 
+use super::AgdaCheckOptions;
 use super::driver::{check_agda_path, eval_agda_expr};
 use super::hygiene::audit_agda_source;
-use super::AgdaCheckOptions;
+use super::lower_grid::lower_agda_grid_def;
 
 /// Metadata for one executable kernel lowered from a Cubical Agda module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,15 +28,63 @@ pub struct AgdaKernelInfo {
     pub return_ty: ElemTy,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgdaParamTy {
+    Scalar(ElemTy),
+    Buf { access: BufAccess, elem_ty: ElemTy },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgdaRetTy {
+    Scalar(ElemTy),
+    UnitOrBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Tok {
+pub(crate) struct AgdaSig {
+    pub params: Vec<AgdaParamTy>,
+    pub ret: AgdaRetTy,
+}
+
+impl AgdaSig {
+    fn is_legacy_nat_bool(&self) -> bool {
+        let ret_ok = matches!(self.ret, AgdaRetTy::Scalar(ElemTy::I64 | ElemTy::Bool));
+        let params_ok = self
+            .params
+            .iter()
+            .all(|p| matches!(p, AgdaParamTy::Scalar(ElemTy::I64 | ElemTy::Bool)));
+        ret_ok && params_ok
+    }
+
+    fn info_ret_ty(&self) -> ElemTy {
+        match self.ret {
+            AgdaRetTy::Scalar(t) => t,
+            AgdaRetTy::UnitOrBuf => ElemTy::MemToken,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgdaDef {
+    pub name: String,
+    pub sig: AgdaSig,
+    pub param_names: Vec<String>,
+    pub rhs: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Tok {
     Ident(String),
     Int(i64),
+    Float(u32),
     LParen,
     RParen,
     Plus,
     Minus,
     Star,
+    Slash,
+    Backslash,
+    Arrow,
     EqEq,
     NotEq,
     Lt,
@@ -68,7 +109,7 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'\''
 }
 
-fn lex_expr(src: &str) -> Result<Vec<Tok>, String> {
+pub(crate) fn lex_expr(src: &str) -> Result<Vec<Tok>, String> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
@@ -100,12 +141,32 @@ fn lex_expr(src: &str) -> Result<Vec<Tok>, String> {
             i += 1;
             continue;
         }
+        if b == b'\\' {
+            toks.push(Tok::Backslash);
+            i += 1;
+            continue;
+        }
         if b == b'-' {
             if i + 1 < n && bytes[i + 1] == b'-' {
                 break;
             }
+            if i + 1 < n && bytes[i + 1] == b'>' {
+                toks.push(Tok::Arrow);
+                i += 2;
+                continue;
+            }
             toks.push(Tok::Minus);
             i += 1;
+            continue;
+        }
+        if b == b'/' {
+            if i + 1 < n && bytes[i + 1] == b'=' {
+                toks.push(Tok::NotEq);
+                i += 2;
+            } else {
+                toks.push(Tok::Slash);
+                i += 1;
+            }
             continue;
         }
         if b == b'=' && i + 1 < n && bytes[i + 1] == b'=' {
@@ -118,7 +179,7 @@ fn lex_expr(src: &str) -> Result<Vec<Tok>, String> {
             i += 1;
             continue;
         }
-        if (b == b'/' || b == b'!') && i + 1 < n && bytes[i + 1] == b'=' {
+        if b == b'!' && i + 1 < n && bytes[i + 1] == b'=' {
             toks.push(Tok::NotEq);
             i += 2;
             continue;
@@ -154,10 +215,39 @@ fn lex_expr(src: &str) -> Result<Vec<Tok>, String> {
                 let v = u64::from_str_radix(&hex, 16)
                     .map_err(|e| format!("bad hex literal `{}`: {e}", &src[start..i]))?;
                 toks.push(Tok::Int(v as i64));
-            } else {
+                continue;
+            }
+            let mut is_float = false;
+            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i < n && bytes[i] == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
                 while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
+                if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    i += 1;
+                    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < n && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            if i + 3 <= n && &src[i..i + 3] == "f32" {
+                is_float = true;
+                i += 3;
+            }
+            if is_float {
+                let clean = src[start..i].trim_end_matches("f32").replace('_', "");
+                let f = clean
+                    .parse::<f32>()
+                    .map_err(|e| format!("bad float literal `{}`: {e}", &src[start..i]))?;
+                toks.push(Tok::Float(f.to_bits()));
+            } else {
                 let dec = src[start..i].replace('_', "");
                 let v = dec
                     .parse::<u64>()
@@ -232,6 +322,8 @@ struct ExprLowerer<'a> {
     pos: usize,
     func: &'a mut Function,
     env: BTreeMap<String, NodeId>,
+    helpers: &'a BTreeMap<String, AgdaDef>,
+    call_stack: Vec<String>,
 }
 
 impl<'a> ExprLowerer<'a> {
@@ -259,27 +351,39 @@ impl<'a> ExprLowerer<'a> {
         match self.peek() {
             Some(Tok::KwLet) => {
                 self.bump();
-                let name = match self.bump() {
-                    Some(Tok::Ident(s)) => s.clone(),
-                    other => return Err(format!("expected identifier after `let`, got {other:?}")),
-                };
-                match self.bump() {
-                    Some(Tok::Eq) => {}
-                    other => return Err(format!("expected `=` in `let {name}`, got {other:?}")),
-                }
-                let val = self.parse_expr()?;
-                match self.bump() {
-                    Some(Tok::KwIn) => {}
-                    other => return Err(format!("expected `in` after `let {name}`, got {other:?}")),
-                }
-                let prev = self.env.insert(name.clone(), val);
-                let body = self.parse_expr()?;
-                match prev {
-                    Some(old) => {
-                        self.env.insert(name, old);
+                let mut saved: Vec<(String, Option<NodeId>)> = Vec::new();
+                loop {
+                    let name = match self.bump() {
+                        Some(Tok::Ident(s)) => s.clone(),
+                        other => return Err(format!("expected ident after `let`, got {other:?}")),
+                    };
+                    match self.bump() {
+                        Some(Tok::Eq) => {}
+                        other => return Err(format!("expected `=` in `let {name}`, got {other:?}")),
                     }
-                    None => {
-                        self.env.remove(&name);
+                    let val = self.parse_expr()?;
+                    let prev = self.env.insert(name.clone(), val);
+                    saved.push((name, prev));
+                    if matches!(self.peek(), Some(Tok::KwIn)) {
+                        self.bump();
+                        break;
+                    }
+                    if matches!(self.toks.get(self.pos), Some(Tok::Ident(_)))
+                        && matches!(self.toks.get(self.pos + 1), Some(Tok::Eq))
+                    {
+                        continue;
+                    }
+                    return Err(format!("expected `in` after `let`, got {:?}", self.peek()));
+                }
+                let body = self.parse_expr()?;
+                for (name, prev) in saved.into_iter().rev() {
+                    match prev {
+                        Some(old) => {
+                            self.env.insert(name, old);
+                        }
+                        None => {
+                            self.env.remove(&name);
+                        }
                     }
                 }
                 Ok(body)
@@ -361,7 +465,8 @@ impl<'a> ExprLowerer<'a> {
 
     fn parse_app(&mut self) -> Result<NodeId, String> {
         if let Some(Tok::Ident(name)) = self.peek() {
-            if let Some(op) = classify_prefix_binop(name) {
+            let name_owned = name.clone();
+            if let Some(op) = classify_prefix_binop(&name_owned) {
                 self.bump();
                 let a = self.parse_atom()?;
                 let b = self.parse_atom()?;
@@ -377,11 +482,43 @@ impl<'a> ExprLowerer<'a> {
                     PrefixBinOp::Cmp(k) => self.push_bool(Op::Cmp(k, a, b)),
                 });
             }
-            if name == "suc" {
+            if name_owned == "suc" {
                 self.bump();
                 let a = self.parse_atom()?;
                 let one = self.push_i64(Op::ConstInt(1));
                 return Ok(self.push_i64(Op::Add(a, one)));
+            }
+            if let Some(helper) = self.helpers.get(&name_owned).cloned()
+                && !self.call_stack.contains(&name_owned)
+                && helper.sig.is_legacy_nat_bool()
+                && !helper.param_names.is_empty()
+                && self.pos + 1 < self.toks.len()
+            {
+                self.bump();
+                let mut arg_ids = Vec::with_capacity(helper.param_names.len());
+                for _ in 0..helper.param_names.len() {
+                    arg_ids.push(self.parse_atom()?);
+                }
+                let h_toks = lex_expr(&helper.rhs)?;
+                let mut h_env = BTreeMap::new();
+                for (pn, aid) in helper.param_names.iter().zip(arg_ids.into_iter()) {
+                    h_env.insert(pn.clone(), aid);
+                }
+                let mut stack = self.call_stack.clone();
+                stack.push(name_owned);
+                let mut sub = ExprLowerer {
+                    toks: &h_toks,
+                    pos: 0,
+                    func: self.func,
+                    env: h_env,
+                    helpers: self.helpers,
+                    call_stack: stack,
+                };
+                let rv = sub.parse_expr()?;
+                if sub.pos != h_toks.len() {
+                    return Err(format!("trailing tokens in helper `{}`", helper.name));
+                }
+                return Ok(rv);
             }
         }
         self.parse_atom()
@@ -413,16 +550,52 @@ impl<'a> ExprLowerer<'a> {
     }
 }
 
-fn is_scalar_agda_ty(tok: &str) -> Option<ElemTy> {
+fn parse_scalar_elem_ty(tok: &str) -> Option<ElemTy> {
     match tok {
-        "Nat" | "Word64" | "Word32" | "Int" | "I64" | "U64" | "I32" | "U32" => Some(ElemTy::I64),
+        "Nat" | "I64" | "Int" => Some(ElemTy::I64),
+        "Word64" | "U64" => Some(ElemTy::U64),
+        "I32" | "Int32" => Some(ElemTy::I32),
+        "U32" | "Word32" => Some(ElemTy::U32),
+        "F32" | "Float32" | "Float" => Some(ElemTy::F32),
         "Bool" => Some(ElemTy::Bool),
         _ => None,
     }
 }
 
-/// Parses a scalar signature like `fname : Nat -> Nat -> Nat`, returning `(name, arity, ret_ty)`.
-fn parse_scalar_sig(line: &str) -> Option<(String, usize, ElemTy)> {
+fn parse_param_ty(raw: &str) -> Option<AgdaParamTy> {
+    let trimmed = raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    if let Some(t) = parse_scalar_elem_ty(trimmed) {
+        return Some(AgdaParamTy::Scalar(t));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        let elem_ty = parse_scalar_elem_ty(parts[1])?;
+        let access = match parts[0] {
+            "BufR" | "Slice" => BufAccess::ReadOnly,
+            "BufRW" | "MutBuf" | "MutSlice" => BufAccess::MutNoAlias,
+            _ => return None,
+        };
+        return Some(AgdaParamTy::Buf { access, elem_ty });
+    }
+    None
+}
+
+fn parse_ret_ty(raw: &str) -> Option<AgdaRetTy> {
+    let trimmed = raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    if matches!(trimmed, "Unit" | "") {
+        return Some(AgdaRetTy::UnitOrBuf);
+    }
+    if let Some(t) = parse_scalar_elem_ty(trimmed) {
+        return Some(AgdaRetTy::Scalar(t));
+    }
+    if let Some(AgdaParamTy::Buf { .. }) = parse_param_ty(trimmed) {
+        return Some(AgdaRetTy::UnitOrBuf);
+    }
+    None
+}
+
+/// Parses a scalar or GPU buffer/grid signature like `f : BufR F32 -> BufRW F32 -> U32 -> BufRW F32`.
+fn parse_agda_sig(line: &str) -> Option<(String, AgdaSig)> {
     if line.starts_with(' ') || line.starts_with('\t') {
         return None;
     }
@@ -435,22 +608,23 @@ fn parse_scalar_sig(line: &str) -> Option<(String, usize, ElemTy)> {
     if parts.len() < 2 {
         return None;
     }
-    let mut tys = Vec::with_capacity(parts.len());
-    for p in parts {
-        tys.push(is_scalar_agda_ty(p)?);
+    let mut params = Vec::with_capacity(parts.len() - 1);
+    for p in &parts[..parts.len() - 1] {
+        params.push(parse_param_ty(p)?);
     }
-    let ret_ty = *tys.last()?;
-    Some((name.to_owned(), tys.len() - 1, ret_ty))
+    let ret = parse_ret_ty(parts[parts.len() - 1])?;
+    Some((name.to_owned(), AgdaSig { params, ret }))
 }
 
-/// Lowers all pure executable scalar kernels in Cubical Agda `src` into a validated `RvsdgModule`.
+/// Lowers all pure executable scalar and GPU buffer/grid/loop kernels in Cubical Agda `src`
+/// into a validated `RvsdgModule`.
 pub fn lower_agda_source_to_rvsdg(
     src: &str,
     fn_filter: Option<&str>,
 ) -> Result<(RvsdgModule, Vec<AgdaKernelInfo>), String> {
-    let mut sigs: BTreeMap<String, (usize, ElemTy)> = BTreeMap::new();
+    let mut sigs: BTreeMap<String, AgdaSig> = BTreeMap::new();
     let mut clause_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut defs: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut defs: Vec<AgdaDef> = Vec::new();
     let mut lines_iter = src.lines().peekable();
 
     while let Some(raw_line) = lines_iter.next() {
@@ -458,19 +632,19 @@ pub fn lower_agda_source_to_rvsdg(
         if no_comment.trim().is_empty() {
             continue;
         }
-        if let Some((nm, arity, ret_ty)) = parse_scalar_sig(no_comment) {
-            sigs.insert(nm, (arity, ret_ty));
+        if let Some((nm, sig)) = parse_agda_sig(no_comment) {
+            sigs.insert(nm, sig);
             continue;
         }
         if !no_comment.starts_with(' ') && !no_comment.starts_with('\t') {
             if let Some((lhs, rhs_head)) = no_comment.split_once(" = ") {
                 let lhs_toks: Vec<&str> = lhs.split_whitespace().collect();
                 if let Some(&nm) = lhs_toks.first() {
-                    if let Some(&(arity, _)) = sigs.get(nm) {
+                    if let Some(sig) = sigs.get(nm).cloned() {
                         *clause_counts.entry(nm.to_owned()).or_insert(0) += 1;
                         let params: Vec<String> =
                             lhs_toks[1..].iter().map(|s| (*s).to_owned()).collect();
-                        let valid_vars = params.len() == arity
+                        let valid_vars = params.len() == sig.params.len()
                             && params.iter().all(|p| {
                                 !matches!(p.as_str(), "true" | "false" | "zero" | "suc" | "_")
                                     && p.bytes().next().is_some_and(is_ident_start)
@@ -488,11 +662,61 @@ pub fn lower_agda_source_to_rvsdg(
                                     break;
                                 }
                             }
-                            defs.push((nm.to_owned(), params, rhs));
+                            defs.push(AgdaDef {
+                                name: nm.to_owned(),
+                                sig,
+                                param_names: params,
+                                rhs,
+                            });
+                        }
+                    }
+                }
+            } else if let Some(nm) = no_comment.trim().strip_suffix(" =") {
+                let lhs_toks: Vec<&str> = nm.split_whitespace().collect();
+                if let Some(&fname) = lhs_toks.first()
+                    && let Some(sig) = sigs.get(fname).cloned()
+                {
+                    *clause_counts.entry(fname.to_owned()).or_insert(0) += 1;
+                    let params: Vec<String> =
+                        lhs_toks[1..].iter().map(|s| (*s).to_owned()).collect();
+                    let valid_vars = params.len() == sig.params.len()
+                        && params.iter().all(|p| {
+                            !matches!(p.as_str(), "true" | "false" | "zero" | "suc" | "_")
+                                && p.bytes().next().is_some_and(is_ident_start)
+                                && p.bytes().all(is_ident_cont)
+                        });
+                    if valid_vars {
+                        let mut rhs = String::new();
+                        while let Some(&next_line) = lines_iter.peek() {
+                            let clean = next_line.split("--").next().unwrap_or("");
+                            if clean.starts_with("  ") && !clean.trim().is_empty() {
+                                if !rhs.is_empty() {
+                                    rhs.push(' ');
+                                }
+                                rhs.push_str(clean.trim());
+                                lines_iter.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        if !rhs.is_empty() {
+                            defs.push(AgdaDef {
+                                name: fname.to_owned(),
+                                sig,
+                                param_names: params,
+                                rhs,
+                            });
                         }
                     }
                 }
             }
+        }
+    }
+
+    let mut helpers: BTreeMap<String, AgdaDef> = BTreeMap::new();
+    for d in &defs {
+        if clause_counts.get(&d.name).copied().unwrap_or(0) == 1 {
+            helpers.insert(d.name.clone(), d.clone());
         }
     }
 
@@ -503,84 +727,101 @@ pub fn lower_agda_source_to_rvsdg(
     };
     let mut infos = Vec::new();
 
-    for (name, params, rhs) in defs {
-        if clause_counts.get(&name).copied().unwrap_or(0) != 1 {
+    for def in &defs {
+        if clause_counts.get(&def.name).copied().unwrap_or(0) != 1 {
             continue;
         }
         if let Some(want) = fn_filter
-            && name != want
+            && def.name != want
         {
             continue;
         }
-        let (_, ret_ty) = sigs[&name];
-        let toks = match lex_expr(&rhs) {
-            Ok(t) => t,
+        let info_ret = def.sig.info_ret_ty();
+        let lowered = if def.sig.is_legacy_nat_bool() {
+            match lex_expr(&def.rhs) {
+                Ok(toks) => {
+                    let mut func = Function::new(&def.name);
+                    let mut env = BTreeMap::new();
+                    for p in &def.param_names {
+                        let pid = func.add_param(p, ElemTy::I64, ValueDomain::top());
+                        env.insert(p.clone(), pid);
+                    }
+                    let res = {
+                        let mut lowerer = ExprLowerer {
+                            toks: &toks,
+                            pos: 0,
+                            func: &mut func,
+                            env,
+                            helpers: &helpers,
+                            call_stack: vec![def.name.clone()],
+                        };
+                        match lowerer.parse_expr() {
+                            Ok(id) if lowerer.pos == toks.len() => Ok(id),
+                            Ok(_) => Err(format!("trailing tokens in Agda kernel `{}`", def.name)),
+                            Err(e) => Err(format!("lower Agda kernel `{}`: {e}", def.name)),
+                        }
+                    };
+                    match res {
+                        Ok(id) => {
+                            let final_res =
+                                if info_ret == ElemTy::I64 && func.nodes[id].ty == ElemTy::Bool {
+                                    let one = func.push_node(
+                                        func.root_region,
+                                        ElemTy::I64,
+                                        Op::ConstInt(1),
+                                    );
+                                    let zero = func.push_node(
+                                        func.root_region,
+                                        ElemTy::I64,
+                                        Op::ConstInt(0),
+                                    );
+                                    func.push_node(
+                                        func.root_region,
+                                        ElemTy::I64,
+                                        Op::Select {
+                                            cond: id,
+                                            t_val: one,
+                                            f_val: zero,
+                                        },
+                                    )
+                                } else {
+                                    id
+                                };
+                            func.return_tys = vec![func.nodes[final_res].ty];
+                            let root = func.root_region;
+                            func.set_results(root, vec![final_res]);
+                            Ok(func)
+                        }
+                        Err(_) => lower_agda_grid_def(def, &helpers),
+                    }
+                }
+                Err(e) => Err(format!("lex Agda kernel `{}`: {e}", def.name)),
+            }
+        } else {
+            lower_agda_grid_def(def, &helpers)
+        };
+
+        let func = match lowered {
+            Ok(f) => f,
             Err(e) => {
                 if fn_filter.is_some() {
-                    return Err(format!("lex Agda kernel `{name}`: {e}"));
+                    return Err(e);
                 }
                 continue;
             }
         };
-        let mut func = Function::new(&name);
-        let mut env = BTreeMap::new();
-        for p in &params {
-            let pid = func.add_param(p, ElemTy::I64, ValueDomain::top());
-            env.insert(p.clone(), pid);
-        }
-        let res = {
-            let mut lowerer = ExprLowerer {
-                toks: &toks,
-                pos: 0,
-                func: &mut func,
-                env,
-            };
-            match lowerer.parse_expr() {
-                Ok(id) if lowerer.pos == toks.len() => id,
-                Ok(_) => {
-                    if fn_filter.is_some() {
-                        return Err(format!("trailing tokens in Agda kernel `{name}`"));
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    if fn_filter.is_some() {
-                        return Err(format!("lower Agda kernel `{name}`: {e}"));
-                    }
-                    continue;
-                }
-            }
-        };
-        let final_res = if ret_ty == ElemTy::I64 && func.nodes[res].ty == ElemTy::Bool {
-            let one = func.push_node(func.root_region, ElemTy::I64, Op::ConstInt(1));
-            let zero = func.push_node(func.root_region, ElemTy::I64, Op::ConstInt(0));
-            func.push_node(
-                func.root_region,
-                ElemTy::I64,
-                Op::Select {
-                    cond: res,
-                    t_val: one,
-                    f_val: zero,
-                },
-            )
-        } else {
-            res
-        };
-        func.return_tys = vec![func.nodes[final_res].ty];
-        let root = func.root_region;
-        func.set_results(root, vec![final_res]);
         module.functions.push(func);
         infos.push(AgdaKernelInfo {
-            name,
-            param_names: params,
-            return_ty: ret_ty,
+            name: def.name.clone(),
+            param_names: def.param_names.clone(),
+            return_ty: info_ret,
         });
     }
 
     if module.functions.is_empty() {
         return Err(match fn_filter {
             Some(want) => format!("no lowerable Agda kernel named `{want}` found"),
-            None => "no lowerable pure scalar Agda kernel found in module".to_owned(),
+            None => "no lowerable pure Agda kernel found in module".to_owned(),
         });
     }
     module
@@ -638,5 +879,5 @@ pub fn verify_agda_rvsdg_oracle_parity(
             "Agda/RVSDG oracle mismatch for `{expr}`: agda={agda_val} != rvsdg={rvsdg_val}"
         ));
     }
-    Ok(rvsdg_val)
+    Ok(agda_val)
 }

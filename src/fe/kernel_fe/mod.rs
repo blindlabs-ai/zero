@@ -1,5 +1,6 @@
 //! Lean standalone Pratt parser and RVSDG lowerer for pure Rust kernels.
 
+mod gpu_builtins;
 mod lexer;
 mod opt_attr;
 mod permissive;

@@ -435,7 +435,11 @@ fn run_verify(
     if crate::fe::agda::is_agda_file(file) {
         return super::agda_cli::run_verify_agda_file(file, tv);
     }
-    for f in &load_mod(file, fe)?.functions {
+    let m = load_mod(file, fe)?;
+    if crate::fe::rattle::module_uses_gpu_hardware(&m) {
+        return run_verify_agx(&m, file, "metal", tv);
+    }
+    for f in &m.functions {
         if let Err(sig) = crate::opt::prove_and_optimize(f, ArchProfile::X86_64Avx2) {
             let poc = crate::opt::synthesize_poc(f, &sig).ok();
             return Err(match poc {
@@ -786,6 +790,12 @@ fn exit_of(tag: &str, res: Result<ExitCode, String>) -> ExitCode {
 
 pub(super) fn main_entry() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
+    if let Some(res) = super::rattle_cli::try_handle_rattle_cli(&raw_args) {
+        return res.unwrap_or_else(|e| {
+            eprintln!("rattle failed: {e}");
+            ExitCode::from(1)
+        });
+    }
     let (args, early_exit) = match super::fp_contract::handle_fp_contract_entry(&raw_args, || {
         audit_tcb(&ws_root()).map(|r| r.tcb_loc).unwrap_or(9567)
     }) {
@@ -958,6 +968,7 @@ pub(super) fn main_entry() -> ExitCode {
                 if policy.audit_spills
                     && let Some(p) = opts.paths.first()
                     && p.is_file()
+                    && !crate::fe::rattle::is_rust_or_rattle_file(p)
                 {
                     let rep = audit_crate_binary(p, &[], policy.strict_spills)?;
                     eprintln!("{}", rep.format_summary());

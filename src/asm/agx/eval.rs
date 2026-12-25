@@ -290,7 +290,7 @@ impl AgxMachine {
                 let (d, a, b) = (Self::check_reg(dst)?, Self::check_reg(src_a)?, Self::check_reg(src_b)?);
                 for l in 0..AGX_SIMD_LANES {
                     if self.lane_active(l) {
-                        let res = f32::from_bits(self.r[l][a]) / f32::from_bits(self.r[l][b]);
+                        let res = core::ops::Div::div(f32::from_bits(self.r[l][a]), f32::from_bits(self.r[l][b]));
                         self.r[l][d] = res.to_bits();
                     }
                 }
@@ -304,7 +304,7 @@ impl AgxMachine {
                             FCVT_I32_TO_F32 => ((v as i32) as f32).to_bits(),
                             FCVT_U32_TO_F32 => (v as f32).to_bits(),
                             FCVT_F32_TO_I32 => (f32::from_bits(v) as i32) as u32,
-                            FCVT_FRSQRT32 => (1.0f32 / f32::from_bits(v).sqrt()).to_bits(),
+                            FCVT_FRSQRT32 => f32::from_bits(v).sqrt().recip().to_bits(),
                             FCVT_FSQRT32 => f32::from_bits(v).sqrt().to_bits(),
                             FCVT_FNEG32 => (-f32::from_bits(v)).to_bits(),
                             FCVT_FABS32 => f32::from_bits(v).abs().to_bits(),
@@ -371,9 +371,9 @@ impl AgxMachine {
                         }
                         self.r[l][d] = match mode {
                             IDIV_MODE_SDIV => ((ua as i32).wrapping_div(ub as i32)) as u32,
-                            IDIV_MODE_UDIV => ua / ub,
+                            IDIV_MODE_UDIV => ua.wrapping_div(ub),
                             IDIV_MODE_SREM => ((ua as i32).wrapping_rem(ub as i32)) as u32,
-                            IDIV_MODE_UREM => ua % ub,
+                            IDIV_MODE_UREM => ua.wrapping_rem(ub),
                             other => return Err(format!("unsupported AGX idiv mode {other}")),
                         };
                     }
@@ -685,9 +685,9 @@ pub fn eval_agx_g14x_grid(
     }
     let mut total_steps = 0u64;
     for gy in 0..grid.grid_y {
-        let tg_y = gy / grid.tg_y.max(1);
+        let tg_y = gy.wrapping_div(grid.tg_y.max(1));
         for gx in 0..grid.grid_x {
-            let tg_x = gx / grid.tg_x.max(1);
+            let tg_x = gx.wrapping_div(grid.tg_x.max(1));
             let mut m = AgxMachine::new_2d(tg_x, tg_y, gx, gy);
             m.exec_mask = 1u32;
             for (idx, &val) in uniforms.iter().enumerate() {

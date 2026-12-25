@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+#![no_std]
+// Copyright 2026 BlindLabs
+//! Self-hosted pure `#![no_std]` full-GPU contract kernels in native Rattle.
+//!
+//! Exercises Apple M2 Max G14X AGX hardware special registers (`gid_x`, `tid_x`,
+//! `lane_id`), transcendentals (`rsqrt`, `exp`), SIMD collectives (`simd_sum_f32`,
+//! `simd_max_f32`, `simd_prefix_sum_u32`), threadgroup SRAM + barrier ordering,
+//! device and threadgroup atomics, counted loops, and branches.
+
+/// RMSNorm step using `gid_x`, `tid_x`, `rsqrt`, `simd_sum_f32`, `tg_store_f32`,
+/// `tg_barrier`, and `tg_load_f32`.
+pub fn gpu_rmsnorm_step_f32(
+    inp: &[f32],
+    out: &mut [f32],
+    tid_x: u32,
+    gid_x: u32,
+) -> f32 {
+    let x = inp[gid_x];
+    let sq = fma(x, x, 0.0001);
+    let inv = rsqrt(simd_sum_f32(sq));
+    let y = x * inv;
+    tg_store_f32(tid_x, y);
+    tg_barrier();
+    let loaded = tg_load_f32(tid_x);
+    out[gid_x] = loaded;
+    loaded
+}
+
+/// Scaled softmax step using `gid_x`, `lane_id`, `simd_max_f32`, `exp`, and `simd_sum_f32`.
+pub fn gpu_softmax_scale_f32(
+    logits: &[f32],
+    probs: &mut [f32],
+    lane_id: u32,
+    gid_x: u32,
+) -> f32 {
+    let scale = 1.0 + (((lane_id & 3u32) as f32) * 0.125);
+    let x = logits[gid_x] * scale;
+    let m = simd_max_f32(x);
+    let e = exp(x - m);
+    let denom = simd_sum_f32(e) + 0.0001;
+    let p = e / denom;
+    probs[gid_x] = p;
+    p
+}
+
+/// Dual-level atomic histogram using `gid_x`, `tid_x`, `atomic_add_u32`,
+/// `tg_atomic_add_u32`, `tg_barrier`, and `tg_load_u32`.
+pub fn gpu_atomic_hist_u32(
+    vals: &[u32],
+    hist: &mut [u32],
+    out: &mut [u32],
+    tid_x: u32,
+    gid_x: u32,
+) -> u32 {
+    let bucket = vals[gid_x] & 15u32;
+    let g_prev = atomic_add_u32(hist, bucket, 1u32);
+    let _t_prev = tg_atomic_add_u32(bucket, 1u32);
+    tg_barrier();
+    let tg_cnt = tg_load_u32(tid_x & 15u32);
+    let res = g_prev.wrapping_add(tg_cnt);
+    out[gid_x] = res;
+    res
+}
+
+/// Counted loop with branch and warp prefix scan using `gid_x` and `simd_prefix_sum_u32`.
+pub fn gpu_loop_scan_u32(inp: &[u32], out: &mut [u32], gid_x: u32) -> u32 {
+    let x = inp[gid_x];
+    let mut acc = 0u32;
+    for i in 0u32..4u32 {
+        let term = x.wrapping_add(i);
+        if (term & 1u32) == 0u32 {
+            acc = acc.wrapping_add(term);
+        } else {
+            acc = acc.wrapping_add(term ^ 3u32);
+        }
+    }
+    let scan = simd_prefix_sum_u32(acc);
+    out[gid_x] = scan;
+    scan
+}

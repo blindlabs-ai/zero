@@ -191,6 +191,16 @@ pub fn run_audit_cli(opts: &AuditCliOptions) -> Result<(String, usize), String> 
         || opts.audit_external
         || opts.emit_debt_baseline.is_some();
     if !use_lint_mode {
+        if crate::fe::rattle::is_rattle_file(first) {
+            let rep = crate::fe::rattle::prove_and_audit_rattle_file(first, true)?;
+            let errs = rep.errors.len()
+                + rep.lint_findings
+                + rep.unsafe_count
+                + usize::from(!rep.dialect_verified)
+                + usize::from(rep.fn_proofs.is_empty());
+            let out = crate::fe::rattle::format_rattle_e2e_reports(&[rep], opts.json);
+            return Ok((out, errs));
+        }
         return Ok((run_audit_summary_cli(first, opts.json)?, 0));
     }
     let lint_opts = LintOptions {

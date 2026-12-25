@@ -198,28 +198,61 @@ pub fn compile_rattle_to_agx(
         .functions
         .first()
         .ok_or_else(|| FrontendError::new("rattle module contains no functions"))?;
-    let agx = crate::asm::agx::compile_rvsdg_to_agx_g14x(func, &raw_orig, certify_z3)
+    let (agx, parity_samples) = if super::e2e_audit::uses_gpu_hardware(func)
+        || crate::fe::agda::emit_rattle_grid::is_grid_rvsdg_fn(func)
+    {
+        let grid = crate::asm::agx::compile_grid_rvsdg_to_agx_g14x(func)
+            .map_err(FrontendError::new)?;
+        let rec = crate::asm::agx::verify_agx_grid_full(
+            func,
+            &grid,
+            &raw_orig,
+            crate::asm::agx::AGX_GRID_DEFAULT_SEED,
+            certify_z3,
+        )
         .map_err(FrontendError::new)?;
+        let art = crate::asm::agx::CompiledAgxArtifact {
+            fn_name: grid.fn_name,
+            arity: func.params.len(),
+            agx_code: grid.agx_code,
+            binarch_bytes: grid.binarch_bytes,
+            zmtl_bytes: Vec::new(),
+            zmtl_bundled: Vec::new(),
+            msl: grid.msl,
+            z3_certified: rec.z3_icf,
+            agx_insn_count: grid.agx_insn_count,
+        };
+        (art, rec.parity_lanes)
+    } else {
+        let agx = crate::asm::agx::compile_rvsdg_to_agx_g14x(func, &raw_orig, certify_z3)
+            .map_err(FrontendError::new)?;
 
-    let mut rng = 0x5254_4147_5830_0001u64;
-    let arity = func.params.len();
-    let sample_count = 32usize;
-    let mut samples = Vec::with_capacity(sample_count);
-    for idx in 0..sample_count {
-        let mut row = Vec::with_capacity(arity);
-        for _ in 0..arity {
-            let v = match idx {
-                0 => 0u32,
-                1 => 1u32,
-                2 => u32::MAX,
-                _ => crate::asm::agx::splitmix64_next(&mut rng) as u32,
-            };
-            row.push(v);
+        let mut rng = 0x5254_4147_5830_0001u64;
+        let arity = func.params.len();
+        let sample_count = 32usize;
+        let mut samples = Vec::with_capacity(sample_count);
+        for idx in 0..sample_count {
+            let mut row = Vec::with_capacity(arity);
+            for _ in 0..arity {
+                let v = match idx {
+                    0 => 0u32,
+                    1 => 1u32,
+                    2 => u32::MAX,
+                    _ => crate::asm::agx::splitmix64_next(&mut rng) as u32,
+                };
+                row.push(v);
+            }
+            samples.push(row);
         }
-        samples.push(row);
-    }
-    crate::asm::agx::verify_agx_single_axiom_parity(func, &agx.agx_code, &agx.zmtl_bytes, &samples)
+        crate::asm::agx::verify_agx_single_axiom_parity(
+            func,
+            &agx.agx_code,
+            &agx.zmtl_bytes,
+            &samples,
+        )
         .map_err(FrontendError::new)?;
+        (agx, samples.len())
+    };
 
     let (output_path, payload): (Option<PathBuf>, &[u8]) = match out_path {
         Some(p) => {
@@ -229,10 +262,10 @@ pub fn compile_rattle_to_agx(
                 fs::create_dir_all(parent)
                     .map_err(|e| FrontendError::new(format!("mkdir {}: {e}", parent.display())))?;
             }
-            let bytes = if p.extension().and_then(|e| e.to_str()) == Some("binarch") {
-                agx.binarch_bytes.as_slice()
-            } else {
-                agx.agx_code.as_slice()
+            let bytes = match p.extension().and_then(|e| e.to_str()) {
+                Some("binarch") => agx.binarch_bytes.as_slice(),
+                Some("metal") => agx.msl.as_bytes(),
+                _ => agx.agx_code.as_slice(),
             };
             write_atomic_if_changed(p, bytes)?;
             (Some(p.to_path_buf()), bytes)
@@ -247,7 +280,7 @@ pub fn compile_rattle_to_agx(
         output_path,
         output_bytes,
         output_sha256,
-        parity_samples: samples.len(),
+        parity_samples,
     })
 }
 

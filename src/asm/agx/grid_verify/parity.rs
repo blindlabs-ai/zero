@@ -1,234 +1,35 @@
 // Copyright 2026 BlindLabs
 #![forbid(unsafe_code)]
 
-//! Deterministic SplitMix64 `AgxDevice` 32+ lane execution parity for G14X grid kernels.
+//! Deterministic SplitMix64 multi-threadgroup `AgxDevice::dispatch_binarch` execution parity
+//! (`>= 32` lanes, 2048-word `tg_sram`, lockstep 32-lane `TgBarrier` wave phasing, all 18 SRs,
+//! all 5 transcendentals, all 8 `simd_*` collectives, and all device/TG `atomic_*` ops).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use crate::ir::{BufAccess, CmpKind, ElemTy, Function, NodeId, Op, RegionId};
+use crate::ir::host_effect::{
+    GPU_TAG_TG_BARRIER, GPU_TAG_TG_LOAD_F32, GPU_TAG_TG_LOAD_U32, GPU_TAG_TG_STORE_F32,
+    GPU_TAG_TG_STORE_U32,
+};
+use crate::ir::{CmpKind, ElemTy, Function, NodeId, Op, RegionId};
 
+use super::gpu_ops::{
+    AGX_GRID_TG_SRAM_BYTES, SrContext, eval_ref_atomic_rmw, eval_ref_fcvt, eval_ref_simd_op,
+    extract_const_u32, func_needs_lockstep_gpu, func_uses_extended_sr, func_uses_sr_y,
+    gpu_sr_for_param_name, gpu_tag_to_atomic_op, gpu_tag_to_fcvt_mode, gpu_tag_to_simd_op,
+    read_sr_value, simd_op_has_aux,
+};
 use super::super::device::{AgxDevice, AgxDispatchConfig};
 use super::super::device_mem::{AgxBuffer, read_mem_fmt, write_mem_fmt};
-use super::super::eval::{AGX_DEFAULT_FUEL, AgxMachine};
+use super::super::eval::{AGX_DEFAULT_FUEL, AGX_SIMD_LANES, AgxMachine};
 use super::super::grid_lower::CompiledAgxGridArtifact;
-use super::super::grid_util::{elem_ty_to_agx_fmt, is_gid_x_name, is_gid_y_name};
-use super::super::isa::{AGX_FMT_I8, AGX_FMT_I16, AGX_FMT_U8, AGX_FMT_U16};
-use super::super::lower::splitmix64_next;
+use super::super::grid_util::elem_ty_to_agx_fmt;
+use super::super::isa::{AGX_FMT_F32, AGX_FMT_U32};
 use super::{
     AGX_GRID_DEFAULT_DIM_2D, AGX_GRID_DEFAULT_LANES_1D, AGX_GRID_MIN_PARITY_LANES,
-    AGX_GRID_REF_LOOP_FUEL, verify_binarch_matches_code,
+    AGX_GRID_REF_LOOP_FUEL, build_input_buffer, build_uniform_values, collect_divisor_guards,
+    verify_binarch_matches_code,
 };
-
-fn collect_divisor_guards(func: &Function) -> (BTreeSet<u8>, BTreeSet<String>, BTreeSet<u8>) {
-    let mut div_bufs = BTreeSet::new();
-    let mut div_params = BTreeSet::new();
-    let mut idx_bufs = BTreeSet::new();
-    let mut root_arg_name = BTreeMap::new();
-    if let Some(root) = func.regions.first() {
-        for (idx, p) in func.params.iter().enumerate() {
-            if let Some(&arg_id) = root.arguments.get(idx) {
-                root_arg_name.insert(arg_id, p.name.clone());
-            }
-        }
-    }
-    for n in &func.nodes {
-        match n.op {
-            Op::Load { idx, .. } | Op::Store { idx, .. } => {
-                if let Some(rn) = func.nodes.get(idx as usize)
-                    && let Op::Load { buf, .. } = rn.op
-                {
-                    idx_bufs.insert(buf);
-                }
-            }
-            Op::Div(_, b) | Op::Rem(_, b) if !n.ty.is_float() => {
-                if let Some(rn) = func.nodes.get(b as usize) {
-                    match rn.op {
-                        Op::Load { buf, .. } => {
-                            div_bufs.insert(buf);
-                        }
-                        Op::RegionArg { .. } => {
-                            if let Some(nm) = root_arg_name.get(&b) {
-                                div_params.insert(nm.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (div_bufs, div_params, idx_bufs)
-}
-
-fn is_dim_x_name(name: &str) -> bool {
-    matches!(
-        name,
-        "n" | "n_cols" | "cols" | "width" | "len" | "size" | "count" | "len_x" | "nx"
-    )
-}
-
-fn is_dim_y_name(name: &str) -> bool {
-    matches!(name, "m" | "n_rows" | "rows" | "height" | "len_y" | "ny")
-}
-
-fn is_inner_dim_name(name: &str) -> bool {
-    matches!(name, "k" | "k_dim" | "inner" | "steps" | "iters" | "depth")
-}
-
-fn build_uniform_values(
-    func: &Function,
-    art: &CompiledAgxGridArtifact,
-    nx: usize,
-    ny: usize,
-    buf_elems: usize,
-    div_params: &BTreeSet<String>,
-    rng: &mut u64,
-) -> Vec<u32> {
-    let mut vals = Vec::with_capacity(art.uniform_params.len());
-    for uname in &art.uniform_params {
-        if uname.starts_with("len_buf") {
-            vals.push(buf_elems as u32);
-            continue;
-        }
-        let param_ty = func
-            .params
-            .iter()
-            .find(|p| &p.name == uname)
-            .map(|p| p.ty)
-            .unwrap_or(ElemTy::U32);
-        let sm = splitmix64_next(rng);
-        let v = if param_ty.is_float() {
-            let mag = ((sm % 15) + 1) as f32 * 0.25;
-            let signed = if (sm & 16) != 0 { -mag } else { mag };
-            signed.to_bits()
-        } else if is_dim_x_name(uname) {
-            nx as u32
-        } else if is_dim_y_name(uname) {
-            ny as u32
-        } else if is_inner_dim_name(uname) {
-            4u32
-        } else {
-            let mut raw = ((sm & 0x3f) as i32) - 31;
-            if raw == 0 && div_params.contains(uname) {
-                raw = 3;
-            } else if raw == 0 {
-                raw = 7;
-            }
-            if param_ty.is_unsigned() {
-                ((sm % 31) + 1) as u32
-            } else {
-                raw as u32
-            }
-        };
-        vals.push(v);
-    }
-    vals
-}
-
-fn build_input_buffer(
-    elem_ty: ElemTy,
-    access: BufAccess,
-    count: usize,
-    avoid_zero: bool,
-    allow_extremes: bool,
-    rng: &mut u64,
-) -> AgxBuffer {
-    let fmt = elem_ty_to_agx_fmt(elem_ty);
-    let elem_bytes = match fmt {
-        AGX_FMT_U8 | AGX_FMT_I8 => 1usize,
-        AGX_FMT_U16 | AGX_FMT_I16 => 2usize,
-        _ => 4usize,
-    };
-    let mut buf = AgxBuffer::zeroed(count * elem_bytes);
-    for i in 0..count {
-        let sm = splitmix64_next(rng);
-        let v: u32 = match access {
-            BufAccess::MutNoAlias => (0x5a00_0000u32).wrapping_add(i as u32),
-            BufAccess::ReadOnly | BufAccess::LookupTable(_) => match elem_ty {
-                ElemTy::F32 | ElemTy::F64 => {
-                    if allow_extremes && i < 4 {
-                        match i {
-                            0 => if avoid_zero { 1.0f32.to_bits() } else { 0.0f32.to_bits() },
-                            1 => 1.0f32.to_bits(),
-                            2 => (-1.0f32).to_bits(),
-                            _ => 0.5f32.to_bits(),
-                        }
-                    } else {
-                        let mut x = ((sm % 63) as i32) - 31;
-                        if x == 0 && avoid_zero {
-                            x = 1;
-                        }
-                        ((x as f32) * 0.25).to_bits()
-                    }
-                }
-                ElemTy::Bool => (sm & 1) as u32,
-                ElemTy::I8 => {
-                    let mut x = ((sm & 0x7f) as i8) - 63;
-                    if x == 0 && avoid_zero {
-                        x = 3;
-                    }
-                    (x as i32) as u32
-                }
-                ElemTy::U8 => {
-                    let mut x = (sm & 0x7f) as u32;
-                    if x == 0 && avoid_zero {
-                        x = 3;
-                    }
-                    x
-                }
-                ElemTy::I16 => {
-                    let mut x = ((sm % 2001) as i32) - 1000;
-                    if x == 0 && avoid_zero {
-                        x = 5;
-                    }
-                    x as u32
-                }
-                ElemTy::U16 => {
-                    let mut x = (sm % 4096) as u32;
-                    if x == 0 && avoid_zero {
-                        x = 5;
-                    }
-                    x
-                }
-                ElemTy::I32 | ElemTy::I64 => {
-                    if allow_extremes && i < 5 {
-                        match i {
-                            0 => if avoid_zero { 1u32 } else { 0u32 },
-                            1 => 1u32,
-                            2 => u32::MAX,
-                            3 => i32::MIN as u32,
-                            _ => i32::MAX as u32,
-                        }
-                    } else {
-                        let mut x = ((sm % 201) as i32) - 100;
-                        if x == 0 && avoid_zero {
-                            x = 7;
-                        }
-                        x as u32
-                    }
-                }
-                _ => {
-                    if allow_extremes && i < 3 {
-                        match i {
-                            0 => if avoid_zero { 1u32 } else { 0u32 },
-                            1 => 1u32,
-                            _ => u32::MAX,
-                        }
-                    } else {
-                        let mut x = (sm % 256) as u32;
-                        if x == 0 && avoid_zero {
-                            x = 7;
-                        }
-                        x
-                    }
-                }
-            },
-        };
-        let _ = write_mem_fmt(&mut buf.bytes, i, fmt, v);
-    }
-    buf
-}
 
 fn eval_ref_icmp(kind: CmpKind, ua: u32, ub: u32, signed: bool) -> u32 {
     let (sa, sb) = (ua as i32, ub as i32);
@@ -260,415 +61,600 @@ fn eval_ref_fcmp(kind: CmpKind, ua: u32, ub: u32) -> u32 {
     u32::from(r)
 }
 
-struct RefEval<'a> {
-    func: &'a Function,
-    bufs: &'a mut BTreeMap<u8, AgxBuffer>,
-    buf_elems: &'a BTreeMap<u8, usize>,
-    uniform_map: &'a BTreeMap<String, u32>,
-    node_val: BTreeMap<NodeId, u32>,
+fn advance_lid(lx: &mut u32, ly: &mut u32, lz: &mut u32, tx: u32, ty: u32) {
+    *lx += 1;
+    if *lx == tx {
+        *lx = 0;
+        *ly += 1;
+        if *ly == ty {
+            *ly = 0;
+            *lz += 1;
+        }
+    }
+}
+
+enum WaveFrame {
+    Region { rid: RegionId, pc: usize },
+    GammaThen {
+        nid: NodeId,
+        else_rid: RegionId,
+        inputs: Vec<NodeId>,
+        output_tys: Vec<ElemTy>,
+        saved: u32,
+        else_mask: u32,
+        vals: Vec<[Option<u32>; AGX_SIMD_LANES]>,
+    },
+    GammaElse {
+        nid: NodeId,
+        output_tys: Vec<ElemTy>,
+        saved: u32,
+        else_mask: u32,
+        vals: Vec<[Option<u32>; AGX_SIMD_LANES]>,
+    },
+    ThetaIter {
+        nid: NodeId,
+        body: RegionId,
+        saved: u32,
+        loop_mask: u32,
+        carry: Vec<[Option<u32>; AGX_SIMD_LANES]>,
+        iters: usize,
+    },
+}
+
+struct WaveState {
+    vals: Vec<BTreeMap<NodeId, u32>>,
+    mask: u32,
+    stack: Vec<WaveFrame>,
+    at_barrier: bool,
+    halted: bool,
     fuel: usize,
 }
 
-impl<'a> RefEval<'a> {
-    fn val_of(&self, id: NodeId) -> Result<u32, String> {
-        self.node_val
+impl WaveState {
+    fn new(
+        func: &Function,
+        umap: &BTreeMap<String, u32>,
+        ctxs: &[SrContext],
+        mask: u32,
+    ) -> Result<Self, String> {
+        let root = func.regions.first().ok_or("empty RVSDG function")?;
+        let mut vals = Vec::with_capacity(AGX_SIMD_LANES);
+        for (l, ctx) in ctxs.iter().enumerate() {
+            let mut lm = BTreeMap::new();
+            if ((mask >> l) & 1) == 1 {
+                for (i, p) in func.params.iter().enumerate() {
+                    let Some(&arg) = root.arguments.get(i) else { continue };
+                    if p.buf.is_some() || p.ty.is_mem_token() || p.ty.is_ptr() {
+                        continue;
+                    }
+                    let v = match gpu_sr_for_param_name(&p.name) {
+                        Some(sr) => read_sr_value(sr, ctx).ok_or_else(|| format!("bad SR {sr}"))?,
+                        None => umap.get(&p.name).copied().unwrap_or(0),
+                    };
+                    lm.insert(arg, v);
+                }
+            }
+            vals.push(lm);
+        }
+        Ok(Self {
+            vals,
+            mask,
+            stack: vec![WaveFrame::Region { rid: 0, pc: 0 }],
+            at_barrier: false,
+            halted: mask == 0,
+            fuel: AGX_GRID_REF_LOOP_FUEL.saturating_mul(AGX_SIMD_LANES),
+        })
+    }
+
+    fn val_at(&self, l: usize, id: NodeId) -> Result<u32, String> {
+        self.vals[l]
             .get(&id)
             .copied()
-            .ok_or_else(|| format!("RVSDG grid ref eval missing value for node {id}"))
+            .ok_or_else(|| format!("wave ref eval missing lane={l} node={id}"))
     }
 
-    fn ty_of(&self, id: NodeId) -> ElemTy {
-        self.func
-            .nodes
-            .get(id as usize)
-            .map(|n| n.ty)
-            .unwrap_or(ElemTy::U32)
-    }
-
-    fn buf_elem_ty(&self, buf_id: u8) -> ElemTy {
-        self.func
-            .bufs
-            .iter()
-            .find(|b| b.id == buf_id)
-            .map(|b| b.elem_ty)
-            .unwrap_or(ElemTy::U32)
-    }
-
-    fn eval_region(&mut self, rid: RegionId) -> Result<(), String> {
-        let nodes = self
-            .func
-            .regions
-            .get(rid as usize)
-            .ok_or_else(|| format!("missing RVSDG region {rid}"))?
-            .nodes
-            .clone();
-        for nid in nodes {
-            if self.fuel == 0 {
-                return Err("RVSDG grid ref eval fuel exhausted".into());
+    fn copy_args(&mut self, func: &Function, rid: RegionId, inputs: &[NodeId], m: u32) {
+        let args = &func.regions[rid as usize].arguments;
+        for l in 0..AGX_SIMD_LANES {
+            if ((m >> l) & 1) == 1 {
+                for (&inp, &arg) in inputs.iter().zip(args.iter()) {
+                    if let Some(v) = self.vals[l].get(&inp).copied() {
+                        self.vals[l].insert(arg, v);
+                    }
+                }
             }
-            self.fuel -= 1;
-            let node = self
-                .func
-                .nodes
-                .get(nid as usize)
-                .ok_or_else(|| format!("missing RVSDG node {nid}"))?
-                .clone();
-            self.eval_node(nid, node.ty, &node.op)?;
+        }
+    }
+
+    fn collect_res(
+        &self,
+        func: &Function,
+        rid: RegionId,
+        otys: &[ElemTy],
+        m: u32,
+        dst: &mut [[Option<u32>; AGX_SIMD_LANES]],
+    ) -> Result<(), String> {
+        for (i, &res) in func.regions[rid as usize].results.iter().enumerate() {
+            if let Some(&oty) = otys.get(i)
+                && !oty.is_mem_token()
+                && !oty.is_ptr()
+            {
+                for l in 0..AGX_SIMD_LANES {
+                    if ((m >> l) & 1) == 1 {
+                        dst[i][l] = Some(self.val_at(l, res)?);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    fn eval_node(&mut self, nid: NodeId, ty: ElemTy, op: &Op) -> Result<(), String> {
-        match *op {
-            Op::RegionArg { .. }
-            | Op::MemInit
-            | Op::BufPtr(_)
-            | Op::SafetyAssert { .. }
-            | Op::CheckGen { .. }
-            | Op::Init { .. } => {}
-            Op::SliceLen(buf_id) => {
-                let len = self.buf_elems.get(&buf_id).copied().unwrap_or(0) as u32;
-                self.node_val.insert(nid, len);
-            }
-            Op::ConstInt(v) => {
-                self.node_val.insert(nid, v as u32);
-            }
-            Op::ConstF32(bits) => {
-                self.node_val.insert(nid, bits);
-            }
-            Op::ConstF64(bits) => {
-                let f32_bits = (f64::from_bits(bits) as f32).to_bits();
-                self.node_val.insert(nid, f32_bits);
-            }
-            Op::BoundsCheck { idx, .. } => {
-                let v = self.val_of(idx)?;
-                self.node_val.insert(nid, v);
-            }
-            Op::Load { buf, idx, .. } => {
-                let i = self.val_of(idx)? as usize;
-                let fmt = elem_ty_to_agx_fmt(self.buf_elem_ty(buf));
-                let b = self
-                    .bufs
-                    .get(&buf)
-                    .ok_or_else(|| format!("ref eval unbound buffer {buf}"))?;
-                let v = read_mem_fmt(&b.bytes, i, fmt)?;
-                self.node_val.insert(nid, v);
-            }
-            Op::Store { buf, idx, val, .. } => {
-                let i = self.val_of(idx)? as usize;
-                let v = self.val_of(val)?;
-                let fmt = elem_ty_to_agx_fmt(self.buf_elem_ty(buf));
-                let b = self
-                    .bufs
-                    .get_mut(&buf)
-                    .ok_or_else(|| format!("ref eval unbound buffer {buf}"))?;
-                write_mem_fmt(&mut b.bytes, i, fmt, v)?;
-            }
-            Op::Add(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let out = if ty.is_float() {
-                    (f32::from_bits(va) + f32::from_bits(vb)).to_bits()
-                } else {
-                    va.wrapping_add(vb)
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Sub(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let out = if ty.is_float() {
-                    (f32::from_bits(va) - f32::from_bits(vb)).to_bits()
-                } else {
-                    va.wrapping_sub(vb)
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Mul(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let out = if ty.is_float() {
-                    (f32::from_bits(va) * f32::from_bits(vb)).to_bits()
-                } else {
-                    va.wrapping_mul(vb)
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Div(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let out = if ty.is_float() {
-                    (f32::from_bits(va) / f32::from_bits(vb)).to_bits()
-                } else if vb == 0 {
-                    return Err("RVSDG ref eval integer division by zero".into());
-                } else if ty.is_signed() {
-                    (va as i32).wrapping_div(vb as i32) as u32
-                } else {
-                    va / vb
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Rem(a, b) if !ty.is_float() => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                if vb == 0 {
-                    return Err("RVSDG ref eval integer remainder by zero".into());
-                }
-                let out = if ty.is_signed() {
-                    (va as i32).wrapping_rem(vb as i32) as u32
-                } else {
-                    va % vb
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::BitNot(a) => {
-                self.node_val.insert(nid, !self.val_of(a)?);
-            }
-            Op::Popcnt(a) => {
-                self.node_val.insert(nid, self.val_of(a)?.count_ones());
-            }
-            Op::Tzcnt(a) => {
-                self.node_val.insert(nid, self.val_of(a)?.trailing_zeros());
-            }
-            Op::Lzcnt(a) => {
-                self.node_val.insert(nid, self.val_of(a)?.leading_zeros());
-            }
-            Op::Abs(a) => {
-                let va = self.val_of(a)?;
-                let out = if ty.is_float() {
-                    f32::from_bits(va).abs().to_bits()
-                } else if (va as i32) < 0 {
-                    0u32.wrapping_sub(va)
-                } else {
-                    va
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Min(a, b) | Op::Max(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let is_min = matches!(*op, Op::Min(_, _));
-                let out = if ty.is_float() {
-                    let (fa, fb) = (f32::from_bits(va), f32::from_bits(vb));
-                    if is_min { fa.min(fb).to_bits() } else { fa.max(fb).to_bits() }
-                } else if is_min {
-                    let take_a = if ty.is_signed() { (va as i32) < (vb as i32) } else { va < vb };
-                    if take_a { va } else { vb }
-                } else {
-                    let take_a = if ty.is_signed() { (va as i32) > (vb as i32) } else { va > vb };
-                    if take_a { va } else { vb }
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Fma(a, b, c) => {
-                let (va, vb, vc) = (self.val_of(a)?, self.val_of(b)?, self.val_of(c)?);
-                let out = f32::from_bits(va)
-                    .mul_add(f32::from_bits(vb), f32::from_bits(vc))
-                    .to_bits();
-                self.node_val.insert(nid, out);
-            }
-            Op::FSqrt(a) => {
-                let out = f32::from_bits(self.val_of(a)?).sqrt().to_bits();
-                self.node_val.insert(nid, out);
-            }
-            Op::Neg(a) => {
-                let va = self.val_of(a)?;
-                let out = if ty.is_float() {
-                    (-f32::from_bits(va)).to_bits()
-                } else {
-                    0u32.wrapping_sub(va)
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::BitAnd(a, b) => {
-                self.node_val.insert(nid, self.val_of(a)? & self.val_of(b)?);
-            }
-            Op::BitOr(a, b) => {
-                self.node_val.insert(nid, self.val_of(a)? | self.val_of(b)?);
-            }
-            Op::BitXor(a, b) => {
-                self.node_val.insert(nid, self.val_of(a)? ^ self.val_of(b)?);
-            }
-            Op::Shl(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                self.node_val.insert(nid, va.wrapping_shl(vb & 31));
-            }
-            Op::Ushr(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                self.node_val.insert(nid, va.wrapping_shr(vb & 31));
-            }
-            Op::Shr(a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let out = if ty.is_signed() {
-                    ((va as i32).wrapping_shr(vb & 31)) as u32
-                } else {
-                    va.wrapping_shr(vb & 31)
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Cmp(kind, a, b) => {
-                let (va, vb) = (self.val_of(a)?, self.val_of(b)?);
-                let a_ty = self.ty_of(a);
-                let out = if a_ty.is_float() {
-                    eval_ref_fcmp(kind, va, vb)
-                } else {
-                    eval_ref_icmp(kind, va, vb, a_ty.is_signed())
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Select { cond, t_val, f_val } => {
-                let c = self.val_of(cond)?;
-                let out = if c != 0 {
-                    self.val_of(t_val)?
-                } else {
-                    self.val_of(f_val)?
-                };
-                self.node_val.insert(nid, out);
-            }
-            Op::Cast { val, to, signed } => {
-                let va = self.val_of(val)?;
-                let src_ty = self.ty_of(val);
-                let out = if to.is_float() && !src_ty.is_float() {
-                    if signed || src_ty.is_signed() {
-                        ((va as i32) as f32).to_bits()
-                    } else {
-                        (va as f32).to_bits()
+    fn scatter_projects(
+        &mut self,
+        func: &Function,
+        owner: NodeId,
+        saved: u32,
+        slots: &[[Option<u32>; AGX_SIMD_LANES]],
+    ) {
+        self.mask = saved;
+        for n in &func.nodes {
+            if let Op::Project { owner: o, index } = n.op
+                && o == owner
+                && let Some(slot) = slots.get(index)
+            {
+                for l in 0..AGX_SIMD_LANES {
+                    if ((saved >> l) & 1) == 1
+                        && let Some(v) = slot[l]
+                    {
+                        self.vals[l].insert(n.id, v);
                     }
-                } else if !to.is_float() && src_ty.is_float() {
-                    (f32::from_bits(va) as i32) as u32
-                } else {
-                    va
-                };
-                self.node_val.insert(nid, out);
+                }
+            }
+        }
+    }
+
+    fn step_until_barrier(
+        &mut self,
+        func: &Function,
+        bufs: &mut BTreeMap<u8, AgxBuffer>,
+        buf_elems: &BTreeMap<u8, usize>,
+        tg_sram: &mut [u8],
+    ) -> Result<(), String> {
+        let ty_of = |id: NodeId| func.nodes.get(id as usize).map(|n| n.ty).unwrap_or(ElemTy::U32);
+        let buf_ty = |bid: u8| {
+            func.bufs.iter().find(|b| b.id == bid).map(|b| b.elem_ty).unwrap_or(ElemTy::U32)
+        };
+        while !self.halted && !self.at_barrier {
+            let Some(frame) = self.stack.pop() else {
+                self.halted = true;
+                return Ok(());
+            };
+            match frame {
+                WaveFrame::Region { rid, pc } => {
+                    let reg = func.regions.get(rid as usize).ok_or("missing RVSDG region")?;
+                    if pc >= reg.nodes.len() {
+                        continue;
+                    }
+                    let nid = reg.nodes[pc];
+                    self.stack.push(WaveFrame::Region { rid, pc: pc + 1 });
+                    if self.fuel == 0 {
+                        return Err("wave ref eval fuel exhausted".into());
+                    }
+                    self.fuel -= 1;
+                    let node = func.nodes.get(nid as usize).ok_or("missing RVSDG node")?;
+                    self.eval_node(func, nid, node.ty, &node.op, bufs, buf_elems, tg_sram, &ty_of, &buf_ty)?;
+                }
+                WaveFrame::GammaThen { nid, else_rid, inputs, output_tys, saved, else_mask, mut vals } => {
+                    let then_rid = match func.nodes[nid as usize].op {
+                        Op::Gamma { ref branches, .. } => branches[1],
+                        _ => return Err("wave Gamma frame mismatch".into()),
+                    };
+                    self.collect_res(func, then_rid, &output_tys, self.mask, &mut vals)?;
+                    self.copy_args(func, else_rid, &inputs, else_mask);
+                    self.mask = else_mask;
+                    self.stack.push(WaveFrame::GammaElse { nid, output_tys, saved, else_mask, vals });
+                    self.stack.push(WaveFrame::Region { rid: else_rid, pc: 0 });
+                }
+                WaveFrame::GammaElse { nid, output_tys, saved, else_mask, mut vals } => {
+                    let else_rid = match func.nodes[nid as usize].op {
+                        Op::Gamma { ref branches, .. } => branches[0],
+                        _ => return Err("wave Gamma frame mismatch".into()),
+                    };
+                    self.collect_res(func, else_rid, &output_tys, else_mask, &mut vals)?;
+                    self.scatter_projects(func, nid, saved, &vals);
+                }
+                WaveFrame::ThetaIter { nid, body, saved, loop_mask, mut carry, iters } => {
+                    let reg = &func.regions[body as usize];
+                    let pred = reg.theta_continue_pred().ok_or("Theta missing continue pred")?;
+                    let back = reg.theta_back_edge_results().to_vec();
+                    let args = reg.arguments.clone();
+                    for (i, &be) in back.iter().enumerate() {
+                        for l in 0..AGX_SIMD_LANES {
+                            if ((loop_mask >> l) & 1) == 1 && carry[i][l].is_some() {
+                                carry[i][l] = Some(self.val_at(l, be)?);
+                            }
+                        }
+                    }
+                    let mut next = 0u32;
+                    for l in 0..AGX_SIMD_LANES {
+                        if ((loop_mask >> l) & 1) == 1 && self.val_at(l, pred)? != 0 {
+                            next |= 1u32 << l;
+                        }
+                    }
+                    if next != 0 {
+                        if iters >= AGX_GRID_REF_LOOP_FUEL {
+                            return Err("wave Theta loop exceeded fuel".into());
+                        }
+                        for (i, &arg) in args.iter().enumerate() {
+                            for l in 0..AGX_SIMD_LANES {
+                                if ((next >> l) & 1) == 1
+                                    && let Some(v) = carry[i][l]
+                                {
+                                    self.vals[l].insert(arg, v);
+                                }
+                            }
+                        }
+                        self.mask = next;
+                        self.stack.push(WaveFrame::ThetaIter { nid, body, saved, loop_mask: next, carry, iters: iters + 1 });
+                        self.stack.push(WaveFrame::Region { rid: body, pc: 0 });
+                    } else {
+                        self.scatter_projects(func, nid, saved, &carry);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_host_effect(
+        &mut self,
+        func: &Function,
+        nid: NodeId,
+        op_tag: u16,
+        args: &[NodeId],
+        bufs: &mut BTreeMap<u8, AgxBuffer>,
+        tg_sram: &mut [u8],
+    ) -> Result<(), String> {
+        let mask = self.mask;
+        if op_tag == GPU_TAG_TG_BARRIER {
+            self.at_barrier = true;
+            return Ok(());
+        }
+        if let Some(mode) = gpu_tag_to_fcvt_mode(op_tag) {
+            for l in 0..AGX_SIMD_LANES {
+                if ((mask >> l) & 1) == 1 {
+                    let v = eval_ref_fcvt(mode, self.val_at(l, args[0])?)?;
+                    self.vals[l].insert(nid, v);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(sop) = gpu_tag_to_simd_op(op_tag) {
+            let mut src = [0u32; AGX_SIMD_LANES];
+            for (l, sv) in src.iter_mut().enumerate() {
+                *sv = self.vals[l].get(&args[0]).copied().unwrap_or(0);
+            }
+            let imm = if simd_op_has_aux(sop) { extract_const_u32(func, args[1])? as u8 } else { 0 };
+            for (l, ov) in eval_ref_simd_op(sop, mask, &src, imm)?.into_iter().enumerate() {
+                if let Some(v) = ov {
+                    self.vals[l].insert(nid, v);
+                }
+            }
+            return Ok(());
+        }
+        match op_tag {
+            GPU_TAG_TG_LOAD_U32 | GPU_TAG_TG_LOAD_F32 => {
+                let fmt = if op_tag == GPU_TAG_TG_LOAD_F32 { AGX_FMT_F32 } else { AGX_FMT_U32 };
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1 {
+                        let v = read_mem_fmt(tg_sram, self.val_at(l, args[0])? as usize, fmt)?;
+                        self.vals[l].insert(nid, v);
+                    }
+                }
+                return Ok(());
+            }
+            GPU_TAG_TG_STORE_U32 | GPU_TAG_TG_STORE_F32 => {
+                let fmt = if op_tag == GPU_TAG_TG_STORE_F32 { AGX_FMT_F32 } else { AGX_FMT_U32 };
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1 {
+                        write_mem_fmt(tg_sram, self.val_at(l, args[0])? as usize, fmt, self.val_at(l, args[1])?)?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some((aop, is_tg)) = gpu_tag_to_atomic_op(op_tag) {
+            if is_tg {
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1 {
+                        let old = eval_ref_atomic_rmw(tg_sram, self.val_at(l, args[0])? as usize, self.val_at(l, args[1])?, aop)?;
+                        self.vals[l].insert(nid, old);
+                    }
+                }
+            } else {
+                let bid = u8::try_from(extract_const_u32(func, args[0])?).map_err(|_| "atomic buf_id > u8")?;
+                let buf = bufs.get_mut(&bid).ok_or_else(|| format!("unbound atomic buf {bid}"))?;
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1 {
+                        let old = eval_ref_atomic_rmw(&mut buf.bytes, self.val_at(l, args[1])? as usize, self.val_at(l, args[2])?, aop)?;
+                        self.vals[l].insert(nid, old);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(format!("unsupported GPU HostEffect 0x{op_tag:04x} in wave ref eval"))
+    }
+
+    fn eval_node(
+        &mut self,
+        func: &Function,
+        nid: NodeId,
+        ty: ElemTy,
+        op: &Op,
+        bufs: &mut BTreeMap<u8, AgxBuffer>,
+        buf_elems: &BTreeMap<u8, usize>,
+        tg_sram: &mut [u8],
+        ty_of: &impl Fn(NodeId) -> ElemTy,
+        buf_ty: &impl Fn(u8) -> ElemTy,
+    ) -> Result<(), String> {
+        let mask = self.mask;
+        match *op {
+            Op::RegionArg { .. } | Op::MemInit | Op::BufPtr(_) | Op::SafetyAssert { .. } | Op::CheckGen { .. } | Op::Init { .. } => {}
+            Op::HostEffect { op_tag, ref args, .. } => {
+                self.eval_host_effect(func, nid, op_tag, args, bufs, tg_sram)?;
             }
             Op::Theta { ref inputs, body, ref output_tys } => {
-                let reg = self
-                    .func
-                    .regions
-                    .get(body as usize)
-                    .ok_or("missing Theta body region")?
-                    .clone();
-                let mut carry: Vec<Option<u32>> = Vec::with_capacity(inputs.len());
+                let mut carry = vec![[None; AGX_SIMD_LANES]; inputs.len()];
+                let bargs = &func.regions[body as usize].arguments;
                 for (i, &inp) in inputs.iter().enumerate() {
-                    let oty = output_tys.get(i).copied().unwrap_or_else(|| self.ty_of(inp));
-                    carry.push(if oty.is_mem_token() || oty.is_ptr() {
-                        None
-                    } else {
-                        Some(self.val_of(inp)?)
-                    });
-                }
-                let pred_nid = reg
-                    .theta_continue_pred()
-                    .ok_or("Theta missing continue pred")?;
-                let back_edges = reg.theta_back_edge_results().to_vec();
-                let mut iters = 0usize;
-                loop {
-                    if iters >= AGX_GRID_REF_LOOP_FUEL {
-                        return Err("RVSDG ref eval Theta loop exceeded fuel".into());
-                    }
-                    iters += 1;
-                    for (i, &arg_id) in reg.arguments.iter().enumerate() {
-                        if let Some(v) = carry[i] {
-                            self.node_val.insert(arg_id, v);
+                    let oty = output_tys.get(i).copied().unwrap_or_else(|| ty_of(inp));
+                    if !oty.is_mem_token() && !oty.is_ptr() {
+                        for l in 0..AGX_SIMD_LANES {
+                            if ((mask >> l) & 1) == 1 {
+                                let v = self.val_at(l, inp)?;
+                                carry[i][l] = Some(v);
+                                if let Some(&arg) = bargs.get(i) {
+                                    self.vals[l].insert(arg, v);
+                                }
+                            }
                         }
                     }
-                    self.eval_region(body)?;
-                    let mut next = carry.clone();
-                    for (i, &be) in back_edges.iter().enumerate() {
-                        if carry[i].is_some() {
-                            next[i] = Some(self.val_of(be)?);
-                        }
-                    }
-                    carry = next;
-                    if self.val_of(pred_nid)? == 0 {
-                        break;
-                    }
                 }
-                for n in &self.func.nodes {
-                    if let Op::Project { owner, index } = n.op
-                        && owner == nid
-                        && let Some(Some(v)) = carry.get(index)
-                    {
-                        self.node_val.insert(n.id, *v);
-                    }
-                }
+                self.stack.push(WaveFrame::ThetaIter { nid, body, saved: mask, loop_mask: mask, carry, iters: 1 });
+                self.stack.push(WaveFrame::Region { rid: body, pc: 0 });
             }
             Op::Gamma { pred, ref inputs, ref branches, ref output_tys } => {
                 if branches.len() != 2 {
-                    return Err("RVSDG ref eval Gamma expects 2 branches".into());
+                    return Err("wave Gamma expects 2 branches".into());
                 }
-                let br_idx = usize::from(self.val_of(pred)? != 0);
-                let br = self.func.regions[branches[br_idx] as usize].clone();
-                for (&inp, &arg_id) in inputs.iter().zip(br.arguments.iter()) {
-                    if let Some(v) = self.node_val.get(&inp).copied() {
-                        self.node_val.insert(arg_id, v);
+                let (mut t_mask, mut e_mask) = (0u32, 0u32);
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1 {
+                        if self.val_at(l, pred)? != 0 { t_mask |= 1 << l; } else { e_mask |= 1 << l; }
                     }
                 }
-                self.eval_region(branches[br_idx])?;
-                let mut outs: Vec<Option<u32>> = vec![None; output_tys.len()];
-                for (i, &res_id) in br.results.iter().enumerate() {
-                    if let Some(&oty) = output_tys.get(i)
-                        && !oty.is_mem_token()
-                        && !oty.is_ptr()
-                    {
-                        outs[i] = Some(self.val_of(res_id)?);
-                    }
-                }
-                for n in &self.func.nodes {
-                    if let Op::Project { owner, index } = n.op
-                        && owner == nid
-                        && let Some(Some(v)) = outs.get(index)
-                    {
-                        self.node_val.insert(n.id, *v);
-                    }
-                }
+                self.copy_args(func, branches[1], inputs, t_mask);
+                self.mask = t_mask;
+                self.stack.push(WaveFrame::GammaThen {
+                    nid,
+                    else_rid: branches[0],
+                    inputs: inputs.clone(),
+                    output_tys: output_tys.clone(),
+                    saved: mask,
+                    else_mask: e_mask,
+                    vals: vec![[None; AGX_SIMD_LANES]; output_tys.len()],
+                });
+                self.stack.push(WaveFrame::Region { rid: branches[1], pc: 0 });
             }
             Op::Project { .. } => {
-                let ty = self.ty_of(nid);
-                if !ty.is_mem_token() && !ty.is_ptr() && !self.node_val.contains_key(&nid) {
-                    return Err(format!("RVSDG ref eval missing Project node {nid}"));
+                if !ty.is_mem_token() && !ty.is_ptr() {
+                    for l in 0..AGX_SIMD_LANES {
+                        if ((mask >> l) & 1) == 1 && !self.vals[l].contains_key(&nid) {
+                            return Err(format!("wave missing Project node {nid}"));
+                        }
+                    }
                 }
             }
             ref other => {
-                return Err(format!("unsupported RVSDG op in AGX grid ref eval: {other:?}"));
+                for l in 0..AGX_SIMD_LANES {
+                    if ((mask >> l) & 1) == 1
+                        && let Some(out) = self.eval_scalar(l, ty, other, bufs, buf_elems, ty_of, buf_ty)?
+                    {
+                        self.vals[l].insert(nid, out);
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    fn run_lane(&mut self, gid_x: u32, gid_y: u32) -> Result<Option<u32>, String> {
-        let root = self.func.regions.first().ok_or("empty RVSDG function")?.clone();
-        for (p_idx, p) in self.func.params.iter().enumerate() {
-            let Some(&arg_id) = root.arguments.get(p_idx) else {
-                continue;
-            };
-            if p.buf.is_some() || p.ty.is_mem_token() || p.ty.is_ptr() {
-                continue;
+    fn eval_scalar(
+        &self,
+        l: usize,
+        ty: ElemTy,
+        op: &Op,
+        bufs: &mut BTreeMap<u8, AgxBuffer>,
+        buf_elems: &BTreeMap<u8, usize>,
+        ty_of: &impl Fn(NodeId) -> ElemTy,
+        buf_ty: &impl Fn(u8) -> ElemTy,
+    ) -> Result<Option<u32>, String> {
+        let v = |id| self.val_at(l, id);
+        let out = match *op {
+            Op::SliceLen(bid) => buf_elems.get(&bid).copied().unwrap_or(0) as u32,
+            Op::ConstInt(x) => x as u32,
+            Op::ConstF32(b) => b,
+            Op::ConstF64(b) => (f64::from_bits(b) as f32).to_bits(),
+            Op::BoundsCheck { idx, .. } => v(idx)?,
+            Op::Load { buf, idx, .. } => {
+                let b = bufs.get(&buf).ok_or_else(|| format!("unbound buf {buf}"))?;
+                read_mem_fmt(&b.bytes, v(idx)? as usize, elem_ty_to_agx_fmt(buf_ty(buf)))?
             }
-            let v = if is_gid_x_name(&p.name) {
-                gid_x
-            } else if is_gid_y_name(&p.name) {
-                gid_y
-            } else {
-                self.uniform_map.get(&p.name).copied().unwrap_or(0)
-            };
-            self.node_val.insert(arg_id, v);
-        }
-        self.eval_region(0)?;
-        if let Some(&ret_nid) = root.results.first()
-            && !self.ty_of(ret_nid).is_mem_token()
-        {
-            return Ok(Some(self.val_of(ret_nid)?));
-        }
-        Ok(None)
+            Op::Store { buf, idx, val, .. } => {
+                let b = bufs.get_mut(&buf).ok_or_else(|| format!("unbound buf {buf}"))?;
+                write_mem_fmt(&mut b.bytes, v(idx)? as usize, elem_ty_to_agx_fmt(buf_ty(buf)), v(val)?)?;
+                return Ok(None);
+            }
+            Op::Add(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if ty.is_float() { (f32::from_bits(va) + f32::from_bits(vb)).to_bits() } else { va.wrapping_add(vb) }
+            }
+            Op::Sub(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if ty.is_float() { (f32::from_bits(va) - f32::from_bits(vb)).to_bits() } else { va.wrapping_sub(vb) }
+            }
+            Op::Mul(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if ty.is_float() { (f32::from_bits(va) * f32::from_bits(vb)).to_bits() } else { va.wrapping_mul(vb) }
+            }
+            Op::Div(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if ty.is_float() { (f32::from_bits(va) / f32::from_bits(vb)).to_bits() }
+                else if vb == 0 { return Err("ref eval div by zero".into()); }
+                else if ty.is_signed() { (va as i32).wrapping_div(vb as i32) as u32 }
+                else { va / vb }
+            }
+            Op::Rem(a, b) if !ty.is_float() => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if vb == 0 { return Err("ref eval rem by zero".into()); }
+                if ty.is_signed() { (va as i32).wrapping_rem(vb as i32) as u32 } else { va % vb }
+            }
+            Op::BitNot(a) => !v(a)?,
+            Op::Popcnt(a) => v(a)?.count_ones(),
+            Op::Tzcnt(a) => v(a)?.trailing_zeros(),
+            Op::Lzcnt(a) => v(a)?.leading_zeros(),
+            Op::Abs(a) => {
+                let va = v(a)?;
+                if ty.is_float() { f32::from_bits(va).abs().to_bits() } else if (va as i32) < 0 { 0u32.wrapping_sub(va) } else { va }
+            }
+            Op::Min(a, b) | Op::Max(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                let is_min = matches!(*op, Op::Min(_, _));
+                if ty.is_float() {
+                    let (fa, fb) = (f32::from_bits(va), f32::from_bits(vb));
+                    if is_min { fa.min(fb).to_bits() } else { fa.max(fb).to_bits() }
+                } else {
+                    let take_a = match (is_min, ty.is_signed()) {
+                        (true, true) => (va as i32) < (vb as i32),
+                        (true, false) => va < vb,
+                        (false, true) => (va as i32) > (vb as i32),
+                        (false, false) => va > vb,
+                    };
+                    if take_a { va } else { vb }
+                }
+            }
+            Op::Fma(a, b, c) => f32::from_bits(v(a)?).mul_add(f32::from_bits(v(b)?), f32::from_bits(v(c)?)).to_bits(),
+            Op::FSqrt(a) => f32::from_bits(v(a)?).sqrt().to_bits(),
+            Op::Neg(a) => {
+                let va = v(a)?;
+                if ty.is_float() { (-f32::from_bits(va)).to_bits() } else { 0u32.wrapping_sub(va) }
+            }
+            Op::BitAnd(a, b) => v(a)? & v(b)?,
+            Op::BitOr(a, b) => v(a)? | v(b)?,
+            Op::BitXor(a, b) => v(a)? ^ v(b)?,
+            Op::Shl(a, b) => v(a)?.wrapping_shl(v(b)? & 31),
+            Op::Ushr(a, b) => v(a)?.wrapping_shr(v(b)? & 31),
+            Op::Shr(a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                if ty.is_signed() { ((va as i32).wrapping_shr(vb & 31)) as u32 } else { va.wrapping_shr(vb & 31) }
+            }
+            Op::Cmp(kind, a, b) => {
+                let (va, vb) = (v(a)?, v(b)?);
+                let at = ty_of(a);
+                if at.is_float() { eval_ref_fcmp(kind, va, vb) } else { eval_ref_icmp(kind, va, vb, at.is_signed()) }
+            }
+            Op::Select { cond, t_val, f_val } => if v(cond)? != 0 { v(t_val)? } else { v(f_val)? },
+            Op::Cast { val, to, signed } => {
+                let va = v(val)?;
+                let st = ty_of(val);
+                if to.is_float() && !st.is_float() {
+                    if signed || st.is_signed() { ((va as i32) as f32).to_bits() } else { (va as f32).to_bits() }
+                } else if !to.is_float() && st.is_float() {
+                    (f32::from_bits(va) as i32) as u32
+                } else {
+                    va
+                }
+            }
+            ref other => return Err(format!("unsupported RVSDG op in wave ref eval: {other:?}")),
+        };
+        Ok(Some(out))
     }
 }
 
-/// Verify bit-exact execution parity between the RVSDG reference evaluator and
-/// `AgxDevice::dispatch_binarch` across `>= 32` lanes using deterministic SplitMix64 inputs.
-///
-/// Returns `(parity_lanes, checked_elements)`.
+fn run_ref_grid(
+    func: &Function,
+    cfg: AgxDispatchConfig,
+    umap: &BTreeMap<String, u32>,
+    bufs: &mut BTreeMap<u8, AgxBuffer>,
+    buf_elems: &BTreeMap<u8, usize>,
+) -> Result<(), String> {
+    let [tx, ty, tz] = cfg.tg_threads;
+    let tg_total = (tx as usize).checked_mul(ty as usize).and_then(|v| v.checked_mul(tz as usize)).ok_or("tg overflow")?;
+    let n_sg = tg_total.div_ceil(AGX_SIMD_LANES);
+    for tgz in 0..cfg.grid_tgs[2] {
+        for tgy in 0..cfg.grid_tgs[1] {
+            for tgx in 0..cfg.grid_tgs[0] {
+                let mut tg_sram = vec![0u8; cfg.tg_sram_bytes];
+                let mut waves = Vec::with_capacity(n_sg);
+                for sg_idx in 0..n_sg {
+                    let base = sg_idx * AGX_SIMD_LANES;
+                    let (mut lx, mut ly, mut lz) = (0u32, 0u32, 0u32);
+                    for _ in 0..base {
+                        advance_lid(&mut lx, &mut ly, &mut lz, tx, ty);
+                    }
+                    let mut mask = 0u32;
+                    let mut ctxs = Vec::with_capacity(AGX_SIMD_LANES);
+                    for lane in 0..AGX_SIMD_LANES {
+                        let flat = base + lane;
+                        let gid = [tgx * tx + lx, tgy * ty + ly, tgz * tz + lz];
+                        if flat < tg_total && gid[0] < cfg.grid_threads[0] && gid[1] < cfg.grid_threads[1] && gid[2] < cfg.grid_threads[2] {
+                            mask |= 1u32 << lane;
+                        }
+                        ctxs.push(SrContext {
+                            gid, lid: [lx, ly, lz], tg_id: [tgx, tgy, tgz], tg_size: cfg.tg_threads,
+                            grid_size: cfg.grid_threads, flat_tid: flat as u32, lane_id: lane as u32, simd_id: sg_idx as u32,
+                        });
+                        if flat < tg_total {
+                            advance_lid(&mut lx, &mut ly, &mut lz, tx, ty);
+                        }
+                    }
+                    waves.push(WaveState::new(func, umap, &ctxs, mask)?);
+                }
+                loop {
+                    let (mut all_h, mut active_nh, mut waiting) = (true, 0usize, 0usize);
+                    for w in &mut waves {
+                        if w.halted { continue; }
+                        all_h = false;
+                        active_nh += 1;
+                        if !w.at_barrier {
+                            w.step_until_barrier(func, bufs, buf_elems, &mut tg_sram)?;
+                        }
+                        if w.at_barrier { waiting += 1; }
+                    }
+                    if all_h { break; }
+                    if waiting > 0 {
+                        if waiting != active_nh {
+                            return Err("RVSDG tg_barrier divergence across simdgroups".into());
+                        }
+                        for w in &mut waves { w.at_barrier = false; }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify bit-exact execution parity between the lockstep RVSDG wave reference evaluator and
+/// multi-threadgroup `AgxDevice::dispatch_binarch` (`>= 32` lanes, 2048-word `tg_sram`).
 pub fn verify_agx_grid_execution_parity(
     func: &Function,
     art: &CompiledAgxGridArtifact,
     seed: u64,
 ) -> Result<(usize, usize), String> {
     verify_binarch_matches_code(art)?;
-    let (nx, ny, tg) = if art.uses_gid_y {
+    let (nx, ny, tg) = if art.uses_gid_y || func_uses_sr_y(func) {
         (AGX_GRID_DEFAULT_DIM_2D, AGX_GRID_DEFAULT_DIM_2D, [8u32, 4, 1])
     } else {
         (AGX_GRID_DEFAULT_LANES_1D, 1usize, [32u32, 1, 1])
@@ -680,123 +666,78 @@ pub fn verify_agx_grid_execution_parity(
     let buf_elems = total_lanes;
     let (div_bufs, div_params, idx_bufs) = collect_divisor_guards(func);
     let mut rng = seed;
-    let uniform_vals =
-        build_uniform_values(func, art, nx, ny, buf_elems, &div_params, &mut rng);
-    let mut uniform_map = BTreeMap::new();
+    let uniform_vals = build_uniform_values(func, art, nx, ny, buf_elems, &div_params, &mut rng);
+    let mut umap = BTreeMap::new();
     for (slot, name) in art.uniform_params.iter().enumerate() {
-        uniform_map.insert(name.clone(), uniform_vals[slot]);
+        umap.insert(name.clone(), uniform_vals[slot]);
     }
-
     let mut init_bufs = BTreeMap::new();
-    let mut buf_elem_counts = BTreeMap::new();
+    let mut buf_elems_map = BTreeMap::new();
     for b in &func.bufs {
-        let ab = build_input_buffer(
-            b.elem_ty,
-            b.access,
-            buf_elems,
-            div_bufs.contains(&b.id),
-            !idx_bufs.contains(&b.id),
-            &mut rng,
+        init_bufs.insert(
+            b.id,
+            build_input_buffer(b.elem_ty, b.access, buf_elems, div_bufs.contains(&b.id), !idx_bufs.contains(&b.id), &mut rng),
         );
-        init_bufs.insert(b.id, ab);
-        buf_elem_counts.insert(b.id, buf_elems);
+        buf_elems_map.insert(b.id, buf_elems);
     }
 
-    // Bufferless pure scalar kernel lowered via `grid_lower`: check `r0` via `AgxMachine`.
-    if func.bufs.is_empty() {
-        let mut checked = 0usize;
+    if func.bufs.is_empty() && !func_needs_lockstep_gpu(func) && !func_uses_extended_sr(func) {
         for idx in 0..total_lanes {
             let mut s_rng = seed.wrapping_add(idx as u64);
-            let u_vals =
-                build_uniform_values(func, art, nx, ny, 0, &div_params, &mut s_rng);
+            let u_vals = build_uniform_values(func, art, nx, ny, 0, &div_params, &mut s_rng);
             let mut u_map = BTreeMap::new();
             for (slot, name) in art.uniform_params.iter().enumerate() {
                 u_map.insert(name.clone(), u_vals[slot]);
             }
             let mut empty_bufs = BTreeMap::new();
-            let mut ev = RefEval {
-                func,
-                bufs: &mut empty_bufs,
-                buf_elems: &buf_elem_counts,
-                uniform_map: &u_map,
-                node_val: BTreeMap::new(),
-                fuel: AGX_GRID_REF_LOOP_FUEL,
-            };
-            let ref_ret = ev.run_lane(idx as u32, 0)?;
+            let ctxs: Vec<SrContext> = (0..AGX_SIMD_LANES)
+                .map(|lane| SrContext {
+                    gid: [idx as u32, 0, 0], lid: [lane as u32, 0, 0], tg_id: [0, 0, 0],
+                    tg_size: [1, 1, 1], grid_size: [total_lanes as u32, 1, 1],
+                    flat_tid: 0, lane_id: lane as u32, simd_id: 0,
+                })
+                .collect();
+            let mut wave = WaveState::new(func, &u_map, &ctxs, 1u32)?;
+            let mut tg_sram = vec![0u8; AGX_GRID_TG_SRAM_BYTES];
+            wave.step_until_barrier(func, &mut empty_bufs, &buf_elems_map, &mut tg_sram)?;
+            let ref_ret = func.regions.first().and_then(|r| r.results.first())
+                .filter(|&&nid| !func.nodes[nid as usize].ty.is_mem_token())
+                .and_then(|&nid| wave.vals[0].get(&nid).copied());
             let mut mach = AgxMachine::new(0, idx as u32);
-            for (slot, &v) in u_vals.iter().enumerate() {
-                mach.uniforms[slot] = v;
-            }
+            for (slot, &v) in u_vals.iter().enumerate() { mach.uniforms[slot] = v; }
             mach.run(&art.agx_code, AGX_DEFAULT_FUEL)?;
-            if let Some(expected) = ref_ret {
-                let got = mach.r[0][0];
-                if got != expected {
-                    return Err(format!(
-                        "AGX scalar-grid parity mismatch on {} lane={idx}: rvsdg=0x{expected:08x} agx=0x{got:08x}",
-                        func.name
-                    ));
-                }
+            if let Some(expected) = ref_ret && mach.r[0][0] != expected {
+                return Err(format!("AGX scalar-grid parity mismatch on {} lane={idx}: rvsdg=0x{expected:08x} agx=0x{:08x}", func.name, mach.r[0][0]));
             }
-            checked += 1;
         }
-        return Ok((total_lanes, checked));
+        return Ok((total_lanes, total_lanes));
     }
 
-    // Execute reference RVSDG evaluator across every `(gy, gx)` lane.
+    let cfg = AgxDispatchConfig::threads([nx as u32, ny as u32, 1], tg, AGX_GRID_TG_SRAM_BYTES);
     let mut ref_bufs = init_bufs.clone();
-    for gy in 0..ny {
-        for gx in 0..nx {
-            let mut ev = RefEval {
-                func,
-                bufs: &mut ref_bufs,
-                buf_elems: &buf_elem_counts,
-                uniform_map: &uniform_map,
-                node_val: BTreeMap::new(),
-                fuel: AGX_GRID_REF_LOOP_FUEL,
-            };
-            let _ = ev.run_lane(gx as u32, gy as u32)?;
-        }
-    }
+    run_ref_grid(func, cfg, &umap, &mut ref_bufs, &buf_elems_map)?;
 
-    // Execute actual `MTLBinaryArchive` (`_agc.main`) on `AgxDevice`.
     let mut dev = AgxDevice::new();
-    for (&bid, buf) in &init_bufs {
-        dev.bind_buffer(bid, buf.clone());
-    }
+    for (&bid, buf) in &init_bufs { dev.bind_buffer(bid, buf.clone()); }
     dev.set_uniforms(&uniform_vals)?;
-    let cfg = AgxDispatchConfig::threads([nx as u32, ny as u32, 1], tg, 0);
     dev.dispatch_binarch(&art.binarch_bytes, cfg)?;
 
     let mut checked = 0usize;
     for b in &func.bufs {
         let fmt = elem_ty_to_agx_fmt(b.elem_ty);
-        let ref_buf = ref_bufs
-            .get(&b.id)
-            .ok_or_else(|| format!("missing ref buffer {}", b.id))?;
-        let dev_buf = dev
-            .buffer(b.id)
-            .ok_or_else(|| format!("missing AgxDevice buffer {}", b.id))?;
-        if ref_buf.bytes.len() != dev_buf.bytes.len() {
-            return Err(format!(
-                "AGX grid parity byte length mismatch on {} buf{}: ref={} dev={}",
-                func.name,
-                b.id,
-                ref_buf.bytes.len(),
-                dev_buf.bytes.len()
-            ));
+        let rb = ref_bufs.get(&b.id).ok_or_else(|| format!("missing ref buf {}", b.id))?;
+        let db = dev.buffer(b.id).ok_or_else(|| format!("missing dev buf {}", b.id))?;
+        if rb.bytes.len() != db.bytes.len() {
+            return Err(format!("AGX grid parity byte len mismatch on {} buf{}", func.name, b.id));
         }
         for i in 0..buf_elems {
-            let rv = read_mem_fmt(&ref_buf.bytes, i, fmt)?;
-            let dv = read_mem_fmt(&dev_buf.bytes, i, fmt)?;
+            let rv = read_mem_fmt(&rb.bytes, i, fmt)?;
+            let dv = read_mem_fmt(&db.bytes, i, fmt)?;
             if rv != dv {
-                return Err(format!(
-                    "AGX grid parity mismatch on {} buf{}[{}]: rvsdg=0x{rv:08x} agx=0x{dv:08x}",
-                    func.name, b.id, i
-                ));
+                return Err(format!("AGX grid parity mismatch on {} buf{}[{i}]: rvsdg=0x{rv:08x} agx=0x{dv:08x}", func.name, b.id));
             }
             checked += 1;
         }
     }
     Ok((total_lanes, checked))
 }
-

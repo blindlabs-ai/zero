@@ -14,7 +14,9 @@ use crate::asm::agx::{
     compile_grid_rvsdg_to_agx_g14x, compile_rvsdg_to_agx_g14x, splitmix64_next,
     verify_agx_grid_full, verify_agx_single_axiom_parity,
 };
-use crate::ir::{ElemTy, Function, RvsdgModule};
+use crate::asm::agx::grid_verify::gpu_sr_for_param_name;
+use crate::ir::host_effect::is_gpu_intrinsic_tag;
+use crate::ir::{ElemTy, Function, Op, RvsdgModule};
 
 pub const ZERO_USAGE: &str = "Usage:\n  \
  zero [build] [--dev|--release] [--portable] [--locked] [-p <pkg>] [--manifest-path <path>] [--target-dir <dir>] [--fp-contract=tree-fma-bound|strict] [--bin <name>] [--features <f1,f2>] [--no-default-features]\n  \
@@ -24,6 +26,7 @@ pub const ZERO_USAGE: &str = "Usage:\n  \
  zero verify-icf <binary> [--source <file>] [--json | --format json|text]\n  \
  zero compile <file.rs|file.rt|file.agda> [--frontend fast|mir] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-sbpf <out.so>] [--emit-agx <out.agx|.binarch|.metal>] [--target agx|metal|metal-agx|apple-m2-max-agx|sbpf|sbf-solana-solana|x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin|wasm32-unknown-unknown] [--sbpf-em sbpf|bpf] [--bench] [--tv] [--fp-contract=strict|tree-fma-bound]\n  \
  zero agda <check|eval|extract|lock|compile|saturate> [args...] (first-class Cubical Agda toolchain)\n  \
+ zero rattle [prove|audit|verify] <file.rt|file.agda|dir> [--no-tv] [--emit-rattle <out.rt>] [--emit-agx <out.agx|.binarch|.metal>] [--json]\n  \
  zero mir <file.rs|file.rt>\n  \
  zero audit <path>... [--json] [--no-ledger] [--quiet] [--exclude-cfg-test] [--audit-external] [--emit-debt-baseline <out.tsv>] [--soc2] [--maat-lint-js <path>] [--emit-soc2-sql <out.sql>] [--publish-soc2 <url>]\n  \
  zero emit-archive --src <path> --out <dir> [--lib-name <name>] [--tv] [--cargo-directives] [--whole-module] [--fn <name>]\n  \
@@ -90,6 +93,15 @@ pub fn compile_module_agx(
 
 fn is_grid_or_loop_kernel(func: &Function) -> bool {
     if !func.bufs.is_empty() || func.regions.len() > 1 {
+        return true;
+    }
+    if func.params.iter().any(|p| gpu_sr_for_param_name(&p.name).is_some()) {
+        return true;
+    }
+    if func.nodes.iter().any(|n| match n.op {
+        Op::HostEffect { op_tag, .. } => is_gpu_intrinsic_tag(op_tag),
+        _ => false,
+    }) {
         return true;
     }
     let ret_bv64 = func.return_tys.len() == 1
