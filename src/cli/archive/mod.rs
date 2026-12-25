@@ -35,7 +35,6 @@ macro_rules! ensure {
         }
     };
 }
-pub(super) use ensure;
 
 mod ar_codec;
 pub mod whole_module;

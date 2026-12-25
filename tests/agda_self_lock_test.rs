@@ -78,7 +78,13 @@ fn law1_self_hosted_agda_lock_matches_constants_and_verifies_live() {
     expected.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     assert_eq!(entries.len(), AGDA_4_SHA256_LOCKS.len());
-    assert_eq!(entries.len(), 22);
+    assert_eq!(entries.len(), 23);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.rel_path == "ZeroBlindOsNoKvmQuotient.agda"),
+        "ZeroBlindOsNoKvmQuotient.agda must be sealed in agda.lock (23/23)"
+    );
     for (got, exp) in entries.iter().zip(expected.iter()) {
         assert_eq!(got.rel_path, exp.rel_path);
         assert_eq!(got.sha256, exp.sha256);
@@ -112,8 +118,8 @@ fn law1_self_hosted_agda_lock_matches_constants_and_verifies_live() {
     );
     let rep = verify_agda_lock(&root.join("agda"), &lock_path, &opts)
         .expect("verify_agda_lock on repo agda.lock");
-    assert_eq!(rep.entries.len(), 22);
-    assert_eq!(rep.check_report.modules_checked, 22);
+    assert_eq!(rep.entries.len(), 23);
+    assert_eq!(rep.check_report.modules_checked, 23);
 
     // Repo agda/ contains extra non-locked modules, so strict_dir MUST reject it.
     let strict = verify_agda_lock_strict(&root.join("agda"), &lock_path, &opts);
@@ -250,11 +256,11 @@ renderBanner = \"hello-zero-extract\\n\"
 }
 
 #[test]
-fn law3_agda_sync_warm_check_passes_22_with_zero_agdai() {
+fn law3_agda_sync_warm_check_passes_23_with_zero_agdai() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let opts = AgdaCheckOptions::default();
     let rep = run_agda_sync_with_options(root, true, &opts).expect("run_agda_sync_with_options");
-    assert_eq!(rep.agda_modules_checked, 22);
+    assert_eq!(rep.agda_modules_checked, 23);
     assert_eq!(rep.rust_targets_verified, 3);
     assert_eq!(rep.rust_targets_updated, 0);
     assert_eq!(

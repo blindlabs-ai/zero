@@ -1,6 +1,7 @@
 //! Lean standalone Pratt parser and RVSDG lowerer for pure Rust kernels.
 
 mod lexer;
+mod opt_attr;
 mod permissive;
 pub(crate) mod shared;
 mod strict_ctrl;
@@ -11,10 +12,10 @@ use std::collections::BTreeMap;
 
 use crate::fe::flat_abi::{FlatStructEnv, FlatStructSchema, SsaNormalizer};
 use crate::fe::{FrontendError, parse_domain_annotations};
-use crate::ir::{ElemTy, Function, NodeId, Op, RvsdgModule, ValueDomain};
+use crate::ir::{ElemTy, Function, NodeId, Op, OptHint, RvsdgModule, ValueDomain};
 use lexer::{
     Cur, Tok, TyAst, check_flat_sysv_caps, lex_source, parse_const_decl, parse_fn_decl,
-    parse_struct_decl, peek_repr_c, skip_attrs_and_vis,
+    parse_struct_decl, peek_repr_c,
 };
 pub use permissive::{parse_rust_fn_permissive, parse_rust_fn_permissive_with_consts};
 use shared::{Binding, ExprVal, add_buf_param};
@@ -29,12 +30,18 @@ pub fn parse_rust_module(src: &str) -> Result<RvsdgModule, FrontendError> {
     let mut functions = Vec::new();
     while p.pos < p.toks.len() {
         let is_repr_c = peek_repr_c(&p);
-        skip_attrs_and_vis(&mut p);
+        let opt_hint = opt_attr::parse_attrs_and_vis_with_opt(&mut p)?;
         if p.at_k("struct") {
+            if opt_hint != OptHint::Default {
+                return Err(p.err("`#[optimize(...)]` is only supported on `fn` items"));
+            }
             parse_struct_decl(&mut p, is_repr_c, &mut flat_env)?;
             continue;
         }
         if p.eat_k("const") && !p.at_k("fn") {
+            if opt_hint != OptHint::Default {
+                return Err(p.err("`#[optimize(...)]` is only supported on `fn` items"));
+            }
             parse_const_decl(&mut p, &mut consts)?;
             continue;
         }
@@ -48,7 +55,8 @@ pub fn parse_rust_module(src: &str) -> Result<RvsdgModule, FrontendError> {
             flat_env: &flat_env,
             helpers: &helpers,
         };
-        let func = lower_fn(&fname, &params, &ret, &body, domains.get(&fname), &env)?;
+        let mut func = lower_fn(&fname, &params, &ret, &body, domains.get(&fname), &env)?;
+        func.opt_hint = opt_hint;
         helpers.insert(fname, (params, ret, body));
         functions.push(func);
     }

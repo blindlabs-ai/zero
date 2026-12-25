@@ -1,38 +1,46 @@
-# `zero` (`v0.4.39`) Usage, Best Practices & Core Engineering Ideology
+# `zero` (`v0.4.42`) Usage, Best Practices & Core Engineering Ideology
 
 This guide covers daily CLI workflows, production best practices for Rust / `.rt` / Cubical Agda codebases, and the architectural ideology behind `zero` that transfers directly to building full-stack verified web applications and white-label SaaS factories.
 
 ---
 
-## 1. Quick Command Reference (`zero 0.4.39`)
+## 1. Quick Command Reference (`zero 0.4.42`)
 
 | Workflow | Command | What It Does |
 |---|---|---|
-| **Cargo-Free Release Build** | `zero build --release --locked --offline` | Compiles workspaces directly with `rustc`, Two-Key SVH early cutoff (`19.5%` faster than `cargo` on private library edits), automatic `agda.lock` check, live cyclic E-Graph + AVX2 splicing. |
+| **Cargo-Free Release Build** | `zero build --release --locked --offline` | Compiles workspaces directly with `rustc`, trim-paths by default (`--no-trim-paths` opt-out), `audit_binary_path_leaks` post-audit, Rust 1.101.0 `-C embed-metadata=no` auto-probe, Two-Key SVH early cutoff (`19.5%` faster than `cargo` on private library edits), automatic `agda.lock` check, live cyclic E-Graph + AVX2 splicing. |
+| **Hardened Native Git CLI Fetch (`v0.4.42`)** | `src/cli/native_build/trim_meta.rs` | Validates native `git` fetch URLs fail-closed (blocking `ext::`, `fd::`, and leading `-` in URL authority/host before and after `@` and in SCP `user@host:rhs`). |
+| **Proof-Carrying `#[optimize(...)]` (`v0.4.42`)** | `#[optimize(speed\|size\|none)]` | Enforces fail-closed optimization mode contracts (`src/fe/kernel_fe/opt_attr.rs`, `src/opt/`) with Z3 `QF_BV` `UNSAT` across all 3 modes, `rewrites(none) == 0`, and `code_len(size) <= code_len(speed)`. |
+| **Wasm `wide-arithmetic` TV (`v0.4.42`)** | `src/asm/wasm32/wide_arith.rs` | Emits and validates `0xFC 0x13..=0x16` (`i64.add128`, `i64.sub128`, `i64.mul_wide_s`, `i64.mul_wide_u`) via raw-byte Z3 128-bit `QF_BV` + 146-byte `ZICF0001` (`Wasm32`) sealing. |
+| **Allocation Capacity Auditor (`v0.4.42`)** | `src/audit/lint/alloc_audit.rs` | Static zero-reallocation and `Vec::into_boxed_slice()` capacity-discipline checks plus fail-closed `try_into_boxed_slice_no_realloc`. |
 | **Cargo-Free Run / Test** | `zero run --release --bin <name> -- <args>` / `zero test --release -p <pkg>` | Runs binaries/tests with isolated `<target_dir>/zero-native/` output and zero Cargo lock contention. |
 | **Strict / Portable Opt-Outs** | `zero build --dev --portable --fp-contract=strict` | Switches to debug mode, portable x86-64 ISA, or strict 0-ULP IEEE-754 floating-point order. |
-| **First-Class Cubical Agda** | `zero agda <check\|eval\|extract\|lock\|compile\|saturate> <file.agda>` | Type-checks `--cubical --safe` Agda (`16.09 ms` warm cache), saturates expressions via the SSOT cyclic E-Graph, and compiles verified kernels directly to native targets. |
-| **Agda Lock Verification** | `zero agda-sync --check` | Verifies all `22/22` locked Cubical Agda modules (`agda.lock`) + `130`-vector VEX fuzzer (`0` `.agdai` files left in repo). |
-| **Proof-Carrying Binary Audit** | `zero verify-icf <binary> [--source <src>] --json` | Verifies `146 B` `ZICF0001` certs across `ELF64`, `Wasm32`, `Mach-O ARM64`, and `Metal ZMTL` with exact target bijection. |
-| **Full TCB & Constant-Time Audit** | `taskset -c 11 zero check-tcb --full-chain --format md` | Verifies frozen `src/tcb/` (`L_tcb == 9,927`), `8/8` Lean locks, `22/22` Agda locks, `5/5` online ELF bisimulation, and `dudect` Welch `|t| < 4.5`. |
-| **Whole-Repo Perf & Safety Lint** | `zero --perf src` / `zero --deps .` | Audits inner-loop `div`/`mod`, safety bounds, and lockfile dependency DAGs in milliseconds (`0/0` findings on `zero`'s own `293,623` LOC). |
-| **Standalone Kernel Compile + Z3 TV** | `zero compile kernel.rs --frontend fast --emit-elf out.o --tv` | Emits `ET_REL` ELF64 (or `--emit-wasm`, `--emit-sbpf`, `--emit-exec`) and validates raw emitted machine bytes with live Z3 `4.15.1`. |
+| **First-Class Cubical Agda** | `zero agda <check\|eval\|extract\|lock\|compile\|saturate> <file.agda>` | Type-checks `--cubical --safe` Agda (`16.09 ms` warm cache), saturates expressions via the SSOT cyclic E-Graph, and compiles verified kernels directly to native targets (with mandatory 32-lane `verify_agx_single_axiom_parity` on `compile`/`saturate`). |
+| **Agda -> Locked `.rt` -> AGX** | `zero agda compile <file.agda> --target agx --emit-rattle out.rt --emit-agx out.agx` | Emits deterministic `#![dialect(Rust)]` Rattle code with fail-closed 32-vector carrier parity (`I8..I64`, `U8..U64`, `Bool`, `Cast`, `Gamma`, logical `Ushr` vs arithmetic `Shr`) and raw AGX machine code. |
+| **Raw AGX / Metal Compilation** | `zero compile\|verify <file.rt> --target agx\|metal\|metal-agx\|apple-m2-max-agx --emit-agx <out.agx\|.binarch\|.metal>` | Compiles mixed scalar + buffer-backed grid/loop/branching `.rt` units (`<stem>.<fn_name>.<ext>` multi-function output) with raw-byte Z3 TV (`decode_agx_insn`, `proof_tier=qf_abv` / `qf_aufbv_fp_uf`), 146-byte `ZICF0001` sealing, and 64-lane `AgxDevice::dispatch_binarch` parity. |
+| **Agda Lock Verification** | `zero agda-sync --check` | Verifies all `23/23` locked Cubical Agda modules (`agda.lock`) + `130`-vector VEX fuzzer (`0` `.agdai` files left in repo). |
+| **SOC 2 CC6/CC7/CC8 & Debt Gate** | `zero audit --soc2 [--maat-lint-js] [--emit-soc2-sql] [--publish-soc2]` / `--emit-debt-baseline` / `--no-ledger` | Runs symlink-safe SOC 2 CC6/CC7/CC8 compliance checks and debt-baseline ratcheting. |
+| **Proof-Carrying Binary Audit** | `zero verify-icf <binary> [--source <src>] --json` | Verifies `146 B` `ZICF0001` certs across `ELF64`, `Wasm32`, `Mach-O ARM64`, `Metal ZMTL`, and AGX with exact target bijection. |
+| **Full TCB & Constant-Time Audit** | `taskset -c 11 zero check-tcb --full-chain --format md` | Verifies frozen `src/tcb/` (`tcb_loc == 9,927`, `23` files, max `36,225 B < 40 KiB`), `lean_locks=8/8`, `agda_locks=23/23`, `online_elf_bisim=5/5`, and `dudect_ct_pass=true`. Standalone `zero-cli` verifies compile-time embedded Lean/TCB provenance strictly when `lean/` or `src/` report `ErrorKind::NotFound`. |
+| **Whole-Repo Perf & Safety Lint** | `zero --perf src` / `zero --deps .` | Audits inner-loop `div`/`mod`, safety bounds, and lockfile dependency DAGs in milliseconds. |
+| **Standalone Kernel Compile + Z3 TV** | `zero compile kernel.rs --frontend fast --emit-elf out.o --tv` | Emits `ET_REL` ELF64 (or `--emit-wasm`, `--emit-sbpf`, `--emit-agx`, `--emit-exec`) and validates raw emitted machine bytes with live Z3 `4.15.1`. |
 | **Legacy Cargo Wrapper** | `zero cargo build --release` | Drop-in `RUSTC_WRAPPER` for `cargo bench` or custom Cargo subcommands. |
 
 ---
 
 ## 2. Production Best Practices
 
-1. **Write Clean, Slice-Oriented Pure Kernels (Let `zero` Do the SIMD):**
+1. **Write Clean, Slice-Oriented Pure Kernels (Let `zero` Do the SIMD / GPU Lowering):**
    - Keep hot loops `#![forbid(unsafe_code)]`, operating over `&[T]` / `&mut [T]` slices with simple counted loops (`0..len` or `chunks_exact`).
    - Avoid runtime non-power-of-two `div`/`mod`, `Vec` allocations, or dynamic trait dispatch inside inner loops; run `zero --perf src` in CI to catch regressions in `< 50 ms`.
-   - Do not hand-factor or micro-obfuscate pure `i64`/`u64` arithmetic inside `Theta` loops: `zero v0.4.39` runs its region-local cyclic Cubical E-Graph (`src/opt/egraph/region_pass.rs`) ahead of `aegraph` to collapse distributive/associative/bitwise trees automatically (`-40.0%` instructions and `1.868x` speedup on Zen 2).
+   - Do not hand-factor or micro-obfuscate pure `i64`/`u64` arithmetic inside `Theta` loops: `zero` runs its region-local cyclic Cubical E-Graph (`src/opt/egraph/region_pass.rs`) ahead of `aegraph` to collapse distributive/associative/bitwise trees automatically (`-40.0%` instructions and `1.868x` speedup on Zen 2).
+   - For Apple M2 Max AGX kernels, keep scalar and buffer-backed `.rt` functions in one unit and validate with `--target agx --emit-agx <out.binarch> --tv`; on macOS hosts, dispatch emitted `.binarch` files via `tools/zero_agx_dispatch.m`.
 2. **Isolate Build Artifacts & Enforce Zero Warnings:**
    - Always pass `CARGO_TARGET_DIR=/tmp/<lane>` (or `--target-dir`) when running parallel build/test lanes.
    - Compile with `RUSTFLAGS="-D warnings"` and keep every `.rs` module strictly `< 40,000` bytes (`OVER_40000_RS == 0`) so both humans and AI agents can inspect any module in one bounded read.
 3. **Never Bypass Fail-Closed Verification in Shipping Builds:**
    - Keep `ZERO_WRAP_TV=strict` (default). If Z3 or the TCB rejects an optimization, `zero` falls back cleanly to stock `rustc` rather than emitting unverified bytes.
-   - Treat `src/tcb/**` as read-only unless accompanied by updated Lean `4.36.0` + `lean4checker --fresh` proofs.
+   - Treat `src/tcb/**` as read-only unless accompanied by updated Lean `4.36.0` + `lean4checker --fresh` proofs. Standalone embedded Lean/TCB fallback triggers only on `ErrorKind::NotFound`; never ignore tamper, partial-delete, broken-symlink, or `EACCES` failures.
 4. **Verify Counterfactually, Never Synthetically:**
    - Every optimization, verifier, or security gate must carry an executable counterfactual test (`ON != OFF`, valid `UNSAT` vs 1-bit mutant `SAT`, clean input `Ok` vs tampered input `Err`, SplitMix64 `s1 != s2`).
    - Benchmark on pinned silicon (`taskset -c 11`, interleaved rounds, unmodified baseline `J_legacy` reported alongside `J_post`).

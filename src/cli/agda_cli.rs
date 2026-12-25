@@ -8,18 +8,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use crate::asm::ExecSpec;
+use crate::asm::{CompiledX86, ExecSpec};
+use crate::cli::agx_target::{AGX_CLI_PARITY_SAMPLES, gen_agx_parity_samples};
+use crate::cli::icf_cli::verify_icf_bytes;
 use crate::cli::{
     CertifiedArtifact, CompileTarget, compile_and_verify_function, verify_x86_bundle_bytes,
 };
 use crate::fe::agda::{
-    AgdaCheckOptions, AgdaCheckReport, check_agda_path, eval_agda_expr, extract_agda_expr,
-    extract_agda_path_laws, lock_agda_dir, lower_agda_file_to_rvsdg,
-    saturate_rvsdg_with_agda_laws, verify_agda_lock,
+    AgdaCheckOptions, AgdaCheckReport, check_agda_path, emit_and_verify_rattle_from_agda_rvsdg,
+    eval_agda_expr, extract_agda_expr, extract_agda_path_laws, lock_agda_dir,
+    lower_agda_file_to_rvsdg, saturate_rvsdg_with_agda_laws, verify_agda_lock,
 };
-use crate::ir::ArchProfile;
+use crate::ir::{ArchProfile, Function};
 use crate::tcb::sha256_hex;
 use crate::tv::TvVerdict;
+use crate::tv::formal_isa::{
+    CompiledIsaArtifact, FormalTargetIsa, X86_64Avx2Isa, X86CompiledPayload,
+};
+use crate::tv::is_compiled_from::strip_zmtl_icf_trailer;
 use crate::tv::universal_compiler::certify_rvsdg_all_targets;
 
 const AGDA_USAGE: &str = "Usage:\n  \
@@ -27,7 +33,7 @@ const AGDA_USAGE: &str = "Usage:\n  \
  zero agda eval <file.agda> <expr> [--json]\n  \
  zero agda extract <file.agda> <expr> --out <path> [--check] [--json]\n  \
  zero agda lock <dir> [--manifest <agda.lock>] [--check] [--no-cache] [--jobs <N>] [--json]\n  \
- zero agda compile <file.agda> [--fn <name>] [--target x86_64|arm64|metal|agx|metal-agx|apple-m2-max-agx|wasm32|all] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-macho <out>] [--emit-metal <out.zmtl>] [--emit-agx <out.agx|.binarch>] [--tv] [--no-cache] [--json]\n  \
+ zero agda compile <file.agda> [--fn <name>] [--target x86_64|arm64|metal|agx|metal-agx|apple-m2-max-agx|wasm32|all] [--emit-elf <out.o>] [--emit-exec <out>] [--emit-wasm <out.wasm>] [--emit-macho <out>] [--emit-metal <out.zmtl>] [--emit-agx <out.agx|.binarch>] [--emit-rattle <out.rt>] [--tv] [--no-cache] [--json]\n  \
  zero agda saturate <file.agda> [--fn <name>] [--target x86_64|arm64|metal|agx|metal-agx|apple-m2-max-agx|wasm32|all] [--max-iters <N>] [--tv] [--no-cache] [--json]";
 
 /// Dispatches `zero agda <subcommand> ...`.
@@ -363,6 +369,35 @@ pub fn run_verify_agda_file(file: &Path, tv: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn seal_x86_elf64_icf(
+    func: &Function,
+    opt_func: &Function,
+    compiled: &CompiledX86,
+    source_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let isa = X86_64Avx2Isa;
+    let payload = X86CompiledPayload {
+        opt_func: opt_func.clone(),
+        witness: compiled.witness.clone(),
+        code_len: compiled.witness.layout.code_len,
+        const_pool_len: compiled.witness.layout.const_pool_len,
+    };
+    let art = CompiledIsaArtifact {
+        isa_name: isa.isa_name(),
+        target: isa.icf_target(),
+        carrier_bits: isa.carrier_bits(),
+        code_bytes: compiled.code_bytes.clone(),
+        container_bytes: compiled.elf_bytes.clone(),
+        aux_text: None,
+        arity: func.params.len(),
+        x86_payload: Some(Box::new(payload)),
+    };
+    let tv_proof = isa.verify_z3_tv(func, &art)?;
+    let sealed = isa.seal_icf(func, &art, &tv_proof, source_bytes)?;
+    let _ = verify_icf_bytes(&sealed, Some(source_bytes))?;
+    Ok(sealed)
+}
+
 fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut file: Option<PathBuf> = None;
     let mut fn_filter: Option<String> = None;
@@ -373,6 +408,7 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut emit_macho: Option<PathBuf> = None;
     let mut emit_metal: Option<PathBuf> = None;
     let mut emit_agx: Option<PathBuf> = None;
+    let mut emit_rattle: Option<PathBuf> = None;
     let mut tv = false;
     let mut json = false;
     let mut opts = AgdaCheckOptions::default();
@@ -420,6 +456,11 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
                 emit_agx = Some(PathBuf::from(v));
                 i += 1;
             }
+            "--emit-rattle" => {
+                let v = args.get(i + 1).ok_or("--emit-rattle requires <path>")?;
+                emit_rattle = Some(PathBuf::from(v));
+                i += 1;
+            }
             "--tv" => tv = true,
             "--no-cache" => opts.use_cache = false,
             "--json" => json = true,
@@ -448,6 +489,9 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut arm64_bytes = 0usize;
     let mut metal_bytes = 0usize;
     let mut agx_bytes = 0usize;
+    let mut agx_sha = String::new();
+    let mut parity_samples = 0usize;
+    let mut rattle_sha = String::new();
     let mut wasm_bytes = 0usize;
     let mut z3_certified = false;
 
@@ -464,27 +508,36 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
         } else {
             CompileTarget::X86Object
         };
-        let mut b = compile_and_verify_function(func, ArchProfile::X86_64Avx2, &ct)?;
-        if tv {
-            let r = verify_x86_bundle_bytes(&mut b, 15_000)?;
-            if r.verdict != TvVerdict::ProvenEquivalent {
-                return Err(format!("x86_64 TV failed: {:?}", r.verdict));
-            }
-        }
+        let b = compile_and_verify_function(func, ArchProfile::X86_64Avx2, &ct)?;
+        let opt_func = b.opt.optimized.func;
         match b.artifact {
             CertifiedArtifact::X86Object(o) => {
-                x86_bytes = o.elf_bytes.len();
-                x86_sha = sha256_hex(&o.elf_bytes);
+                let bytes = if tv {
+                    let sealed = seal_x86_elf64_icf(func, &opt_func, &o, &raw_src)?;
+                    z3_certified = true;
+                    sealed
+                } else {
+                    o.elf_bytes
+                };
+                x86_bytes = bytes.len();
+                x86_sha = sha256_hex(&bytes);
                 if let Some(p) = &emit_elf {
-                    fs::write(p, &o.elf_bytes)
+                    fs::write(p, &bytes)
                         .map_err(|e| format!("write {}: {e}", p.display()))?;
                 }
             }
             CertifiedArtifact::X86Exec(o) => {
-                x86_bytes = o.elf_bytes.len();
-                x86_sha = sha256_hex(&o.elf_bytes);
+                let bytes = if tv {
+                    let sealed = seal_x86_elf64_icf(func, &opt_func, &o, &raw_src)?;
+                    z3_certified = true;
+                    sealed
+                } else {
+                    o.elf_bytes
+                };
+                x86_bytes = bytes.len();
+                x86_sha = sha256_hex(&bytes);
                 if let Some(p) = &emit_exec {
-                    fs::write(p, &o.elf_bytes)
+                    fs::write(p, &bytes)
                         .map_err(|e| format!("write {}: {e}", p.display()))?;
                 }
             }
@@ -520,7 +573,21 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
         {
             let (agx_code, binarch, _) =
                 crate::asm::agx::lower_zmtl_to_agx_g14x(&bundle.metal_zmtl_bundled)?;
+            let stripped_zmtl = strip_zmtl_icf_trailer(&bundle.metal_zmtl_bundled)?;
+            let samples = gen_agx_parity_samples(
+                func.params.len(),
+                0xA614_0000_0000_0005,
+                AGX_CLI_PARITY_SAMPLES,
+            );
+            crate::asm::agx::verify_agx_single_axiom_parity(
+                func,
+                &agx_code,
+                &stripped_zmtl,
+                &samples,
+            )?;
             agx_bytes = agx_code.len();
+            agx_sha = sha256_hex(&agx_code);
+            parity_samples = samples.len();
             if let Some(p) = &emit_agx {
                 let payload = if p.extension().and_then(|e| e.to_str()) == Some("binarch") {
                     &binarch
@@ -536,10 +603,27 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
+    if let Some(p) = &emit_rattle {
+        if agx_sha.is_empty() {
+            return Err(
+                "--emit-rattle requires AGX lowering (--target all|metal|agx|metal-agx|apple-m2-max-agx or --emit-agx)"
+                    .into(),
+            );
+        }
+        let agda_sha = sha256_hex(&raw_src);
+        let rt_src = emit_and_verify_rattle_from_agda_rvsdg(func, &agda_sha, &agx_sha)?;
+        fs::write(p, rt_src.as_bytes()).map_err(|e| format!("write {}: {e}", p.display()))?;
+        rattle_sha = sha256_hex(rt_src.as_bytes());
+    }
+
+    let rattle_path_str = emit_rattle
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if json {
         println!(
-            "{{\"ok\":true,\"file\":\"{}\",\"fn\":\"{}\",\"target\":\"{}\",\"x86_bytes\":{},\"x86_sha256\":\"{}\",\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
+            "{{\"ok\":true,\"file\":\"{}\",\"fn\":\"{}\",\"target\":\"{}\",\"x86_bytes\":{},\"x86_sha256\":\"{}\",\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"agx_sha256\":\"{}\",\"parity_samples\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"rattle_path\":\"{}\",\"rattle_sha256\":\"{}\",\"elapsed_ms\":{}}}",
             json_escape(&file.display().to_string()),
             json_escape(&func.name),
             json_escape(&target),
@@ -548,21 +632,33 @@ fn run_agda_compile_cli(args: &[String]) -> Result<ExitCode, String> {
             arm64_bytes,
             metal_bytes,
             agx_bytes,
+            agx_sha,
+            parity_samples,
             wasm_bytes,
             z3_certified,
+            json_escape(&rattle_path_str),
+            rattle_sha,
             elapsed_ms,
         );
     } else {
+        let rattle_suffix = if emit_rattle.is_some() {
+            format!(" rattle_path={rattle_path_str} rattle_sha256={rattle_sha}")
+        } else {
+            String::new()
+        };
         println!(
-            "AGDA_COMPILED fn={} target={} x86_bytes={} arm64_macho={} metal_zmtl={} agx_bytes={} wasm32={} z3_icf={} elapsed_ms={}",
+            "AGDA_COMPILED fn={} target={} x86_bytes={} arm64_macho={} metal_zmtl={} agx_bytes={} agx_sha256={} parity_samples={} wasm32={} z3_icf={}{} elapsed_ms={}",
             func.name,
             target,
             x86_bytes,
             arm64_bytes,
             metal_bytes,
             agx_bytes,
+            agx_sha,
+            parity_samples,
             wasm_bytes,
             z3_certified,
+            rattle_suffix,
             elapsed_ms,
         );
     }
@@ -629,6 +725,8 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
     let mut arm64_bytes = 0usize;
     let mut metal_bytes = 0usize;
     let mut agx_bytes = 0usize;
+    let mut agx_sha = String::new();
+    let mut parity_samples = 0usize;
     let mut wasm_bytes = 0usize;
     let mut z3_certified = false;
 
@@ -663,7 +761,21 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
         ) {
             let (agx_code, _, _) =
                 crate::asm::agx::lower_zmtl_to_agx_g14x(&bundle.metal_zmtl_bundled)?;
+            let stripped_zmtl = strip_zmtl_icf_trailer(&bundle.metal_zmtl_bundled)?;
+            let samples = gen_agx_parity_samples(
+                opt_fn.params.len(),
+                0xA614_0000_0000_0005,
+                AGX_CLI_PARITY_SAMPLES,
+            );
+            crate::asm::agx::verify_agx_single_axiom_parity(
+                &opt_fn,
+                &agx_code,
+                &stripped_zmtl,
+                &samples,
+            )?;
             agx_bytes = agx_code.len();
+            agx_sha = sha256_hex(&agx_code);
+            parity_samples = samples.len();
         }
     }
 
@@ -675,7 +787,7 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             .map(|nm| format!("\"{}\"", json_escape(nm)))
             .collect();
         println!(
-            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"applied_laws\":[{}],\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
+            "{{\"ok\":true,\"fn\":\"{}\",\"rules_loaded\":{},\"iterations\":{},\"converged\":{},\"eclasses\":{},\"enodes\":{},\"merges\":{},\"cost_before\":{},\"cost_after\":{},\"applied_laws\":[{}],\"x86_bytes\":{},\"arm64_macho_bytes\":{},\"metal_zmtl_bytes\":{},\"agx_bytes\":{},\"agx_sha256\":\"{}\",\"parity_samples\":{},\"wasm32_bytes\":{},\"z3_icf_certified\":{},\"elapsed_ms\":{}}}",
             json_escape(&opt_fn.name),
             rec.rules_loaded,
             rec.iterations,
@@ -690,13 +802,15 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             arm64_bytes,
             metal_bytes,
             agx_bytes,
+            agx_sha,
+            parity_samples,
             wasm_bytes,
             z3_certified,
             elapsed_ms,
         );
     } else {
         println!(
-            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} applied_laws={} x86={} arm64={} metal={} agx={} wasm32={} z3_icf={} elapsed_ms={}",
+            "AGDA_SATURATED fn={} laws={} iters={} converged={} eclasses={} enodes={} merges={} cost={}->{} applied_laws={} x86={} arm64={} metal={} agx={} agx_sha256={} parity_samples={} wasm32={} z3_icf={} elapsed_ms={}",
             opt_fn.name,
             rec.rules_loaded,
             rec.iterations,
@@ -711,6 +825,8 @@ fn run_agda_saturate_cli(args: &[String]) -> Result<ExitCode, String> {
             arm64_bytes,
             metal_bytes,
             agx_bytes,
+            agx_sha,
+            parity_samples,
             wasm_bytes,
             z3_certified,
             elapsed_ms,

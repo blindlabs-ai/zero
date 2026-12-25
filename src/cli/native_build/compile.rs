@@ -16,6 +16,9 @@ use super::cache::{
 use super::compile_tests::invoke_rustc_or_zero;
 use super::iface_quotient::compute_rust_pub_interface_sha256;
 use super::plan::{BuildPlan, BuildPlanNode, ProfileSettings};
+use super::trim_meta::{
+    Rustc1101Caps, build_trim_path_args, embed_metadata_args, env_home_dirs,
+};
 
 /// Result of compiling or reusing one crate target.
 #[derive(Clone, Debug)]
@@ -52,6 +55,8 @@ pub(super) struct BuildCtx<'a> {
     pub prof: &'a ProfileSettings,
     pub prof_tag: &'a str,
     pub fp_contract: FpContractMode,
+    pub trim_paths: bool,
+    pub rustc_caps: Rustc1101Caps,
     pub svh_link_needed: &'a BTreeSet<String>,
 }
 
@@ -187,6 +192,19 @@ pub(super) fn compile_one_target(
             "--json=artifacts".to_owned(),
         ]);
     }
+    if ctx.trim_paths && ctx.rustc_caps.remap_path_prefix {
+        let ws_root = ctx.plan.manifest_path.parent().unwrap_or(node.crate_dir.as_path());
+        let (cargo_home, rustup_home, user_home) = env_home_dirs();
+        args.extend(build_trim_path_args(
+            ws_root,
+            cargo_home.as_deref(),
+            rustup_home.as_deref(),
+            user_home.as_deref(),
+        ));
+    }
+    // Emit `-C embed-metadata=no` on non-rlib targets when rustc >= 1.101.0 supports it;
+    // split-rmeta rlib emission stays off until BuiltTarget/CachedArtifact retain `.rmeta` paths.
+    args.extend(embed_metadata_args(use_meta_externs, &ctx.rustc_caps, false));
     if spec.host_override {
         // Match Cargo's build-override cone for proc-macro / build-script-only crates:
         // skip -O3, codegen-units=1, and target-cpu=native so host crates compile fast

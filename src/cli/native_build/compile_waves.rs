@@ -21,6 +21,7 @@ use super::plan::BuildPlan;
 use super::policy::NativePolicy;
 use super::schedule::{BinState, DagSched, NextWork, compute_svh_link_needed, pop_next_work};
 pub use super::schedule::{compute_build_override_only, compute_cp_heights};
+use super::trim_meta::probe_rustc_1101_caps;
 
 /// Output of executing all DAG crates and root targets for a build plan.
 #[derive(Clone, Debug)]
@@ -47,11 +48,7 @@ pub fn execute_build_plan(
     lib_only: bool,
     cache_dir: &Path,
 ) -> Result<BuildExecSummary, String> {
-    let env_jobs = env::var("ZERO_NATIVE_JOBS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n >= 1);
-    let (summary, _) = execute_build_plan_with_workers(
+    execute_build_plan_with_trim(
         plan,
         tc,
         release,
@@ -61,6 +58,38 @@ pub fn execute_build_plan(
         build_tests,
         lib_only,
         cache_dir,
+        true,
+    )
+}
+
+/// Compiles all DAG crates with an explicit `trim_paths` flag.
+pub fn execute_build_plan_with_trim(
+    plan: &BuildPlan,
+    tc: &RustcToolchain,
+    release: bool,
+    target_cpu: Option<&str>,
+    fp_contract: FpContractMode,
+    bin_filter: Option<&str>,
+    build_tests: bool,
+    lib_only: bool,
+    cache_dir: &Path,
+    trim_paths: bool,
+) -> Result<BuildExecSummary, String> {
+    let env_jobs = env::var("ZERO_NATIVE_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1);
+    let (summary, _) = execute_build_plan_inner(
+        plan,
+        tc,
+        release,
+        target_cpu,
+        fp_contract,
+        bin_filter,
+        build_tests,
+        lib_only,
+        cache_dir,
+        trim_paths,
         env_jobs,
     )?;
     Ok(summary)
@@ -79,16 +108,47 @@ pub fn execute_build_plan_with_workers(
     cache_dir: &Path,
     worker_override: Option<usize>,
 ) -> Result<(BuildExecSummary, BTreeMap<String, String>), String> {
+    execute_build_plan_inner(
+        plan,
+        tc,
+        release,
+        target_cpu,
+        fp_contract,
+        bin_filter,
+        build_tests,
+        lib_only,
+        cache_dir,
+        true,
+        worker_override,
+    )
+}
+
+fn execute_build_plan_inner(
+    plan: &BuildPlan,
+    tc: &RustcToolchain,
+    release: bool,
+    target_cpu: Option<&str>,
+    fp_contract: FpContractMode,
+    bin_filter: Option<&str>,
+    build_tests: bool,
+    lib_only: bool,
+    cache_dir: &Path,
+    trim_paths: bool,
+    worker_override: Option<usize>,
+) -> Result<(BuildExecSummary, BTreeMap<String, String>), String> {
     let prof_name = if release { "release" } else { "debug" };
     let profile_dir = plan.target_dir.join("zero-native").join(prof_name);
     let deps_dir = profile_dir.join("deps");
     fs::create_dir_all(&deps_dir).map_err(|e| format!("mkdir deps_dir: {e}"))?;
     let prof = if release { &plan.release_profile } else { &plan.dev_profile };
+    let rustc_caps = probe_rustc_1101_caps(&tc.rustc_bin);
     let policy = NativePolicy {
         portable: target_cpu.is_none(),
+        trim_paths,
         ..NativePolicy::for_release(release)
     }
-    .finalize();
+    .finalize()
+    .with_rustc_caps(&rustc_caps);
     let prof_tag = format!(
         "{}:{}",
         opt_profile_tag(release, prof),
@@ -107,6 +167,8 @@ pub fn execute_build_plan_with_workers(
         prof,
         prof_tag: &prof_tag,
         fp_contract,
+        trim_paths: policy.trim_paths,
+        rustc_caps,
         svh_link_needed: &svh_link_needed,
     };
 

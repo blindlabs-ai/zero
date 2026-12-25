@@ -91,7 +91,7 @@ pub(super) fn match_arith_op(eg: &EGraph, op: &Op, sink: &mut ActionSink<'_>) {
                     sink.const_int(ca.wrapping_add(cb), AxiomId::CseIdentical, vec![]);
                 }
             }
-            if ty == ElemTy::F32 {
+            if ty == ElemTy::F32 && crate::cli::fp_contract::fp_contract_allows_tree_fma() {
                 for (m, c) in [(*a, *b), (*b, *a)] {
                     if let Some(mcls) = eg.classes[eg.find(m)].as_ref() {
                         for mnd in &mcls.nodes {

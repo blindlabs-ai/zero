@@ -11,7 +11,9 @@ use super::native_build::policy::{
     parse_fuzz_tv_args, try_handle_sentinel,
 };
 use super::spill_audit::{audit_and_report_x86, audit_crate_binary, enforce_zero_spills};
-use super::tcb_archive_cli::{parse_emit_flags, run_check_tcb, run_emit_mode};
+use super::tcb_archive_cli::{
+    AuditCliOptions, parse_emit_flags, run_audit_cli, run_check_tcb, run_emit_mode,
+};
 pub use super::tcb_archive_cli::{
     parse_emit_archive_args, run_audit_summary_cli, run_emit_archive_cli,
 };
@@ -74,7 +76,7 @@ enum CliAction {
     H2hSomaReplay(Option<PathBuf>, OutputFormat),
     SomaExec(PathBuf, OutputFormat, bool),
     ClosedLoopAudit(Option<PathBuf>, OutputFormat),
-    AuditSummary(PathBuf, bool),
+    AuditSummary(AuditCliOptions),
     EmitArchive(EmitArchiveConfig, bool),
     VerifyIcf(VerifyIcfOptions),
     ScorecardExt(ScorecardCliAction),
@@ -124,20 +126,59 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             Ok(CliAction::Mir(PathBuf::from(f)))
         }
         "audit" => {
-            let (mut p, mut json) = (None, false);
-            for a in args.iter().skip(2) {
-                if a == "--json" {
-                    json = true;
-                } else if !a.starts_with('-') && p.is_none() {
-                    p = Some(PathBuf::from(a));
-                } else {
-                    return Err(format!("unknown flag `{a}` for audit"));
+            let mut opts = AuditCliOptions::default();
+            let mut c = ArgCur(args, 2);
+            while let Some(a) = c.cur() {
+                match a {
+                    "--json" => {
+                        opts.json = true;
+                        c.1 += 1;
+                    }
+                    "--no-ledger" => {
+                        opts.no_ledger = true;
+                        c.1 += 1;
+                    }
+                    "--quiet" => {
+                        opts.quiet = true;
+                        c.1 += 1;
+                    }
+                    "--exclude-cfg-test" => {
+                        opts.exclude_cfg_test = true;
+                        c.1 += 1;
+                    }
+                    "--audit-external" => {
+                        opts.audit_external = true;
+                        c.1 += 1;
+                    }
+                    "--emit-debt-baseline" => {
+                        opts.emit_debt_baseline = Some(PathBuf::from(c.val(a, "output .tsv path")?));
+                    }
+                    "--soc2" => {
+                        opts.soc2 = true;
+                        c.1 += 1;
+                    }
+                    "--maat-lint-js" => {
+                        opts.maat_lint_js = Some(PathBuf::from(c.val(a, "maat-layout-lint.min.js path")?));
+                    }
+                    "--emit-soc2-sql" => {
+                        opts.emit_soc2_sql = Some(PathBuf::from(c.val(a, "output .sql path")?));
+                    }
+                    "--publish-soc2" => {
+                        opts.publish_soc2 = Some(c.val(a, "http://127.0.0.1:<port>")?.to_owned());
+                    }
+                    other if !other.starts_with('-') => {
+                        opts.paths.push(PathBuf::from(other));
+                        c.1 += 1;
+                    }
+                    other => return Err(format!("unknown flag `{other}` for audit")),
                 }
             }
-            Ok(CliAction::AuditSummary(
-                p.ok_or("audit requires <path> [--json]")?,
-                json,
-            ))
+            if opts.paths.is_empty() {
+                return Err(
+                    "audit requires <path>... [--json] [--no-ledger] [--quiet] [--exclude-cfg-test] [--audit-external] [--emit-debt-baseline <out.tsv>] [--soc2] [--maat-lint-js <path>] [--emit-soc2-sql <out.sql>] [--publish-soc2 <url>]".into(),
+                );
+            }
+            Ok(CliAction::AuditSummary(opts))
         }
         "emit-archive" => {
             let (c, wm) = parse_emit_flags(args)?;
@@ -152,11 +193,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 match a {
                     "--frontend" => fe = parse_fe(&mut c)?,
                     "--target" => {
-                        let t = c.val(a, "agx|metal-agx|apple-m2-max-agx")?;
+                        let t = c.val(a, "agx|metal|metal-agx|apple-m2-max-agx")?;
                         if crate::fe::rattle::is_agx_target(t) {
                             tgt = Some(t.to_owned());
                         } else {
-                            return Err(format!("unsupported verify target `{t}` (expected agx|metal-agx|apple-m2-max-agx)"));
+                            return Err(format!("unsupported verify target `{t}` (expected agx|metal|metal-agx|apple-m2-max-agx)"));
                         }
                     }
                     "--tv" => {
@@ -386,6 +427,7 @@ fn run_verify(
     target: Option<&str>,
     policy: &NativePolicy,
 ) -> Result<(), String> {
+    verify_workspace_lean_digests(&ws_root())?;
     if let Some(t) = target {
         let m = load_mod(file, fe)?;
         return run_verify_agx(&m, file, t, tv);
@@ -393,7 +435,6 @@ fn run_verify(
     if crate::fe::agda::is_agda_file(file) {
         return super::agda_cli::run_verify_agda_file(file, tv);
     }
-    verify_workspace_lean_digests(&ws_root())?;
     for f in &load_mod(file, fe)?.functions {
         if let Err(sig) = crate::opt::prove_and_optimize(f, ArchProfile::X86_64Avx2) {
             let poc = crate::opt::synthesize_poc(f, &sig).ok();
@@ -911,15 +952,25 @@ pub(super) fn main_entry() -> ExitCode {
                 Ok(())
             })()),
         ),
-        CliAction::AuditSummary(p, j) => exit_of(
+        CliAction::AuditSummary(opts) => exit_of(
             "audit",
             ok((|| {
-                if policy.audit_spills && p.is_file() {
-                    let rep = audit_crate_binary(&p, &[], policy.strict_spills)?;
+                if policy.audit_spills
+                    && let Some(p) = opts.paths.first()
+                    && p.is_file()
+                {
+                    let rep = audit_crate_binary(p, &[], policy.strict_spills)?;
                     eprintln!("{}", rep.format_summary());
                     enforce_zero_spills(&rep)?;
                 }
-                run_audit_summary_cli(&p, j).map(|s| println!("{s}"))
+                let (out, errs) = run_audit_cli(&opts)?;
+                if !out.is_empty() {
+                    println!("{out}");
+                }
+                if opts.emit_debt_baseline.is_none() && errs > 0 {
+                    return Err(format!("audit failed with {errs} safety error(s)"));
+                }
+                Ok(())
             })()),
         ),
         CliAction::EmitArchive(cfg, wm) => exit_of(

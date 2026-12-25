@@ -604,6 +604,7 @@ fn quadrant_a_cached_dnssec_prover_zero_shift_overflow_fps() {
             audit_external: true,
             include_perf: false,
             exclude_cfg_test: true,
+            no_ledger: false,
         },
     )
     .unwrap();

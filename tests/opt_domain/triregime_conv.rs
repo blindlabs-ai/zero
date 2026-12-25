@@ -366,6 +366,21 @@ fn sgemm_f32_64x64x64_fuses_fma_and_mul_pow2_with_zero_spills() {
     assert!(rm1.spills == 0 && rm1.hot_spills == 0 && rm1.stack_slots.is_empty());
     assert!(count_ops(&fma_b.optimized.func, |o| matches!(o, Op::Shl(..))) > 0);
 
+    // Default `--fp-contract=strict`: FAdd(FMul) MUST NOT fuse into Op::Fma.
+    let strict_b = prove_and_optimize(&build_sgemm_f32_ir(64, 64, 64, true), AVX2).unwrap();
+    assert!(
+        !strict_b
+            .trace
+            .steps
+            .iter()
+            .any(|s| s.axiom == AxiomId::FmaFuse)
+    );
+    assert_eq!(count_ops(&strict_b.optimized.func, |o| matches!(o, Op::Fma(..))), 0);
+
+    // Explicit `--fp-contract=tree-fma-bound`: FmaFuse enabled with zero spills.
+    let _fp_guard = zero::cli::fp_contract::set_scoped_fp_contract(
+        zero::cli::fp_contract::FpContractMode::TreeFmaBound,
+    );
     let fused_b = prove_and_optimize(&build_sgemm_f32_ir(64, 64, 64, true), AVX2).unwrap();
     let rm2 = &fused_b.reg_map;
     assert!(rm2.spills == 0 && rm2.hot_spills == 0 && rm2.stack_slots.is_empty());

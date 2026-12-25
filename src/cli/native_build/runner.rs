@@ -11,7 +11,7 @@ use crate::cli::fp_contract::{
 
 use super::build_script::resolve_rustc_toolchain;
 use super::cache::cache_root_dir;
-use super::compile_waves::execute_build_plan;
+use super::compile_waves::execute_build_plan_with_trim;
 use super::plan::plan_workspace_for_host;
 use super::policy::{NativePolicy, crate_dirs_from_manifest};
 use super::{NativeBuildCmd, NativeBuildKind, NativeBuildReport};
@@ -52,6 +52,7 @@ fn parse_and_run(
     cmd.release = policy.release;
     cmd.portable = cmd.portable || policy.portable;
     cmd.native_nd = cmd.native_nd || policy.native_nd;
+    cmd.trim_paths = cmd.trim_paths && policy.trim_paths;
     cmd.audit_spills = cmd.audit_spills || policy.audit_spills;
     cmd.strict_spills = cmd.strict_spills || policy.strict_spills;
     let report = run_native_build(&cmd)?;
@@ -150,6 +151,10 @@ pub fn parse_native_build_args(
             cmd.portable = true;
         } else if a == "--native-nd" {
             cmd.native_nd = true;
+        } else if a == "--trim-paths" {
+            cmd.trim_paths = true;
+        } else if a == "--no-trim-paths" {
+            cmd.trim_paths = false;
         } else if a == "--audit-spills" {
             cmd.audit_spills = true;
         } else if a == "--strict-spills" {
@@ -201,6 +206,8 @@ fn effective_policy(cmd: &NativeBuildCmd) -> NativePolicy {
         portable: cmd.portable,
         native_cpu: cmd.release && !cmd.portable,
         native_nd: cmd.native_nd,
+        trim_paths: cmd.trim_paths,
+        embed_metadata_no: false,
         audit_spills: cmd.audit_spills,
         strict_spills: cmd.strict_spills,
         lto_thin: cmd.release && !cmd.portable,
@@ -233,7 +240,7 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
     verify_workspace_agda_lock_if_present(&plan.manifest_path)?;
     let cache_dir = cache_root_dir(&plan.target_dir, cmd.release);
     let _fp_guard = set_scoped_fp_contract(fp_contract);
-    let summary = execute_build_plan(
+    let summary = execute_build_plan_with_trim(
         &plan,
         &tc,
         cmd.release,
@@ -243,6 +250,7 @@ pub fn run_native_build(cmd: &NativeBuildCmd) -> Result<NativeBuildReport, Strin
         cmd.kind == NativeBuildKind::Test,
         cmd.lib_only,
         &cache_dir,
+        cmd.trim_paths,
     )?;
 
     let mut crate_dirs = crate_dirs_from_manifest(&plan.manifest_path);

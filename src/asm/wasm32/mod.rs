@@ -2,8 +2,10 @@
 //! `Gamma` (`if`/`else`/`end`) and `Theta` (`block`/`loop`/`br_if`/`end`) lowering.
 
 pub mod verify;
+pub mod wide_arith;
 
 pub use verify::{WasmSummary, verify_wasm_module};
+pub use wide_arith::*;
 
 use crate::asm::backend_common::{begin_witness_block, record_witness_insn};
 use crate::asm::isle::{LoweredFunction, LoweredInstr, LoweredOp, SelectedClass, UnaryKind};

@@ -16,6 +16,7 @@ mod plan_targets;
 pub mod policy;
 pub mod runner;
 mod schedule;
+pub mod trim_meta;
 pub mod unify;
 
 use std::path::PathBuf;
@@ -47,6 +48,7 @@ pub struct NativeBuildCmd {
     pub release: bool,
     pub portable: bool,
     pub native_nd: bool,
+    pub trim_paths: bool,
     pub audit_spills: bool,
     pub strict_spills: bool,
     pub fp_contract: Option<FpContractMode>,
@@ -69,6 +71,7 @@ impl Default for NativeBuildCmd {
             release: true,
             portable: false,
             native_nd: true,
+            trim_paths: true,
             audit_spills: false,
             strict_spills: false,
             fp_contract: None,

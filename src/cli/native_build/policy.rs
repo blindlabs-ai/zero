@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use super::plan::ProfileSettings;
+use super::trim_meta::Rustc1101Caps;
 use crate::cli::audit_fmt::OutputFormat;
 use crate::cli::bench_h2h::H2hFormat;
 use crate::cli::parse_u64_seed_str;
@@ -21,6 +22,8 @@ pub struct NativePolicy {
     pub portable: bool,
     pub native_cpu: bool,
     pub native_nd: bool,
+    pub trim_paths: bool,
+    pub embed_metadata_no: bool,
     pub audit_spills: bool,
     pub strict_spills: bool,
     pub lto_thin: bool,
@@ -42,6 +45,8 @@ impl NativePolicy {
             portable: false,
             native_cpu: release,
             native_nd: true,
+            trim_paths: true,
+            embed_metadata_no: false,
             audit_spills: false,
             strict_spills: false,
             lto_thin: release,
@@ -59,11 +64,19 @@ impl NativePolicy {
         self
     }
 
+    /// Applies probed Rust 1.101.0+ capabilities onto this policy.
+    #[must_use]
+    pub const fn with_rustc_caps(mut self, caps: &Rustc1101Caps) -> Self {
+        self.embed_metadata_no = caps.embed_metadata_no;
+        self
+    }
+
     /// Parses universal native flags from `args` (stopping at `--`), commuting cleanly
     /// with every `zero` subcommand regardless of flag order.
     ///
     /// Recognized universal flags:
     /// - `--native-nd`: explicit idempotent confirmation alias (default `true` everywhere).
+    /// - `--trim-paths` / `--no-trim-paths`: enables (default `true`) or disables canonical path remapping.
     /// - `--portable`: disables host-specific `native_cpu`, `lto=thin`, and `codegen-units=1`.
     /// - `--audit-spills`: fails closed when hot-loop `rsp_mem > 0`.
     /// - `--strict-spills`: implies `--audit-spills` and audits all user functions when unannotated.
@@ -85,6 +98,8 @@ impl NativePolicy {
             }
             match a {
                 "--native-nd" => policy.native_nd = true,
+                "--trim-paths" => policy.trim_paths = true,
+                "--no-trim-paths" => policy.trim_paths = false,
                 "--portable" => policy.portable = true,
                 "--audit-spills" => policy.audit_spills = true,
                 "--strict-spills" => {
@@ -167,7 +182,9 @@ impl NativePolicy {
         } else {
             prof.codegen_units.unwrap_or(0)
         };
-        format!("cpu={cpu}:lto={lto}:cgu={cgu}")
+        let trim = u8::from(self.trim_paths);
+        let emeta = u8::from(self.embed_metadata_no);
+        format!("cpu={cpu}:lto={lto}:cgu={cgu}:trim={trim}:emeta={emeta}")
     }
 
     /// Audits compiled ELF binaries according to this policy and prints telemetry to `stderr`.

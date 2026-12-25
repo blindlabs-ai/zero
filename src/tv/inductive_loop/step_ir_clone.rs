@@ -24,6 +24,7 @@ fn empty_fn(name: &str, ir: &Function) -> Function {
             proof_guards: BTreeMap::new(),
         }],
         nodes: Vec::new(),
+        opt_hint: ir.opt_hint,
     }
 }
 

@@ -655,6 +655,19 @@ fn match_zigzag_cond(eg: &EGraph, cond: EClassId) -> Option<(EClassId, bool)> {
     None
 }
 
+fn bufs_proven_disjoint(func: &Function, a: u8, b: u8) -> bool {
+    if a == b {
+        return false;
+    }
+    let Some(ba) = func.bufs.iter().find(|d| d.id == a) else {
+        return false;
+    };
+    let Some(bb) = func.bufs.iter().find(|d| d.id == b) else {
+        return false;
+    };
+    ba.alias_group != bb.alias_group
+}
+
 fn has_no_intervening_write(
     func: &Function,
     rid: RegionId,
@@ -662,6 +675,9 @@ fn has_no_intervening_write(
     mem_after: NodeId,
     buf: u8,
 ) -> bool {
+    if !func.bufs.iter().any(|d| d.id == buf) {
+        return false;
+    }
     let Some(reg) = func.regions.get(rid) else {
         return false;
     };
@@ -680,7 +696,8 @@ fn has_no_intervening_write(
                         Op::Store { buf: b, .. }
                             | Op::Init { buf: b, .. }
                             | Op::Alloc { buf: b, .. }
-                            | Op::Free { buf: b, .. } if b == buf
+                            | Op::Free { buf: b, .. }
+                            if !bufs_proven_disjoint(func, b, buf)
                     ))
         })
 }
@@ -739,6 +756,7 @@ fn match_enode(
                             ENode::Op(Op::Store {
                                 mem: prev, buf: sb, ..
                             }) if sb != buf
+                                && bufs_proven_disjoint(func, *sb, *buf)
                                 && orig.zip(mcls.origin_node).is_some_and(|(lid, sid)| {
                                     alias_zones.can_commute_ops(func, region_id, lid, sid)
                                         == CommuteVerdict::Commutes
@@ -807,6 +825,7 @@ fn match_enode(
                                 sink.alias(*val, AxiomId::StoreForward, sc);
                             }
                         } else if sb != buf
+                            && bufs_proven_disjoint(func, *sb, *buf)
                             && let (Some(lid), Some(sid), Some(ma), Some(mb)) =
                                 (orig, mcls.origin_node, eg.origin(*mem), eg.origin(*prev))
                             && alias_zones.can_commute_ops(func, region_id, lid, sid)

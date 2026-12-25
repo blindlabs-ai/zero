@@ -966,6 +966,16 @@ fn lex_number(
             return Ok((i, Tok::Int(v, ElemTy::from_rust_name(suf))));
         }
     }
+    for suf in ["u128", "i128"] {
+        if let Some(num) = raw.strip_suffix(suf).filter(|n| !n.is_empty()) {
+            if strict {
+                return Err(FrontendError::new("unsupported 128-bit int"));
+            }
+            let clean = num.replace('_', "");
+            let v = crate::fe::parse_u128_lit(&clean).map_or(0, |u| u as i64);
+            return Ok((i, Tok::Int(v, None)));
+        }
+    }
     let v = match parse_i64_lit(raw) {
         Some(v) => v,
         None if strict => return Err(FrontendError::new("bad int")),
@@ -1088,6 +1098,70 @@ pub(super) fn parse_strict_ty(
     p.strict_ty()
 }
 
+fn eval_strict_const_atom(
+    p: &mut Cur<'_>,
+    consts: &std::collections::BTreeMap<String, (i64, ElemTy)>,
+) -> Result<i64, FrontendError> {
+    if p.eat_s("-") {
+        return Ok(eval_strict_const_atom(p, consts)?.wrapping_neg());
+    }
+    if p.eat_s("!") {
+        return Ok(!eval_strict_const_atom(p, consts)?);
+    }
+    if p.eat_s("(") {
+        let v = eval_strict_const_expr(p, consts, 0)?;
+        p.req_s(")")?;
+        return Ok(v);
+    }
+    match p.peek().cloned() {
+        Some(Tok::Int(x, _)) => {
+            p.pos += 1;
+            Ok(x)
+        }
+        Some(Tok::Id(id)) => {
+            p.pos += 1;
+            Ok(consts.get(&id).map_or(0, |c| c.0))
+        }
+        _ => Err(p.err("expected const int")),
+    }
+}
+
+fn eval_strict_const_expr(
+    p: &mut Cur<'_>,
+    consts: &std::collections::BTreeMap<String, (i64, ElemTy)>,
+    min_bp: u8,
+) -> Result<i64, FrontendError> {
+    let mut lhs = eval_strict_const_atom(p, consts)?;
+    loop {
+        if p.eat_k("as") {
+            let _ = p.read_cast_type();
+            continue;
+        }
+        let Some((op, l_bp, r_bp)) = p.peek_binop() else {
+            break;
+        };
+        if l_bp < min_bp {
+            break;
+        }
+        p.pos += 1;
+        let rhs = eval_strict_const_expr(p, consts, r_bp)?;
+        lhs = match op.as_str() {
+            "+" => lhs.wrapping_add(rhs),
+            "-" => lhs.wrapping_sub(rhs),
+            "*" => lhs.wrapping_mul(rhs),
+            "/" => if rhs != 0 { lhs.wrapping_div(rhs) } else { return Err(p.err("const div by zero")); },
+            "%" => if rhs != 0 { lhs.wrapping_rem(rhs) } else { return Err(p.err("const rem by zero")); },
+            "&" => lhs & rhs,
+            "|" => lhs | rhs,
+            "^" => lhs ^ rhs,
+            "<<" => lhs.wrapping_shl(rhs as u32),
+            ">>" => lhs.wrapping_shr(rhs as u32),
+            _ => return Err(p.err("unsupported const binop")),
+        };
+    }
+    Ok(lhs)
+}
+
 pub(super) fn parse_const_decl(
     p: &mut Cur<'_>,
     consts: &mut std::collections::BTreeMap<String, (i64, ElemTy)>,
@@ -1096,20 +1170,9 @@ pub(super) fn parse_const_decl(
     p.req_s(":")?;
     let ty = p.scalar_ty().unwrap_or(ElemTy::I64);
     p.req_s("=")?;
-    let neg = p.eat_s("-");
-    let v = match p.peek().cloned() {
-        Some(Tok::Int(x, _)) => {
-            p.pos += 1;
-            x
-        }
-        Some(Tok::Id(id)) => {
-            p.pos += 1;
-            consts.get(&id).map_or(0, |c| c.0)
-        }
-        _ => return Err(p.err("expected const int")),
-    };
+    let v = eval_strict_const_expr(p, consts, 0)?;
     p.req_s(";")?;
-    consts.insert(cn, (if neg { v.wrapping_neg() } else { v }, ty));
+    consts.insert(cn, (v, ty));
     Ok(())
 }
 

@@ -563,6 +563,16 @@ pub struct Node {
     pub domain_hint: Option<ValueDomain>,
 }
 
+/// Per-function optimization contract mirroring Rust's `#[optimize(speed|size|none)]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptHint {
+    #[default]
+    Default,
+    Speed,
+    Size,
+    None,
+}
+
 /// Complete RVSDG function representation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
@@ -573,6 +583,7 @@ pub struct Function {
     pub root_region: RegionId,
     pub regions: Vec<Region>,
     pub nodes: Vec<Node>,
+    pub opt_hint: OptHint,
 }
 
 enum ValidateStep {
@@ -601,6 +612,7 @@ impl Function {
             root_region: 0,
             regions: vec![root],
             nodes: Vec::new(),
+            opt_hint: OptHint::Default,
         }
     }
 

@@ -9,10 +9,31 @@ use super::isa::{AgxInsn, decode_agx_insn, encode_g14x_alu8};
 pub const FAT_MAGIC_BE: u32 = 0xcbfe_babe;
 pub const MACHO64_MAGIC_LE: u32 = 0xfeed_facf;
 pub const CPU_TYPE_APPLE_GPU: u32 = 0x0100_0013;
+pub const CPU_SUBTYPE_APPLE_G14X: u32 = 0x0000_01b2;
 pub const CPU_TYPE_AIR64: u32 = 0x0100_0017;
+pub const CPU_SUBTYPE_AIR64_V2: u32 = 0x0000_000d;
 pub const MH_OBJECT: u32 = 0x1;
+pub const MH_GPU_BINARCH: u32 = 0x0d;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_SYMTAB: u32 = 0x02;
+pub const LC_UUID: u32 = 0x1b;
+pub const LC_BUILD_VERSION: u32 = 0x32;
+pub const LC_AIR_METADATA: u32 = 0x31;
+
+/// Parsed Apple M2 Max driver metadata envelope summary for an `MTLBinaryArchive`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgxDriverEnvelopeInfo {
+    pub nfat: usize,
+    pub has_air64_slice: bool,
+    pub has_apple_gpu_slice: bool,
+    pub gpu_cpusubtype: u32,
+    pub gpu_filetype: u32,
+    pub has_reflection: bool,
+    pub has_descriptor: bool,
+    pub has_metallib: bool,
+    pub has_uuid: bool,
+    pub compute_span: AgxCodeSpan,
+}
 
 /// Located `_agc.main` code span inside an Apple `MTLBinaryArchive`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,4 +366,245 @@ pub fn patch_agx_binarch_op(data: &[u8], op_name: &str) -> Result<(Vec<u8>, usiz
         off += len;
     }
     Err("no 8-byte iadd/isub instruction found in _agc.main".into())
+}
+
+/// Inspect the full Apple M2 Max `MTLBinaryArchive` driver envelope structure.
+pub fn inspect_agx_binarch_envelope(data: &[u8]) -> Result<AgxDriverEnvelopeInfo, String> {
+    let compute_span = locate_agx_code(data)?;
+    let nfat = be_u32(data, 4)? as usize;
+    let mut has_air64_slice = false;
+    let mut has_apple_gpu_slice = false;
+    let mut gpu_cpusubtype = 0u32;
+    let mut gpu_filetype = 0u32;
+    let mut has_reflection = false;
+    let mut has_descriptor = false;
+    let mut has_metallib = false;
+    let mut has_uuid = false;
+
+    for i in 0..nfat {
+        let base = 8 + i * 20;
+        let ct = be_u32(data, base)?;
+        let cst = be_u32(data, base + 4)?;
+        let off = be_u32(data, base + 8)? as usize;
+        let sz = be_u32(data, base + 12)? as usize;
+        if ct == CPU_TYPE_AIR64 {
+            has_air64_slice = true;
+        } else if ct == CPU_TYPE_APPLE_GPU {
+            has_apple_gpu_slice = true;
+            gpu_cpusubtype = cst;
+            let sl = data
+                .get(off..off.checked_add(sz).ok_or("slice end overflow")?)
+                .ok_or("truncated AppleGPU slice")?;
+            gpu_filetype = le_u32(sl, 12)?;
+            let ncmds = le_u32(sl, 16)? as usize;
+            let mut pos = 32usize;
+            for _ in 0..ncmds {
+                let cmd = le_u32(sl, pos)?;
+                let cmdsz = le_u32(sl, pos + 4)? as usize;
+                let next = pos.checked_add(cmdsz).ok_or("cmd overflow")?;
+                if cmd == LC_UUID {
+                    has_uuid = true;
+                } else if cmd == LC_SEGMENT_64 && cmdsz >= 72 {
+                    let nsects = le_u32(sl, pos + 64)? as usize;
+                    let mut sp = pos + 72;
+                    for _ in 0..nsects {
+                        if sp + 80 > next {
+                            break;
+                        }
+                        let sn = cstr(&sl[sp..sp + 16]);
+                        if sn == "__reflection" {
+                            has_reflection = true;
+                        } else if sn == "__descriptor" {
+                            has_descriptor = true;
+                        } else if sn == "__metallib" {
+                            has_metallib = true;
+                        }
+                        sp += 80;
+                    }
+                }
+                pos = next;
+            }
+        }
+    }
+    Ok(AgxDriverEnvelopeInfo {
+        nfat,
+        has_air64_slice,
+        has_apple_gpu_slice,
+        gpu_cpusubtype,
+        gpu_filetype,
+        has_reflection,
+        has_descriptor,
+        has_metallib,
+        has_uuid,
+        compute_span,
+    })
+}
+
+fn align_up(v: usize, align: usize) -> usize {
+    if align <= 1 {
+        return v;
+    }
+    let rem = v % align;
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+/// Build an Apple M2 Max G14X driver-envelope `MTLBinaryArchive` (`nfat=2`: `AIR64` +
+/// `APPLE_GPU` `cpusub=0x1b2` `filetype=13` with `__reflection`, `__compute`,
+/// `__descriptor`, `__metallib`, `LC_BUILD_VERSION`, and deterministic `LC_UUID`).
+pub fn build_agx_driver_binarch(
+    code: &[u8],
+    fn_name: &str,
+    n_buffers: u32,
+    msl_source: &str,
+) -> Vec<u8> {
+    let inner = build_inner_compute_macho(code);
+    let mut air_slice = Vec::with_capacity(64 + msl_source.len());
+    air_slice.extend_from_slice(b"MTLB");
+    air_slice.extend_from_slice(&[0x02, 0x00, 0x07, 0x00]);
+    air_slice.extend_from_slice(&(fn_name.len() as u32).to_le_bytes());
+    air_slice.extend_from_slice(&n_buffers.to_le_bytes());
+    air_slice.extend_from_slice(fn_name.as_bytes());
+    air_slice.push(0);
+    air_slice.extend_from_slice(msl_source.as_bytes());
+    while air_slice.len() % 16 != 0 {
+        air_slice.push(0);
+    }
+
+    let mut refl = Vec::with_capacity(64 + fn_name.len());
+    refl.extend_from_slice(&0x18u32.to_le_bytes());
+    refl.extend_from_slice(b"AIRR");
+    refl.extend_from_slice(&n_buffers.to_le_bytes());
+    refl.extend_from_slice(&(code.len() as u32).to_le_bytes());
+    refl.extend_from_slice(fn_name.as_bytes());
+    refl.push(0);
+    while refl.len() % 16 != 0 {
+        refl.push(0);
+    }
+
+    let mut desc = Vec::with_capacity(64 + fn_name.len());
+    desc.extend_from_slice(&0x18u32.to_le_bytes());
+    desc.extend_from_slice(b"AIRP");
+    desc.extend_from_slice(&n_buffers.to_le_bytes());
+    desc.extend_from_slice(&32u32.to_le_bytes()); // threadExecutionWidth = 32
+    desc.extend_from_slice(fn_name.as_bytes());
+    desc.push(0);
+    while desc.len() % 16 != 0 {
+        desc.push(0);
+    }
+
+    // Outer Apple GPU Mach-O (`filetype=13`, 3 load commands: LC_SEGMENT_64(__TEXT, 4 sects), LC_BUILD_VERSION, LC_UUID)
+    let hdr_sz = 32usize;
+    let seg_sz = 72usize + 4 * 80usize;
+    let bver_sz = 40usize;
+    let uuid_sz = 24usize;
+    let cmds_sz = seg_sz + bver_sz + uuid_sz;
+    let refl_off = align_up(hdr_sz + cmds_sz, 16);
+    let comp_off = align_up(refl_off + refl.len(), 16);
+    let desc_off = align_up(comp_off + inner.len(), 16);
+    let mlib_off = align_up(desc_off + desc.len(), 16);
+    let gpu_sz = align_up(mlib_off + air_slice.len(), 16);
+
+    let mut gpu = vec![0u8; gpu_sz];
+    write_u32_le_at(&mut gpu, 0, MACHO64_MAGIC_LE);
+    write_u32_le_at(&mut gpu, 4, CPU_TYPE_APPLE_GPU);
+    write_u32_le_at(&mut gpu, 8, CPU_SUBTYPE_APPLE_G14X);
+    write_u32_le_at(&mut gpu, 12, MH_GPU_BINARCH);
+    write_u32_le_at(&mut gpu, 16, 3);
+    write_u32_le_at(&mut gpu, 20, cmds_sz as u32);
+
+    let seg = hdr_sz;
+    write_u32_le_at(&mut gpu, seg, LC_SEGMENT_64);
+    write_u32_le_at(&mut gpu, seg + 4, seg_sz as u32);
+    gpu[seg + 8..seg + 14].copy_from_slice(b"__TEXT");
+    let text_file_sz = gpu_sz - refl_off;
+    write_u64_le_at(&mut gpu, seg + 32, text_file_sz as u64);
+    write_u64_le_at(&mut gpu, seg + 40, refl_off as u64);
+    write_u64_le_at(&mut gpu, seg + 48, text_file_sz as u64);
+    write_u32_le_at(&mut gpu, seg + 64, 4);
+
+    let sects: [(&str, usize, usize); 4] = [
+        ("__reflection", refl_off, refl.len()),
+        ("__compute", comp_off, inner.len()),
+        ("__descriptor", desc_off, desc.len()),
+        ("__metallib", mlib_off, air_slice.len()),
+    ];
+    for (idx, &(sname, soff, ssz)) in sects.iter().enumerate() {
+        let sp = seg + 72 + idx * 80;
+        let mut names = Vec::with_capacity(32);
+        push_name16(&mut names, sname);
+        push_name16(&mut names, "__TEXT");
+        gpu[sp..sp + 32].copy_from_slice(&names);
+        write_u64_le_at(&mut gpu, sp + 40, ssz as u64);
+        write_u32_le_at(&mut gpu, sp + 48, soff as u32);
+    }
+
+    let bv = seg + seg_sz;
+    write_u32_le_at(&mut gpu, bv, LC_BUILD_VERSION);
+    write_u32_le_at(&mut gpu, bv + 4, bver_sz as u32);
+    write_u32_le_at(&mut gpu, bv + 8, 1); // PLATFORM_MACOS
+    write_u32_le_at(&mut gpu, bv + 12, 0x001b_0300);
+
+    let uu = bv + bver_sz;
+    write_u32_le_at(&mut gpu, uu, LC_UUID);
+    write_u32_le_at(&mut gpu, uu + 4, uuid_sz as u32);
+    let digest = crate::ir::sha256_bytes(code);
+    gpu[uu + 8..uu + 24].copy_from_slice(&digest[..16]);
+
+    gpu[refl_off..refl_off + refl.len()].copy_from_slice(&refl);
+    gpu[comp_off..comp_off + inner.len()].copy_from_slice(&inner);
+    gpu[desc_off..desc_off + desc.len()].copy_from_slice(&desc);
+    gpu[mlib_off..mlib_off + air_slice.len()].copy_from_slice(&air_slice);
+
+    let air_off = 48usize; // 8 + 2*20 = 48 (16-byte aligned)
+    let gpu_off = align_up(air_off + air_slice.len(), 16);
+    let mut out = vec![0u8; gpu_off + gpu.len()];
+    out[0..4].copy_from_slice(&FAT_MAGIC_BE.to_be_bytes());
+    out[4..8].copy_from_slice(&2u32.to_be_bytes());
+    // Slice 0: AIR64
+    out[8..12].copy_from_slice(&CPU_TYPE_AIR64.to_be_bytes());
+    out[12..16].copy_from_slice(&CPU_SUBTYPE_AIR64_V2.to_be_bytes());
+    out[16..20].copy_from_slice(&(air_off as u32).to_be_bytes());
+    out[20..24].copy_from_slice(&(air_slice.len() as u32).to_be_bytes());
+    out[24..28].copy_from_slice(&4u32.to_be_bytes());
+    // Slice 1: APPLE_GPU G14X
+    out[28..32].copy_from_slice(&CPU_TYPE_APPLE_GPU.to_be_bytes());
+    out[32..36].copy_from_slice(&CPU_SUBTYPE_APPLE_G14X.to_be_bytes());
+    out[36..40].copy_from_slice(&(gpu_off as u32).to_be_bytes());
+    out[40..44].copy_from_slice(&(gpu.len() as u32).to_be_bytes());
+    out[44..48].copy_from_slice(&4u32.to_be_bytes());
+
+    out[air_off..air_off + air_slice.len()].copy_from_slice(&air_slice);
+    out[gpu_off..gpu_off + gpu.len()].copy_from_slice(&gpu);
+    out
+}
+
+/// Inject raw G14X `_agc.main` bytes into an existing Apple M2 Max driver `MTLBinaryArchive`
+/// template in place (failing closed if `new_code` exceeds the template `_agc.main` slot).
+pub fn inject_agx_code_in_place(template: &[u8], new_code: &[u8]) -> Result<Vec<u8>, String> {
+    let span = locate_agx_code(template)?;
+    let avail = span.size.saturating_sub(span.main_rel);
+    if new_code.is_empty() || new_code.len() > avail {
+        return Err(format!(
+            "AGX code ({} B) does not fit template _agc.main slot ({avail} B)",
+            new_code.len()
+        ));
+    }
+    let start = span.file_off.checked_add(span.main_rel).ok_or("start overflow")?;
+    let end = start.checked_add(avail).ok_or("end overflow")?;
+    if end > template.len() {
+        return Err("template _agc.main span exceeds archive length".into());
+    }
+    let mut out = template.to_vec();
+    out[start..start + new_code.len()].copy_from_slice(new_code);
+    // Pad remainder with G14X `stop` (0x88, 0x00) words so trailing bytes cannot fall through.
+    let mut p = start + new_code.len();
+    while p + 2 <= end {
+        out[p] = 0x88;
+        out[p + 1] = 0x00;
+        p += 2;
+    }
+    if p < end {
+        out[p] = 0x00;
+    }
+    Ok(out)
 }

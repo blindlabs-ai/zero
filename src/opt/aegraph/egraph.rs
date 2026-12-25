@@ -198,6 +198,20 @@ pub(super) struct EGraph {
     pub(super) parents: Vec<usize>,
     pub(super) classes: Vec<Option<EClass>>,
     pub(super) hashcons: HashMap<(ElemTy, ENode), EClassId>,
+    pub(super) contradiction: Option<EClassId>,
+}
+
+fn meet_class_domain(
+    lhs: ValueDomain,
+    rhs: ValueDomain,
+    cid: EClassId,
+    contradiction: &mut Option<EClassId>,
+) -> ValueDomain {
+    let met = lhs.meet(rhs);
+    if !lhs.is_empty() && !rhs.is_empty() && met.is_empty() {
+        *contradiction = contradiction.or(Some(cid));
+    }
+    met
 }
 
 impl EGraph {
@@ -206,7 +220,12 @@ impl EGraph {
             parents: Vec::new(),
             classes: Vec::new(),
             hashcons: HashMap::new(),
+            contradiction: None,
         }
+    }
+
+    pub(super) fn contradiction(&self) -> Option<EClassId> {
+        self.contradiction
     }
 
     pub(super) fn find(&self, mut id: EClassId) -> EClassId {
@@ -284,7 +303,7 @@ impl EGraph {
         {
             let root = self.find_mut(existing);
             if let Some(cls) = self.classes[root].as_mut() {
-                cls.domain = cls.domain.meet(domain);
+                cls.domain = meet_class_domain(cls.domain, domain, root, &mut self.contradiction);
             }
             return root;
         }
@@ -312,7 +331,12 @@ impl EGraph {
         self.parents[drop] = keep;
         let dropped = self.classes[drop].take();
         if let (Some(kcls), Some(dcls)) = (self.classes[keep].as_mut(), dropped) {
-            kcls.domain = kcls.domain.meet(dcls.domain);
+            kcls.domain = meet_class_domain(
+                kcls.domain,
+                dcls.domain,
+                keep,
+                &mut self.contradiction,
+            );
             kcls.no_hashcons |= dcls.no_hashcons;
             if kcls.origin_node.is_none() {
                 kcls.origin_node = dcls.origin_node;

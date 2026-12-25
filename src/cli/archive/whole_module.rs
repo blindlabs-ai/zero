@@ -37,7 +37,7 @@ use crate::tv::smt2::TvError;
 
 use super::{
     EmitArchiveConfig, EmitArchiveResult, build_verified_ar_bytes, check_ident,
-    compile_kernel_entry, ensure, prune_unscheduled_nodes, scan_filtered_sources,
+    compile_kernel_entry, prune_unscheduled_nodes, scan_filtered_sources,
     write_archive_outputs,
 };
 

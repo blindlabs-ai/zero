@@ -385,6 +385,7 @@ fn audit_single_file(
         exclude_cfg_test: opts.exclude_cfg_test,
         audit_external: opts.audit_external,
         include_perf: opts.include_perf,
+        no_ledger: false,
     };
     let lint_rep = scan_rust_source_with_opts(file, src, lint_opts);
     let poll_rep = verify_poll_mealy_source(file, src, opts.exclude_cfg_test);

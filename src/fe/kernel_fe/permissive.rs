@@ -23,7 +23,7 @@ use crate::ir::{BufAccess, BufDecl, ElemTy, Function, NodeId, Op, RegionId, Valu
 
 use super::lexer::{
     Cur, PTy, Tok, analyze_type_tokens, check_fe_depth, find_stmt_assign, lex_source,
-    parse_param_list, skip_attrs_and_vis,
+    parse_param_list,
 };
 use super::shared::{
     SnapEntry, add_buf_param, emit_gamma_snap, new_gamma_pair, next_unique_alias_group, push_cast,
@@ -219,7 +219,7 @@ pub fn parse_rust_fn_permissive_with_consts(
     let mut last_fn: Option<Function> = None;
 
     while c.pos < c.toks.len() {
-        skip_attrs_and_vis(&mut c);
+        let opt_hint = super::opt_attr::parse_attrs_and_vis_with_opt(&mut c)?;
         if c.eat_k("const") && !c.at_k("fn") {
             if !slices::try_parse_const_into(&mut c, &mut consts) {
                 c.skip_to_semi();
@@ -246,7 +246,9 @@ pub fn parse_rust_fn_permissive_with_consts(
         }
         let _ = c.eat_k("const");
         if c.eat_k("fn") {
-            last_fn = Some(parse_and_lower_fn(&mut c, &domains, &consts)?);
+            let mut func = parse_and_lower_fn(&mut c, &domains, &consts)?;
+            func.opt_hint = opt_hint;
+            last_fn = Some(func);
         } else {
             c.pos += 1;
         }

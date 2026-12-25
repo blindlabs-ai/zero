@@ -227,6 +227,11 @@ pub(super) fn emit_eclass(
     out: &mut Function,
     region: RegionId,
 ) -> Result<NodeId, DangerSignal> {
+    if let Some(bad_cid) = eg.contradiction() {
+        return Err(DangerSignal::MalformedBinary {
+            detail: format!("aegraph domain contradiction in eclass {bad_cid}"),
+        });
+    }
     let root = eg.find(cid);
     if let Some(&nid) = memo.get(&root) {
         return Ok(nid);

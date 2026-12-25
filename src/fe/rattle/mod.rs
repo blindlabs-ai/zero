@@ -37,7 +37,7 @@ pub const RATTLE_SUPPORTED_TARGETS: &[&str] = &[
 ];
 
 /// Native Apple Silicon M2 Max G14X AGX target aliases supported for `.rt` sources.
-pub const RATTLE_AGX_TARGETS: &[&str] = &["agx", "metal-agx", "apple-m2-max-agx"];
+pub const RATTLE_AGX_TARGETS: &[&str] = &["agx", "metal", "metal-agx", "apple-m2-max-agx"];
 
 /// Receipt returned when staging a `.rt` Rattle source file into a temporary `.rs` copy.
 #[derive(Clone, Debug, PartialEq, Eq)]

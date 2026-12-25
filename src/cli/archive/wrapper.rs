@@ -189,7 +189,7 @@ pub(super) fn gen_wrapper(lib: &str, entries: &[KernelEntry]) -> Result<String, 
         if e.fallback.trim().is_empty() {
             let _ = writeln!(
                 fallback_stubs,
-                "    pub fn {}({rps}){rr} {{\n        unimplemented!(\"whole-module IR-only kernel `{}` requires x86_64 avx2\")\n    }}",
+                "    pub fn {}({rps}){rr} {{\n        compile_error!(\"whole-module IR-only kernel `{}` requires x86_64 avx2\");\n    }}",
                 e.meta.fn_name, e.meta.fn_name
             );
         }

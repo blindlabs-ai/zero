@@ -1025,18 +1025,26 @@ pub fn collect_rust_files(
         }
         let entries = fs::read_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
         for entry in entries {
-            let path = entry.map_err(|e| e.to_string())?.path();
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            if ft.is_symlink() {
+                continue;
+            }
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if path.is_dir() {
-                if !(matches!(name, "target" | ".git")
+            if ft.is_dir() {
+                if !(matches!(name, "target" | ".git" | "node_modules" | "_archive")
+                    || name.starts_with("bazel-")
                     || (exclude_tests_dir && matches!(name, "tests" | "benches" | "examples")))
                 {
                     stack.push(path);
                 }
-            } else if matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("rs" | "rt")
-            ) && !is_skipped(&path)
+            } else if ft.is_file()
+                && matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("rs" | "rt")
+                )
+                && !is_skipped(&path)
             {
                 out.push(path);
             }

@@ -8,6 +8,12 @@ use super::archive::{
 };
 use super::audit_fmt::format_honest_audit;
 use super::offload_tier::audit_crate_offload;
+use crate::audit::lint::debt_baseline::emit_debt_baseline_tsv;
+use crate::audit::lint::soc2_gate::{
+    evaluate_soc2_controls, format_soc2_json, format_soc2_sql, format_soc2_text,
+    publish_soc2_to_endpoint,
+};
+use crate::audit::{LintOptions, LintReport, scan_crate_dir_with_opts};
 use crate::cli::bench_kernels::{H2H_BENCH_KERNELS, build_cyclic_slice_acc_ir};
 use crate::cli::scorecard::{verify_host_call_trampoline_gate, verify_workspace_lean_digests};
 use crate::cli::{
@@ -148,9 +154,125 @@ pub(crate) fn parse_emit_flags(args: &[String]) -> Result<(EmitArchiveConfig, bo
     Ok((cfg, wm))
 }
 
+/// CLI options for `zero audit` (unifying crate offload audit and `debt_baseline.tsv` emission).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditCliOptions {
+    pub paths: Vec<PathBuf>,
+    pub json: bool,
+    pub no_ledger: bool,
+    pub quiet: bool,
+    pub exclude_cfg_test: bool,
+    pub audit_external: bool,
+    pub emit_debt_baseline: Option<PathBuf>,
+    pub soc2: bool,
+    pub maat_lint_js: Option<PathBuf>,
+    pub emit_soc2_sql: Option<PathBuf>,
+    pub publish_soc2: Option<String>,
+}
+
 /// Runs `zero audit <path>` and formats crisp developer text or structured JSON.
 pub fn run_audit_summary_cli(path: &Path, json: bool) -> Result<String, String> {
     Ok(format_honest_audit(&audit_crate_offload(path)?, json))
+}
+
+/// Runs `zero audit` with full `debt_baseline.tsv` emission, SOC 2 CC6/CC7/CC8 checks,
+/// and `zero-check`-compatible flags. Returns `(formatted_stdout, error_count)`.
+pub fn run_audit_cli(opts: &AuditCliOptions) -> Result<(String, usize), String> {
+    let first = opts
+        .paths
+        .first()
+        .ok_or("audit requires at least one <path>")?;
+    let soc2_mode = opts.soc2 || opts.emit_soc2_sql.is_some() || opts.publish_soc2.is_some();
+    let use_lint_mode = soc2_mode
+        || opts.paths.len() > 1
+        || opts.no_ledger
+        || opts.quiet
+        || opts.exclude_cfg_test
+        || opts.audit_external
+        || opts.emit_debt_baseline.is_some();
+    if !use_lint_mode {
+        return Ok((run_audit_summary_cli(first, opts.json)?, 0));
+    }
+    let lint_opts = LintOptions {
+        include_perf: false,
+        exclude_cfg_test: opts.exclude_cfg_test,
+        audit_external: opts.audit_external,
+        no_ledger: opts.no_ledger,
+    };
+    let mut merged = LintReport::default();
+    for path in &opts.paths {
+        let sub = scan_crate_dir_with_opts(path, &[], lint_opts)?;
+        merged.files_scanned += sub.files_scanned;
+        merged.lines_scanned += sub.lines_scanned;
+        merged.bytes_scanned += sub.bytes_scanned;
+        merged.elapsed_us += sub.elapsed_us;
+        merged.findings.extend(sub.findings);
+        merged.perf_findings.extend(sub.perf_findings);
+    }
+    let root = if first.is_dir() {
+        first.as_path()
+    } else {
+        first.parent().unwrap_or(Path::new("."))
+    };
+    let emitted_rows = if let Some(ref out_tsv) = opts.emit_debt_baseline {
+        Some(emit_debt_baseline_tsv(&merged, root, out_tsv)?)
+    } else {
+        None
+    };
+    if soc2_mode {
+        let mut soc2 = evaluate_soc2_controls(&merged, root, opts.maat_lint_js.as_deref());
+        if let Some(ref out_sql) = opts.emit_soc2_sql {
+            if let Some(parent) = out_sql.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            fs::write(out_sql, format_soc2_sql(&soc2).as_bytes())
+                .map_err(|e| format!("write {}: {e}", out_sql.display()))?;
+        }
+        if let Some(ref url) = opts.publish_soc2 {
+            soc2.published_rows = publish_soc2_to_endpoint(&soc2, url, None)?;
+        }
+        let fails = soc2.fail_count();
+        let out = if opts.quiet {
+            String::new()
+        } else if opts.json {
+            format_soc2_json(&soc2)
+        } else {
+            format_soc2_text(&soc2).trim_end().to_owned()
+        };
+        return Ok((out, fails));
+    }
+    let errs = merged.error_count();
+    let warns = merged.warning_count();
+    let out = if opts.quiet {
+        String::new()
+    } else if opts.json {
+        format!(
+            "{{\"files\":{},\"lines\":{},\"errors\":{},\"warnings\":{},\"wall_us\":{},\"emitted_debt_rows\":{}}}",
+            merged.files_scanned,
+            merged.lines_scanned,
+            errs,
+            warns,
+            merged.elapsed_us,
+            emitted_rows.unwrap_or(0)
+        )
+    } else {
+        let mut s = format!(
+            "[ZERO-AUDIT] files={} lines={} errors={} warnings={} wall_ms={:.2}",
+            merged.files_scanned,
+            merged.lines_scanned,
+            errs,
+            warns,
+            merged.elapsed_us as f64 / 1000.0
+        );
+        if let Some(rows) = emitted_rows {
+            let _ = write!(s, " emitted_debt_rows={rows}");
+        }
+        s
+    };
+    Ok((out, errs))
 }
 
 /// Runs `zero emit-archive` and returns stdout status lines.

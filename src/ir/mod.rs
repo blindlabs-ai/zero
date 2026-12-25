@@ -30,8 +30,8 @@ pub use lattice::{
 pub use packed_dbm::{AliasZone, AliasZoneMap, CommuteVerdict, PackedDbm, can_commute_ops};
 pub use rvsdg::{
     AffineEffectGraph, BufAccess, BufDecl, CalleeEffectSummary, EffectAccess, EffectTokenKind,
-    ElemTy, Function, HostEffectReplayTable, HostOracle, MemSliceToken, Node, Op, ParamDecl,
-    RecordedHostEffect, RecordingOracle, Region, RegionKind, RvsdgModule, ShadowMemDiff,
+    ElemTy, Function, HostEffectReplayTable, HostOracle, MemSliceToken, Node, Op, OptHint,
+    ParamDecl, RecordedHostEffect, RecordingOracle, Region, RegionKind, RvsdgModule, ShadowMemDiff,
     ZeroStubOracle, effects_commute, node_slice_token, reduce_host_writes,
 };
 pub use util::{sequentialize_move_pairs, sequentialize_parallel_moves, sha256_bytes, sha256_hex};

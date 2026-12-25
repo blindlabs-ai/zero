@@ -848,6 +848,156 @@ fn scan_tcb_rust_sources(dir: &Path) -> Result<TcbSourceScan, String> {
     })
 }
 
+/// Compile-time embedded `lean/ZeroAxioms.lean` bytes for standalone installed binaries.
+pub const EMBEDDED_ZERO_AXIOMS_LEAN: &[u8] = include_bytes!("../../lean/ZeroAxioms.lean");
+
+/// Compile-time embedded `src/tcb/**/*.rs` sources for standalone installed binaries.
+const EMBEDDED_TCB_SOURCES: [(&str, &str); 23] = [
+    ("mod.rs", include_str!("../tcb/mod.rs")),
+    (
+        "check_lowering/binary.rs",
+        include_str!("../tcb/check_lowering/binary.rs"),
+    ),
+    (
+        "check_lowering/def_init.rs",
+        include_str!("../tcb/check_lowering/def_init.rs"),
+    ),
+    (
+        "check_lowering/host_call.rs",
+        include_str!("../tcb/check_lowering/host_call.rs"),
+    ),
+    (
+        "check_lowering/mod.rs",
+        include_str!("../tcb/check_lowering/mod.rs"),
+    ),
+    (
+        "check_lowering/reg_alloc.rs",
+        include_str!("../tcb/check_lowering/reg_alloc.rs"),
+    ),
+    (
+        "check_lowering/scratch_bounds.rs",
+        include_str!("../tcb/check_lowering/scratch_bounds.rs"),
+    ),
+    (
+        "check_lowering/scratch_frame.rs",
+        include_str!("../tcb/check_lowering/scratch_frame.rs"),
+    ),
+    (
+        "check_lowering/scratch_frame/check.rs",
+        include_str!("../tcb/check_lowering/scratch_frame/check.rs"),
+    ),
+    (
+        "check_lowering/scratch_frame/decode.rs",
+        include_str!("../tcb/check_lowering/scratch_frame/decode.rs"),
+    ),
+    (
+        "check_lowering/scratch_frame/mod.rs",
+        include_str!("../tcb/check_lowering/scratch_frame/mod.rs"),
+    ),
+    (
+        "check_lowering/vex.rs",
+        include_str!("../tcb/check_lowering/vex.rs"),
+    ),
+    (
+        "check_lowering/vex_alu.rs",
+        include_str!("../tcb/check_lowering/vex_alu.rs"),
+    ),
+    (
+        "check_lowering/vex_basis_gen.rs",
+        include_str!("../tcb/check_lowering/vex_basis_gen.rs"),
+    ),
+    (
+        "check_lowering/vex_group.rs",
+        include_str!("../tcb/check_lowering/vex_group.rs"),
+    ),
+    (
+        "check_lowering/vex_mem.rs",
+        include_str!("../tcb/check_lowering/vex_mem.rs"),
+    ),
+    (
+        "check_rewrites/alias_slice.rs",
+        include_str!("../tcb/check_rewrites/alias_slice.rs"),
+    ),
+    (
+        "check_rewrites/conditions.rs",
+        include_str!("../tcb/check_rewrites/conditions.rs"),
+    ),
+    (
+        "check_rewrites/inline_check.rs",
+        include_str!("../tcb/check_rewrites/inline_check.rs"),
+    ),
+    (
+        "check_rewrites/mod.rs",
+        include_str!("../tcb/check_rewrites/mod.rs"),
+    ),
+    (
+        "check_rewrites/specs.rs",
+        include_str!("../tcb/check_rewrites/specs.rs"),
+    ),
+    (
+        "check_safety/mod.rs",
+        include_str!("../tcb/check_safety/mod.rs"),
+    ),
+    (
+        "check_safety/ops.rs",
+        include_str!("../tcb/check_safety/ops.rs"),
+    ),
+];
+
+fn is_strictly_not_found(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
+/// Resolves `lean/ZeroAxioms.lean` from disk or compile-time rodata when `lean/` is absent.
+///
+/// Returns `(provenance_path, raw_bytes, used_embedded)`.
+/// Falls back to `EMBEDDED_ZERO_AXIOMS_LEAN` strictly when both `lean/` and
+/// `lean/ZeroAxioms.lean` report `ErrorKind::NotFound` via `symlink_metadata`.
+/// Existing files, partial deletes inside `lean/`, broken symlinks, and `PermissionDenied`
+/// fail closed immediately without fallback.
+pub fn resolve_zero_axioms_bytes(workspace_root: &Path) -> Result<(PathBuf, Vec<u8>, bool), String> {
+    let lean_dir = workspace_root.join("lean");
+    let lean_disk_path = lean_dir.join("ZeroAxioms.lean");
+    if !is_strictly_not_found(&lean_disk_path) || !is_strictly_not_found(&lean_dir) {
+        let bytes = fs::read(&lean_disk_path)
+            .map_err(|e| format!("read {}: {e}", lean_disk_path.display()))?;
+        return Ok((lean_disk_path, bytes, false));
+    }
+    Ok((
+        PathBuf::from("<embedded:ZeroAxioms.lean>"),
+        EMBEDDED_ZERO_AXIOMS_LEAN.to_vec(),
+        true,
+    ))
+}
+
+fn scan_tcb_embedded_sources() -> TcbSourceScan {
+    let mut files = 0usize;
+    let mut lines = 0usize;
+    let mut max_file_bytes = 0usize;
+    let mut all_files_under_40kib = true;
+    let mut forbidden_rust_tokens = Vec::new();
+    let mut forbidden_imports = Vec::new();
+    for (rel, text) in EMBEDDED_TCB_SOURCES {
+        let bytes = text.len();
+        max_file_bytes = max_file_bytes.max(bytes);
+        if bytes >= TCB_MAX_FILE_BYTES {
+            all_files_under_40kib = false;
+        }
+        forbidden_rust_tokens.extend(find_forbidden_rust_tokens(text, rel));
+        forbidden_imports.extend(find_forbidden_tcb_imports(text, rel));
+        files += 1;
+        lines += text.lines().count();
+    }
+    TcbSourceScan {
+        files,
+        lines,
+        max_file_bytes,
+        all_files_under_40kib,
+        forbidden_rust_tokens,
+        forbidden_imports,
+    }
+}
+
 /// Counts lines across all `.rs` files recursively under `dir`.
 pub fn count_rs_lines(dir: &Path) -> Result<(usize, usize), String> {
     let scan = scan_tcb_rust_sources(dir)?;
@@ -855,21 +1005,39 @@ pub fn count_rs_lines(dir: &Path) -> Result<(usize, usize), String> {
 }
 
 /// Audits `lean/ZeroAxioms.lean` and `src/tcb` under `workspace_root`.
+///
+/// Fails closed if on-disk files exist and are tampered, unreadable, broken symlinks,
+/// or partially deleted inside an existing `lean/` or `src/` directory.
+/// When `lean/` or `src/` is completely absent (standalone installed binary on a remote
+/// peer), falls back to compile-time embedded bytes and still enforces full SHA-256,
+/// forbidden-token, import-firewall, and file-size verification.
 pub fn audit_tcb(workspace_root: &Path) -> Result<TcbAuditReport, String> {
-    let lean_path = workspace_root.join("lean").join("ZeroAxioms.lean");
-    let lean_bytes =
-        fs::read(&lean_path).map_err(|e| format!("read {}: {e}", lean_path.display()))?;
+    let (lean_path, lean_bytes, _) = resolve_zero_axioms_bytes(workspace_root)?;
     let lean_text = String::from_utf8(lean_bytes.clone())
         .map_err(|e| format!("non-UTF8 {}: {e}", lean_path.display()))?;
     let forbidden_lean_tokens = find_forbidden_lean_tokens(&lean_text);
     let lean_sha256_hex = crate::ir::sha256_hex(&lean_bytes);
     crate::tcb::verify_zero_axioms_digest(&lean_bytes)
         .map_err(|e| format!("Lean digest mismatch vs zero-tcb: {e}"))?;
-    let tcb_src = workspace_root.join("src").join("tcb");
-    if !tcb_src.is_dir() {
-        return Err(format!("missing TCB source dir: {}", tcb_src.display()));
+    if !crate::tv::is_compiled_from::ct_eq_bytes(
+        lean_sha256_hex.as_bytes(),
+        ZERO_AXIOMS_SHA256.as_bytes(),
+    ) {
+        return Err(format!(
+            "Lean constant-time digest mismatch for {}",
+            lean_path.display()
+        ));
     }
-    let scan = scan_tcb_rust_sources(&tcb_src)?;
+    let src_dir = workspace_root.join("src");
+    let tcb_src = src_dir.join("tcb");
+    let scan = if !is_strictly_not_found(&tcb_src) || !is_strictly_not_found(&src_dir) {
+        if !tcb_src.is_dir() {
+            return Err(format!("missing TCB source dir: {}", tcb_src.display()));
+        }
+        scan_tcb_rust_sources(&tcb_src)?
+    } else {
+        scan_tcb_embedded_sources()
+    };
     let pass = forbidden_lean_tokens.is_empty()
         && scan.files > 0
         && scan.all_files_under_40kib

@@ -23,6 +23,7 @@ pub mod leaf_inline;
 pub mod monoid_vec;
 pub mod nd_tile;
 pub mod nibble_lut_transport;
+mod opt_hint_policy;
 pub mod poc_synth;
 pub mod scc_inline;
 pub mod storage_lattice;
@@ -69,8 +70,8 @@ pub use unroll::{strip_mine_function, unroll_function};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    ArchProfile, AxiomId, BufAccess, CmpKind, DangerSignal, Function, NodeId, Op, ProofHint,
-    RegMap, RegionId, RewriteStep, RewriteTrace, SafetyWitness, SideCondition,
+    ArchProfile, AxiomId, BufAccess, CmpKind, DangerSignal, Function, NodeId, Op, OptHint,
+    ProofHint, RegMap, RegionId, RewriteStep, RewriteTrace, SafetyWitness, SideCondition,
 };
 
 /// Complete verified optimization and register-allocation bundle for one `Function`.
@@ -132,12 +133,16 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
     pre_fix: Option<FunctionFixpoint>,
     enable_cubical: bool,
 ) -> Result<VerifiedOptResult, DangerSignal> {
+    if func.opt_hint == OptHint::None {
+        return opt_hint_policy::optimize_none_direct(func, profile, pre_fix);
+    }
+    let is_size_opt = func.opt_hint == OptHint::Size;
     let mut pre_fixpoint = match pre_fix {
         Some(pf) => pf,
         None => fixpoint::analyze_function(func)?,
     };
     rebase_local_dbm_hints(func, &mut pre_fixpoint.witness);
-    let split = if run_hot_split {
+    let split = if run_hot_split && !is_size_opt {
         hot_path_split::try_split_for_opt_prevalidated(func)?
     } else {
         None
@@ -176,7 +181,7 @@ pub(crate) fn optimize_verified_pipeline_with_cubical_mode(
             Op::Gamma { .. } | Op::Select { .. } | Op::Theta { .. }
         )
     });
-    if !has_cf {
+    if !has_cf || is_size_opt {
         let trace = match split_to_in.as_ref() {
             Some(s_map) => remap_trace_to_input(func, &opt1.func, &opt1.trace, s_map),
             None => opt1.trace,
@@ -382,6 +387,22 @@ pub(crate) fn prove_and_optimize_strip_mined_with_pre(
     pre_fix: Option<FunctionFixpoint>,
     require_strip_changed: bool,
 ) -> Result<VerifiedOptResult, DangerSignal> {
+    if func.opt_hint == OptHint::None {
+        if require_strip_changed {
+            return Err(DangerSignal::MalformedBinary {
+                detail: "strip-mining disabled by #[optimize(none)]".to_owned(),
+            });
+        }
+        return opt_hint_policy::optimize_none_direct(func, profile, pre_fix);
+    }
+    if func.opt_hint == OptHint::Size {
+        if require_strip_changed {
+            return Err(DangerSignal::MalformedBinary {
+                detail: "strip-mining disabled by #[optimize(size)]".to_owned(),
+            });
+        }
+        return optimize_verified_pipeline_with_cubical_mode(func, profile, false, pre_fix, true);
+    }
     let mut pre_fixpoint = match pre_fix {
         Some(pf) => pf,
         None => fixpoint::analyze_function(func)?,

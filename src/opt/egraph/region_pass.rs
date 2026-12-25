@@ -216,6 +216,7 @@ pub fn optimize_regions_with_cubical_egraph(
     }
 
     let mut out = Function::new(func.name.clone());
+    out.opt_hint = func.opt_hint;
     out.params = func.params.clone();
     out.bufs = func.bufs.clone();
     out.return_tys = func.return_tys.clone();

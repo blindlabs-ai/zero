@@ -1,6 +1,30 @@
 # Changelog
 
-Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+Added release notes covering first-class Cubical Agda, beyond-DAG early cutoff, cyclic E-Graph saturation, unified 4-ISA formal verification, raw Apple M2 Max G14X AGX/Metal compilation and Z3 byte checks, Agda->Rattle->AGX closure, portable embedded Lean/TCB provenance, SOC 2 CC6/CC7/CC8 audit gates, Cargo-free native builds, sub-function AVX2 loop lifting, zero-transpose `Q * DB^T` tiling, Agda table extraction, x86-64 AVX2/AVX-512 codegen, Lean 4 and Z3 checks, and Zen 2 benchmark numbers for `zero`.
+
+## [0.4.42] - 2026-12-24
+
+### Added & Verified
+- **Full Raw Apple M2 Max G14X AGX / Metal Compilation for Rattle `.rt` (`src/asm/agx/`, `src/cli/agx_target.rs`, `tools/zero_agx_dispatch.m`):**
+  - Unified `--target agx|metal|metal-agx|apple-m2-max-agx` and `--emit-agx <out.agx|.binarch|.metal>` across both `zero verify` and `zero compile`, supporting mixed scalar and buffer-backed grid/loop/branching `.rt` functions in a single compilation unit (multi-function output emits `<stem>.<fn_name>.<ext>`).
+  - Added raw-byte Z3 translation validation (`src/asm/agx/grid_verify/{mod,parity,smt_agx,smt_rvsdg}.rs`) running `decode_agx_insn` directly over emitted `art.agx_code` bytes verified against `locate_agx_code(&art.binarch_bytes)`, honest `proof_tier=qf_abv` / `qf_aufbv_fp_uf` reporting, explicit SIMT `exec_mask` and `exec_stack` underflow fail-closed modeling, 146-byte `ZICF0001` sealing, and 64-lane `AgxDevice::dispatch_binarch` differential parity.
+  - Added native AGX GPU compute kernels (`e0_topk.rs`, `i2_swar.rs`, `rrf_fuse.rs`), the 32-lane SIMT `AgxDevice` VM (`device.rs`, `device_mem.rs`), and the macOS Metal dispatch helper `tools/zero_agx_dispatch.m`.
+- **Cubical Agda -> Locked Rattle `.rt` -> Raw AGX Machine-Code Closure (`src/fe/agda/emit_rattle.rs`, `src/cli/agda_cli.rs`):**
+  - Added `zero agda compile --target agx --emit-rattle <out.rt> --emit-agx <out.agx>` with a deterministic `#![dialect(Rust)]` emitter (`emit_rattle.rs`), fail-closed 32-vector carrier parity across `I8..I64`, `U8..U64`, `Bool`, `Cast`, `Gamma`, and logical `Ushr` vs arithmetic `Shr`, plus mandatory 32-lane `verify_agx_single_axiom_parity` in both `zero agda compile` and `zero agda saturate`.
+- **Portable Embedded Lean/TCB Provenance (`src/cli/mod.rs`, `src/cli/scorecard/dudect.rs`):**
+  - Enabled standalone `zero-cli` binaries to verify compile-time embedded `ZeroAxioms.lean`, `8/8` locked Lean specifications, and all `23` frozen `src/tcb/` modules (`tcb_loc == 9,927`) strictly when `lean/` or `src/` paths return `ErrorKind::NotFound`, while failing closed on any on-disk tamper, partial delete, broken symlink, or `EACCES`.
+- **SOC 2 CC6/CC7/CC8 Audit Gate & Debt Baseline Ratchet (`src/audit/lint/soc2_gate.rs`, `src/audit/lint/debt_baseline.rs`, `src/cli/bin_main.rs`):**
+  - Added `zero audit --soc2 [--maat-lint-js] [--emit-soc2-sql] [--publish-soc2]` and `--emit-debt-baseline` / `--no-ledger` with symlink-safe scanning.
+- **Proof-Carrying `#[optimize(speed|size|none)]` Contracts (`src/fe/kernel_fe/opt_attr.rs`, `src/opt/`):**
+  - Added fail-closed `#[optimize(speed|size|none)]` attribute parsing and lowering with Z3 `QF_BV` `UNSAT` equivalence across all 3 modes, `rewrites(none) == 0`, `code_len(size) <= code_len(speed)`, and rejection of unknown modes.
+- **Trim-Paths by Default, Path-Leak Post-Audit, `-C embed-metadata=no` Probe & Hardened Git CLI Fetcher (`src/cli/native_build/trim_meta.rs`):**
+  - Enabled canonical `--remap-path-prefix` path trimming by default (`--no-trim-paths` opt-out) with bit-exact cross-directory SHA-256 reproducibility, fail-closed `audit_binary_path_leaks` post-build scanning, Rust 1.101.0 `-C embed-metadata=no` capability auto-probing, and flag-injection-hardened native `git` CLI fetch arguments (blocking leading `-` in URL authority/host before and after `@`, SCP `user@host:rhs`, `ext::`, and `fd::`).
+- **WebAssembly `wide-arithmetic` (`0xFC 0x13..=0x16`) Raw-Byte Z3 128-Bit TV (`src/asm/wasm32/wide_arith.rs`):**
+  - Added emission, raw-byte Z3 128-bit `QF_BV` translation validation, and 146-byte `ZICF0001` (`Wasm32`) sealing for `i64.add128`, `i64.sub128`, `i64.mul_wide_s`, and `i64.mul_wide_u`.
+- **Static Zero-Reallocation & `Vec::into_boxed_slice()` Capacity Auditor (`src/audit/lint/alloc_audit.rs`):**
+  - Added static zero-reallocation and `Vec::into_boxed_slice()` capacity-discipline auditing alongside fail-closed `try_into_boxed_slice_no_realloc`.
+- **Strict Invariants Held:**
+  - `#![forbid(unsafe_code)]`, frozen `src/tcb/` (`9,927` LOC, `23` files, max `36,225 B < 40 KiB`), `online_elf_bisim=5/5`, `lean_locks=8/8`, `agda_locks=23/23`, `dudect_ct_pass=true`, `0` compiler warnings.
 
 ## [0.4.41] - Flag-Free N-Way Nd Lowering, Zen 2 `pext`-Free Eq-Scan, Native Rattle Linter, `rattle/nd_contract.rt` & `zero-std`
 

@@ -674,3 +674,114 @@ fn concurrent_std_and_bare_metal_default_output_compile() {
         }
     }
 }
+
+#[test]
+fn rattle_fast_frontend_const_shift_expr_laws() {
+    let bin = env!("CARGO_BIN_EXE_zero-cli");
+    let out = TempDir::new("rt_const_shift");
+    let stage_dir = out.path().join("stage");
+
+    let rt_a = out.path().join("shift_const_a.rt");
+    let rt_b = out.path().join("shift_const_b.rt");
+    fs::write(
+        &rt_a,
+        format!(
+            "{RATTLE_DIALECT_ATTR}\n\
+             const RANS_PROB_BITS: u32 = 12;\n\
+             const RANS_L: u32 = 1 << 23;\n\
+             const RANS_MASK: u32 = (1 << RANS_PROB_BITS) - 1;\n\
+             const RANS_STEP: u32 = RANS_L >> 8;\n\
+             pub fn rans_mix(x: u32) -> u32 {{\n\
+                 ((x & RANS_MASK).wrapping_add(RANS_STEP)) ^ (x << 1)\n\
+             }}\n"
+        ),
+    )
+    .expect("write shift_const_a.rt");
+    fs::write(
+        &rt_b,
+        format!(
+            "{RATTLE_DIALECT_ATTR}\n\
+             const RANS_PROB_BITS: u32 = 10;\n\
+             const RANS_L: u32 = 1 << 21;\n\
+             const RANS_MASK: u32 = (1 << RANS_PROB_BITS) - 1;\n\
+             const RANS_STEP: u32 = RANS_L >> 8;\n\
+             pub fn rans_mix(x: u32) -> u32 {{\n\
+                 ((x & RANS_MASK).wrapping_add(RANS_STEP)) ^ (x << 1)\n\
+             }}\n"
+        ),
+    )
+    .expect("write shift_const_b.rt");
+
+    let has_z3 = Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let obj_a = out.path().join("shift_const_a.o");
+    let obj_b = out.path().join("shift_const_b.o");
+    for (src, dst) in [(&rt_a, &obj_a), (&rt_b, &obj_b)] {
+        let mut cmd = Command::new(bin);
+        cmd.env("ZERO_RATTLE_STAGE_DIR", &stage_dir)
+            .args(["compile"])
+            .arg(src)
+            .args(["--frontend", "fast"]);
+        if has_z3 {
+            cmd.arg("--tv");
+        }
+        let r = cmd
+            .arg("--emit-elf")
+            .arg(dst)
+            .output()
+            .expect("run zero-cli compile const shift .rt");
+        assert!(
+            r.status.success(),
+            "const shift .rt compile failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+    }
+
+    let bytes_a = fs::read(&obj_a).expect("read shift_const_a.o");
+    let bytes_b = fs::read(&obj_b).expect("read shift_const_b.o");
+    assert!(bytes_a.starts_with(b"\x7fELF"));
+    assert!(bytes_b.starts_with(b"\x7fELF"));
+    // Counterfactual sensitivity: changing const shift constants MUST change emitted ELF64 bytes.
+    assert_ne!(bytes_a, bytes_b);
+
+    // Strict frontend fails closed on 128-bit literals; permissive frontend preserves non-zero value.
+    let err_u128 = zero::fe::parse_rust_module(
+        "pub fn widen(s: u32) -> u64 { (1u128 << (s & 31)) as u64 }",
+    )
+    .expect_err("strict frontend must fail closed on 128-bit literal");
+    assert!(
+        err_u128.to_string().contains("128-bit"),
+        "unexpected strict u128 error: {err_u128}"
+    );
+    let perm_1 = zero::fe::parse_rust_fn_permissive(
+        "pub fn widen(s: u32) -> u64 { (1u128 << (s & 31)) as u64 }",
+    )
+    .expect("permissive parse 1u128");
+    let perm_3 = zero::fe::parse_rust_fn_permissive(
+        "pub fn widen(s: u32) -> u64 { (3u128 << (s & 31)) as u64 }",
+    )
+    .expect("permissive parse 3u128");
+    let consts_1: Vec<i64> = perm_1
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            zero::ir::Op::ConstInt(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    let consts_3: Vec<i64> = perm_3
+        .nodes
+        .iter()
+        .filter_map(|n| match n.op {
+            zero::ir::Op::ConstInt(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert!(consts_1.contains(&1), "expected parsed 1u128 -> 1, got {consts_1:?}");
+    assert!(consts_3.contains(&3), "expected parsed 3u128 -> 3, got {consts_3:?}");
+    assert_ne!(consts_1, consts_3);
+}

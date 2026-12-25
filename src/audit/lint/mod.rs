@@ -3,6 +3,10 @@
 //! Reuses `scanner::mask_rust_source` and `scanner::scan_module_items` directly
 //! with zero lexical duplication, and audits EVERY file including `HostShell`.
 
+pub mod alloc_audit;
+pub mod debt_baseline;
+pub mod soc2_gate;
+pub use alloc_audit::*;
 mod perf;
 mod width;
 mod width_eval;
@@ -101,6 +105,7 @@ pub struct LintOptions {
     pub exclude_cfg_test: bool,
     pub audit_external: bool,
     pub include_perf: bool,
+    pub no_ledger: bool,
 }
 
 impl Default for LintOptions {
@@ -117,6 +122,7 @@ impl LintOptions {
             exclude_cfg_test: true,
             audit_external: false,
             include_perf: true,
+            no_ledger: false,
         }
     }
 
@@ -127,6 +133,7 @@ impl LintOptions {
             exclude_cfg_test: true,
             audit_external: true,
             include_perf: true,
+            no_ledger: false,
         }
     }
 }
@@ -689,13 +696,13 @@ pub fn scan_rust_source_with_opts(file: &str, src: &str, opts: LintOptions) -> L
                             && matches!(prev_non_ws(b, start), Some((_, b'.')))
                             && matches!(next_non_ws(b, end), Some((_, b'('))) =>
                     {
-                        push(line_no, start, Severity::Warning, LintKind::PanicCall, raw);
+                        push(line_no, start, Severity::Error, LintKind::PanicCall, raw);
                     }
                     "panic" | "unreachable"
                         if !in_test
                             && matches!(next_non_ws(b, end), Some((bang, b'!')) if matches!(next_non_ws(b, bang + 1), Some((_, b'(')))) =>
                     {
-                        push(line_no, start, Severity::Warning, LintKind::PanicCall, raw);
+                        push(line_no, start, Severity::Error, LintKind::PanicCall, raw);
                     }
                     "todo" | "unimplemented" if matches!(next_non_ws(b, end), Some((bang, b'!')) if matches!(next_non_ws(b, bang + 1), Some((_, b'(')))) =>
                     {
@@ -895,6 +902,9 @@ pub fn scan_crate_dir_with_opts(
         report.bytes_scanned += sub.bytes_scanned;
         report.findings.extend(sub.findings);
         report.perf_findings.extend(sub.perf_findings);
+    }
+    if !opts.audit_external && !opts.no_ledger {
+        let _ = debt_baseline::apply_auto_debt_baseline(&mut report, dir)?;
     }
     report.elapsed_us = t0.elapsed().as_micros() as u64;
     Ok(report)

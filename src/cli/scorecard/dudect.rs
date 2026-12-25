@@ -92,8 +92,12 @@ pub const LEAN_6_SHA256_LOCKS: [(&str, &str); 8] = [
     ),
 ];
 
-/// All 22 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
-pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 22] = [
+/// All 23 `--safe` Cubical Agda 2.8 SHA-256 specification locks.
+pub const AGDA_4_SHA256_LOCKS: [(&str, &str); 23] = [    (
+        "ZeroBlindOsNoKvmQuotient.agda",
+        "ff06ee4397651c4a9d464156633384822ad5f79e18d4b7c7d97615583ac28709",
+    ),
+
     (
         "ZeroHarleySealCSA.agda",
         "cd79d9c8af52fb3fdcd396a14c630c80ce2864dcfb94aa5fcb2f116e2c23a9a1",
@@ -202,16 +206,76 @@ pub const AGDA_EXTRACTED_RUST_LOCKS: [(&str, &str); 3] = [
     ),
 ];
 
+const EMBEDDED_LEAN_8_SPECS: [(&str, &[u8]); 8] = [
+    ("ZeroAxioms.lean", crate::cli::EMBEDDED_ZERO_AXIOMS_LEAN),
+    (
+        "ZeroGuardedBailoutSpec.lean",
+        include_bytes!("../../../lean/ZeroGuardedBailoutSpec.lean"),
+    ),
+    (
+        "ZeroHostEffectSpec.lean",
+        include_bytes!("../../../lean/ZeroHostEffectSpec.lean"),
+    ),
+    (
+        "ZeroHotPathLoopSpec.lean",
+        include_bytes!("../../../lean/ZeroHotPathLoopSpec.lean"),
+    ),
+    (
+        "ZeroTcbSpec.lean",
+        include_bytes!("../../../lean/ZeroTcbSpec.lean"),
+    ),
+    (
+        "ZeroVexMemSpec.lean",
+        include_bytes!("../../../lean/ZeroVexMemSpec.lean"),
+    ),
+    (
+        "ZeroPigeonholeSpillSpec.lean",
+        include_bytes!("../../../lean/ZeroPigeonholeSpillSpec.lean"),
+    ),
+    (
+        "ZeroStorageLatticeSpec.lean",
+        include_bytes!("../../../lean/ZeroStorageLatticeSpec.lean"),
+    ),
+];
+
 fn verify_workspace_spec_digests(
     spec_dir: &Path,
     locks: &[(&str, &str)],
     verify_zero_axioms: bool,
+    embedded: Option<&[(&str, &[u8])]>,
 ) -> Result<usize, String> {
+    let use_embedded = embedded.is_some()
+        && matches!(
+            fs::symlink_metadata(spec_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
     let mut verified = 0usize;
     for &(file_name, expected) in locks {
-        let path = spec_dir.join(file_name);
-        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let bytes = if verify_zero_axioms && file_name == "ZeroAxioms.lean" && embedded.is_some() {
+            let ws_root = spec_dir.parent().unwrap_or(spec_dir);
+            let (_, raw, _) = crate::cli::resolve_zero_axioms_bytes(ws_root)?;
+            raw
+        } else if use_embedded {
+            let table = embedded.ok_or_else(|| format!("missing embedded table for {file_name}"))?;
+            let (_, raw) = table
+                .iter()
+                .find(|(name, _)| *name == file_name)
+                .ok_or_else(|| format!("missing embedded spec: {file_name}"))?;
+            (*raw).to_vec()
+        } else {
+            let path = spec_dir.join(file_name);
+            fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?
+        };
         if verify_zero_axioms && file_name == "ZeroAxioms.lean" {
+            let lean_text = std::str::from_utf8(&bytes)
+                .map_err(|e| format!("non-UTF8 ZeroAxioms.lean: {e}"))?;
+            let forbidden = crate::cli::find_forbidden_lean_tokens(lean_text);
+            if !forbidden.is_empty() {
+                return Err(format!(
+                    "ZeroAxioms.lean forbidden tokens: {}",
+                    forbidden.join(", ")
+                ));
+            }
             crate::tcb::verify_zero_axioms_digest(&bytes)
                 .map_err(|e| format!("Lean digest mismatch: {e}"))?;
         }
@@ -227,19 +291,33 @@ fn verify_workspace_spec_digests(
 }
 
 /// Verifies all 8/8 Init-only Lean 4.36.0 SHA-256 locks under `workspace_root/lean/`.
+///
+/// Fails closed if `workspace_root/lean` exists (even if partially deleted, broken symlink,
+/// unreadable, or 1-byte tampered). Falls back to compile-time embedded bytes only when
+/// `workspace_root/lean` is completely absent, and still verifies all 8/8 SHA-256 digests.
 pub fn verify_workspace_lean_digests(workspace_root: &Path) -> Result<usize, String> {
-    verify_workspace_spec_digests(&workspace_root.join("lean"), &LEAN_6_SHA256_LOCKS, true)
+    verify_workspace_spec_digests(
+        &workspace_root.join("lean"),
+        &LEAN_6_SHA256_LOCKS,
+        true,
+        Some(&EMBEDDED_LEAN_8_SPECS),
+    )
 }
 
 /// Verifies all 6/6 `--safe` Cubical Agda SHA-256 locks under `workspace_root/agda/`.
 pub fn verify_workspace_agda_digests(workspace_root: &Path) -> Result<usize, String> {
-    verify_workspace_spec_digests(&workspace_root.join("agda"), &AGDA_4_SHA256_LOCKS, false)
+    verify_workspace_spec_digests(
+        &workspace_root.join("agda"),
+        &AGDA_4_SHA256_LOCKS,
+        false,
+        None,
+    )
 }
 
 /// Verifies all 3/3 Cubical-Agda-extracted Rust basis/fuzzer modules under `workspace_root/`
 /// and executes the live 130-vector Agda VEX/EVEX fuzzer against `zero::tcb`.
 pub fn verify_agda_extracted_rust_digests(workspace_root: &Path) -> Result<usize, String> {
-    let n = verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false)?;
+    let n = verify_workspace_spec_digests(workspace_root, &AGDA_EXTRACTED_RUST_LOCKS, false, None)?;
     let _ = crate::cli::agda_sync::run_agda_vex_fuzzer()?;
     Ok(n)
 }

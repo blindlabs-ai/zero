@@ -126,6 +126,7 @@ fn optimize_function_seeded_inner(
     extra_rules: &[ExtraAegraphRule],
 ) -> Result<MappedOptimizedFunction, DangerSignal> {
     let mut out = Function::new(func.name.clone());
+    out.opt_hint = func.opt_hint;
     out.params = func.params.clone();
     out.bufs = func.bufs.clone();
     out.return_tys = func.return_tys.clone();
@@ -670,6 +671,11 @@ pub(super) fn optimize_region_into(
             ctx.sat_seed,
             ctx.extra_rules,
         );
+    }
+    if let Some(bad_cid) = eg.contradiction() {
+        return Err(DangerSignal::MalformedBinary {
+            detail: format!("aegraph domain contradiction in eclass {bad_cid}"),
+        });
     }
     let best = eg.extract_best();
     let mut needed = BTreeSet::new();

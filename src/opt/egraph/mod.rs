@@ -598,6 +598,7 @@ pub fn optimize_function_with_cubical_egraph(
     let (tree_cost_est, best) = extract::extract_min_cost(&eg, final_root);
 
     let mut out_fn = Function::new(&func.name);
+    out_fn.opt_hint = func.opt_hint;
     let mut out_params = Vec::with_capacity(func.params.len());
     for p in &func.params {
         out_params.push(out_fn.add_param(&p.name, p.ty, ValueDomain::top()));

@@ -6,8 +6,6 @@ use std::collections::BTreeSet;
 use crate::asm::verify_elf64_object;
 use crate::ir::util::sha256_hex;
 
-use super::ensure;
-
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HDR: usize = 60;
 

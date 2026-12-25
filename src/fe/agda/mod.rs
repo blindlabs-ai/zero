@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod driver;
+pub mod emit_rattle;
 pub mod hygiene;
 pub mod lower;
 pub mod quotient;
@@ -26,6 +27,7 @@ pub use driver::{
     check_agda_files, check_agda_path, default_agda_cache_dir, eval_agda_expr, extract_agda_expr,
     lock_agda_dir, verify_agda_lock, verify_agda_lock_if_present,
 };
+pub use emit_rattle::*;
 pub use hygiene::{
     AgdaModuleMeta, AgdaStaticAudit, audit_agda_source, build_agda_merkle_dag, parse_agda_meta,
 };
